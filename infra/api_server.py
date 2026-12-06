@@ -7,14 +7,18 @@ real-time WebSocket event streaming interface using the database Outbox pattern.
 from __future__ import annotations
 
 import base64
+import gzip
 import hashlib
 import json
 import logging
 import os
 import re
 import socket
+import sqlite3
+import struct
 import threading
 import time
+import zlib
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
 from typing import Any, Dict, Optional
@@ -48,6 +52,220 @@ _MEMORY_UPDATE_FIELDS = frozenset({
     "importance", "title_slug", "tier",
 })
 
+_MAX_REQUEST_BODY_BYTES = 10 * 1024 * 1024  # 10 MiB cap for HTTP request bodies
+_WS_MAX_PAYLOAD_BYTES = 4 * 1024 * 1024     # 4 MiB cap for WS frames / inflated msgs
+_WS_OUTBOX_REPLAY_CAP = 200
+_GZIP_MIN_BYTES = 512
+_WS_DEFLATE_MIN_BYTES = 128
+
+_OUTBOX_EVENT_TYPE_MAP = {
+    "memory_added": "memory.saved",
+    "memory_updated": "memory.saved",
+    "memory_deleted": "memory.deleted",
+}
+
+_BREACH_SENSITIVE_PATH_PARTS = (
+    "/api/v1/auth",
+    "/auth",
+    "/token",
+    "/secret",
+    "/credential",
+    "/sso",
+    "/rbac",
+    "/acl",
+    "/cookie",
+    "/session",
+    "/cloud/checkout",
+    "/cloud/signup",
+    "/cloud/webhooks",
+)
+
+
+def _accepts_gzip(header_val: str) -> bool:
+    """Parse Accept-Encoding header per RFC 9110, respecting q-values."""
+    if not header_val:
+        return False
+    gzip_q: float | None = None
+    wildcard_q: float | None = None
+    for part in header_val.split(","):
+        item = part.strip()
+        if not item:
+            continue
+        segs = [s.strip() for s in item.split(";")]
+        coding = segs[0].lower()
+        q = 1.0
+        for param in segs[1:]:
+            if param.lower().startswith("q="):
+                try:
+                    q = float(param[2:].strip())
+                except ValueError:
+                    q = 0.0
+                break
+        if coding in ("gzip", "x-gzip"):
+            gzip_q = q if gzip_q is None else max(gzip_q, q)
+        elif coding == "*":
+            wildcard_q = q if wildcard_q is None else max(wildcard_q, q)
+    if gzip_q is not None:
+        return gzip_q > 0.0
+    if wildcard_q is not None:
+        return wildcard_q > 0.0
+    return False
+
+
+def _if_none_match_matches(header_val: str, current_etag: str) -> bool:
+    """Check If-None-Match header (comma-separated ETags, optional W/, or '*')."""
+    if not header_val:
+        return False
+    # Split respecting quoted ETags (none of our ETags contain commas, but split safely).
+    for raw_tag in header_val.split(","):
+        tag = raw_tag.strip()
+        if not tag:
+            continue
+        if tag == "*":
+            return True
+        if tag.startswith(("W/", "w/")):
+            tag = tag[2:].strip()
+        if tag == current_etag:
+            return True
+    return False
+
+
+def _parse_fields_param(raw: Any) -> list[str] | None:
+    """Parse optional sparse ?fields=a,b,c or JSON array into a list of keys."""
+    if raw is None:
+        return None
+    if isinstance(raw, (list, tuple)):
+        if len(raw) == 1 and isinstance(raw[0], str) and "," in raw[0]:
+            items = [f.strip() for f in raw[0].split(",") if f.strip()]
+        else:
+            items = []
+            for entry in raw:
+                if isinstance(entry, str):
+                    for part in entry.split(","):
+                        p = part.strip()
+                        if p:
+                            items.append(p)
+        return items or None
+    if isinstance(raw, str):
+        items = [f.strip() for f in raw.split(",") if f.strip()]
+        return items or None
+    return None
+
+
+def _project_items(items: list[dict[str, Any]], fields: list[str] | None) -> list[dict[str, Any]]:
+    """Filter each dict in items to only requested keys, ignoring unknown keys."""
+    if not fields:
+        return items
+    return [{k: item[k] for k in fields if k in item} for item in items]
+
+
+def _encode_cursor(offset: int) -> str:
+    """Encode a pagination offset into an opaque URL-safe cursor string."""
+    raw = json.dumps({"v": 1, "o": max(0, int(offset))}, separators=(",", ":")).encode("utf-8")
+    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+_MAX_CURSOR_OFFSET = 1_000_000
+
+
+def _decode_cursor(cursor: str) -> int:
+    """Decode an opaque cursor string into a non-negative integer offset."""
+    if cursor == "" or cursor == "0":
+        return 0
+    try:
+        padded = cursor + "=" * ((4 - len(cursor) % 4) % 4)
+        payload = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
+        if not isinstance(payload, dict) or payload.get("v") != 1:
+            raise ValueError("unsupported cursor version")
+        raw_o = payload["o"]
+        if isinstance(raw_o, bool) or not isinstance(raw_o, int):
+            raise ValueError("cursor offset must be an integer")
+        if raw_o < 0 or raw_o > _MAX_CURSOR_OFFSET:
+            raise ValueError("cursor offset out of range")
+        return raw_o
+    except Exception as exc:
+        raise ValueError(f"Invalid cursor parameter: {exc}") from exc
+
+
+def _negotiate_permessage_deflate(header_val: str) -> tuple[bool, int, str]:
+    """Negotiate RFC 7692 permessage-deflate offer, returning (enabled, server_bits, ext_header)."""
+    if not header_val:
+        return False, 15, ""
+    allowed_params = frozenset({
+        "server_no_context_takeover",
+        "client_no_context_takeover",
+        "server_max_window_bits",
+        "client_max_window_bits",
+    })
+    for ext in header_val.split(","):
+        parts = [p.strip() for p in ext.split(";") if p.strip()]
+        if not parts or parts[0].lower() != "permessage-deflate":
+            continue
+        server_bits = 15
+        has_server_max = False
+        valid = True
+        for param in parts[1:]:
+            if "=" in param:
+                k, v = param.split("=", 1)
+                k = k.strip().lower()
+                v = v.strip().strip('"')
+            else:
+                k = param.lower()
+                v = None
+            if k not in allowed_params:
+                valid = False
+                break
+            if k == "server_max_window_bits":
+                if v is None:
+                    valid = False
+                    break
+                try:
+                    bits = int(v)
+                except ValueError:
+                    valid = False
+                    break
+                if bits < 9 or bits > 15:
+                    valid = False
+                    break
+                server_bits = bits
+                has_server_max = True
+            elif k == "client_max_window_bits" and v is not None:
+                try:
+                    cbits = int(v)
+                except ValueError:
+                    valid = False
+                    break
+                if cbits < 8 or cbits > 15:
+                    valid = False
+                    break
+            elif k in ("server_no_context_takeover", "client_no_context_takeover") and v is not None:
+                valid = False
+                break
+        if valid:
+            resp = "permessage-deflate; server_no_context_takeover; client_no_context_takeover"
+            if has_server_max:
+                resp += f"; server_max_window_bits={server_bits}"
+            return True, server_bits, resp
+    return False, 15, ""
+
+
+def _client_requests_permessage_deflate(header_val: str) -> bool:
+    """Return True if Sec-WebSocket-Extensions advertises a valid permessage-deflate offer."""
+    return _negotiate_permessage_deflate(header_val)[0]
+
+
+def _recv_exact(sock: socket.socket, n: int) -> bytes:
+    """Read exactly n bytes from a socket, returning short bytes only on EOF."""
+    chunks: list[bytes] = []
+    remaining = n
+    while remaining > 0:
+        chunk = sock.recv(remaining)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
+
 def _is_loopback(host: str) -> bool:
     """Check if host resolves to loopback."""
     if host in ("localhost", "127.0.0.1", "::1"):
@@ -68,7 +286,62 @@ def _is_loopback(host: str) -> bool:
 class APIRequestHandler(BaseHTTPRequestHandler):
     """Handles REST HTTP routes and upgrades to WebSockets."""
 
+    protocol_version = "HTTP/1.1"
+    timeout = 30
     server: APIServer
+
+    def handle_one_request(self) -> None:
+        self._body_consumed = False
+        self._principal = None
+        self._principal_id = None
+        self._tenant_id = None
+        self._ws_subprotocol = None
+        self._pending_cookies = []
+        super().handle_one_request()
+        if not getattr(self, "close_connection", True) and not getattr(self, "_body_consumed", False):
+            hdrs = getattr(self, "headers", None)
+            if hdrs is not None:
+                if hdrs.get("Transfer-Encoding") or hdrs.get("Expect"):
+                    self.close_connection = True
+                    return
+                raw_cl = hdrs.get("Content-Length")
+                if raw_cl is not None:
+                    try:
+                        cl = int(raw_cl)
+                    except (ValueError, TypeError):
+                        self.close_connection = True
+                        return
+                    if cl < 0 or cl > 65536:
+                        self.close_connection = True
+                        return
+                    if cl > 0:
+                        try:
+                            self.rfile.read(cl)
+                            self._body_consumed = True
+                        except Exception:
+                            self.close_connection = True
+
+    def _finalize_connection_policy(self, status_code: int = 200) -> None:
+        """Set close_connection before sending headers on framing anomalies or unread error bodies."""
+        hdrs = getattr(self, "headers", None)
+        if hdrs is None:
+            return
+        if hdrs.get("Transfer-Encoding"):
+            self.close_connection = True
+            return
+        if not getattr(self, "_body_consumed", False):
+            if hdrs.get("Expect"):
+                self.close_connection = True
+                return
+            raw_cl = hdrs.get("Content-Length")
+            if raw_cl is not None:
+                try:
+                    cl = int(raw_cl)
+                except (ValueError, TypeError):
+                    self.close_connection = True
+                    return
+                if cl < 0 or cl > 65536 or (status_code >= 400 and cl > 0):
+                    self.close_connection = True
 
     def log_message(self, format: str, *args) -> None:
         logger.debug("api_server: " + format, *args)
@@ -86,7 +359,12 @@ class APIRequestHandler(BaseHTTPRequestHandler):
     def _cors_headers(self, origin: str) -> list[tuple[str, str]]:
         """Return CORS header tuples for the given origin."""
         headers = [
-            ("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Idempotency-Key, Sec-WebSocket-Protocol, Sec-WebSocket-Key, Sec-WebSocket-Version"),
+            (
+                "Access-Control-Allow-Headers",
+                "Content-Type, Authorization, X-Idempotency-Key, If-None-Match, "
+                "Content-Encoding, Sec-WebSocket-Protocol, Sec-WebSocket-Key, Sec-WebSocket-Version",
+            ),
+            ("Access-Control-Expose-Headers", "ETag, Content-Encoding"),
             ("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS"),
             ("Access-Control-Allow-Credentials", "true"),
         ]
@@ -103,23 +381,83 @@ class APIRequestHandler(BaseHTTPRequestHandler):
             headers.append(("Access-Control-Allow-Origin", origin))
         return headers
 
-    def _write_json(self, data: dict | list, status_code: int = 200) -> None:
-        body = json.dumps(data).encode("utf-8")
+    def _is_sensitive_breach_route(self) -> bool:
+        """Return True if current request must never be gzip-compressed (BREACH safety)."""
+        if getattr(self, "_pending_cookies", None):
+            return True
+        path = urlparse(getattr(self, "path", "") or "").path.rstrip("/").lower()
+        return any(part in path for part in _BREACH_SENSITIVE_PATH_PARTS)
+
+    def _write_json(
+        self,
+        data: dict | list,
+        status_code: int = 200,
+        *,
+        allow_gzip: bool = True,
+        etag_epoch: int | None = None,
+    ) -> None:
+        raw_body = json.dumps(data, separators=(",", ":")).encode("utf-8")
+        etag: str | None = None
+        if etag_epoch is not None and status_code == 200:
+            digest = hashlib.sha256(raw_body).hexdigest()[:16]
+            etag = f'"{etag_epoch}-{digest}"'
+            inm = self.headers.get("If-None-Match", "")
+            if inm and _if_none_match_matches(inm, etag):
+                self._finalize_connection_policy(304)
+                try:
+                    self.send_response(304)
+                    self.send_header("ETag", etag)
+                    self.send_header("Vary", "Accept-Encoding")
+                    self.send_header("Cache-Control", "no-cache")
+                    self.send_header("Content-Length", "0")
+                    origin = self.headers.get("Origin", "")
+                    for hdr, val in self._cors_headers(origin):
+                        self.send_header(hdr, val)
+                    if getattr(self, "close_connection", False):
+                        self.send_header("Connection", "close")
+                    self.end_headers()
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+                return
+
+        pending_cookies = getattr(self, "_pending_cookies", []) or []
+        self._finalize_connection_policy(status_code)
+        is_sensitive = self._is_sensitive_breach_route()
+        consider_gzip = allow_gzip and not is_sensitive and status_code not in (204, 304)
+        payload = raw_body
+        use_gzip = False
+        if (
+            consider_gzip
+            and len(raw_body) >= _GZIP_MIN_BYTES
+            and _accepts_gzip(self.headers.get("Accept-Encoding", ""))
+        ):
+            payload = gzip.compress(raw_body, compresslevel=5)
+            use_gzip = True
+
         try:
             self.send_response(status_code)
             self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
+            if use_gzip:
+                self.send_header("Content-Encoding", "gzip")
+            self.send_header("Content-Length", str(len(payload)))
+            if consider_gzip:
+                self.send_header("Vary", "Accept-Encoding")
+            if etag is not None:
+                self.send_header("ETag", etag)
+                self.send_header("Cache-Control", "no-cache")
             # Flush any queued auth cookies (set after send_response so the status
             # line is emitted first and the response stays well-formed).
-            for _ck in getattr(self, "_pending_cookies", []) or []:
+            for _ck in pending_cookies:
                 self.send_header("Set-Cookie", _ck)
             self._pending_cookies: list[str] = []
             # CORS
             origin = self.headers.get("Origin", "")
             for hdr, val in self._cors_headers(origin):
                 self.send_header(hdr, val)
+            if getattr(self, "close_connection", False):
+                self.send_header("Connection", "close")
             self.end_headers()
-            self.wfile.write(body)
+            self.wfile.write(payload)
         except (BrokenPipeError, ConnectionResetError):
             pass
 
@@ -406,10 +744,14 @@ class APIRequestHandler(BaseHTTPRequestHandler):
 
     def do_OPTIONS(self) -> None:
         """CORS preflight handling."""
+        self._finalize_connection_policy(204)
         self.send_response(204)
+        self.send_header("Content-Length", "0")
         origin = self.headers.get("Origin", "")
         for hdr, val in self._cors_headers(origin):
             self.send_header(hdr, val)
+        if getattr(self, "close_connection", False):
+            self.send_header("Connection", "close")
         self.end_headers()
 
     def do_GET(self) -> None:
@@ -480,6 +822,13 @@ class APIRequestHandler(BaseHTTPRequestHandler):
                 self._error("Rate limit exceeded", 429)
                 return
             self._handle_get_beliefs(parse_qs(parsed.query))
+        elif path == "/api/v1/beliefs/conflicts":
+            if not self._require_auth():
+                return
+            if self._rate_limited(key=getattr(self, "_principal_id", None)):
+                self._error("Rate limit exceeded", 429)
+                return
+            self._handle_belief_conflicts(parse_qs(parsed.query))
         elif path == "/api/v1/kg/nodes":
             if not self._require_auth():
                 return
@@ -548,7 +897,11 @@ class APIRequestHandler(BaseHTTPRequestHandler):
             if self._rate_limited(key=getattr(self, "_principal_id", None)):
                 self._error("Rate limit exceeded", 429)
                 return
-            body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            try:
+                body = self._read_raw_body()
+            except ValueError as e:
+                self._error(str(e), 413 if "exceeds" in str(e) else 400)
+                return
             self._handle_gateway_proxy(path[len("/gateway/"):], "POST", parsed.query, body)
             return
         if path == "/api/v1/cloud/webhooks/stripe":
@@ -565,6 +918,8 @@ class APIRequestHandler(BaseHTTPRequestHandler):
 
         if path == "/api/v1/memories":
             self._handle_add_memory()
+        elif path == "/api/v1/memories/batch":
+            self._handle_batch_memories()
         elif path == "/api/v1/memories/search":
             self._handle_search_memories_post()
         elif path == "/api/v1/memories/clear":
@@ -657,7 +1012,11 @@ class APIRequestHandler(BaseHTTPRequestHandler):
             return
 
         if path.startswith("/gateway/"):
-            body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            try:
+                body = self._read_raw_body()
+            except ValueError as e:
+                self._error(str(e), 413 if "exceeds" in str(e) else 400)
+                return
             self._handle_gateway_proxy(path[len("/gateway/"):], "PUT", parsed.query, body)
             return
 
@@ -725,7 +1084,10 @@ class APIRequestHandler(BaseHTTPRequestHandler):
 
     # Handlers
     def _handle_health(self) -> None:
+        epoch = self.server.get_write_epoch()
         note_count = 0
+        skill_count = 0
+        belief_count = 0
         db_ok = True
         err_msg = None
         db_path_str = Path(self.server.db_path).name
@@ -739,11 +1101,68 @@ class APIRequestHandler(BaseHTTPRequestHandler):
             db_ok = False
             err_msg = "Database health probe failed"
 
+        if db_ok:
+            try:
+                from infra._lazy_imports import connection_pool, safe_close_db
+                # Unauthenticated /health must never trust client-supplied X-Tenant-ID.
+                tenant_id = "default"
+                conn = connection_pool.get(str(self.server.db_path), timeout=2.0, tenant_id=tenant_id)
+                try:
+                    try:
+                        s_row = conn.execute(
+                            "SELECT COUNT(*) FROM memory_skills "
+                            "WHERE fitness_score >= 0.2 OR fitness_score IS NULL"
+                        ).fetchone()
+                        if s_row:
+                            skill_count = int(s_row[0] or 0)
+                    except Exception:
+                        skill_count = 0
+
+                    ba_count = 0
+                    mem_count = 0
+                    try:
+                        ba_cols = {
+                            str(r[1])
+                            for r in conn.execute("PRAGMA table_info(belief_assertions)").fetchall()
+                        }
+                        if ba_cols:
+                            ba_sup_cond = "AND ba.superseded_by IS NULL " if "superseded_by" in ba_cols else ""
+                            r1 = conn.execute(
+                                "SELECT COUNT(*) FROM belief_assertions ba "
+                                "LEFT JOIN kg_facts kf ON kf.id = ba.fact_id AND kf.tenant_id = ba.tenant_id "
+                                f"WHERE ba.tenant_id = ? AND ba.belief_status = 'active' "
+                                f"{ba_sup_cond}AND kf.superseded_by IS NULL",
+                                (tenant_id,),
+                            ).fetchone()
+                            if r1:
+                                ba_count = int(r1[0] or 0)
+                    except Exception:
+                        ba_count = 0
+                    try:
+                        r2 = conn.execute(
+                            "SELECT COUNT(*) FROM memories m "
+                            "WHERE m.category = 'belief' AND m.deleted_at IS NULL "
+                            "AND (m.superseded_by IS NULL OR m.superseded_by = '') "
+                            "AND m.tenant_id = ? "
+                            "AND NOT EXISTS ("
+                            "SELECT 1 FROM belief_assertions ba "
+                            "WHERE ba.memory_id = m.id AND ba.tenant_id = m.tenant_id)",
+                            (tenant_id,),
+                        ).fetchone()
+                        if r2:
+                            mem_count = int(r2[0] or 0)
+                    except Exception:
+                        mem_count = 0
+                    belief_count = ba_count + mem_count
+                finally:
+                    safe_close_db(conn)
+            except Exception as _cnt_exc:
+                logger.debug("_handle_health count probe skipped: %s", _cnt_exc)
+
         # Inspect write_journal in journal.db if present
         try:
             journal_db = Path(self.server.db_path).parent / "journal.db"
             if journal_db.exists():
-                import sqlite3
                 with sqlite3.connect(str(journal_db), timeout=1.0) as jconn:
                     p_row = jconn.execute("SELECT count(*) FROM write_journal WHERE status = 'pending'").fetchone()
                     if p_row:
@@ -763,34 +1182,61 @@ class APIRequestHandler(BaseHTTPRequestHandler):
                 "db_path": db_path_str,
                 "journal_pending": journal_pending,
                 "dead_letter": dead_letter,
+                "skill_count": 0,
+                "belief_count": 0,
                 "error": err_msg,
             }, 503)
             return
 
         status = "degraded" if dead_letter > 0 else "healthy"
-        self._write_json({
-            "status": status,
-            "package_version": PACKAGE_VERSION,
-            "schema_version": SCHEMA_VERSION,
-            "db_ok": True,
-            "db_path": db_path_str,
-            "journal_pending": journal_pending,
-            "dead_letter": dead_letter,
-            "note_count": note_count,
-        })
+        self._write_json(
+            {
+                "status": status,
+                "package_version": PACKAGE_VERSION,
+                "schema_version": SCHEMA_VERSION,
+                "db_ok": True,
+                "db_path": db_path_str,
+                "journal_pending": journal_pending,
+                "dead_letter": dead_letter,
+                "note_count": note_count,
+                "skill_count": skill_count,
+                "belief_count": belief_count,
+            },
+            etag_epoch=epoch,
+        )
 
     def _handle_list_memories(self, query_params: dict) -> None:
         try:
+            epoch = self.server.get_write_epoch()
             try:
                 limit = int(query_params.get("limit", ["50"])[0])
                 offset = int(query_params.get("offset", ["0"])[0])
             except (ValueError, TypeError, IndexError):
                 self._error("Invalid limit or offset parameter", 400)
                 return
+            if limit < 1:
+                self._error("limit must be >= 1", 400)
+                return
+            limit = min(limit, 1000)
+            if offset < 0 or offset > _MAX_CURSOR_OFFSET:
+                self._error("offset out of range", 400)
+                return
+
+            has_cursor = "cursor" in query_params
+            if has_cursor:
+                try:
+                    offset = _decode_cursor(query_params["cursor"][0])
+                except ValueError as exc:
+                    self._error(str(exc), 400)
+                    return
+
+            fields = _parse_fields_param(query_params.get("fields"))
             category = query_params.get("category", [""])[0] or ""
             project = query_params.get("project", [""])[0] or ""
             client = MemoryClient(db_path=self.server.db_path)
-            memories = client.list(limit=limit, offset=offset, category=category, project=project)
+            fetched = client.list(limit=limit + 1, offset=offset, category=category, project=project)
+            has_more = len(fetched) > limit
+            memories = fetched[:limit]
             # Serialize MemoryResult dataclasses
             memories_list = [
                 {
@@ -807,7 +1253,11 @@ class APIRequestHandler(BaseHTTPRequestHandler):
                 }
                 for m in memories
             ]
-            self._write_json({"memories": memories_list})
+            memories_list = _project_items(memories_list, fields)
+            payload: dict[str, Any] = {"memories": memories_list}
+            if has_more:
+                payload["next_cursor"] = _encode_cursor(offset + limit)
+            self._write_json(payload, etag_epoch=epoch)
         except Exception as e:
             logger.warning("_handle_list_memories: broad except swallowed: %s", e)
             self._error(f"Failed to list memories: {e}", 500)
@@ -849,22 +1299,25 @@ class APIRequestHandler(BaseHTTPRequestHandler):
                 )
             
             # Serialize SearchResults object
-            results_list = [
-                {
-                    "id": r.id,
-                    "note_id": r.id,
-                    "content": r.content,
-                    "score": r.score,
-                    "tags": r.tags,
-                    "category": r.category,
-                    "created_at": r.created_at,
-                    "importance": r.importance,
-                    "pinned": r.pinned,
-                    "metadata": r.metadata if isinstance(r.metadata, dict) else {},
-                    **({"project": r.metadata["project"]} if isinstance(r.metadata, dict) and "project" in r.metadata else {}),
-                }
-                for r in results.results
-            ]
+            results_list = _project_items(
+                [
+                    {
+                        "id": r.id,
+                        "note_id": r.id,
+                        "content": r.content,
+                        "score": r.score,
+                        "tags": r.tags,
+                        "category": r.category,
+                        "created_at": r.created_at,
+                        "importance": r.importance,
+                        "pinned": r.pinned,
+                        "metadata": r.metadata if isinstance(r.metadata, dict) else {},
+                        **({"project": r.metadata["project"]} if isinstance(r.metadata, dict) and "project" in r.metadata else {}),
+                    }
+                    for r in results.results
+                ],
+                _parse_fields_param(query_params.get("fields")),
+            )
             self._write_json({
                 "results": results_list,
                 "count": len(results_list),
@@ -913,23 +1366,27 @@ class APIRequestHandler(BaseHTTPRequestHandler):
                     project=project,
                 )
             
+            fields = _parse_fields_param(req.get("fields") if "fields" in req else parsed_qs.get("fields"))
             # Serialize SearchResults object
-            results_list = [
-                {
-                    "id": r.id,
-                    "note_id": r.id,
-                    "content": r.content,
-                    "score": r.score,
-                    "tags": r.tags,
-                    "category": r.category,
-                    "created_at": r.created_at,
-                    "importance": r.importance,
-                    "pinned": r.pinned,
-                    "metadata": r.metadata if isinstance(r.metadata, dict) else {},
-                    **({"project": r.metadata["project"]} if isinstance(r.metadata, dict) and "project" in r.metadata else {}),
-                }
-                for r in results.results
-            ]
+            results_list = _project_items(
+                [
+                    {
+                        "id": r.id,
+                        "note_id": r.id,
+                        "content": r.content,
+                        "score": r.score,
+                        "tags": r.tags,
+                        "category": r.category,
+                        "created_at": r.created_at,
+                        "importance": r.importance,
+                        "pinned": r.pinned,
+                        "metadata": r.metadata if isinstance(r.metadata, dict) else {},
+                        **({"project": r.metadata["project"]} if isinstance(r.metadata, dict) and "project" in r.metadata else {}),
+                    }
+                    for r in results.results
+                ],
+                fields,
+            )
             self._write_json({
                 "results": results_list,
                 "count": len(results_list),
@@ -1004,19 +1461,76 @@ class APIRequestHandler(BaseHTTPRequestHandler):
             logger.warning("_handle_get_memory: broad except swallowed: %s", e)
             self._error(f"Failed to retrieve memory: {e}", 500)
 
-    def _read_json_body(self) -> Any:
-        length = int(self.headers.get("Content-Length", 0))
-        if length <= 0:
-            raise ValueError("empty request body")
+    def _read_raw_body(self, max_bytes: int = _MAX_REQUEST_BODY_BYTES) -> bytes:
+        if self.headers.get("Transfer-Encoding"):
+            self.close_connection = True
+            raise ValueError("Transfer-Encoding is not supported")
+        raw_cl = self.headers.get("Content-Length")
+        if raw_cl is None:
+            self._body_consumed = True
+            return b""
+        try:
+            length = int(raw_cl)
+        except (ValueError, TypeError) as exc:
+            self.close_connection = True
+            raise ValueError("invalid Content-Length") from exc
+        if length < 0:
+            self.close_connection = True
+            raise ValueError("invalid Content-Length")
+        if length > max_bytes:
+            self.close_connection = True
+            raise ValueError("request body exceeds 10 MiB limit")
+        if length == 0:
+            self._body_consumed = True
+            return b""
         body = self.rfile.read(length)
+        self._body_consumed = True
+        if len(body) < length:
+            self.close_connection = True
+            raise ValueError("incomplete request body")
+        return body
+
+    def _read_json_body(self) -> Any:
+        body = self._read_raw_body()
+        if not body:
+            raise ValueError("empty request body")
+        content_encoding = self.headers.get("Content-Encoding", "").strip().lower()
+        if content_encoding in ("gzip", "x-gzip"):
+            try:
+                decomp = zlib.decompressobj(wbits=16 + zlib.MAX_WBITS)
+                decompressed = decomp.decompress(body, _MAX_REQUEST_BODY_BYTES + 1)
+                if len(decompressed) > _MAX_REQUEST_BODY_BYTES or decomp.unconsumed_tail:
+                    raise ValueError("decompressed request body exceeds 10 MiB limit")
+                tail = decomp.flush()
+                if len(decompressed) + len(tail) > _MAX_REQUEST_BODY_BYTES:
+                    raise ValueError("decompressed request body exceeds 10 MiB limit")
+                if not decomp.eof:
+                    raise ValueError("truncated gzip body")
+                body = decompressed + tail
+            except zlib.error as exc:
+                raise ValueError(f"invalid gzip body: {exc}") from exc
         try:
             return json.loads(body.decode("utf-8"))
-        except json.JSONDecodeError as exc:
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
             raise ValueError(f"invalid JSON: {exc}") from exc
 
     def _read_optional_json_body(self) -> dict[str, Any]:
-        length = int(self.headers.get("Content-Length", 0))
-        if length <= 0:
+        if self.headers.get("Transfer-Encoding"):
+            self.close_connection = True
+            raise ValueError("Transfer-Encoding is not supported")
+        raw_cl = self.headers.get("Content-Length")
+        if raw_cl is None:
+            return {}
+        try:
+            length = int(raw_cl)
+        except (ValueError, TypeError) as exc:
+            self.close_connection = True
+            raise ValueError("invalid Content-Length") from exc
+        if length < 0:
+            self.close_connection = True
+            raise ValueError("invalid Content-Length")
+        if length == 0:
+            self._body_consumed = True
             return {}
         parsed = self._read_json_body()
         if not isinstance(parsed, dict):
@@ -1106,101 +1620,107 @@ class APIRequestHandler(BaseHTTPRequestHandler):
         self._clear_auth_cookie()
         self._write_json({"status": "ok"})
 
+    def _exec_add_memory(
+        self,
+        req: dict[str, Any],
+        *,
+        idempotency_key: str | None = None,
+        bump_epoch: bool = True,
+    ) -> tuple[int, dict[str, Any]]:
+        content = req.get("content", "")
+        if not content:
+            return 400, {"error": "Missing content field"}
+        tags = req.get("tags", [])
+        category = req.get("category", "sdk")
+        is_global = req.get("is_global", False)
+        pinned = req.get("pinned", False)
+        importance = 3
+        if "importance" in req:
+            imp_raw = req["importance"]
+            if isinstance(imp_raw, bool) or not isinstance(imp_raw, int) or not (1 <= imp_raw <= 5):
+                return 400, {
+                    "error": "Error [INVALID_PARAMS]: importance must be an integer between 1 and 5",
+                    "code": "INVALID_PARAMS",
+                    "field": "importance",
+                }
+            importance = imp_raw
+        title_slug = req.get("title_slug", "")
+        metadata = req.get("metadata")
+        if metadata is not None and not isinstance(metadata, dict):
+            return 400, {"error": "metadata must be a JSON object"}
+        project = req.get("project", "")
+        if project is not None and not isinstance(project, str):
+            return 400, {"error": "project must be a string"}
+
+        _principal_tenant = self._resolve_tenant_id()
+        from infra.idempotency import get_idempotent_result, set_idempotent_result
+
+        if idempotency_key:
+            cached = get_idempotent_result(idempotency_key, tenant_id=_principal_tenant)
+            if cached:
+                return 201, cached
+
+        with getattr(self.server, "_db_lock", threading.Lock()):
+            client = MemoryClient(db_path=self.server.db_path)
+            save_extra: dict[str, Any] = {}
+            if metadata is not None:
+                save_extra["metadata"] = metadata
+            if project:
+                save_extra["project"] = project
+            note_id = client.save(
+                content=content,
+                tags=tags,
+                category=category,
+                is_global=is_global,
+                pinned=pinned,
+                importance=importance,
+                title_slug=title_slug,
+                tenant_id=_principal_tenant,
+                **save_extra,
+            )
+        if isinstance(note_id, str):
+            if note_id.startswith("Error [AUTHORIZATION_DENIED]"):
+                return 403, {"error": note_id}
+            if note_id.startswith("Error ["):
+                return 400, {"error": note_id}
+        try:
+            from infra.audit import enqueue_audit
+            enqueue_audit(
+                db_path=str(self.server.db_path),
+                tool="dashboard_save",
+                args={"note_id": note_id, "category": category, "tags": tags},
+                results_count=1,
+                principal_id=getattr(self, "_principal_id", None),
+            )
+        except Exception:
+            pass
+        resp_payload = {"id": note_id, "status": "success"}
+        if idempotency_key:
+            set_idempotent_result(idempotency_key, resp_payload, tenant_id=_principal_tenant)
+        if bump_epoch:
+            self.server.bump_write_epoch()
+        return 201, resp_payload
+
     def _handle_add_memory(self) -> None:
         try:
             req = self._read_json_body()
         except ValueError as e:
             self._error(str(e), 400)
             return
+        if not isinstance(req, dict):
+            self._error("request body must be a JSON object", 400)
+            return
         try:
-            content = req.get("content", "")
-            if not content:
-                self._error("Missing content field", 400)
-                return
-            tags = req.get("tags", [])
-            category = req.get("category", "sdk")
-            is_global = req.get("is_global", False)
-            pinned = req.get("pinned", False)
-            importance = 3
-            if "importance" in req:
-                imp_raw = req["importance"]
-                if isinstance(imp_raw, bool) or not isinstance(imp_raw, int) or not (1 <= imp_raw <= 5):
-                    self._write_json(
-                        {
-                            "error": "Error [INVALID_PARAMS]: importance must be an integer between 1 and 5",
-                            "code": "INVALID_PARAMS",
-                            "field": "importance",
-                        },
-                        400,
-                    )
-                    return
-                importance = imp_raw
-            title_slug = req.get("title_slug", "")
-            metadata = req.get("metadata")
-            if metadata is not None and not isinstance(metadata, dict):
-                self._error("metadata must be a JSON object", 400)
-                return
-            project = req.get("project", "")
-            if project is not None and not isinstance(project, str):
-                self._error("project must be a string", 400)
-                return
-
-            _principal_tenant = self._resolve_tenant_id()
-
-            # Idempotency support: check X-Idempotency-Key header or body field
             idempotency_key = (
                 self.headers.get("X-Idempotency-Key", "").strip()
                 or str(req.get("idempotency_key", "")).strip()
                 or None
             )
-            from infra.idempotency import get_idempotent_result, set_idempotent_result
-            if idempotency_key:
-                cached = get_idempotent_result(idempotency_key, tenant_id=_principal_tenant)
-                if cached:
-                    self._write_json(cached, 201)
-                    return
-
-            with getattr(self.server, "_db_lock", threading.Lock()):
-                client = MemoryClient(db_path=self.server.db_path)
-                save_extra: dict[str, Any] = {}
-                if metadata is not None:
-                    save_extra["metadata"] = metadata
-                if project:
-                    save_extra["project"] = project
-                note_id = client.save(
-                    content=content,
-                    tags=tags,
-                    category=category,
-                    is_global=is_global,
-                    pinned=pinned,
-                    importance=importance,
-                    title_slug=title_slug,
-                    tenant_id=_principal_tenant,
-                    **save_extra,
-                )
-            if isinstance(note_id, str):
-                if note_id.startswith("Error [AUTHORIZATION_DENIED]"):
-                    self._error(note_id, 403)
-                    return
-                elif note_id.startswith("Error ["):
-                    self._error(note_id, 400)
-                    return
-            # Audit: tag as dashboard REST call
-            try:
-                from infra.audit import enqueue_audit
-                enqueue_audit(
-                    db_path=str(self.server.db_path),
-                    tool="dashboard_save",
-                    args={"note_id": note_id, "category": category, "tags": tags},
-                    results_count=1,
-                    principal_id=getattr(self, "_principal_id", None),
-                )
-            except Exception:
-                pass
-            resp_payload = {"id": note_id, "status": "success"}
-            if idempotency_key:
-                set_idempotent_result(idempotency_key, resp_payload, tenant_id=_principal_tenant)
-            self._write_json(resp_payload, 201)
+            status_code, payload = self._exec_add_memory(req, idempotency_key=idempotency_key)
+            if status_code >= 400 and "code" not in payload:
+                self._error(str(payload.get("error", "Failed to add memory")), status_code)
+                return
+            self._write_json(payload, status_code)
         except (ValueError, TypeError) as e:
             self._error(f"Validation error: {e}", 400)
         except PermissionError as e:
@@ -1209,136 +1729,331 @@ class APIRequestHandler(BaseHTTPRequestHandler):
             logger.warning("_handle_add_memory error: %s", e)
             self._error(f"Failed to add memory: {e}", 500)
 
+    def _exec_update_memory(
+        self,
+        note_id: str,
+        req: dict[str, Any],
+        *,
+        idempotency_key: str | None = None,
+        bump_epoch: bool = True,
+    ) -> tuple[int, dict[str, Any]]:
+        content = req.get("content")
+        tags = req.get("tags")
+        pinned = req.get("pinned")
+        category = req.get("category")
+        metadata = req.get("metadata")
+        project = req.get("project")
+        if metadata is not None and not isinstance(metadata, dict):
+            return 400, {"error": "metadata must be a JSON object"}
+        if project is not None and not isinstance(project, str):
+            return 400, {"error": "project must be a string"}
+        importance = None
+        if "importance" in req and req["importance"] is not None:
+            imp_raw = req["importance"]
+            if isinstance(imp_raw, bool) or not isinstance(imp_raw, int) or not (1 <= imp_raw <= 5):
+                return 400, {
+                    "error": "Error [INVALID_PARAMS]: importance must be an integer between 1 and 5",
+                    "code": "INVALID_PARAMS",
+                    "field": "importance",
+                }
+            importance = imp_raw
+
+        if (
+            content is None
+            and tags is None
+            and pinned is None
+            and importance is None
+            and category is None
+            and metadata is None
+            and project is None
+        ):
+            return 400, {"error": "No fields provided to update"}
+
+        _principal_tenant = self._resolve_tenant_id()
+        from infra.idempotency import get_idempotent_result, set_idempotent_result
+
+        if idempotency_key:
+            cached = get_idempotent_result(idempotency_key, tenant_id=_principal_tenant)
+            if cached:
+                return 200, cached
+
+        with getattr(self.server, "_db_lock", threading.Lock()):
+            client = MemoryClient(db_path=self.server.db_path)
+            updated = client.update(
+                note_id,
+                content=content,
+                tags=tags,
+                pinned=pinned,
+                importance=importance,
+                category=category,
+                metadata=metadata,
+                project=project,
+                tenant_id=_principal_tenant,
+            )
+        if not updated:
+            return 404, {"error": f"Memory not found: {note_id}"}
+        try:
+            from infra.audit import enqueue_audit
+            enqueue_audit(
+                db_path=str(self.server.db_path),
+                tool="dashboard_update",
+                args={"note_id": note_id, "tags": tags, "pinned": pinned},
+                results_count=1,
+                principal_id=getattr(self, "_principal_id", None),
+            )
+        except Exception:
+            pass
+        resp_payload = {"id": note_id, "status": "updated"}
+        if idempotency_key:
+            set_idempotent_result(idempotency_key, resp_payload, tenant_id=_principal_tenant)
+        if bump_epoch:
+            self.server.bump_write_epoch()
+        return 200, resp_payload
+
     def _handle_update_memory(self, note_id: str) -> None:
         try:
             req = self._read_json_body()
         except ValueError as e:
             self._error(str(e), 400)
             return
+        if not isinstance(req, dict):
+            self._error("request body must be a JSON object", 400)
+            return
         try:
-            content = req.get("content")
-            tags = req.get("tags")
-            pinned = req.get("pinned")
-            category = req.get("category")
-            metadata = req.get("metadata")
-            project = req.get("project")
-            if metadata is not None and not isinstance(metadata, dict):
-                self._error("metadata must be a JSON object", 400)
+            idempotency_key = (
+                self.headers.get("X-Idempotency-Key", "").strip()
+                or str(req.get("idempotency_key", "")).strip()
+                or None
+            )
+            status_code, payload = self._exec_update_memory(
+                note_id, req, idempotency_key=idempotency_key,
+            )
+            if status_code >= 400 and "code" not in payload:
+                self._error(str(payload.get("error", "Failed to update memory")), status_code)
                 return
-            if project is not None and not isinstance(project, str):
-                self._error("project must be a string", 400)
-                return
-            importance = None
-            if "importance" in req and req["importance"] is not None:
-                imp_raw = req["importance"]
-                if isinstance(imp_raw, bool) or not isinstance(imp_raw, int) or not (1 <= imp_raw <= 5):
-                    self._write_json(
-                        {
-                            "error": "Error [INVALID_PARAMS]: importance must be an integer between 1 and 5",
-                            "code": "INVALID_PARAMS",
-                            "field": "importance",
-                        },
-                        400,
-                    )
-                    return
-                importance = imp_raw
-
-            if (
-                content is None
-                and tags is None
-                and pinned is None
-                and importance is None
-                and category is None
-                and metadata is None
-                and project is None
-            ):
-                self._error("No fields provided to update", 400)
-                return
-
-            _principal_tenant = self._resolve_tenant_id()
-
-            with getattr(self.server, "_db_lock", threading.Lock()):
-                client = MemoryClient(db_path=self.server.db_path)
-                updated = client.update(
-                    note_id,
-                    content=content,
-                    tags=tags,
-                    pinned=pinned,
-                    importance=importance,
-                    category=category,
-                    metadata=metadata,
-                    project=project,
-                    tenant_id=_principal_tenant,
-                )
-            if not updated:
-                self._error(f"Memory not found: {note_id}", 404)
-                return
-            # Audit: tag as dashboard REST call
-            try:
-                from infra.audit import enqueue_audit
-                enqueue_audit(
-                    db_path=str(self.server.db_path),
-                    tool="dashboard_update",
-                    args={"note_id": note_id, "tags": tags, "pinned": pinned},
-                    results_count=1,
-                    principal_id=getattr(self, "_principal_id", None),
-                )
-            except Exception:
-                pass
-            self._write_json({"id": note_id, "status": "updated"})
+            self._write_json(payload, status_code)
         except (ValidationError, ValueError, TypeError) as e:
             self._error(f"Validation error: {e}", 400)
         except Exception as e:
             logger.warning("_handle_update_memory: %s", e)
             self._error(f"Failed to update memory: {e}", 500)
 
+    def _exec_delete_memory(
+        self,
+        note_id: str,
+        *,
+        idempotency_key: str | None = None,
+        bump_epoch: bool = True,
+    ) -> tuple[int, dict[str, Any]]:
+        from infra.authorizer import mcp_authorize
+        from infra.idempotency import get_idempotent_result, set_idempotent_result
+        from agent_context import temporary_agent_context
+
+        principal = getattr(self, "_principal", None)
+        if principal is not None:
+            principal_id = principal.id
+            tenant_id = getattr(principal, "tenant_id", "default") or "default"
+            if not mcp_authorize(principal_id, "delete", "memory", str(self.server.db_path), tenant_id=tenant_id):
+                return 403, {"error": "Access denied: missing authorization to delete memory"}
+        else:
+            principal_id = (
+                getattr(self, "_principal_id", None)
+                or getattr(self.server, "agent_id", "")
+                or os.environ.get("MEMORY_AGENT_ID", "")
+                or "ami"
+            )
+            tenant_id = self._resolve_tenant_id()
+
+        if idempotency_key:
+            cached = get_idempotent_result(idempotency_key, tenant_id=tenant_id)
+            if cached:
+                return int(cached.get("_status", 200)), {"success": True}
+
+        with temporary_agent_context(principal_id):
+            client = MemoryClient(db_path=self.server.db_path)
+            with getattr(self.server, "_db_lock", threading.Lock()):
+                success = client.delete(note_id, tenant_id=tenant_id)
+        if success:
+            try:
+                from infra.audit import enqueue_audit
+                enqueue_audit(
+                    db_path=str(self.server.db_path),
+                    tool="dashboard_delete",
+                    args={"note_id": note_id},
+                    results_count=1,
+                    principal_id=principal_id,
+                )
+            except Exception:
+                pass
+            if idempotency_key:
+                set_idempotent_result(idempotency_key, {"success": True, "_status": 200}, tenant_id=tenant_id)
+            if bump_epoch:
+                self.server.bump_write_epoch()
+            return 200, {"success": True}
+        return 404, {"error": f"Memory not found or delete failed: {note_id}"}
+
     def _handle_delete_memory(self, note_id: str) -> None:
         try:
-            from infra.authorizer import mcp_authorize
-            from agent_context import temporary_agent_context
-
-            principal = getattr(self, "_principal", None)
-            if principal is not None:
-                principal_id = principal.id
-                tenant_id = getattr(principal, "tenant_id", "default") or "default"
-                if not mcp_authorize(principal_id, "delete", "memory", str(self.server.db_path), tenant_id=tenant_id):
-                    self._error("Access denied: missing authorization to delete memory", 403)
-                    return
-            else:
-                principal_id = (
-                    getattr(self, "_principal_id", None)
-                    or getattr(self.server, "agent_id", "")
-                    or os.environ.get("MEMORY_AGENT_ID", "")
-                    or "ami"
-                )
-                tenant_id = self._resolve_tenant_id()
-            with temporary_agent_context(principal_id):
-                client = MemoryClient(db_path=self.server.db_path)
-                success = client.delete(note_id, tenant_id=tenant_id)
-            if success:
-                # Audit: tag as dashboard REST call
-                try:
-                    from infra.audit import enqueue_audit
-                    enqueue_audit(
-                        db_path=str(self.server.db_path),
-                        tool="dashboard_delete",
-                        args={"note_id": note_id},
-                        results_count=1,
-                        principal_id=principal_id,
-                    )
-                except Exception:
-                    pass
-                self._write_json({"success": True})
-            else:
-                self._error(f"Memory not found or delete failed: {note_id}", 404)
+            idem_key = self.headers.get("X-Idempotency-Key", "").strip()
+            status_code, payload = self._exec_delete_memory(note_id, idempotency_key=idem_key)
+            if status_code >= 400:
+                self._error(str(payload.get("error", "Delete failed")), status_code)
+                return
+            self._write_json(payload)
         except Exception as e:
             logger.warning("_handle_delete_memory: broad except swallowed: %s", e)
             self._error(f"Failed to delete memory: {e}", 500)
+
+    def _handle_batch_memories(self) -> None:
+        """POST /api/v1/memories/batch — sequential fail-stop batch mutation."""
+        try:
+            req = self._read_json_body()
+        except ValueError as e:
+            self._error(str(e), 400)
+            return
+        if not isinstance(req, dict):
+            self._error("request body must be a JSON object", 400)
+            return
+        ops = req.get("operations")
+        if not isinstance(ops, list) or len(ops) > 64 or not all(isinstance(op, dict) for op in ops):
+            self._error("operations must be a list of at most 64 objects", 400)
+            return
+
+        results: list[dict[str, Any]] = []
+        applied = 0
+        failed_index: int | None = None
+
+        for i, item in enumerate(ops):
+            op_type = item.get("op")
+            idem_raw = item.get("idempotency_key")
+            idem_key = str(idem_raw).strip() if isinstance(idem_raw, str) and idem_raw.strip() else None
+            mem_id = item.get("id")
+            body = item.get("body")
+
+            try:
+                if op_type == "create":
+                    if not isinstance(body, dict):
+                        results.append({
+                            "index": i, "ok": False, "status": 400, "id": None,
+                            "error": "create operation requires a body object",
+                        })
+                        failed_index = i
+                        break
+                    code, payload = self._exec_add_memory(body, idempotency_key=idem_key, bump_epoch=False)
+                    if code in (200, 201):
+                        results.append({
+                            "index": i, "ok": True, "status": 200,
+                            "id": payload.get("id"), "error": None,
+                        })
+                        applied += 1
+                    else:
+                        results.append({
+                            "index": i, "ok": False, "status": code, "id": None,
+                            "error": str(payload.get("error", "Create failed")),
+                        })
+                        failed_index = i
+                        break
+
+                elif op_type == "update":
+                    if not isinstance(mem_id, str) or not mem_id.strip():
+                        results.append({
+                            "index": i, "ok": False, "status": 400, "id": None,
+                            "error": "update operation requires id",
+                        })
+                        failed_index = i
+                        break
+                    if not isinstance(body, dict):
+                        results.append({
+                            "index": i, "ok": False, "status": 400, "id": mem_id,
+                            "error": "update operation requires a body object",
+                        })
+                        failed_index = i
+                        break
+                    code, payload = self._exec_update_memory(mem_id, body, idempotency_key=idem_key, bump_epoch=False)
+                    if code == 200:
+                        results.append({
+                            "index": i, "ok": True, "status": 200,
+                            "id": mem_id, "error": None,
+                        })
+                        applied += 1
+                    else:
+                        results.append({
+                            "index": i, "ok": False, "status": code, "id": mem_id,
+                            "error": str(payload.get("error", "Update failed")),
+                        })
+                        failed_index = i
+                        break
+
+                elif op_type == "delete":
+                    if not isinstance(mem_id, str) or not mem_id.strip():
+                        results.append({
+                            "index": i, "ok": False, "status": 400, "id": None,
+                            "error": "delete operation requires id",
+                        })
+                        failed_index = i
+                        break
+                    code, payload = self._exec_delete_memory(mem_id, idempotency_key=idem_key, bump_epoch=False)
+                    if code in (200, 404):
+                        results.append({
+                            "index": i, "ok": True, "status": code,
+                            "id": mem_id, "error": None,
+                        })
+                        applied += 1
+                    else:
+                        results.append({
+                            "index": i, "ok": False, "status": code, "id": mem_id,
+                            "error": str(payload.get("error", "Delete failed")),
+                        })
+                        failed_index = i
+                        break
+
+                else:
+                    results.append({
+                        "index": i, "ok": False, "status": 400,
+                        "id": mem_id if isinstance(mem_id, str) else None,
+                        "error": f"Unsupported operation: {op_type}",
+                    })
+                    failed_index = i
+                    break
+            except (ValidationError, ValueError, TypeError) as exc:
+                results.append({
+                    "index": i, "ok": False, "status": 400,
+                    "id": mem_id if isinstance(mem_id, str) else None,
+                    "error": str(exc),
+                })
+                failed_index = i
+                break
+            except PermissionError as exc:
+                results.append({
+                    "index": i, "ok": False, "status": 403,
+                    "id": mem_id if isinstance(mem_id, str) else None,
+                    "error": str(exc),
+                })
+                failed_index = i
+                break
+            except Exception as exc:
+                results.append({
+                    "index": i, "ok": False, "status": 500,
+                    "id": mem_id if isinstance(mem_id, str) else None,
+                    "error": str(exc),
+                })
+                failed_index = i
+                break
+
+        if applied >= 1:
+            self.server.bump_write_epoch()
+
+        self._write_json({
+            "results": results,
+            "applied": applied,
+            "failed_index": failed_index,
+        })
 
     def _handle_clear_memories(self) -> None:
         try:
             client = MemoryClient(db_path=self.server.db_path)
             cleared_count = client.clear()
+            self.server.bump_write_epoch()
             self._write_json({"cleared": cleared_count})
         except Exception as e:
             logger.warning("_handle_clear_memories: broad except swallowed: %s", e)
@@ -1348,6 +2063,7 @@ class APIRequestHandler(BaseHTTPRequestHandler):
         try:
             client = MemoryClient(db_path=self.server.db_path)
             client.rebuild(scope="active")
+            self.server.bump_write_epoch()
             self._write_json({"success": True})
         except Exception as e:
             logger.warning("_handle_rebuild: broad except swallowed: %s", e)
@@ -1359,6 +2075,7 @@ class APIRequestHandler(BaseHTTPRequestHandler):
             maint = Maintenance(db_path=self.server.db_path)
             result = maint.compact()
             context_str = getattr(result, "message", None) or str(result)
+            self.server.bump_write_epoch()
             self._write_json({"success": True, "context": context_str, "result": str(result)})
         except Exception as e:
             logger.warning("_handle_compact: broad except swallowed: %s", e)
@@ -1424,6 +2141,7 @@ class APIRequestHandler(BaseHTTPRequestHandler):
                     data_subject_sub=data_subject_sub,
                     tenant_id=tenant_id,
                 )
+            self.server.bump_write_epoch()
             self._write_json(result)
         except Exception as e:
             logger.warning("_handle_gdpr_erase: %s", e)
@@ -1677,6 +2395,7 @@ class APIRequestHandler(BaseHTTPRequestHandler):
             try:
                 n = seed_default_roles(conn)
                 conn.commit()
+                self.server.bump_write_epoch()
                 self._write_json({"created": n})
             finally:
                 safe_close_db(conn)
@@ -1710,6 +2429,7 @@ class APIRequestHandler(BaseHTTPRequestHandler):
                     (pid, kind, display_name, tenant_id),
                 )
                 conn.commit()
+                self.server.bump_write_epoch()
                 self._write_json({"id": pid, "status": "created"})
             finally:
                 safe_close_db(conn)
@@ -1741,6 +2461,7 @@ class APIRequestHandler(BaseHTTPRequestHandler):
                     (rid, description or None, tenant_id),
                 )
                 conn.commit()
+                self.server.bump_write_epoch()
                 self._write_json({"id": rid, "status": "created"})
             finally:
                 safe_close_db(conn)
@@ -1772,6 +2493,7 @@ class APIRequestHandler(BaseHTTPRequestHandler):
                     (principal_id, role_id),
                 )
                 conn.commit()
+                self.server.bump_write_epoch()
                 self._write_json({"status": "granted"})
             finally:
                 safe_close_db(conn)
@@ -1799,6 +2521,7 @@ class APIRequestHandler(BaseHTTPRequestHandler):
                     (principal_id, role_id),
                 )
                 conn.commit()
+                self.server.bump_write_epoch()
                 self._write_json({"status": "revoked"})
             finally:
                 safe_close_db(conn)
@@ -1835,6 +2558,7 @@ class APIRequestHandler(BaseHTTPRequestHandler):
                     (principal_id, resource_id, action, effect),
                 )
                 conn.commit()
+                self.server.bump_write_epoch()
                 self._write_json({"status": "added"})
             finally:
                 safe_close_db(conn)
@@ -1863,6 +2587,7 @@ class APIRequestHandler(BaseHTTPRequestHandler):
                     (principal_id, resource_id, action),
                 )
                 conn.commit()
+                self.server.bump_write_epoch()
                 self._write_json({"status": "deleted"})
             finally:
                 safe_close_db(conn)
@@ -1872,6 +2597,7 @@ class APIRequestHandler(BaseHTTPRequestHandler):
 
     def _handle_get_beliefs(self, query_params: dict) -> None:
         try:
+            epoch = self.server.get_write_epoch()
             tenant_id = self._resolve_tenant_id()
             min_confidence_val = None
             if "min_confidence" in query_params:
@@ -1897,6 +2623,24 @@ class APIRequestHandler(BaseHTTPRequestHandler):
             except (ValueError, TypeError, IndexError):
                 limit = 50
 
+            try:
+                offset = int(query_params.get("offset", ["0"])[0])
+                if offset < 0 or offset > _MAX_CURSOR_OFFSET:
+                    self._error("offset out of range", 400)
+                    return
+            except (ValueError, TypeError, IndexError):
+                self._error("Invalid offset parameter", 400)
+                return
+
+            if "cursor" in query_params:
+                try:
+                    offset = _decode_cursor(query_params["cursor"][0])
+                except ValueError as exc:
+                    self._error(str(exc), 400)
+                    return
+
+            fields = _parse_fields_param(query_params.get("fields"))
+
             status_explicit = "belief_status" in query_params or "status" in query_params
             raw_status = (
                 query_params.get("belief_status")
@@ -1918,22 +2662,210 @@ class APIRequestHandler(BaseHTTPRequestHandler):
 
             conn = connection_pool.get(str(self.server.db_path), timeout=5.0, tenant_id=tenant_id)
             try:
-                beliefs = list_beliefs_unified(
+                fetch_limit = offset + limit + 1
+                all_beliefs = list_beliefs_unified(
                     conn,
                     min_confidence=min_confidence_val,
                     staleness_days=older_than_days_val,
                     belief_status=belief_status,
                     status_explicit=status_explicit,
                     include_superseded=include_superseded,
-                    limit=limit,
+                    limit=fetch_limit,
                     tenant_id=tenant_id,
                 )
-                self._write_json({"beliefs": beliefs, "count": len(beliefs)})
+                page = all_beliefs[offset : offset + limit]
+                has_more = len(all_beliefs) > offset + limit
+                projected = _project_items(page, fields)
+                payload: dict[str, Any] = {"beliefs": projected, "count": len(projected)}
+                if has_more:
+                    payload["next_cursor"] = _encode_cursor(offset + limit)
+                self._write_json(payload, etag_epoch=epoch)
             finally:
                 safe_close_db(conn)
         except Exception as e:
             logger.warning("_handle_get_beliefs: %s", e)
             self._error(f"Failed to get beliefs: {e}", 500)
+
+    def _handle_belief_conflicts(self, query_params: dict) -> None:
+        """GET /api/v1/beliefs/conflicts — contradiction detection over beliefs/memories."""
+        try:
+            epoch = self.server.get_write_epoch()
+            tenant_id = self._resolve_tenant_id()
+            raw_content = query_params.get("content", [""])[0]
+            min_confidence = query_params.get("min_confidence", ["low"])[0] or "low"
+            try:
+                top_n = max(1, min(int(query_params.get("top_n", ["20"])[0]), 200))
+            except (ValueError, TypeError, IndexError):
+                top_n = 20
+
+            from memory_contradiction_save import (
+                _CONFIDENCE_RANK,
+                _MAX_CONTENT_CHARS_FOR_DETECTOR,
+                _import_detector_helpers,
+                _make_snippet,
+                _phrase_check_pair,
+                check_contradictions_on_save,
+            )
+
+            conf_float_map = {"high": 0.9, "medium": 0.7, "low": 0.4}
+            conflicts: list[dict[str, Any]] = []
+
+            if raw_content and raw_content.strip():
+                note_id = query_params.get("note_id", ["preview"])[0] or "preview"
+                helpers = _import_detector_helpers()
+                if helpers is None:
+                    self._write_json({"conflicts": [], "count": 0}, etag_epoch=epoch)
+                    return
+                min_rank = _CONFIDENCE_RANK.get(min_confidence, 0)
+                raw_content_trunc = raw_content[:_MAX_CONTENT_CHARS_FOR_DETECTOR]
+                from infra._lazy_imports import connection_pool, safe_close_db
+                conn = connection_pool.get(str(self.server.db_path), timeout=5.0, tenant_id=tenant_id)
+                try:
+                    mem_rows = conn.execute(
+                        "SELECT id, content FROM memories "
+                        "WHERE deleted_at IS NULL AND (superseded_by IS NULL OR superseded_by = '') "
+                        "AND tenant_id = ? AND id != ? ORDER BY created_at DESC LIMIT ?",
+                        (tenant_id, note_id, max(20, top_n)),
+                    ).fetchall()
+                finally:
+                    safe_close_db(conn)
+                raw_content_findings: list[tuple[int, dict[str, Any]]] = []
+                for mid, mcontent in mem_rows:
+                    mid_s = str(mid or "")
+                    mc_s = str(mcontent or "")
+                    if not mid_s or not mc_s.strip():
+                        continue
+                    mc_trunc = mc_s[:_MAX_CONTENT_CHARS_FOR_DETECTOR]
+                    try:
+                        pair_findings = _phrase_check_pair(
+                            note_id, raw_content_trunc, mid_s, mc_trunc, helpers,
+                        )
+                    except Exception:
+                        continue
+                    for f in pair_findings:
+                        conf_label = str(f.get("confidence") or "low")
+                        rank = _CONFIDENCE_RANK.get(conf_label, 0)
+                        if rank < min_rank:
+                            continue
+                        snippet = _make_snippet(mc_trunc)
+                        idx = len(raw_content_findings)
+                        raw_content_findings.append((
+                            -rank,
+                            {
+                                "id": f"conflict-{mid_s or idx}-{idx}",
+                                "belief_id": mid_s or f"note-{idx}",
+                                "belief_statement": snippet,
+                                "conflicting_claim": raw_content[:240],
+                                "evidence_snippet": snippet,
+                                "contradiction_type": f'"{f["pos"]}" vs "{f["neg"]}"',
+                                "confidence": conf_float_map.get(conf_label, 0.5),
+                                "confidence_label": conf_label,
+                                "status": "open",
+                                "existing_note_id": mid_s,
+                                "existing_content_snippet": snippet,
+                                "pair": [note_id, mid_s],
+                            },
+                        ))
+                raw_content_findings.sort(key=lambda item: item[0])
+                conflicts = [item[1] for item in raw_content_findings[:top_n]]
+                self._write_json({"conflicts": conflicts, "count": len(conflicts)}, etag_epoch=epoch)
+                return
+
+            helpers = _import_detector_helpers()
+            if helpers is None:
+                self._write_json({"conflicts": [], "count": 0}, etag_epoch=epoch)
+                return
+
+            min_rank = _CONFIDENCE_RANK.get(min_confidence, 0)
+            from infra._lazy_imports import connection_pool, safe_close_db
+            conn = connection_pool.get(str(self.server.db_path), timeout=5.0, tenant_id=tenant_id)
+            try:
+                candidates: list[tuple[str, str]] = []
+                seen_ids: set[str] = set()
+                try:
+                    from belief.belief_lifecycle import list_beliefs_unified
+                    beliefs = list_beliefs_unified(
+                        conn,
+                        include_superseded=False,
+                        limit=100,
+                        tenant_id=tenant_id,
+                    )
+                    for b in beliefs:
+                        bid = str(b.get("id") or "")
+                        bcontent = str(b.get("content") or "")
+                        if bid and bcontent.strip() and bid not in seen_ids:
+                            seen_ids.add(bid)
+                            candidates.append((bid, bcontent))
+                except Exception:
+                    pass
+
+                try:
+                    mem_rows = conn.execute(
+                        "SELECT id, content FROM memories "
+                        "WHERE deleted_at IS NULL AND (superseded_by IS NULL OR superseded_by = '') "
+                        "AND tenant_id = ? ORDER BY created_at DESC LIMIT ?",
+                        (tenant_id, min(50, top_n * 2)),
+                    ).fetchall()
+                    for mid, mcontent in mem_rows:
+                        mid_s = str(mid or "")
+                        mc_s = str(mcontent or "")
+                        if mid_s and mc_s.strip() and mid_s not in seen_ids:
+                            seen_ids.add(mid_s)
+                            candidates.append((mid_s, mc_s))
+                except Exception:
+                    pass
+
+                seen_pairs: set[frozenset[str]] = set()
+                raw_findings: list[tuple[int, dict[str, Any]]] = []
+                for i in range(len(candidates)):
+                    id_a, content_a_raw = candidates[i]
+                    content_a = content_a_raw[:_MAX_CONTENT_CHARS_FOR_DETECTOR]
+                    for j in range(i + 1, len(candidates)):
+                        id_b, content_b_raw = candidates[j]
+                        pair_key = frozenset((id_a, id_b))
+                        if pair_key in seen_pairs:
+                            continue
+                        seen_pairs.add(pair_key)
+                        content_b = content_b_raw[:_MAX_CONTENT_CHARS_FOR_DETECTOR]
+                        try:
+                            pair_findings = _phrase_check_pair(
+                                id_a, content_a, id_b, content_b, helpers,
+                            )
+                        except Exception:
+                            continue
+                        for f in pair_findings:
+                            conf_label = str(f.get("confidence") or "low")
+                            rank = _CONFIDENCE_RANK.get(conf_label, 0)
+                            if rank < min_rank:
+                                continue
+                            snippet_a = _make_snippet(content_a)
+                            snippet_b = _make_snippet(content_b)
+                            ev = f.get("evidence_a") or f.get("evidence_b") or snippet_a
+                            raw_findings.append((
+                                -rank,
+                                {
+                                    "id": f"conflict-{id_a}-{id_b}-{len(raw_findings)}",
+                                    "belief_id": id_a,
+                                    "belief_statement": snippet_a,
+                                    "conflicting_claim": snippet_b,
+                                    "evidence_snippet": str(ev),
+                                    "contradiction_type": f'"{f["pos"]}" vs "{f["neg"]}"',
+                                    "confidence": conf_float_map.get(conf_label, 0.5),
+                                    "confidence_label": conf_label,
+                                    "status": "open",
+                                    "existing_note_id": id_b,
+                                    "existing_content_snippet": snippet_b,
+                                    "pair": [id_a, id_b],
+                                },
+                            ))
+                raw_findings.sort(key=lambda item: item[0])
+                conflicts = [item[1] for item in raw_findings[:top_n]]
+                self._write_json({"conflicts": conflicts, "count": len(conflicts)}, etag_epoch=epoch)
+            finally:
+                safe_close_db(conn)
+        except Exception as e:
+            logger.warning("_handle_belief_conflicts: %s", e)
+            self._error(f"Failed to check belief conflicts: {e}", 500)
 
     def _handle_confirm_belief(self, belief_id: str) -> None:
         try:
@@ -1956,6 +2888,7 @@ class APIRequestHandler(BaseHTTPRequestHandler):
             if updated is None:
                 self._error(f"Belief not found: {belief_id}", 404)
                 return
+            self.server.bump_write_epoch()
             self._write_json(updated)
         except Exception as e:
             logger.warning("_handle_confirm_belief: %s", e)
@@ -1982,6 +2915,7 @@ class APIRequestHandler(BaseHTTPRequestHandler):
             if updated is None:
                 self._error(f"Belief not found: {belief_id}", 404)
                 return
+            self.server.bump_write_epoch()
             self._write_json(updated)
         except Exception as e:
             logger.warning("_handle_pin_belief: %s", e)
@@ -2027,6 +2961,7 @@ class APIRequestHandler(BaseHTTPRequestHandler):
             if result is None:
                 self._error(f"Belief not found: {belief_id}", 404)
                 return
+            self.server.bump_write_epoch()
             self._write_json(result)
         except ValueError as e:
             self._error(str(e), 400)
@@ -2066,6 +3001,7 @@ class APIRequestHandler(BaseHTTPRequestHandler):
             if updated is None:
                 self._error(f"Belief not found: {belief_id}", 404)
                 return
+            self.server.bump_write_epoch()
             self._write_json(updated)
         except Exception as e:
             logger.warning("_handle_retract_belief: %s", e)
@@ -2073,6 +3009,7 @@ class APIRequestHandler(BaseHTTPRequestHandler):
 
     def _handle_kg_nodes(self, query_params: dict) -> None:
         try:
+            epoch = self.server.get_write_epoch()
             try:
                 raw_limit = int(query_params.get("limit", ["100"])[0])
                 limit = max(1, min(raw_limit, 500))
@@ -2081,6 +3018,7 @@ class APIRequestHandler(BaseHTTPRequestHandler):
             q = query_params.get("query", [""])[0].strip()
             if not q:
                 q = query_params.get("q", [""])[0].strip()
+            fields = _parse_fields_param(query_params.get("fields"))
 
             tenant_id = self._resolve_tenant_id()
             from infra._lazy_imports import connection_pool, safe_close_db
@@ -2099,17 +3037,20 @@ class APIRequestHandler(BaseHTTPRequestHandler):
                     sql = "SELECT id, name, entity_type FROM kg_entities WHERE tenant_id = ? LIMIT ?"
                     params = (tenant_id, limit)
                 rows = conn.execute(sql, params).fetchall()
-                nodes = [
-                    {
-                        "id": str(r[0]),
-                        "name": r[1],
-                        "type": r[2] or "entity",
-                        "facts": [],
-                        "properties": {}
-                    }
-                    for r in rows
-                ]
-                self._write_json({"nodes": nodes})
+                nodes = _project_items(
+                    [
+                        {
+                            "id": str(r[0]),
+                            "name": r[1],
+                            "type": r[2] or "entity",
+                            "facts": [],
+                            "properties": {},
+                        }
+                        for r in rows
+                    ],
+                    fields,
+                )
+                self._write_json({"nodes": nodes}, etag_epoch=epoch)
             finally:
                 safe_close_db(conn)
         except Exception as e:
@@ -2167,6 +3108,7 @@ class APIRequestHandler(BaseHTTPRequestHandler):
                 )
                 conn.commit()
                 edge_id = cur.lastrowid
+                self.server.bump_write_epoch()
                 self._write_json({"id": edge_id, "status": "ok"})
         except Exception as e:
             logger.warning("_handle_kg_create_edge: %s", e)
@@ -2194,6 +3136,7 @@ class APIRequestHandler(BaseHTTPRequestHandler):
                     (entity_type, eid),
                 )
                 conn.commit()
+                self.server.bump_write_epoch()
                 self._write_json({"id": eid, "status": "ok"})
         except ValueError:
             self._error("entity_id must be an int", 400)
@@ -2232,6 +3175,7 @@ class APIRequestHandler(BaseHTTPRequestHandler):
                     return
             # Drop orphaned dependent rows so the KG stays consistent.
             repair_kg_orphans(db_path)
+            self.server.bump_write_epoch()
             self._write_json({"status": "deleted", "id": entity_id})
         except Exception as e:
             logger.warning("_handle_delete_kg_entity: %s", e)
@@ -2252,6 +3196,7 @@ class APIRequestHandler(BaseHTTPRequestHandler):
                     self._error(f"KG edge not found: {edge_id}", 404)
                     return
             repair_kg_orphans(db_path)
+            self.server.bump_write_epoch()
             self._write_json({"status": "deleted", "id": edge_id})
         except Exception as e:
             logger.warning("_handle_delete_kg_edge: %s", e)
@@ -2283,6 +3228,7 @@ class APIRequestHandler(BaseHTTPRequestHandler):
                 conn.commit()
             # Drop any rows orphaned by the dedup (Rule 1: saga-equivalent cleanup).
             repair_kg_orphans(db_path)
+            self.server.bump_write_epoch()
             self._write_json({"merged": merged, "status": "ok"})
         except Exception as e:
             logger.warning("_handle_kg_dedup: broad except swallowed: %s", e)
@@ -2313,6 +3259,7 @@ class APIRequestHandler(BaseHTTPRequestHandler):
                 conn.commit()
             # Drop any dependent rows left orphaned by the prune.
             repair_kg_orphans(db_path)
+            self.server.bump_write_epoch()
             self._write_json({"pruned": len(entity_ids)})
         except Exception as e:
             logger.warning("_handle_kg_prune: %s", e)
@@ -2418,6 +3365,7 @@ class APIRequestHandler(BaseHTTPRequestHandler):
                 )
 
                 conn.commit()
+                self.server.bump_write_epoch()
                 self._write_json(
                     {"merged": True, "keep_id": keep_id, "remove_id": remove_id}
                 )
@@ -2464,6 +3412,7 @@ class APIRequestHandler(BaseHTTPRequestHandler):
                 conn.commit()
             # Drop any KG rows orphaned by the archived memories.
             repair_kg_orphans(db_path)
+            self.server.bump_write_epoch()
             self._write_json({"archived": archived, "status": "ok"})
         except Exception as e:
             logger.warning("_handle_archive_stale: broad except swallowed: %s", e)
@@ -2485,6 +3434,7 @@ class APIRequestHandler(BaseHTTPRequestHandler):
                      body.get("assigned_to"), status, now, now),
                 )
                 conn.commit()
+                self.server.bump_write_epoch()
                 self._write_json({"status": "ok"})
             finally:
                 safe_close_db(conn)
@@ -2503,6 +3453,7 @@ class APIRequestHandler(BaseHTTPRequestHandler):
                     (body.get("status"), body.get("assigned_to"), time.time(), task_id),
                 )
                 conn.commit()
+                self.server.bump_write_epoch()
                 self._write_json({"status": "ok"})
             finally:
                 safe_close_db(conn)
@@ -2522,6 +3473,7 @@ class APIRequestHandler(BaseHTTPRequestHandler):
                     (body.get("file_path"), body.get("locked_by", "dashboard"), now, now + int(body.get("ttl", 300))),
                 )
                 conn.commit()
+                self.server.bump_write_epoch()
                 self._write_json({"status": "ok"})
             finally:
                 safe_close_db(conn)
@@ -2537,6 +3489,7 @@ class APIRequestHandler(BaseHTTPRequestHandler):
             try:
                 conn.execute("DELETE FROM file_locks WHERE file_path=?", (file_path,))
                 conn.commit()
+                self.server.bump_write_epoch()
                 self._write_json({"status": "ok"})
             finally:
                 safe_close_db(conn)
@@ -2558,6 +3511,7 @@ class APIRequestHandler(BaseHTTPRequestHandler):
                      body.get("payload"), now),
                 )
                 conn.commit()
+                self.server.bump_write_epoch()
                 self._write_json({"status": "ok"})
             finally:
                 safe_close_db(conn)
@@ -2577,12 +3531,22 @@ class APIRequestHandler(BaseHTTPRequestHandler):
                     (body.get("project_id"), body.get("key"), body.get("value"), body.get("updated_by", "dashboard"), now),
                 )
                 conn.commit()
+                self.server.bump_write_epoch()
                 self._write_json({"status": "ok"})
             finally:
                 safe_close_db(conn)
         except Exception as e:
             logger.warning("_handle_update_project_state: broad except swallowed: %s", e)
             self._error(f"Failed to update project state: {e}", 500)
+
+    def _send_ws_close(self, sock: socket.socket, payload: bytes = b"") -> None:
+        """Send a WebSocket Close frame while holding _ws_send_lock."""
+        frame = bytearray([0x88, len(payload)]) + payload
+        try:
+            with self.server._ws_send_lock:
+                sock.sendall(bytes(frame))
+        except Exception:
+            pass
 
     def _handle_ws_handshake(self) -> None:
         """RFC 6455 WebSocket Handshake and protocol upgrade."""
@@ -2598,18 +3562,35 @@ class APIRequestHandler(BaseHTTPRequestHandler):
                 or origin.startswith("asset://")
             )
             if not is_local and (not API_CORS_ORIGINS or origin not in API_CORS_ORIGINS):
-                self.send_error(403, "Cross-origin WebSocket connections rejected")
+                self._error("Cross-origin WebSocket connections rejected", 403)
                 return
         if not self._require_auth_ws():
             return
         key = self.headers.get("Sec-WebSocket-Key")
         if not key:
-            self.send_error(400, "Sec-WebSocket-Key required")
+            self._error("Sec-WebSocket-Key required", 400)
             return
+
+        parsed_ws = urlparse(self.path)
+        ws_qs = parse_qs(parsed_ws.query)
+        ws_batch = ws_qs.get("batch", ["0"])[0].strip().lower() in ("1", "true", "yes")
+        since_event_id: int | None = None
+        raw_since = ws_qs.get("since_event_id", [None])[0]
+        if raw_since is not None:
+            try:
+                parsed_since = int(raw_since)
+                if parsed_since > 0:
+                    since_event_id = parsed_since
+            except (ValueError, TypeError):
+                since_event_id = None
+
+        ws_deflate, ws_server_bits, ws_ext_header = _negotiate_permessage_deflate(
+            self.headers.get("Sec-WebSocket-Extensions", "")
+        )
 
         guid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
         accept = base64.b64encode(hashlib.sha1((key + guid).encode("utf-8")).digest()).decode("utf-8")
-        
+
         self.send_response(101, "Switching Protocols")
         self.send_header("Upgrade", "websocket")
         self.send_header("Connection", "Upgrade")
@@ -2620,6 +3601,8 @@ class APIRequestHandler(BaseHTTPRequestHandler):
         # at which the authenticated channel is established.
         if getattr(self, "_ws_subprotocol", None):
             self.send_header("Sec-WebSocket-Protocol", self._ws_subprotocol)
+        if ws_deflate:
+            self.send_header("Sec-WebSocket-Extensions", ws_ext_header)
         self.end_headers()
         try:
             self.wfile.flush()
@@ -2628,52 +3611,92 @@ class APIRequestHandler(BaseHTTPRequestHandler):
 
         sock = self.connection
         sock.settimeout(None)
+        self.close_connection = True
 
         client_id = f"{self.client_address[0]}:{self.client_address[1]}"
         logger.info(f"WebSocket connected: {client_id}")
-        self.server.register_ws_client(client_id, sock)
+        with self.server._outbox_sync_lock:
+            self.server.register_ws_client(
+                client_id, sock, deflate=ws_deflate, batch=ws_batch, server_bits=ws_server_bits,
+            )
+            if since_event_id is not None:
+                replayed_max = self.server.replay_ws_outbox(
+                    sock, since_event_id=since_event_id, batch=ws_batch,
+                )
+                if replayed_max is not None:
+                    self.server.set_ws_client_min_live_event_id(client_id, replayed_max)
+
+        frag_chunks: list[bytes] = []
+        frag_opcode: int | None = None
+        frag_rsv1 = False
+        frag_total_len = 0
 
         try:
             # WebSocket framing loop
             while True:
-                header = sock.recv(2)
-                if not header or len(header) < 2:
+                header = _recv_exact(sock, 2)
+                if len(header) < 2:
                     break
-                
+
                 byte1, byte2 = header[0], header[1]
+                fin = (byte1 & 0x80) != 0
+                rsv1 = (byte1 & 0x40) != 0
+                rsv23 = (byte1 & 0x30) != 0
                 opcode = byte1 & 0x0F
                 masked = (byte2 & 0x80) != 0
                 payload_len = byte2 & 0x7F
 
+                if rsv23:
+                    self._send_ws_close(sock, b"\x03\xea")  # Close 1002 protocol error
+                    break
+
+                # RFC 6455 §5.5: control frames MUST have FIN=1, RSV1=0, len<=125.
+                if opcode in (0x8, 0x9, 0xA):
+                    if not fin or rsv1 or payload_len > 125:
+                        self._send_ws_close(sock, b"\x03\xea")  # Close 1002
+                        break
+                elif opcode == 0x0:
+                    if frag_opcode is None or rsv1:
+                        self._send_ws_close(sock, b"\x03\xea")  # Close 1002
+                        break
+                elif opcode in (0x1, 0x2):
+                    if frag_opcode is not None or (rsv1 and not ws_deflate):
+                        self._send_ws_close(sock, b"\x03\xea")  # Close 1002
+                        break
+                else:
+                    self._send_ws_close(sock, b"\x03\xea")  # Close 1002
+                    break
+
                 if opcode == 8:  # Close
                     logger.info(f"WebSocket closed by client: {client_id}")
-                    try:
-                        # Send close frame reply
-                        close_frame = bytearray([0x88, 0x00])
-                        sock.sendall(bytes(close_frame))
-                    except Exception:
-                        pass
+                    self._send_ws_close(sock, b"")
                     break
 
                 if payload_len == 126:
-                    ext_len = sock.recv(2)
+                    ext_len = _recv_exact(sock, 2)
+                    if len(ext_len) < 2:
+                        break
                     payload_len = int.from_bytes(ext_len, byteorder="big")
                 elif payload_len == 127:
-                    ext_len = sock.recv(8)
+                    ext_len = _recv_exact(sock, 8)
+                    if len(ext_len) < 8:
+                        break
                     payload_len = int.from_bytes(ext_len, byteorder="big")
 
+                if payload_len > _WS_MAX_PAYLOAD_BYTES or (
+                    opcode in (0x0, 0x1, 0x2) and frag_total_len + payload_len > _WS_MAX_PAYLOAD_BYTES
+                ):
+                    self._send_ws_close(sock, b"\x03\xf1")  # Close 1009 message too big
+                    break
+
                 if masked:
-                    masking_key = sock.recv(4)
+                    masking_key = _recv_exact(sock, 4)
+                    if len(masking_key) < 4:
+                        break
                 else:
                     masking_key = b""
 
-                payload_data = b""
-                while len(payload_data) < payload_len:
-                    chunk = sock.recv(payload_len - len(payload_data))
-                    if not chunk:
-                        break
-                    payload_data += chunk
-
+                payload_data = _recv_exact(sock, payload_len)
                 if len(payload_data) < payload_len:
                     break
 
@@ -2683,21 +3706,61 @@ class APIRequestHandler(BaseHTTPRequestHandler):
                     payload = bytearray(payload_data)
 
                 if opcode == 9:  # Ping, reply with Pong
-                    pong_frame = bytearray([0x8A])
-                    if len(payload) <= 125:
-                        pong_frame.append(len(payload))
-                    elif len(payload) <= 65535:
-                        pong_frame.append(126)
-                        pong_frame.extend(len(payload).to_bytes(2, byteorder="big"))
-                    else:
-                        pong_frame.append(127)
-                        pong_frame.extend(len(payload).to_bytes(8, byteorder="big"))
-                    sock.sendall(bytes(pong_frame) + payload)
+                    pong_frame = bytearray([0x8A, len(payload)])
+                    with self.server._ws_send_lock:
+                        sock.sendall(bytes(pong_frame) + bytes(payload))
                     continue
 
-                if opcode == 1:  # Text frame
+                if opcode == 10:  # Pong
+                    continue
+
+                if not fin:
+                    if frag_opcode is None:
+                        frag_opcode = opcode
+                        frag_rsv1 = rsv1
+                    frag_chunks.append(bytes(payload))
+                    frag_total_len += len(payload)
+                    continue
+
+                if frag_opcode is not None:
+                    frag_chunks.append(bytes(payload))
+                    full_payload = b"".join(frag_chunks)
+                    msg_opcode = frag_opcode
+                    msg_rsv1 = frag_rsv1
+                    frag_chunks.clear()
+                    frag_opcode = None
+                    frag_rsv1 = False
+                    frag_total_len = 0
+                else:
+                    full_payload = bytes(payload)
+                    msg_opcode = opcode
+                    msg_rsv1 = rsv1
+
+                if msg_opcode == 1:  # Text frame
+                    if msg_rsv1:
+                        try:
+                            decomp = zlib.decompressobj(wbits=-15)
+                            decompressed = decomp.decompress(
+                                full_payload + b"\x00\x00\xff\xff",
+                                _WS_MAX_PAYLOAD_BYTES + 1,
+                            )
+                            if len(decompressed) > _WS_MAX_PAYLOAD_BYTES or decomp.unconsumed_tail:
+                                self._send_ws_close(sock, b"\x03\xf1")  # Close 1009
+                                break
+                            tail = decomp.flush()
+                            if len(decompressed) + len(tail) > _WS_MAX_PAYLOAD_BYTES:
+                                self._send_ws_close(sock, b"\x03\xf1")  # Close 1009
+                                break
+                            raw_text_bytes = decompressed + tail
+                        except zlib.error as z_exc:
+                            logger.warning(f"WebSocket deflate error on {client_id}: {z_exc}")
+                            self._send_ws_close(sock, b"\x03\xef")  # Close 1007
+                            break
+                    else:
+                        raw_text_bytes = full_payload
+
                     try:
-                        text = payload.decode("utf-8")
+                        text = raw_text_bytes.decode("utf-8")
                         req = json.loads(text)
                         action = req.get("action")
                         req_id = req.get("id")
@@ -2705,13 +3768,13 @@ class APIRequestHandler(BaseHTTPRequestHandler):
                             resp: dict[str, Any] = {"event": "pong"}
                             if req_id is not None:
                                 resp["id"] = req_id
-                            self.server.send_ws_message(sock, json.dumps(resp))
+                            self.server.send_ws_message(sock, json.dumps(resp, separators=(",", ":")))
                         elif action == "search":
                             query = req.get("query", "")
                             limit = req.get("limit", 10)
                             client = MemoryClient(db_path=self.server.db_path)
                             res = client.search(query, limit=limit)
-                            
+
                             # Serialize results
                             results_list = [
                                 {
@@ -2732,7 +3795,7 @@ class APIRequestHandler(BaseHTTPRequestHandler):
                             }
                             if req_id is not None:
                                 resp["id"] = req_id
-                            self.server.send_ws_message(sock, json.dumps(resp))
+                            self.server.send_ws_message(sock, json.dumps(resp, separators=(",", ":")))
                         else:
                             resp = {
                                 "event": "error",
@@ -2740,7 +3803,7 @@ class APIRequestHandler(BaseHTTPRequestHandler):
                             }
                             if req_id is not None:
                                 resp["id"] = req_id
-                            self.server.send_ws_message(sock, json.dumps(resp))
+                            self.server.send_ws_message(sock, json.dumps(resp, separators=(",", ":")))
                     except Exception as e:
                         logger.warning(f"Error processing WS text message: {e}")
 
@@ -2796,16 +3859,26 @@ class APIRequestHandler(BaseHTTPRequestHandler):
         resp_headers = result.get("headers", {})
         resp_body = result.get("body", b"")
 
+        if isinstance(resp_body, dict):
+            resp_bytes = json.dumps(resp_body, separators=(",", ":")).encode("utf-8")
+        elif isinstance(resp_body, str):
+            resp_bytes = resp_body.encode("utf-8")
+        elif isinstance(resp_body, (bytes, bytearray)):
+            resp_bytes = bytes(resp_body)
+        else:
+            resp_bytes = b""
+
+        self._finalize_connection_policy(status)
         self.send_response(status)
         for k, v in resp_headers.items():
-            if k.lower() not in ("transfer-encoding", "connection"):
+            if k.lower() not in ("transfer-encoding", "connection", "content-length"):
                 self.send_header(k, v)
+        self.send_header("Content-Length", str(len(resp_bytes)))
+        if getattr(self, "close_connection", False):
+            self.send_header("Connection", "close")
         self.end_headers()
-        if isinstance(resp_body, dict):
-            resp_body = json.dumps(resp_body).encode("utf-8")
-        elif isinstance(resp_body, str):
-            resp_body = resp_body.encode("utf-8")
-        self.wfile.write(resp_body)
+        if resp_bytes:
+            self.wfile.write(resp_bytes)
 
     def _handle_cloud_list_deployments(self, query_params: dict) -> None:
         try:
@@ -3033,7 +4106,11 @@ class APIRequestHandler(BaseHTTPRequestHandler):
         import stripe
 
         webhook_secret = os.environ.get("STRIPE_WEBHOOK_SECRET", "")
-        raw_body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        try:
+            raw_body = self._read_raw_body()
+        except ValueError as e:
+            self._error(str(e), 413 if "exceeds" in str(e) else 400)
+            return
         sig_header = self.headers.get("Stripe-Signature", "")
 
         if not webhook_secret:
@@ -3382,7 +4459,13 @@ class APIRequestHandler(BaseHTTPRequestHandler):
             except (json.JSONDecodeError, TypeError):
                 parsed = {"result": str(result)}
 
-            self._write_json({"tool": tool_name, "result": parsed})
+            if action != "read":
+                self.server.bump_write_epoch()
+            breach_sensitive_tool = any(
+                kw in tool_name.lower()
+                for kw in ("login", "sso", "whoami", "session_start", "token", "secret", "auth", "credential")
+            )
+            self._write_json({"tool": tool_name, "result": parsed}, allow_gzip=not breach_sensitive_tool)
         except (TypeError, ValueError) as e:
             self._error(f"Tool argument error: {e}", 400)
         except PermissionError as e:
@@ -3394,9 +4477,10 @@ class APIRequestHandler(BaseHTTPRequestHandler):
     def _handle_session_start(self) -> None:
         """POST /api/v1/memories/session/start — start a session."""
         try:
-            req = self._read_json_body()
-        except ValueError:
-            req = {}
+            req = self._read_optional_json_body()
+        except ValueError as e:
+            self._error(str(e), 413 if "exceeds" in str(e) else 400)
+            return
         try:
             from agent_context import temporary_agent_context
             from mcp_surface.mcp_search import memory_session_start
@@ -3431,13 +4515,13 @@ class APIRequestHandler(BaseHTTPRequestHandler):
             else:
                 context_text = str(parsed)
 
+            self.server.bump_write_epoch()
             self._write_json({
                 "session_id": sid,
                 "context": context_text,
                 "active_threads": parsed.get("active_threads", []) if isinstance(parsed, dict) else [],
                 "recent_memories": parsed.get("recent_memories", []) if isinstance(parsed, dict) else [],
                 "project_facts": parsed.get("project_facts", []) if isinstance(parsed, dict) else [],
-                "result": parsed,
             })
         except Exception as e:
             logger.warning("_handle_session_start: %s", e)
@@ -3446,9 +4530,10 @@ class APIRequestHandler(BaseHTTPRequestHandler):
     def _handle_session_end(self) -> None:
         """POST /api/v1/memories/session/end — end a session."""
         try:
-            req = self._read_json_body()
-        except ValueError:
-            req = {}
+            req = self._read_optional_json_body()
+        except ValueError as e:
+            self._error(str(e), 413 if "exceeds" in str(e) else 400)
+            return
         try:
             from mcp_surface.mcp_tools import memory_session_end
 
@@ -3459,6 +4544,7 @@ class APIRequestHandler(BaseHTTPRequestHandler):
                 parsed = json.loads(result) if isinstance(result, str) else result
             except (json.JSONDecodeError, TypeError):
                 parsed = {"result": str(result)}
+            self.server.bump_write_epoch()
             self._write_json({"result": parsed})
         except Exception as e:
             logger.warning("_handle_session_end: %s", e)
@@ -3495,6 +4581,7 @@ class APIRequestHandler(BaseHTTPRequestHandler):
                 parsed = json.loads(result) if isinstance(result, str) else result
             except (json.JSONDecodeError, TypeError):
                 parsed = {"result": str(result)}
+            self.server.bump_write_epoch()
             self._write_json({"note_id": note_id, "result": parsed})
         except Exception as e:
             logger.warning("_handle_supersede_memory: %s", e)
@@ -3503,9 +4590,10 @@ class APIRequestHandler(BaseHTTPRequestHandler):
     def _handle_restore_memory(self, note_id: str) -> None:
         """POST /api/v1/memories/{id}/restore — restore a soft-deleted memory."""
         try:
-            req = self._read_json_body()
-        except ValueError:
-            req = {}
+            req = self._read_optional_json_body()
+        except ValueError as e:
+            self._error(str(e), 413 if "exceeds" in str(e) else 400)
+            return
         try:
             rationale = req.get("rationale", "Restored via API")
 
@@ -3520,6 +4608,7 @@ class APIRequestHandler(BaseHTTPRequestHandler):
                 parsed = json.loads(result) if isinstance(result, str) else result
             except (json.JSONDecodeError, TypeError):
                 parsed = {"result": str(result)}
+            self.server.bump_write_epoch()
             self._write_json({"note_id": note_id, "result": parsed})
         except Exception as e:
             logger.warning("_handle_restore_memory: %s", e)
@@ -3651,6 +4740,13 @@ class APIServer(ThreadingHTTPServer):
         self._rate_lock = threading.Lock()
 
         self._ws_clients: Dict[str, socket.socket] = {}
+        self._ws_client_meta: Dict[str, dict[str, Any]] = {}
+        self._ws_sock_deflate: Dict[int, bool] = {}
+        self._ws_sock_bits: Dict[int, int] = {}
+
+        # Monotonic write-epoch counter for linearizable strong ETags
+        self._write_epoch_lock = threading.Lock()
+        self._write_epoch: int = 0
 
         # Lazily-initialized cloud state store (see the cloud_store property
         # on the request handler). Declared here for type-checking.
@@ -3678,6 +4774,7 @@ class APIServer(ThreadingHTTPServer):
 
         self._ws_lock = threading.Lock()
         self._ws_send_lock = threading.Lock()
+        self._outbox_sync_lock = threading.Lock()
         self._db_lock = threading.Lock()
         
         self._thread: Optional[threading.Thread] = None
@@ -3689,20 +4786,87 @@ class APIServer(ThreadingHTTPServer):
         # Update self.port with actual assigned port (in case port was 0 / ephemeral)
         self.port = self.server_address[1]
 
-    def register_ws_client(self, client_id: str, sock: socket.socket) -> None:
+    def get_write_epoch(self) -> int:
+        with self._write_epoch_lock:
+            return self._write_epoch
+
+    def bump_write_epoch(self) -> int:
+        with self._write_epoch_lock:
+            self._write_epoch += 1
+            return self._write_epoch
+
+    def register_ws_client(
+        self,
+        client_id: str,
+        sock: socket.socket,
+        *,
+        deflate: bool = False,
+        batch: bool = False,
+        server_bits: int = 15,
+    ) -> None:
         with self._ws_lock:
             self._ws_clients[client_id] = sock
+            self._ws_client_meta[client_id] = {
+                "deflate": deflate,
+                "batch": batch,
+                "min_live_event_id": None,
+            }
+            self._ws_sock_deflate[id(sock)] = deflate
+            self._ws_sock_bits[id(sock)] = server_bits
+
+    def set_ws_client_min_live_event_id(self, client_id: str, event_id: int) -> None:
+        with self._ws_lock:
+            meta = self._ws_client_meta.get(client_id)
+            if meta is not None:
+                meta["min_live_event_id"] = int(event_id)
 
     def unregister_ws_client(self, client_id: str) -> None:
         with self._ws_lock:
-            self._ws_clients.pop(client_id, None)
+            sock = self._ws_clients.pop(client_id, None)
+            self._ws_client_meta.pop(client_id, None)
+            if sock is not None:
+                self._ws_sock_deflate.pop(id(sock), None)
+                self._ws_sock_bits.pop(id(sock), None)
+
+    @staticmethod
+    def _build_outbox_event_data(row: tuple[Any, ...]) -> tuple[int, dict[str, Any]]:
+        event_id, event_type, note_id, payload_str, created_at = row
+        try:
+            payload = json.loads(payload_str)
+        except Exception as _wp_exc:
+            logger.warning("_build_outbox_event_data: broad except swallowed: %s", _wp_exc)
+            payload = payload_str
+        return int(event_id), {
+            "id": event_id,
+            "event_id": event_id,
+            "event_type": event_type,
+            "type": _OUTBOX_EVENT_TYPE_MAP.get(event_type, event_type),
+            "note_id": note_id,
+            "payload": payload,
+            "created_at": created_at,
+        }
 
     def send_ws_message(self, sock: socket.socket, message: str) -> bool:
-        """Thread-safe WebSocket message frame transmission."""
+        """Thread-safe WebSocket text frame transmission (RFC 7692 deflate-aware)."""
         try:
-            payload = message.encode("utf-8")
+            raw = message.encode("utf-8")
+            with self._ws_lock:
+                use_deflate = self._ws_sock_deflate.get(id(sock), False)
+                server_bits = self._ws_sock_bits.get(id(sock), 15)
+
+            first_byte = 0x81  # FIN=1, Opcode=1 (Text)
+            payload = raw
+            if use_deflate and len(raw) >= _WS_DEFLATE_MIN_BYTES:
+                comp = zlib.compressobj(level=5, method=zlib.DEFLATED, wbits=-server_bits)
+                compressed = comp.compress(raw) + comp.flush(zlib.Z_SYNC_FLUSH)
+                if compressed.endswith(b"\x00\x00\xff\xff"):
+                    compressed = compressed[:-4]
+                if len(compressed) < len(raw):
+                    first_byte = 0xC1  # FIN=1, RSV1=1, Opcode=1
+                    payload = compressed
+
             length = len(payload)
-            header = bytearray([0x81])  # FIN=1, Opcode=1 (Text)
+            header = bytearray([first_byte])
             if length <= 125:
                 header.append(length)
             elif length <= 65535:
@@ -3711,7 +4875,7 @@ class APIServer(ThreadingHTTPServer):
             else:
                 header.append(127)
                 header.extend(length.to_bytes(8, byteorder="big"))
-            
+
             with self._ws_send_lock:
                 sock.sendall(bytes(header) + payload)
             return True
@@ -3719,16 +4883,121 @@ class APIServer(ThreadingHTTPServer):
             logger.warning("send_ws_message: broad except swallowed: %s", _wp_exc)
             return False
 
-    def broadcast(self, message: str) -> None:
-        """Sends frame message to all active WebSocket clients."""
+    def broadcast(self, message: str, *, include_batch_clients: bool = True) -> None:
+        """Sends frame message to active WebSocket clients."""
         with self._ws_lock:
-            dead_clients = []
-            for client_id, sock in self._ws_clients.items():
-                ok = self.send_ws_message(sock, message)
-                if not ok:
-                    dead_clients.append(client_id)
-            for c in dead_clients:
-                self._ws_clients.pop(c, None)
+            targets = [
+                (client_id, sock)
+                for client_id, sock in self._ws_clients.items()
+                if include_batch_clients or not self._ws_client_meta.get(client_id, {}).get("batch", False)
+            ]
+        dead_clients = []
+        for client_id, sock in targets:
+            ok = self.send_ws_message(sock, message)
+            if not ok:
+                dead_clients.append(client_id)
+        if dead_clients:
+            with self._ws_lock:
+                for c in dead_clients:
+                    sock = self._ws_clients.pop(c, None)
+                    self._ws_client_meta.pop(c, None)
+                    if sock is not None:
+                        self._ws_sock_deflate.pop(id(sock), None)
+
+    def _broadcast_batch_clients(self, message: str) -> None:
+        """Send a batched outbox message only to clients registered with batch=1."""
+        with self._ws_lock:
+            targets = [
+                (client_id, sock)
+                for client_id, sock in self._ws_clients.items()
+                if self._ws_client_meta.get(client_id, {}).get("batch", False)
+            ]
+        dead_clients = []
+        for client_id, sock in targets:
+            ok = self.send_ws_message(sock, message)
+            if not ok:
+                dead_clients.append(client_id)
+        if dead_clients:
+            with self._ws_lock:
+                for c in dead_clients:
+                    sock = self._ws_clients.pop(c, None)
+                    self._ws_client_meta.pop(c, None)
+                    if sock is not None:
+                        self._ws_sock_deflate.pop(id(sock), None)
+
+    def replay_ws_outbox(self, sock: socket.socket, *, since_event_id: int, batch: bool) -> int | None:
+        """Replay missed memory_events rows after since_event_id on WS connect."""
+        if not self.db_path.exists():
+            return None
+        try:
+            conn = sqlite3.connect(str(self.db_path), timeout=2.0)
+            try:
+                conn.execute("PRAGMA query_only = ON")
+                bounds = conn.execute("SELECT MIN(id), MAX(id) FROM memory_events").fetchone()
+                if not bounds or bounds[1] is None:
+                    if since_event_id > 0:
+                        self.send_ws_message(
+                            sock,
+                            json.dumps({"type": "resync_overflow", "latest_event_id": 0}, separators=(",", ":")),
+                        )
+                    return 0
+                table_min, table_max = int(bounds[0]), int(bounds[1])
+                if table_max == since_event_id:
+                    return table_max
+                if table_max < since_event_id:
+                    self.send_ws_message(
+                        sock,
+                        json.dumps({"type": "resync_overflow", "latest_event_id": table_max}, separators=(",", ":")),
+                    )
+                    return table_max
+                if table_min > since_event_id + 1:
+                    self.send_ws_message(
+                        sock,
+                        json.dumps({"type": "resync_overflow", "latest_event_id": table_max}, separators=(",", ":")),
+                    )
+                    return table_max
+                rows = conn.execute(
+                    "SELECT id, event_type, note_id, payload, created_at "
+                    "FROM memory_events WHERE id > ? ORDER BY id ASC LIMIT ?",
+                    (since_event_id, _WS_OUTBOX_REPLAY_CAP + 1),
+                ).fetchall()
+            finally:
+                conn.close()
+        except Exception as exc:
+            logger.debug("replay_ws_outbox failed: %s", exc)
+            return None
+
+        if not rows:
+            return table_max
+        if len(rows) > _WS_OUTBOX_REPLAY_CAP:
+            latest_id = max(table_max, int(rows[-1][0]))
+            self.send_ws_message(
+                sock,
+                json.dumps({"type": "resync_overflow", "latest_event_id": latest_id}, separators=(",", ":")),
+            )
+            return latest_id
+
+        built = [self._build_outbox_event_data(r) for r in rows]
+        replayed_max = built[-1][0]
+        if batch:
+            self.send_ws_message(
+                sock,
+                json.dumps(
+                    {
+                        "type": "events_batch",
+                        "events": [d for _, d in built],
+                        "last_event_id": replayed_max,
+                    },
+                    separators=(",", ":"),
+                ),
+            )
+        else:
+            for eid, d in built:
+                self.send_ws_message(
+                    sock,
+                    json.dumps({"event": "memory_event", "event_id": eid, "data": d}, separators=(",", ":")),
+                )
+        return replayed_max
 
     def start(self) -> None:
         """Launch server in background thread."""
@@ -3780,6 +5049,8 @@ class APIServer(ThreadingHTTPServer):
                     logger.warning("stop: broad except swallowed: %s", _wp_exc)
                     pass
             self._ws_clients.clear()
+            self._ws_client_meta.clear()
+            self._ws_sock_deflate.clear()
 
         if self._thread:
             self._thread.join(timeout=5.0)
@@ -3790,71 +5061,173 @@ class APIServer(ThreadingHTTPServer):
         logger.info("API Server stopped")
 
     def _outbox_loop(self) -> None:
-        """Polls SQLite memory_events outbox and broadcasts them."""
+        """Polls SQLite memory_events outbox via a persistent read-only connection."""
         last_seen_id = 0
-        try:
-            import sqlite3
+        outbox_conn: Optional[sqlite3.Connection] = None
 
-            if self.db_path.exists():
-                conn = sqlite3.connect(str(self.db_path), timeout=2.0)
-                try:
-                    conn.execute("PRAGMA query_only = ON")
-                    row = conn.execute("SELECT MAX(id) FROM memory_events").fetchone()
-                    if row and row[0] is not None:
-                        last_seen_id = row[0]
-                finally:
-                    conn.close()
+        def _open_conn() -> Optional[sqlite3.Connection]:
+            if not self.db_path.exists():
+                return None
+            conn = sqlite3.connect(str(self.db_path), timeout=2.0)
+            conn.execute("PRAGMA query_only = ON")
+            return conn
+
+        try:
+            outbox_conn = _open_conn()
+            if outbox_conn is not None:
+                row = outbox_conn.execute("SELECT MAX(id) FROM memory_events").fetchone()
+                if row and row[0] is not None:
+                    last_seen_id = int(row[0])
         except Exception as e:
             logger.warning(f"Failed to query max event id: {e}")
-
-        while not self._stop_event.is_set():
-            try:
-                time.sleep(0.2)
-                if not self.db_path.exists():
-                    continue
-
-                import sqlite3
-
-                conn = sqlite3.connect(str(self.db_path), timeout=2.0)
+            if outbox_conn is not None:
                 try:
-                    conn.execute("PRAGMA query_only = ON")
-                    rows = conn.execute(
-                        "SELECT id, event_type, note_id, payload, created_at "
-                        "FROM memory_events WHERE id > ? ORDER BY id ASC",
-                        (last_seen_id,),
-                    ).fetchall()
+                    outbox_conn.close()
+                except Exception:
+                    pass
+                outbox_conn = None
 
-                    for row in rows:
-                        event_id, event_type, note_id, payload_str, created_at = row
-                        last_seen_id = event_id
+        try:
+            drain_immediately = False
+            while not self._stop_event.is_set():
+                if not drain_immediately:
+                    if self._stop_event.wait(0.2):
+                        break
+                drain_immediately = False
+                try:
+                    if not self.db_path.exists():
+                        continue
+                    if outbox_conn is None:
+                        outbox_conn = _open_conn()
+                    if outbox_conn is None:
+                        continue
 
+                    with self._outbox_sync_lock:
+                        rows = outbox_conn.execute(
+                            "SELECT id, event_type, note_id, payload, created_at "
+                            "FROM memory_events WHERE id > ? ORDER BY id ASC LIMIT ?",
+                            (last_seen_id, _WS_OUTBOX_REPLAY_CAP),
+                        ).fetchall()
+                        if not rows:
+                            continue
+
+                        drain_immediately = len(rows) == _WS_OUTBOX_REPLAY_CAP
+                        with self._ws_lock:
+                            client_snapshot = [
+                                (cid, sock, dict(self._ws_client_meta.get(cid, {})))
+                                for cid, sock in self._ws_clients.items()
+                            ]
+
+                        if not client_snapshot and getattr(self.broadcast, "__func__", None) is APIServer.broadcast:
+                            last_seen_id = int(rows[-1][0])
+                            continue
+
+                        built = [self._build_outbox_event_data(r) for r in rows]
+                        last_seen_id = built[-1][0]
+
+                        if not client_snapshot:
+                            for eid, d in built:
+                                msg = json.dumps(
+                                    {"event": "memory_event", "event_id": eid, "data": d},
+                                    separators=(",", ":"),
+                                )
+                                self.broadcast(msg)
+                            continue
+
+                        batch_clients = [
+                            (cid, sock, meta)
+                            for cid, sock, meta in client_snapshot
+                            if meta.get("batch", False)
+                        ]
+                        legacy_clients = [
+                            (cid, sock, meta)
+                            for cid, sock, meta in client_snapshot
+                            if not meta.get("batch", False)
+                        ]
+
+                        dead_clients: list[str] = []
+                        if len(built) > 1 and batch_clients:
+                            full_batch_msg = json.dumps(
+                                {
+                                    "type": "events_batch",
+                                    "events": [d for _, d in built],
+                                    "last_event_id": last_seen_id,
+                                },
+                                separators=(",", ":"),
+                            )
+                            for cid, sock, meta in batch_clients:
+                                min_eid = meta.get("min_live_event_id")
+                                if min_eid is not None:
+                                    filtered = [(eid, d) for eid, d in built if eid > min_eid]
+                                    if not filtered:
+                                        continue
+                                    msg = (
+                                        full_batch_msg
+                                        if len(filtered) == len(built)
+                                        else json.dumps(
+                                            {
+                                                "type": "events_batch",
+                                                "events": [d for _, d in filtered],
+                                                "last_event_id": filtered[-1][0],
+                                            },
+                                            separators=(",", ":"),
+                                        )
+                                    )
+                                else:
+                                    msg = full_batch_msg
+                                if not self.send_ws_message(sock, msg):
+                                    dead_clients.append(cid)
+                        else:
+                            for cid, sock, meta in batch_clients:
+                                min_eid = meta.get("min_live_event_id")
+                                for eid, d in built:
+                                    if min_eid is not None and eid <= min_eid:
+                                        continue
+                                    msg = json.dumps(
+                                        {"event": "memory_event", "event_id": eid, "data": d},
+                                        separators=(",", ":"),
+                                    )
+                                    if not self.send_ws_message(sock, msg):
+                                        dead_clients.append(cid)
+                                        break
+
+                        for cid, sock, meta in legacy_clients:
+                            min_eid = meta.get("min_live_event_id")
+                            for eid, d in built:
+                                if min_eid is not None and eid <= min_eid:
+                                    continue
+                                msg = json.dumps(
+                                    {"event": "memory_event", "event_id": eid, "data": d},
+                                    separators=(",", ":"),
+                                )
+                                if not self.send_ws_message(sock, msg):
+                                    dead_clients.append(cid)
+                                    break
+
+                        if dead_clients:
+                            with self._ws_lock:
+                                for c in dead_clients:
+                                    sock = self._ws_clients.pop(c, None)
+                                    self._ws_client_meta.pop(c, None)
+                                    if sock is not None:
+                                        self._ws_sock_deflate.pop(id(sock), None)
+                                        self._ws_sock_bits.pop(id(sock), None)
+                except sqlite3.Error as e:
+                    logger.debug(f"Outbox SQLite error (reconnecting): {e}")
+                    if outbox_conn is not None:
                         try:
-                            payload = json.loads(payload_str)
-                        except Exception as _wp_exc:
-                            logger.warning("_outbox_loop: broad except swallowed: %s", _wp_exc)
-                            payload = payload_str
-
-                        _OUTBOX_EVENT_TYPE_MAP = {
-                            "memory_added": "memory.saved",
-                            "memory_updated": "memory.saved",
-                            "memory_deleted": "memory.deleted",
-                        }
-                        msg = json.dumps({
-                            "event": "memory_event",
-                            "data": {
-                                "id": event_id,
-                                "event_type": event_type,
-                                "type": _OUTBOX_EVENT_TYPE_MAP.get(event_type, event_type),
-                                "note_id": note_id,
-                                "payload": payload,
-                                "created_at": created_at,
-                            },
-                        })
-                        self.broadcast(msg)
-                finally:
-                    conn.close()
-            except Exception as e:
-                logger.debug(f"Outbox polling error: {e}")
+                            outbox_conn.close()
+                        except Exception:
+                            pass
+                        outbox_conn = None
+                except Exception as e:
+                    logger.debug(f"Outbox polling error: {e}")
+        finally:
+            if outbox_conn is not None:
+                try:
+                    outbox_conn.close()
+                except Exception:
+                    pass
 
     def handle_request_direct(
         self,
@@ -3921,6 +5294,11 @@ class APIServer(ThreadingHTTPServer):
 
         status_line = header_part.split("\r\n")[0]
         status_code = int(status_line.split(" ")[1]) if " " in status_line else 200
+        if "content-encoding: gzip" in header_part.lower() and body_part:
+            try:
+                body_part = gzip.decompress(body_part)
+            except Exception:
+                pass
         try:
             res_data = json.loads(body_part.decode("utf-8"))
         except Exception:
