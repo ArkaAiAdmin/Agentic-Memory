@@ -4,45 +4,152 @@ Extracted from memory_common.py during the 6-module refactor.
 
 Provides:
   * ``cleanup_fts5_orphans(conn)``: remove FTS5 entries for soft-deleted/missing rows.
+  * ``migrate_fts5_external_content(conn)``: idempotent migration to external-content
+    ``memories_fts`` (``content='memories', content_rowid='rowid'``) with column-scoped
+    ``memories_au`` trigger + ``optimize``.
   * ``_migrate_fts5_porter_tokenizer(conn)`` (internal migration helper).
   * ``_migrate_ensure_fts_triggers(conn)`` (internal migration helper).
 
-The two migration helpers are also re-exported by memory_common so existing
+The migration helpers are also re-exported by memory_common so existing
 callers can still import them via ``from memory_common import _migrate_fts5_...``.
 """
 
 from __future__ import annotations
 
 import logging
-
+import re
 import sqlite3
 import time
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from infra.db import AnyConnection
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["cleanup_fts5_orphans"]
+__all__ = ["cleanup_fts5_orphans", "migrate_fts5_external_content"]
+
+_FTS_TEXT_COLUMNS = "id, content, tags, category, deleted_at"
+
+
+def _is_external_content_fts(conn: AnyConnection) -> bool:
+    """Return True if ``memories_fts`` is configured as external-content on ``memories``."""
+    row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='memories_fts'"
+    ).fetchone()
+    if not row or not row[0]:
+        return False
+    norm = "".join((row[0] or "").lower().split()).replace('"', "'")
+    return "content='memories'" in norm and "content_rowid='rowid'" in norm
+
+
+def _is_scoped_memories_au(conn: AnyConnection) -> bool:
+    """Return True if ``memories_au`` is scoped to text/soft-delete columns with WHEN."""
+    row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type='trigger' AND name='memories_au'"
+    ).fetchone()
+    if not row or not row[0]:
+        return False
+    norm = " ".join((row[0] or "").lower().split())
+    return (
+        "after update of " in norm
+        and " when " in norm
+        and "deleted_at" in norm
+    )
+
+
+def _memories_ai_sql() -> str:
+    return (
+        "CREATE TRIGGER memories_ai AFTER INSERT ON memories "
+        "WHEN new.deleted_at IS NULL BEGIN "
+        "INSERT INTO memories_fts(rowid, id, content, tags, category) "
+        "VALUES (new.rowid, new.id, new.content, new.tags, new.category); END"
+    )
+
+
+def _memories_ad_sql(external_content: bool) -> str:
+    if external_content:
+        return (
+            "CREATE TRIGGER memories_ad AFTER DELETE ON memories "
+            "WHEN old.deleted_at IS NULL BEGIN "
+            "INSERT INTO memories_fts(memories_fts, rowid, id, content, tags, category) "
+            "VALUES ('delete', old.rowid, old.id, old.content, old.tags, old.category); END"
+        )
+    return (
+        "CREATE TRIGGER memories_ad AFTER DELETE ON memories BEGIN "
+        "DELETE FROM memories_fts WHERE rowid = old.rowid; END"
+    )
+
+
+def _memories_au_sql(external_content: bool) -> str:
+    when_clause = (
+        "WHEN ("
+        "old.id IS NOT new.id "
+        "OR old.content IS NOT new.content "
+        "OR old.tags IS NOT new.tags "
+        "OR old.category IS NOT new.category "
+        "OR (old.deleted_at IS NULL) != (new.deleted_at IS NULL)"
+        ") "
+    )
+    if external_content:
+        return (
+            f"CREATE TRIGGER memories_au AFTER UPDATE OF {_FTS_TEXT_COLUMNS} ON memories "
+            f"{when_clause}BEGIN "
+            "INSERT INTO memories_fts(memories_fts, rowid, id, content, tags, category) "
+            "SELECT 'delete', old.rowid, old.id, old.content, old.tags, old.category "
+            "WHERE old.deleted_at IS NULL; "
+            "INSERT INTO memories_fts(rowid, id, content, tags, category) "
+            "SELECT new.rowid, new.id, new.content, new.tags, new.category "
+            "WHERE new.deleted_at IS NULL; END"
+        )
+    return (
+        f"CREATE TRIGGER memories_au AFTER UPDATE OF {_FTS_TEXT_COLUMNS} ON memories "
+        f"{when_clause}BEGIN "
+        "DELETE FROM memories_fts WHERE rowid = old.rowid; "
+        "INSERT INTO memories_fts(rowid, id, content, tags, category) "
+        "SELECT new.rowid, new.id, new.content, new.tags, new.category "
+        "WHERE new.deleted_at IS NULL; END"
+    )
+
+
+def _recreate_memory_fts_triggers(conn: AnyConnection, external_content: bool) -> None:
+    conn.execute("DROP TRIGGER IF EXISTS memories_ai")
+    conn.execute("DROP TRIGGER IF EXISTS memories_ad")
+    conn.execute("DROP TRIGGER IF EXISTS memories_au")
+    conn.execute(_memories_ai_sql())
+    conn.execute(_memories_ad_sql(external_content))
+    conn.execute(_memories_au_sql(external_content))
 
 
 def cleanup_fts5_orphans(conn: AnyConnection) -> int:
     """Remove FTS5 entries for soft-deleted or missing memories.
 
-    Soft-delete uses UPDATE, which fires the memories_au trigger — the
-    trigger DELETEs the old FTS5 row and INSERTs a new one with the same
-    content.  This means soft-deleted notes remain in FTS5 indefinitely.
-    Search queries already filter them out (AND deleted_at IS NULL), but
-    they inflate FTS5 counts and slow down queries.
-
-    This function removes FTS5 entries whose rowid points to a row with
-    deleted_at IS NULL violated (i.e. the note is soft-deleted) or whose
-    rowid has no corresponding memories row at all (orphaned).
+    Handles both external-content ``memories_fts`` (checking
+    ``memories_fts_docsize`` against live ``memories`` rows) and legacy
+    content-bearing ``memories_fts``.
 
     Returns the number of orphaned entries removed.
     """
     try:
+        if _is_external_content_fts(conn):
+            orphan_count = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM memories_fts_docsize d "
+                    "LEFT JOIN memories m ON d.id = m.rowid "
+                    "WHERE m.rowid IS NULL OR m.deleted_at IS NOT NULL"
+                ).fetchone()[0]
+            )
+            if orphan_count == 0:
+                return 0
+            conn.execute("INSERT INTO memories_fts(memories_fts) VALUES('delete-all')")
+            conn.execute(
+                "INSERT INTO memories_fts(rowid, id, content, tags, category) "
+                "SELECT rowid, id, content, tags, category FROM memories WHERE deleted_at IS NULL"
+            )
+            conn.execute("INSERT INTO memories_fts(memories_fts) VALUES('optimize')")
+            conn.commit()
+            return orphan_count
+
         cur = conn.execute(
             "DELETE FROM memories_fts WHERE rowid IN ("
             "SELECT fts.rowid FROM memories_fts fts LEFT JOIN memories m ON fts.rowid = m.rowid WHERE m.rowid IS NULL OR m.deleted_at IS NOT NULL"
@@ -56,114 +163,140 @@ def cleanup_fts5_orphans(conn: AnyConnection) -> int:
 
 
 def _create_fts5_table(conn: AnyConnection) -> None:
-    """Create memories_fts virtual table with unicode61 tokenizer and sync triggers.
+    """Create external-content memories_fts virtual table and scoped sync triggers.
 
-    id is UNINDEXED — it's metadata used for row lookup, not searchable
-    content. Indexing UUIDs as searchable text dilutes BM25 scores and
-    corrupts IDF computation across the entire index.
+    Uses ``content='memories', content_rowid='rowid'`` so FTS5 never duplicates
+    raw note text on disk. ``id`` is ``UNINDEXED`` so UUIDs do not dilute BM25
+    IDF scores. ``unicode61`` (without porter stemming) matches eval recall.
 
-    Uses unicode61 (no porter stemming) — porter stemming causes false
-    matches on large corpora and hurts ranking quality. The custom eval
-    uses unicode61-only and gets 100% recall.
+    ``memories_au`` is scoped to ``AFTER UPDATE OF id, content, tags, category,
+    deleted_at`` with a ``WHEN`` guard so non-text updates (pin, access_count,
+    metadata, decay, score, etc.) trigger 0 FTS5 writes.
     """
     conn.execute(
         "CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5("
-        "id UNINDEXED, content, tags, category, tokenize='unicode61')"
+        "id UNINDEXED, content, tags, category, "
+        "content='memories', content_rowid='rowid', tokenize='unicode61')"
     )
+    external = _is_external_content_fts(conn)
+    if external:
+        conn.execute("INSERT INTO memories_fts(memories_fts) VALUES('delete-all')")
+    else:
+        conn.execute("DELETE FROM memories_fts")
     try:
         conn.execute(
             "INSERT INTO memories_fts(rowid, id, content, tags, category) "
             "SELECT rowid, id, content, tags, category FROM memories WHERE deleted_at IS NULL"
         )
     except sqlite3.OperationalError:
-        conn.execute("DELETE FROM memories_fts")
-    conn.execute("DROP TRIGGER IF EXISTS memories_ai")
-    conn.execute("DROP TRIGGER IF EXISTS memories_ad")
-    conn.execute("DROP TRIGGER IF EXISTS memories_au")
-    conn.execute(
-        "CREATE TRIGGER memories_ai AFTER INSERT ON memories "
-        "WHEN new.deleted_at IS NULL BEGIN "
-        "INSERT INTO memories_fts(rowid, id, content, tags, category) "
-        "VALUES (new.rowid, new.id, new.content, new.tags, new.category); END"
-    )
-    conn.execute(
-        "CREATE TRIGGER memories_ad AFTER DELETE ON memories BEGIN "
-        "DELETE FROM memories_fts WHERE rowid = old.rowid; END"
-    )
-    conn.execute(
-        "CREATE TRIGGER memories_au AFTER UPDATE ON memories BEGIN "
-        "DELETE FROM memories_fts WHERE rowid = old.rowid; "
-        "INSERT INTO memories_fts(rowid, id, content, tags, category) "
-        "SELECT new.rowid, new.id, new.content, new.tags, new.category WHERE new.deleted_at IS NULL; END"
-    )
+        if external:
+            conn.execute("INSERT INTO memories_fts(memories_fts) VALUES('delete-all')")
+        else:
+            conn.execute("DELETE FROM memories_fts")
+    _recreate_memory_fts_triggers(conn, external_content=external)
 
 
-def _migrate_fts5_porter_tokenizer(conn: AnyConnection) -> None:
-    """Create or upgrade memories_fts with porter unicode61 tokenizer.
+def migrate_fts5_external_content(conn: AnyConnection) -> dict[str, Any]:
+    """Safely and idempotently migrate ``memories_fts`` to external-content mode.
 
-    If the table doesn't exist, creates it from scratch with proper
-    tokenizer and sync triggers. If it exists with unicode61 (old),
-    rebuilds with porter stemming. If it already has porter, no-op.
-
-    Also ensures id is UNINDEXED — indexing UUIDs as searchable text
-    dilutes BM25 scores and corrupts IDF computation.
-
-    Uses unicode61 tokenizer (no porter stemming) — porter causes false
-    matches on large corpora. The custom eval uses unicode61-only and
-    gets 100% recall.
-
-    Retries up to 3 times on failure to handle a known SQLite FTS5 race
-    where concurrent ``CREATE VIRTUAL TABLE IF NOT EXISTS`` calls on
-    different connections can both pass the existence check before
-    the vtable constructor completes (issue observed in concurrent
-    test fixtures).
+    If ``memories_fts`` already uses ``content='memories', content_rowid='rowid'``,
+    ``tokenize='unicode61'`` (no porter), and ``id UNINDEXED``, this only updates
+    sync triggers if ``memories_au`` is unscoped. Otherwise, drops and recreates
+    ``memories_fts`` inside a SAVEPOINT, indexes active rows, installs scoped
+    triggers, and runs ``optimize``.
     """
     row = conn.execute(
         "SELECT sql FROM sqlite_master WHERE type='table' AND name='memories_fts'"
     ).fetchone()
     if not row:
         _create_fts5_table(conn)
-        return
+        conn.execute("INSERT INTO memories_fts(memories_fts) VALUES('optimize')")
+        count = int(
+            conn.execute("SELECT COUNT(*) FROM memories WHERE deleted_at IS NULL").fetchone()[0]
+        )
+        return {
+            "migrated": True,
+            "triggers_updated": True,
+            "optimized": True,
+            "indexed_rows": count,
+        }
+
     create_sql = row[0] or ""
-    # Rebuild if has porter tokenizer (switch to unicode61-only)
-    # OR missing the id column OR id is not UNINDEXED.
     has_porter = "porter" in create_sql.lower()
-    has_id = '"id"' in create_sql or "'id'" in create_sql or ", id," in create_sql or "(id," in create_sql
-    has_unindexed = "UNINDEXED" in create_sql.upper() and "id" in create_sql.lower()
-    if not has_porter and has_id and has_unindexed:
-        return
+    has_id_unindexed = bool(
+        re.search(r'[(,]\s*["\']?id["\']?\s+unindexed\b', create_sql, re.IGNORECASE)
+    )
+    is_external = _is_external_content_fts(conn)
+    au_scoped = _is_scoped_memories_au(conn)
+
+    if not has_porter and has_id_unindexed and is_external:
+        triggers_updated = False
+        if not au_scoped:
+            _recreate_memory_fts_triggers(conn, external_content=True)
+            triggers_updated = True
+        count = int(conn.execute("SELECT COUNT(*) FROM memories_fts_docsize").fetchone()[0])
+        return {
+            "migrated": False,
+            "triggers_updated": triggers_updated,
+            "optimized": False,
+            "indexed_rows": count,
+        }
+
     for attempt in range(3):
         try:
-            conn.execute("SAVEPOINT fts5_porter_sp")
+            conn.execute("SAVEPOINT fts5_ext_sp")
             try:
                 conn.execute("DROP TABLE IF EXISTS memories_fts")
                 _create_fts5_table(conn)
-                conn.execute("RELEASE SAVEPOINT fts5_porter_sp")
+                conn.execute("INSERT INTO memories_fts(memories_fts) VALUES('optimize')")
+                conn.execute("RELEASE SAVEPOINT fts5_ext_sp")
             except Exception as e:
-                logger.warning("_migrate_fts5_porter_tokenizer failed: %s", e)
-                conn.execute("ROLLBACK TO SAVEPOINT fts5_porter_sp")
-                conn.execute("RELEASE SAVEPOINT fts5_porter_sp")
+                logger.warning("migrate_fts5_external_content failed: %s", e)
+                conn.execute("ROLLBACK TO SAVEPOINT fts5_ext_sp")
+                conn.execute("RELEASE SAVEPOINT fts5_ext_sp")
                 raise
-            break
+            count = int(
+                conn.execute("SELECT COUNT(*) FROM memories WHERE deleted_at IS NULL").fetchone()[0]
+            )
+            return {
+                "migrated": True,
+                "triggers_updated": True,
+                "optimized": True,
+                "indexed_rows": count,
+            }
         except Exception as e:
-            logger.warning("_migrate_fts5_porter_tokenizer failed: %s", e)
+            logger.warning("migrate_fts5_external_content attempt %d failed: %s", attempt + 1, e)
             if attempt == 2:
-                return
+                raise
             time.sleep(0.05 * (attempt + 1))
+
+    return {"migrated": False, "triggers_updated": False, "optimized": False, "indexed_rows": 0}
+
+
+def _migrate_fts5_porter_tokenizer(conn: AnyConnection) -> None:
+    """Create or upgrade memories_fts to external-content unicode61 + scoped triggers.
+
+    Retains its historic name for compatibility with callers in db_migrations.py
+    and memory_common.py. Delegates to :func:`migrate_fts5_external_content`.
+    """
+    try:
+        migrate_fts5_external_content(conn)
+    except Exception as e:
+        logger.warning("_migrate_fts5_porter_tokenizer failed: %s", e)
 
 
 def _migrate_ensure_fts_triggers(conn: AnyConnection) -> None:
-    """Recreate the FTS5 sync triggers if missing.
+    """Recreate the FTS5 sync triggers if missing (or upgrade unscoped memories_au).
 
-    rebuild_index.py defines these inline; legacy DBs may have a
-    memories_fts virtual table without triggers. We only create them
-    if absent and the memories_fts table exists.
+    Supports both external-content and legacy content-bearing ``memories_fts``
+    virtual tables.
     """
     fts_exists = conn.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='memories_fts'"
     ).fetchone()
     if not fts_exists:
         return
+    external = _is_external_content_fts(conn)
     existing = {
         row[0]
         for row in conn.execute(
@@ -171,31 +304,14 @@ def _migrate_ensure_fts_triggers(conn: AnyConnection) -> None:
         ).fetchall()
     }
     if "memories_ai" not in existing:
-        conn.execute(
-            "\n            CREATE TRIGGER memories_ai AFTER INSERT ON memories\n"
-            "            WHEN new.deleted_at IS NULL\n"
-            "            BEGIN\n"
-            "              INSERT INTO memories_fts(rowid, id, content, tags, category)\n"
-            "              VALUES (new.rowid, new.id, new.content, new.tags, new.category);\n"
-            "            END\n"
-            "            "
-        )
+        conn.execute(_memories_ai_sql())
     if "memories_ad" not in existing:
-        conn.execute(
-            "\n            CREATE TRIGGER memories_ad AFTER DELETE ON memories BEGIN\n"
-            "              DELETE FROM memories_fts WHERE rowid = old.rowid;\n"
-            "            END\n"
-            "            "
-        )
+        conn.execute(_memories_ad_sql(external))
     if "memories_au" not in existing:
-        conn.execute(
-            "\n            CREATE TRIGGER memories_au AFTER UPDATE ON memories BEGIN\n"
-            "              DELETE FROM memories_fts WHERE rowid = old.rowid;\n"
-            "              INSERT INTO memories_fts(rowid, id, content, tags, category)\n"
-            "              SELECT new.rowid, new.id, new.content, new.tags, new.category WHERE new.deleted_at IS NULL;\n"
-            "            END\n"
-            "            "
-        )
+        conn.execute(_memories_au_sql(external))
+    elif not _is_scoped_memories_au(conn):
+        conn.execute("DROP TRIGGER IF EXISTS memories_au")
+        conn.execute(_memories_au_sql(external))
     # Recreate kg_entities_fts triggers if the kg_entities table was
     # dropped and recreated by a later migration (e.g. 041) which
     # destroys triggers created by migration 000.

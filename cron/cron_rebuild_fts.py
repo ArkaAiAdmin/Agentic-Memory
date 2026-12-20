@@ -64,6 +64,22 @@ def rebuild_all_fts(db_path: Path) -> dict:
 
         for table in tables:
             try:
+                if table == "memories_fts":
+                    from infra.fts import _is_external_content_fts
+                    if _is_external_content_fts(conn):
+                        # External-content rebuild pulls soft-deleted rows too;
+                        # repopulate strictly from active rows and optimize.
+                        conn.execute("INSERT INTO memories_fts(memories_fts) VALUES('delete-all')")
+                        conn.execute(
+                            "INSERT INTO memories_fts(rowid, id, content, tags, category) "
+                            "SELECT rowid, id, content, tags, category FROM memories "
+                            "WHERE deleted_at IS NULL"
+                        )
+                        conn.execute("INSERT INTO memories_fts(memories_fts) VALUES('optimize')")
+                        conn.commit()
+                        results[table] = "ok"
+                        logger.info("Rebuilt external-content FTS5 index for %s", table)
+                        continue
                 conn.execute(f'INSERT INTO "{table}"("{table}") VALUES(\'rebuild\')')
                 conn.commit()
                 results[table] = "ok"

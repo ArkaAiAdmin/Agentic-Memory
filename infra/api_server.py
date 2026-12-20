@@ -948,6 +948,14 @@ class APIRequestHandler(BaseHTTPRequestHandler):
             self._handle_kg_dedup()
         elif path == "/api/v1/kg/edges":
             self._handle_kg_create_edge()
+        elif path == "/api/v1/kg/entities":
+            self._handle_typed_entity_create("kg_entity")
+        elif path == "/api/v1/kg/facts":
+            self._handle_typed_entity_create("kg_fact")
+        elif path == "/api/v1/beliefs":
+            self._handle_typed_entity_create("belief")
+        elif path == "/api/v1/skills":
+            self._handle_typed_entity_create("skill")
         elif path == "/api/v1/kg/prune":
             self._handle_kg_prune()
         elif path == "/api/v1/kg/merge":
@@ -1620,6 +1628,93 @@ class APIRequestHandler(BaseHTTPRequestHandler):
         self._clear_auth_cookie()
         self._write_json({"status": "ok"})
 
+    def _exec_ami_sync(
+        self,
+        *,
+        entity_kind: str,
+        payload: dict[str, Any],
+        op: str = "upsert",
+        entity_id: str = "",
+        idempotency_key: str | None = None,
+        bump_epoch: bool = True,
+    ) -> tuple[int, dict[str, Any]]:
+        """Route a non-note ``amiSync`` or typed entity payload to its native table."""
+        from infra.ami_sync_router import SUPPORTED_AMI_SYNC_KINDS, route_ami_sync
+        from infra.idempotency import get_idempotent_result, set_idempotent_result
+        from infra._lazy_imports import connection_pool, safe_close_db
+
+        kind = str(entity_kind or "").strip().lower()
+        if kind not in SUPPORTED_AMI_SYNC_KINDS:
+            return 400, {
+                "error": f"Unsupported amiSync entityKind: {entity_kind!r}",
+                "code": "INVALID_PARAMS",
+            }
+        if not isinstance(payload, dict):
+            return 400, {"error": "amiSync payload must be a JSON object"}
+
+        tenant_id = self._resolve_tenant_id()
+        if idempotency_key:
+            cached = get_idempotent_result(idempotency_key, tenant_id=tenant_id)
+            if cached:
+                return 201, cached
+
+        with getattr(self.server, "_db_lock", threading.Lock()):
+            conn = connection_pool.get(str(self.server.db_path), timeout=5.0, tenant_id=tenant_id)
+            try:
+                with conn:
+                    resp_payload = route_ami_sync(
+                        conn,
+                        kind,
+                        payload,
+                        op=op,
+                        entity_id=entity_id,
+                        tenant_id=tenant_id,
+                    )
+            finally:
+                safe_close_db(conn)
+
+        if idempotency_key:
+            set_idempotent_result(idempotency_key, resp_payload, tenant_id=tenant_id)
+        if bump_epoch:
+            self.server.bump_write_epoch()
+        return 201, resp_payload
+
+    def _handle_typed_entity_create(self, entity_kind: str) -> None:
+        """Handle typed REST POSTs for belief/skill/kg_entity/kg_fact."""
+        try:
+            req = self._read_json_body()
+        except ValueError as e:
+            self._error(str(e), 400)
+            return
+        if not isinstance(req, dict):
+            self._error("request body must be a JSON object", 400)
+            return
+        try:
+            idempotency_key = (
+                self.headers.get("X-Idempotency-Key", "").strip()
+                or str(req.get("idempotency_key", "")).strip()
+                or None
+            )
+            payload = req.get("payload") if isinstance(req.get("payload"), dict) else req
+            op = str(req.get("op") or "upsert")
+            entity_id = str(req.get("entityId") or req.get("entity_id") or "")
+            status_code, resp = self._exec_ami_sync(
+                entity_kind=entity_kind,
+                payload=payload,
+                op=op,
+                entity_id=entity_id,
+                idempotency_key=idempotency_key,
+            )
+            if status_code >= 400 and "code" not in resp:
+                self._error(str(resp.get("error", f"Failed to persist {entity_kind}")), status_code)
+                return
+            self._write_json(resp, status_code)
+        except (ValueError, TypeError) as e:
+            self._error(f"Validation error: {e}", 400)
+        except Exception as e:
+            logger.warning("_handle_typed_entity_create(%s): %s", entity_kind, e)
+            self._error(f"Failed to persist {entity_kind}: {e}", 500)
+
     def _exec_add_memory(
         self,
         req: dict[str, Any],
@@ -1627,6 +1722,24 @@ class APIRequestHandler(BaseHTTPRequestHandler):
         idempotency_key: str | None = None,
         bump_epoch: bool = True,
     ) -> tuple[int, dict[str, Any]]:
+        metadata = req.get("metadata")
+        if metadata is not None and not isinstance(metadata, dict):
+            return 400, {"error": "metadata must be a JSON object"}
+        # Native W-09 routing: intercept IDE amiSync non-note payloads before
+        # touching `memories` or `memories_fts`.
+        if isinstance(metadata, dict) and metadata.get("amiSync") is True:
+            entity_kind = str(metadata.get("entityKind") or metadata.get("entity_kind") or "")
+            sync_payload = metadata.get("payload")
+            if not isinstance(sync_payload, dict):
+                return 400, {"error": "metadata.payload must be a JSON object for amiSync requests"}
+            return self._exec_ami_sync(
+                entity_kind=entity_kind,
+                payload=sync_payload,
+                op=str(metadata.get("op") or "upsert"),
+                entity_id=str(metadata.get("entityId") or metadata.get("entity_id") or ""),
+                idempotency_key=idempotency_key,
+                bump_epoch=bump_epoch,
+            )
         content = req.get("content", "")
         if not content:
             return 400, {"error": "Missing content field"}
@@ -1645,9 +1758,6 @@ class APIRequestHandler(BaseHTTPRequestHandler):
                 }
             importance = imp_raw
         title_slug = req.get("title_slug", "")
-        metadata = req.get("metadata")
-        if metadata is not None and not isinstance(metadata, dict):
-            return 400, {"error": "metadata must be a JSON object"}
         project = req.get("project", "")
         if project is not None and not isinstance(project, str):
             return 400, {"error": "project must be a string"}
