@@ -16,7 +16,10 @@ Usage:
     venv/bin/python cron_rebuild_fts.py
 """
 
-from _flock import acquire_lock_or_exit
+try:
+    from _flock import acquire_lock_or_exit
+except ImportError:
+    from cron._flock import acquire_lock_or_exit
 import os
 import sqlite3
 import sys
@@ -68,14 +71,25 @@ def rebuild_all_fts(db_path: Path) -> dict:
                     from infra.fts import _is_external_content_fts
                     if _is_external_content_fts(conn):
                         # External-content rebuild pulls soft-deleted rows too;
-                        # repopulate strictly from active rows and optimize.
-                        conn.execute("INSERT INTO memories_fts(memories_fts) VALUES('delete-all')")
-                        conn.execute(
-                            "INSERT INTO memories_fts(rowid, id, content, tags, category) "
-                            "SELECT rowid, id, content, tags, category FROM memories "
-                            "WHERE deleted_at IS NULL"
-                        )
-                        conn.execute("INSERT INTO memories_fts(memories_fts) VALUES('optimize')")
+                        # repopulate strictly from active rows and optimize
+                        # inside a SAVEPOINT so errors never leave FTS empty.
+                        conn.execute("SAVEPOINT fts_rebuild_sp")
+                        try:
+                            conn.execute("INSERT INTO memories_fts(memories_fts) VALUES('delete-all')")
+                            conn.execute(
+                                "INSERT INTO memories_fts(rowid, id, content, tags, category) "
+                                "SELECT rowid, id, content, tags, category FROM memories "
+                                "WHERE deleted_at IS NULL"
+                            )
+                            conn.execute("INSERT INTO memories_fts(memories_fts) VALUES('optimize')")
+                            conn.execute("RELEASE SAVEPOINT fts_rebuild_sp")
+                        except sqlite3.Error:
+                            try:
+                                conn.execute("ROLLBACK TO SAVEPOINT fts_rebuild_sp")
+                                conn.execute("RELEASE SAVEPOINT fts_rebuild_sp")
+                            except sqlite3.Error:
+                                pass
+                            raise
                         conn.commit()
                         results[table] = "ok"
                         logger.info("Rebuilt external-content FTS5 index for %s", table)
@@ -85,6 +99,10 @@ def rebuild_all_fts(db_path: Path) -> dict:
                 results[table] = "ok"
                 logger.info("Rebuilt FTS5 index for %s", table)
             except sqlite3.Error as exc:
+                try:
+                    conn.rollback()
+                except sqlite3.Error:
+                    pass
                 results[table] = f"error: {exc}"
                 logger.warning("FTS5 rebuild failed for %s: %s", table, exc)
     finally:

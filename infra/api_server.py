@@ -1639,7 +1639,13 @@ class APIRequestHandler(BaseHTTPRequestHandler):
         bump_epoch: bool = True,
     ) -> tuple[int, dict[str, Any]]:
         """Route a non-note ``amiSync`` or typed entity payload to its native table."""
-        from infra.ami_sync_router import SUPPORTED_AMI_SYNC_KINDS, route_ami_sync
+        import sqlite3 as _sqlite3
+        from infra.ami_sync_router import (
+            AmiSyncConflictError,
+            SUPPORTED_AMI_SYNC_KINDS,
+            SUPPORTED_AMI_SYNC_OPS,
+            route_ami_sync,
+        )
         from infra.idempotency import get_idempotent_result, set_idempotent_result
         from infra._lazy_imports import connection_pool, safe_close_db
 
@@ -1649,16 +1655,55 @@ class APIRequestHandler(BaseHTTPRequestHandler):
                 "error": f"Unsupported amiSync entityKind: {entity_kind!r}",
                 "code": "INVALID_PARAMS",
             }
+        norm_op = str(op or "upsert").strip().lower()
+        if norm_op not in SUPPORTED_AMI_SYNC_OPS:
+            return 400, {
+                "error": f"Unsupported amiSync op: {op!r}",
+                "code": "INVALID_PARAMS",
+            }
         if not isinstance(payload, dict):
-            return 400, {"error": "amiSync payload must be a JSON object"}
+            return 400, {"error": "amiSync payload must be a JSON object", "code": "INVALID_PARAMS"}
 
         tenant_id = self._resolve_tenant_id()
-        if idempotency_key:
-            cached = get_idempotent_result(idempotency_key, tenant_id=tenant_id)
-            if cached:
-                return 201, cached
+        principal = getattr(self, "_principal", None)
+        principal_id = getattr(self, "_principal_id", None) or (
+            getattr(principal, "id", None) if principal is not None else None
+        )
+        action = "delete" if norm_op == "delete" else "write"
+        resource = f"memory/{kind}"
+        try:
+            from infra.authorizer import mcp_authorize
+
+            if not mcp_authorize(
+                principal_id=principal_id,
+                action=action,
+                resource=resource,
+                db_path=str(self.server.db_path),
+                tenant_id=tenant_id,
+            ):
+                return 403, {
+                    "error": f"Access denied: missing authorization for '{action}' on '{resource}'",
+                    "code": "AUTHORIZATION_DENIED",
+                }
+        except ImportError:
+            return 403, {
+                "error": "Access denied: authorization subsystem unavailable",
+                "code": "AUTHORIZATION_DENIED",
+            }
+
+        status_ok = 200 if norm_op == "delete" else 201
+        scoped_key = (
+            f"ami_sync:{kind}:{norm_op}:{idempotency_key}"
+            if idempotency_key
+            else None
+        )
 
         with getattr(self.server, "_db_lock", threading.Lock()):
+            if scoped_key:
+                cached = get_idempotent_result(scoped_key, tenant_id=tenant_id)
+                if cached is not None:
+                    return status_ok, cached
+
             conn = connection_pool.get(str(self.server.db_path), timeout=5.0, tenant_id=tenant_id)
             try:
                 with conn:
@@ -1666,25 +1711,65 @@ class APIRequestHandler(BaseHTTPRequestHandler):
                         conn,
                         kind,
                         payload,
-                        op=op,
+                        op=norm_op,
                         entity_id=entity_id,
                         tenant_id=tenant_id,
                     )
+            except AmiSyncConflictError as exc:
+                return 409, {"error": str(exc), "code": "CONFLICT"}
+            except _sqlite3.IntegrityError:
+                return 409, {
+                    "error": f"Conflict while persisting {kind}",
+                    "code": "CONFLICT",
+                }
+            except (ValueError, TypeError) as exc:
+                return 400, {"error": str(exc), "code": "INVALID_PARAMS"}
+            except Exception as exc:
+                logger.warning("_exec_ami_sync(%s, %s): %s", kind, norm_op, exc)
+                return 500, {
+                    "error": f"Failed to persist {kind}",
+                    "code": "INTERNAL_ERROR",
+                }
             finally:
                 safe_close_db(conn)
 
-        if idempotency_key:
-            set_idempotent_result(idempotency_key, resp_payload, tenant_id=tenant_id)
+            if scoped_key:
+                set_idempotent_result(scoped_key, resp_payload, tenant_id=tenant_id)
+
+        try:
+            from infra.audit import enqueue_audit
+
+            enqueue_audit(
+                db_path=str(self.server.db_path),
+                tool=f"ami_sync_{kind}_{norm_op}",
+                args={
+                    "entity_kind": kind,
+                    "op": norm_op,
+                    "entity_id": entity_id,
+                    "id": resp_payload.get("id"),
+                    "tenant_id": tenant_id,
+                },
+                results_count=int(resp_payload.get("deleted", 1)) if norm_op == "delete" else 1,
+                principal_id=principal_id,
+            )
+        except Exception:
+            pass
+
         if bump_epoch:
             self.server.bump_write_epoch()
-        return 201, resp_payload
+        return status_ok, resp_payload
 
     def _handle_typed_entity_create(self, entity_kind: str) -> None:
         """Handle typed REST POSTs for belief/skill/kg_entity/kg_fact."""
+        import sqlite3 as _sqlite3
+        from infra.ami_sync_router import AmiSyncConflictError
+
         try:
             req = self._read_json_body()
         except ValueError as e:
-            self._error(str(e), 400)
+            msg = str(e)
+            status = 413 if "exceeds 10 MiB limit" in msg else 400
+            self._error(msg, status)
             return
         if not isinstance(req, dict):
             self._error("request body must be a JSON object", 400)
@@ -1695,7 +1780,13 @@ class APIRequestHandler(BaseHTTPRequestHandler):
                 or str(req.get("idempotency_key", "")).strip()
                 or None
             )
-            payload = req.get("payload") if isinstance(req.get("payload"), dict) else req
+            if "payload" in req:
+                if not isinstance(req["payload"], dict):
+                    self._error("payload must be a JSON object", 400)
+                    return
+                payload = req["payload"]
+            else:
+                payload = req
             op = str(req.get("op") or "upsert")
             entity_id = str(req.get("entityId") or req.get("entity_id") or "")
             status_code, resp = self._exec_ami_sync(
@@ -1709,11 +1800,13 @@ class APIRequestHandler(BaseHTTPRequestHandler):
                 self._error(str(resp.get("error", f"Failed to persist {entity_kind}")), status_code)
                 return
             self._write_json(resp, status_code)
+        except (AmiSyncConflictError, _sqlite3.IntegrityError):
+            self._error(f"Conflict while persisting {entity_kind}", 409)
         except (ValueError, TypeError) as e:
             self._error(f"Validation error: {e}", 400)
         except Exception as e:
             logger.warning("_handle_typed_entity_create(%s): %s", entity_kind, e)
-            self._error(f"Failed to persist {entity_kind}: {e}", 500)
+            self._error(f"Failed to persist {entity_kind}", 500)
 
     def _exec_add_memory(
         self,

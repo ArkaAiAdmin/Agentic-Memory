@@ -43,19 +43,69 @@ def _is_external_content_fts(conn: AnyConnection) -> bool:
     return "content='memories'" in norm and "content_rowid='rowid'" in norm
 
 
-def _is_scoped_memories_au(conn: AnyConnection) -> bool:
-    """Return True if ``memories_au`` is scoped to text/soft-delete columns with WHEN."""
+def _is_valid_memories_ai(conn: AnyConnection) -> bool:
+    """Return True if ``memories_ai`` skips soft-deleted rows."""
+    row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type='trigger' AND name='memories_ai'"
+    ).fetchone()
+    if not row or not row[0]:
+        return False
+    norm = " ".join((row[0] or "").lower().split()).replace('"', "'")
+    return (
+        "after insert on memories" in norm
+        and "when new.deleted_at is null" in norm
+        and "insert into memories_fts" in norm
+    )
+
+
+def _is_valid_memories_ad(conn: AnyConnection, external_content: bool) -> bool:
+    """Return True if ``memories_ad`` matches the table's external-content mode."""
+    row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type='trigger' AND name='memories_ad'"
+    ).fetchone()
+    if not row or not row[0]:
+        return False
+    norm = " ".join((row[0] or "").lower().split()).replace('"', "'")
+    if external_content:
+        return (
+            "after delete on memories" in norm
+            and "when old.deleted_at is null" in norm
+            and "'delete'" in norm
+            and "insert into memories_fts(memories_fts" in norm
+        )
+    return (
+        "after delete on memories" in norm
+        and "delete from memories_fts" in norm
+    )
+
+
+def _is_scoped_memories_au(
+    conn: AnyConnection, external_content: bool | None = None
+) -> bool:
+    """Return True if ``memories_au`` is scoped to text/soft-delete columns with WHEN.
+
+    When *external_content* is provided, also verifies that the trigger body
+    uses the matching delete strategy (``'delete'`` command for external-content
+    vs ``DELETE FROM memories_fts`` for legacy content-bearing tables).
+    """
     row = conn.execute(
         "SELECT sql FROM sqlite_master WHERE type='trigger' AND name='memories_au'"
     ).fetchone()
     if not row or not row[0]:
         return False
-    norm = " ".join((row[0] or "").lower().split())
-    return (
+    norm = " ".join((row[0] or "").lower().split()).replace('"', "'")
+    base_ok = (
         "after update of " in norm
         and " when " in norm
         and "deleted_at" in norm
     )
+    if not base_ok:
+        return False
+    if external_content is True:
+        return "'delete'" in norm and "insert into memories_fts(memories_fts" in norm
+    if external_content is False:
+        return "delete from memories_fts" in norm
+    return True
 
 
 def _memories_ai_sql() -> str:
@@ -141,12 +191,22 @@ def cleanup_fts5_orphans(conn: AnyConnection) -> int:
             )
             if orphan_count == 0:
                 return 0
-            conn.execute("INSERT INTO memories_fts(memories_fts) VALUES('delete-all')")
-            conn.execute(
-                "INSERT INTO memories_fts(rowid, id, content, tags, category) "
-                "SELECT rowid, id, content, tags, category FROM memories WHERE deleted_at IS NULL"
-            )
-            conn.execute("INSERT INTO memories_fts(memories_fts) VALUES('optimize')")
+            conn.execute("SAVEPOINT fts_cleanup_sp")
+            try:
+                conn.execute("INSERT INTO memories_fts(memories_fts) VALUES('delete-all')")
+                conn.execute(
+                    "INSERT INTO memories_fts(rowid, id, content, tags, category) "
+                    "SELECT rowid, id, content, tags, category FROM memories WHERE deleted_at IS NULL"
+                )
+                conn.execute("INSERT INTO memories_fts(memories_fts) VALUES('optimize')")
+                conn.execute("RELEASE SAVEPOINT fts_cleanup_sp")
+            except Exception:
+                try:
+                    conn.execute("ROLLBACK TO SAVEPOINT fts_cleanup_sp")
+                    conn.execute("RELEASE SAVEPOINT fts_cleanup_sp")
+                except Exception:
+                    pass
+                raise
             conn.commit()
             return orphan_count
 
@@ -183,16 +243,10 @@ def _create_fts5_table(conn: AnyConnection) -> None:
         conn.execute("INSERT INTO memories_fts(memories_fts) VALUES('delete-all')")
     else:
         conn.execute("DELETE FROM memories_fts")
-    try:
-        conn.execute(
-            "INSERT INTO memories_fts(rowid, id, content, tags, category) "
-            "SELECT rowid, id, content, tags, category FROM memories WHERE deleted_at IS NULL"
-        )
-    except sqlite3.OperationalError:
-        if external:
-            conn.execute("INSERT INTO memories_fts(memories_fts) VALUES('delete-all')")
-        else:
-            conn.execute("DELETE FROM memories_fts")
+    conn.execute(
+        "INSERT INTO memories_fts(rowid, id, content, tags, category) "
+        "SELECT rowid, id, content, tags, category FROM memories WHERE deleted_at IS NULL"
+    )
     _recreate_memory_fts_triggers(conn, external_content=external)
 
 
@@ -208,52 +262,47 @@ def migrate_fts5_external_content(conn: AnyConnection) -> dict[str, Any]:
     row = conn.execute(
         "SELECT sql FROM sqlite_master WHERE type='table' AND name='memories_fts'"
     ).fetchone()
-    if not row:
-        _create_fts5_table(conn)
-        conn.execute("INSERT INTO memories_fts(memories_fts) VALUES('optimize')")
-        count = int(
-            conn.execute("SELECT COUNT(*) FROM memories WHERE deleted_at IS NULL").fetchone()[0]
+    if row:
+        create_sql = row[0] or ""
+        has_porter = "porter" in create_sql.lower()
+        has_id_unindexed = bool(
+            re.search(r'[(,]\s*["\']?id["\']?\s+unindexed\b', create_sql, re.IGNORECASE)
         )
-        return {
-            "migrated": True,
-            "triggers_updated": True,
-            "optimized": True,
-            "indexed_rows": count,
-        }
-
-    create_sql = row[0] or ""
-    has_porter = "porter" in create_sql.lower()
-    has_id_unindexed = bool(
-        re.search(r'[(,]\s*["\']?id["\']?\s+unindexed\b', create_sql, re.IGNORECASE)
-    )
-    is_external = _is_external_content_fts(conn)
-    au_scoped = _is_scoped_memories_au(conn)
-
-    if not has_porter and has_id_unindexed and is_external:
-        triggers_updated = False
-        if not au_scoped:
-            _recreate_memory_fts_triggers(conn, external_content=True)
-            triggers_updated = True
-        count = int(conn.execute("SELECT COUNT(*) FROM memories_fts_docsize").fetchone()[0])
-        return {
-            "migrated": False,
-            "triggers_updated": triggers_updated,
-            "optimized": False,
-            "indexed_rows": count,
-        }
+        is_external = _is_external_content_fts(conn)
+        if not has_porter and has_id_unindexed and is_external:
+            triggers_ok = (
+                _is_valid_memories_ai(conn)
+                and _is_valid_memories_ad(conn, True)
+                and _is_scoped_memories_au(conn, external_content=True)
+            )
+            triggers_updated = False
+            if not triggers_ok:
+                _recreate_memory_fts_triggers(conn, external_content=True)
+                triggers_updated = True
+            count = int(conn.execute("SELECT COUNT(*) FROM memories_fts_docsize").fetchone()[0])
+            return {
+                "migrated": False,
+                "triggers_updated": triggers_updated,
+                "optimized": False,
+                "indexed_rows": count,
+            }
 
     for attempt in range(3):
         try:
             conn.execute("SAVEPOINT fts5_ext_sp")
             try:
-                conn.execute("DROP TABLE IF EXISTS memories_fts")
+                if row:
+                    conn.execute("DROP TABLE IF EXISTS memories_fts")
                 _create_fts5_table(conn)
                 conn.execute("INSERT INTO memories_fts(memories_fts) VALUES('optimize')")
                 conn.execute("RELEASE SAVEPOINT fts5_ext_sp")
             except Exception as e:
                 logger.warning("migrate_fts5_external_content failed: %s", e)
-                conn.execute("ROLLBACK TO SAVEPOINT fts5_ext_sp")
-                conn.execute("RELEASE SAVEPOINT fts5_ext_sp")
+                try:
+                    conn.execute("ROLLBACK TO SAVEPOINT fts5_ext_sp")
+                    conn.execute("RELEASE SAVEPOINT fts5_ext_sp")
+                except Exception:
+                    pass
                 raise
             count = int(
                 conn.execute("SELECT COUNT(*) FROM memories WHERE deleted_at IS NULL").fetchone()[0]
@@ -303,13 +352,13 @@ def _migrate_ensure_fts_triggers(conn: AnyConnection) -> None:
             "SELECT name FROM sqlite_master WHERE type='trigger'"
         ).fetchall()
     }
-    if "memories_ai" not in existing:
+    if "memories_ai" not in existing or not _is_valid_memories_ai(conn):
+        conn.execute("DROP TRIGGER IF EXISTS memories_ai")
         conn.execute(_memories_ai_sql())
-    if "memories_ad" not in existing:
+    if "memories_ad" not in existing or not _is_valid_memories_ad(conn, external):
+        conn.execute("DROP TRIGGER IF EXISTS memories_ad")
         conn.execute(_memories_ad_sql(external))
-    if "memories_au" not in existing:
-        conn.execute(_memories_au_sql(external))
-    elif not _is_scoped_memories_au(conn):
+    if "memories_au" not in existing or not _is_scoped_memories_au(conn, external_content=external):
         conn.execute("DROP TRIGGER IF EXISTS memories_au")
         conn.execute(_memories_au_sql(external))
     # Recreate kg_entities_fts triggers if the kg_entities table was

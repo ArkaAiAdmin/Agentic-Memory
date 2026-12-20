@@ -125,14 +125,19 @@ def cleanup(conn: AnyConnection) -> dict:
     # 7. FTS orphans — entries in FTS5 whose rowid has no matching
     #    memories row, or whose memories row is soft-deleted.
     try:
-        r = conn.execute("""
-            DELETE FROM memories_fts WHERE rowid IN (
-                SELECT fts.rowid FROM memories_fts fts
-                LEFT JOIN memories m ON m.rowid = fts.rowid
-                WHERE m.rowid IS NULL OR m.deleted_at IS NOT NULL
-            )
-        """)
-        counts["fts_orphans_deleted"] = r.rowcount
+        from infra.fts import _is_external_content_fts, cleanup_fts5_orphans
+
+        if _is_external_content_fts(conn):
+            counts["fts_orphans_deleted"] = cleanup_fts5_orphans(conn)
+        else:
+            r = conn.execute("""
+                DELETE FROM memories_fts WHERE rowid IN (
+                    SELECT fts.rowid FROM memories_fts fts
+                    LEFT JOIN memories m ON m.rowid = fts.rowid
+                    WHERE m.rowid IS NULL OR m.deleted_at IS NOT NULL
+                )
+            """)
+            counts["fts_orphans_deleted"] = r.rowcount
     except sqlite3.Error:
         counts["fts_orphans_deleted"] = 0
 

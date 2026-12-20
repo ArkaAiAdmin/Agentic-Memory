@@ -18,6 +18,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import sqlite3
 import time
 from typing import Any
@@ -32,6 +33,14 @@ SUPPORTED_AMI_SYNC_KINDS = frozenset({
     "kg_fact",
 })
 
+SUPPORTED_AMI_SYNC_OPS = frozenset({"upsert", "delete"})
+
+VALID_BELIEF_STATUSES = frozenset({"active", "retracted", "deprecated", "unconfirmed"})
+
+
+class AmiSyncConflictError(Exception):
+    """Raised when an amiSync write conflicts with another tenant's unique key."""
+
 
 def _table_exists(conn: sqlite3.Connection, table: str) -> bool:
     row = conn.execute(
@@ -39,6 +48,80 @@ def _table_exists(conn: sqlite3.Connection, table: str) -> bool:
         (table,),
     ).fetchone()
     return row is not None
+
+
+def _table_has_column(conn: sqlite3.Connection, table: str, column: str) -> bool:
+    if not table or not table.replace("_", "").isalnum():
+        return False
+    if not column or not column.replace("_", "").isalnum():
+        return False
+    try:
+        rows = conn.execute(f"PRAGMA table_info({table})").fetchall()
+    except sqlite3.Error:
+        return False
+    return any(r[1] == column for r in rows)
+
+
+def _exec_ddl_no_commit(conn: sqlite3.Connection, sql_script: str) -> None:
+    """Execute semicolon-separated DDL statements without ``executescript()``.
+
+    Unlike ``sqlite3.Connection.executescript()``, calling ``conn.execute()``
+    per statement preserves any active caller transaction.
+    """
+    for raw_stmt in sql_script.split(";"):
+        stmt = raw_stmt.strip()
+        if stmt:
+            conn.execute(stmt)
+
+
+def _parse_finite_float(
+    raw: Any,
+    field: str,
+    *,
+    default: float = 1.0,
+    min_value: float | None = None,
+    max_value: float | None = None,
+) -> float:
+    if raw is None:
+        val = default
+    elif isinstance(raw, bool):
+        raise ValueError(f"{field} must be a finite number, not boolean")
+    else:
+        try:
+            val = float(raw)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{field} must be a finite number") from exc
+    if not math.isfinite(val):
+        raise ValueError(f"{field} must be finite")
+    if min_value is not None and val < min_value:
+        raise ValueError(f"{field} must be >= {min_value}")
+    if max_value is not None and val > max_value:
+        raise ValueError(f"{field} must be <= {max_value}")
+    return val
+
+
+def _validate_belief_status(raw: Any) -> str:
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return "active"
+    status = str(raw).strip().lower()
+    if status not in VALID_BELIEF_STATUSES:
+        valid_list = ", ".join(sorted(VALID_BELIEF_STATUSES))
+        raise ValueError(f"invalid belief_status {raw!r}; expected one of: {valid_list}")
+    return status
+
+
+def _parse_entity_id_int(raw: Any, field: str) -> int | None:
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return None
+    if isinstance(raw, bool):
+        raise ValueError(f"{field} must not be a boolean")
+    if isinstance(raw, int):
+        return raw
+    if isinstance(raw, str):
+        s = raw.strip()
+        if s.isdigit():
+            return int(s)
+    return None
 
 
 def _existing_memory_id(conn: sqlite3.Connection, mem_id: Any, tenant_id: str) -> str | None:
@@ -90,7 +173,7 @@ def _ensure_kg_tables(conn: sqlite3.Connection) -> None:
             created_at TEXT,
             valid_at   TEXT,
             invalid_at TEXT,
-            tenant_id  TEXT DEFAULT 'default',
+            tenant_id  TEXT NOT NULL DEFAULT 'default',
             UNIQUE(source_id, target_id, relation)
         )"""
     )
@@ -146,6 +229,8 @@ def _upsert_kg_entity(
         payload.get("entity_type") or payload.get("entityType") or "entity"
     ).strip() or "entity"
     mentions = payload.get("mentions", 1)
+    if isinstance(mentions, bool):
+        raise ValueError("mentions must not be a boolean")
     try:
         mentions_int = max(1, int(mentions))
     except (TypeError, ValueError):
@@ -184,6 +269,36 @@ def _upsert_kg_entity(
     return int(cur.lastrowid), name
 
 
+def _resolve_edge_endpoint(
+    conn: sqlite3.Connection,
+    raw_id: Any,
+    name: str,
+    *,
+    field_id: str,
+    field_name: str,
+    tenant_id: str,
+) -> int:
+    parsed_id = _parse_entity_id_int(raw_id, field_id)
+    if parsed_id is not None and conn.execute(
+        "SELECT 1 FROM kg_entities WHERE id = ? AND tenant_id = ?",
+        (parsed_id, tenant_id),
+    ).fetchone():
+        return parsed_id
+    if name:
+        existing = conn.execute(
+            "SELECT id FROM kg_entities WHERE LOWER(name) = ? AND tenant_id = ? "
+            "ORDER BY id ASC LIMIT 1",
+            (name.lower(), tenant_id),
+        ).fetchone()
+        if existing:
+            return int(existing[0])
+        eid, _ = _upsert_kg_entity(
+            conn, {"name": name, "entity_type": "entity"}, tenant_id=tenant_id
+        )
+        return eid
+    raise ValueError(f"kg_edge requires {field_id} or {field_name}")
+
+
 def _upsert_kg_edge(
     conn: sqlite3.Connection,
     payload: dict[str, Any],
@@ -196,31 +311,17 @@ def _upsert_kg_edge(
     src_name = str(payload.get("source_name") or payload.get("sourceName") or "").strip()
     dst_name = str(payload.get("target_name") or payload.get("targetName") or "").strip()
 
-    if isinstance(src_id_raw, int) and conn.execute(
-        "SELECT 1 FROM kg_entities WHERE id = ? AND tenant_id = ?",
-        (src_id_raw, tenant_id),
-    ).fetchone():
-        src_id = src_id_raw
-    elif src_name:
-        src_id, _ = _upsert_kg_entity(conn, {"name": src_name, "entity_type": "entity"}, tenant_id=tenant_id)
-    else:
-        raise ValueError("kg_edge requires source_id or source_name")
-
-    if isinstance(dst_id_raw, int) and conn.execute(
-        "SELECT 1 FROM kg_entities WHERE id = ? AND tenant_id = ?",
-        (dst_id_raw, tenant_id),
-    ).fetchone():
-        dst_id = dst_id_raw
-    elif dst_name:
-        dst_id, _ = _upsert_kg_entity(conn, {"name": dst_name, "entity_type": "entity"}, tenant_id=tenant_id)
-    else:
-        raise ValueError("kg_edge requires target_id or target_name")
+    src_id = _resolve_edge_endpoint(
+        conn, src_id_raw, src_name,
+        field_id="source_id", field_name="source_name", tenant_id=tenant_id,
+    )
+    dst_id = _resolve_edge_endpoint(
+        conn, dst_id_raw, dst_name,
+        field_id="target_id", field_name="target_name", tenant_id=tenant_id,
+    )
 
     relation = str(payload.get("relation") or "related_to").strip() or "related_to"
-    try:
-        weight = float(payload.get("weight", 1.0))
-    except (TypeError, ValueError):
-        weight = 1.0
+    weight = _parse_finite_float(payload.get("weight"), "weight", default=1.0, min_value=0.0)
 
     row = conn.execute(
         "SELECT id FROM kg_edges WHERE source_id = ? AND target_id = ? AND relation = ? AND tenant_id = ?",
@@ -248,6 +349,7 @@ def _upsert_kg_fact(
     *,
     tenant_id: str,
     entity_id: str = "",
+    allow_belief_fallback: bool = False,
 ) -> int:
     _ensure_kg_tables(conn)
     subject = str(payload.get("subject") or "").strip()
@@ -255,22 +357,20 @@ def _upsert_kg_fact(
     obj = str(payload.get("object") or "").strip()
 
     if not subject or not predicate or not obj:
-        # Allow belief-only sync payloads without full SPO triples by deriving
-        # deterministic placeholders from entity_id/rationale rather than dropping.
-        if entity_id:
+        # Only allow synthetic SPO placeholders for belief-only sync payloads.
+        if allow_belief_fallback and entity_id:
             subject = subject or f"belief:{entity_id}"
             predicate = predicate or "asserts"
             obj = obj or str(payload.get("rationale") or entity_id).strip()
         else:
             raise ValueError("kg_fact requires non-empty subject, predicate, and object")
 
-    try:
-        confidence = float(payload.get("confidence", 1.0))
-    except (TypeError, ValueError):
-        confidence = 1.0
-    belief_status = str(
-        payload.get("belief_status") or payload.get("beliefStatus") or "active"
-    ).strip() or "active"
+    confidence = _parse_finite_float(
+        payload.get("confidence"), "confidence", default=1.0, min_value=0.0, max_value=1.0
+    )
+    belief_status = _validate_belief_status(
+        payload.get("belief_status") if "belief_status" in payload else payload.get("beliefStatus")
+    )
     epistemic_source = str(
         payload.get("epistemic_source") or payload.get("epistemicSource") or "agent"
     ).strip() or "agent"
@@ -283,19 +383,22 @@ def _upsert_kg_fact(
     now = time.time()
 
     row = conn.execute(
-        "SELECT id FROM kg_facts WHERE subject = ? AND predicate = ? AND object = ?",
+        "SELECT id, tenant_id FROM kg_facts WHERE subject = ? AND predicate = ? AND object = ?",
         (subject, predicate, obj),
     ).fetchone()
     if row:
         fid = int(row[0])
+        existing_tenant = str(row[1] or "default")
+        if existing_tenant != tenant_id:
+            raise AmiSyncConflictError("kg_fact SPO triple collides with another tenant")
         conn.execute(
             "UPDATE kg_facts SET confidence = ?, last_seen = ?, mention_count = mention_count + 1, "
             "belief_status = ?, epistemic_source = ?, asserting_agent_id = COALESCE(?, asserting_agent_id), "
-            "context = COALESCE(?, context), source_memory = COALESCE(?, source_memory), tenant_id = ? "
-            "WHERE id = ?",
+            "context = COALESCE(?, context), source_memory = COALESCE(?, source_memory) "
+            "WHERE id = ? AND tenant_id = ?",
             (
                 confidence, now, belief_status, epistemic_source,
-                asserting_agent_id, context, source_memory, tenant_id, fid,
+                asserting_agent_id, context, source_memory, fid, tenant_id,
             ),
         )
         return fid
@@ -322,18 +425,19 @@ def _upsert_belief(
 ) -> tuple[int, int]:
     _ensure_kg_tables(conn)
     if not _table_exists(conn, "belief_assertions"):
-        from belief.belief_schema import ensure_beliefs_schema
-        ensure_beliefs_schema(conn)
+        from belief.belief_schema import _BELIEF_SCHEMA_SQL
+        _exec_ddl_no_commit(conn, _BELIEF_SCHEMA_SQL)
 
-    fact_id = _upsert_kg_fact(conn, payload, tenant_id=tenant_id, entity_id=entity_id)
+    confidence = _parse_finite_float(
+        payload.get("confidence"), "confidence", default=1.0, min_value=0.0, max_value=1.0
+    )
+    belief_status = _validate_belief_status(
+        payload.get("belief_status") if "belief_status" in payload else payload.get("beliefStatus")
+    )
+    fact_id = _upsert_kg_fact(
+        conn, payload, tenant_id=tenant_id, entity_id=entity_id, allow_belief_fallback=True
+    )
 
-    try:
-        confidence = float(payload.get("confidence", 1.0))
-    except (TypeError, ValueError):
-        confidence = 1.0
-    belief_status = str(
-        payload.get("belief_status") or payload.get("beliefStatus") or "active"
-    ).strip() or "active"
     epistemic_source = str(
         payload.get("epistemic_source") or payload.get("epistemicSource") or "agent"
     ).strip() or "agent"
@@ -345,12 +449,18 @@ def _upsert_belief(
     evidence_raw = payload.get("evidence_chain") if "evidence_chain" in payload else payload.get("evidenceChain")
     evidence_chain: list[int] | None = None
     if isinstance(evidence_raw, list):
-        evidence_chain = [int(x) for x in evidence_raw if isinstance(x, (int, str)) and str(x).isdigit()]
+        evidence_chain = [
+            int(x) for x in evidence_raw
+            if not isinstance(x, bool) and isinstance(x, (int, str)) and str(x).isdigit()
+        ]
     elif isinstance(evidence_raw, str) and evidence_raw.strip():
         try:
             parsed = json.loads(evidence_raw)
             if isinstance(parsed, list):
-                evidence_chain = [int(x) for x in parsed if isinstance(x, (int, str)) and str(x).isdigit()]
+                evidence_chain = [
+                    int(x) for x in parsed
+                    if not isinstance(x, bool) and isinstance(x, (int, str)) and str(x).isdigit()
+                ]
         except json.JSONDecodeError:
             evidence_chain = None
 
@@ -385,8 +495,15 @@ def _upsert_skill(
     entity_id: str = "",
 ) -> tuple[int, str]:
     if not _table_exists(conn, "memory_skills"):
-        from skill_extractor import ensure_skill_schema
-        ensure_skill_schema(conn)
+        from skill_extractor import _SKILL_SCHEMA_SQL
+        _exec_ddl_no_commit(conn, _SKILL_SCHEMA_SQL)
+        if not _table_has_column(conn, "memory_skills", "tenant_id"):
+            conn.execute(
+                "ALTER TABLE memory_skills ADD COLUMN tenant_id TEXT NOT NULL DEFAULT 'default'"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_memory_skills_tenant ON memory_skills(tenant_id)"
+            )
 
     name = str(payload.get("name") or entity_id).strip()
     if not name:
@@ -419,7 +536,43 @@ def _upsert_skill(
         conn, payload.get("source_memory_id") or payload.get("sourceMemoryId"), tenant_id
     )
     now = time.time()
+    has_tenant = _table_has_column(conn, "memory_skills", "tenant_id")
 
+    if has_tenant:
+        row = conn.execute(
+            "SELECT id, tenant_id FROM memory_skills WHERE name = ?",
+            (name,),
+        ).fetchone()
+        if row:
+            sid = int(row[0])
+            existing_tenant = str(row[1] or "default")
+            if existing_tenant != tenant_id:
+                raise AmiSyncConflictError("skill name collides with another tenant")
+            conn.execute(
+                "UPDATE memory_skills "
+                "SET source_memory_id = COALESCE(?, source_memory_id), topic = ?, description = ?, "
+                "triggers = ?, steps = ?, content_hash = ?, updated_at = ? "
+                "WHERE id = ? AND tenant_id = ?",
+                (
+                    source_memory_id, topic, description, triggers_json, steps_json,
+                    content_hash, now, sid, tenant_id,
+                ),
+            )
+            return sid, name
+
+        cur = conn.execute(
+            "INSERT INTO memory_skills "
+            "(name, source_memory_id, topic, description, triggers, steps, content_hash, "
+            "created_at, updated_at, tenant_id) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                name, source_memory_id, topic, description, triggers_json, steps_json,
+                content_hash, now, now, tenant_id,
+            ),
+        )
+        return int(cur.lastrowid), name
+
+    # Legacy DB without tenant_id column.
     row = conn.execute(
         "SELECT id FROM memory_skills WHERE name = ?",
         (name,),
@@ -464,6 +617,8 @@ def route_ami_sync(
         raise ValueError("amiSync payload must be a JSON object")
 
     norm_op = str(op or "upsert").strip().lower()
+    if norm_op not in SUPPORTED_AMI_SYNC_OPS:
+        raise ValueError(f"unsupported amiSync op: {op!r}")
     if norm_op == "delete":
         return _handle_delete(conn, kind, payload, entity_id=entity_id, tenant_id=tenant_id)
 
@@ -509,7 +664,9 @@ def route_ami_sync(
             "routed": True,
         }
     # kg_fact
-    fid = _upsert_kg_fact(conn, payload, tenant_id=tenant_id, entity_id=entity_id)
+    fid = _upsert_kg_fact(
+        conn, payload, tenant_id=tenant_id, entity_id=entity_id, allow_belief_fallback=False
+    )
     return {
         "id": str(fid),
         "entity_kind": "kg_fact",
@@ -517,6 +674,23 @@ def route_ami_sync(
         "status": "synced",
         "routed": True,
     }
+
+
+def _retract_belief_by_fact_id(
+    conn: sqlite3.Connection, fact_id: int, tenant_id: str, now: float
+) -> int:
+    cur = conn.execute(
+        "UPDATE belief_assertions SET belief_status = 'retracted', updated_at = ? "
+        "WHERE fact_id = ? AND tenant_id = ?",
+        (now, fact_id, tenant_id),
+    )
+    deleted = cur.rowcount or 0
+    if _table_exists(conn, "kg_facts"):
+        conn.execute(
+            "UPDATE kg_facts SET belief_status = 'retracted' WHERE id = ? AND tenant_id = ?",
+            (fact_id, tenant_id),
+        )
+    return deleted
 
 
 def _handle_delete(
@@ -527,45 +701,163 @@ def _handle_delete(
     entity_id: str,
     tenant_id: str,
 ) -> dict[str, Any]:
-    target = entity_id or str(payload.get("id") or "")
+    target = str(entity_id or payload.get("id") or "").strip()
     deleted = 0
-    if kind == "belief" and _table_exists(conn, "belief_assertions") and target.isdigit():
-        cur = conn.execute(
-            "UPDATE belief_assertions SET belief_status = 'retracted', updated_at = ? "
-            "WHERE id = ? AND tenant_id = ?",
-            (time.time(), int(target), tenant_id),
-        )
-        deleted = cur.rowcount or 0
+    now = time.time()
+    if kind == "belief" and _table_exists(conn, "belief_assertions"):
         table = "belief_assertions"
-    elif kind == "skill" and _table_exists(conn, "memory_skills"):
+        fact_id_raw = payload.get("fact_id") if "fact_id" in payload else payload.get("factId")
+        fact_id = _parse_entity_id_int(fact_id_raw, "fact_id")
+        subject = str(payload.get("subject") or "").strip()
+        predicate = str(payload.get("predicate") or "").strip()
+        obj = str(payload.get("object") or "").strip()
+
         if target.isdigit():
-            cur = conn.execute("DELETE FROM memory_skills WHERE id = ?", (int(target),))
+            row = conn.execute(
+                "SELECT fact_id FROM belief_assertions WHERE id = ? AND tenant_id = ?",
+                (int(target), tenant_id),
+            ).fetchone()
+            if row:
+                cur = conn.execute(
+                    "UPDATE belief_assertions SET belief_status = 'retracted', updated_at = ? "
+                    "WHERE id = ? AND tenant_id = ?",
+                    (now, int(target), tenant_id),
+                )
+                deleted = cur.rowcount or 0
+                if row[0] is not None and _table_exists(conn, "kg_facts"):
+                    conn.execute(
+                        "UPDATE kg_facts SET belief_status = 'retracted' "
+                        "WHERE id = ? AND tenant_id = ?",
+                        (int(row[0]), tenant_id),
+                    )
+        elif fact_id is not None:
+            deleted = _retract_belief_by_fact_id(conn, fact_id, tenant_id, now)
+        elif subject and predicate and obj and _table_exists(conn, "kg_facts"):
+            frow = conn.execute(
+                "SELECT id FROM kg_facts WHERE subject = ? AND predicate = ? AND object = ? "
+                "AND tenant_id = ?",
+                (subject, predicate, obj, tenant_id),
+            ).fetchone()
+            if frow:
+                deleted = _retract_belief_by_fact_id(conn, int(frow[0]), tenant_id, now)
+        elif target and _table_exists(conn, "kg_facts"):
+            frows = conn.execute(
+                "SELECT id FROM kg_facts WHERE subject = ? AND predicate = 'asserts' "
+                "AND tenant_id = ?",
+                (f"belief:{target}", tenant_id),
+            ).fetchall()
+            for frow in frows:
+                deleted += _retract_belief_by_fact_id(conn, int(frow[0]), tenant_id, now)
+    elif kind == "skill" and _table_exists(conn, "memory_skills"):
+        has_tenant = _table_has_column(conn, "memory_skills", "tenant_id")
+        if target.isdigit():
+            if has_tenant:
+                cur = conn.execute(
+                    "DELETE FROM memory_skills WHERE id = ? AND tenant_id = ?",
+                    (int(target), tenant_id),
+                )
+            else:
+                cur = conn.execute("DELETE FROM memory_skills WHERE id = ?", (int(target),))
         else:
-            name = str(payload.get("name") or target)
-            cur = conn.execute("DELETE FROM memory_skills WHERE name = ?", (name,))
-        deleted = cur.rowcount or 0
+            name = str(payload.get("name") or target).strip()
+            if not name:
+                cur = None
+            elif has_tenant:
+                cur = conn.execute(
+                    "DELETE FROM memory_skills WHERE name = ? AND tenant_id = ?",
+                    (name, tenant_id),
+                )
+            else:
+                cur = conn.execute("DELETE FROM memory_skills WHERE name = ?", (name,))
+        deleted = (cur.rowcount or 0) if cur is not None else 0
         table = "memory_skills"
-    elif kind == "kg_entity" and _table_exists(conn, "kg_entities") and target.isdigit():
-        cur = conn.execute(
-            "DELETE FROM kg_entities WHERE id = ? AND tenant_id = ?",
-            (int(target), tenant_id),
-        )
-        deleted = cur.rowcount or 0
+    elif kind == "kg_entity" and _table_exists(conn, "kg_entities"):
         table = "kg_entities"
-    elif kind == "kg_edge" and _table_exists(conn, "kg_edges") and target.isdigit():
-        cur = conn.execute(
-            "DELETE FROM kg_edges WHERE id = ? AND tenant_id = ?",
-            (int(target), tenant_id),
-        )
-        deleted = cur.rowcount or 0
+        if target.isdigit():
+            cur = conn.execute(
+                "DELETE FROM kg_entities WHERE id = ? AND tenant_id = ?",
+                (int(target), tenant_id),
+            )
+            deleted = cur.rowcount or 0
+        else:
+            fp = str(payload.get("fingerprint") or "").strip()
+            name = str(payload.get("name") or target).strip()
+            etype = str(payload.get("entity_type") or payload.get("entityType") or "").strip()
+            if fp:
+                cur = conn.execute(
+                    "DELETE FROM kg_entities WHERE fingerprint = ? AND tenant_id = ?",
+                    (fp, tenant_id),
+                )
+                deleted = cur.rowcount or 0
+            elif name and etype:
+                cur = conn.execute(
+                    "DELETE FROM kg_entities WHERE LOWER(name) = ? AND LOWER(entity_type) = ? "
+                    "AND tenant_id = ?",
+                    (name.lower(), etype.lower(), tenant_id),
+                )
+                deleted = cur.rowcount or 0
+            elif name:
+                cur = conn.execute(
+                    "DELETE FROM kg_entities WHERE LOWER(name) = ? AND tenant_id = ?",
+                    (name.lower(), tenant_id),
+                )
+                deleted = cur.rowcount or 0
+    elif kind == "kg_edge" and _table_exists(conn, "kg_edges"):
         table = "kg_edges"
-    elif kind == "kg_fact" and _table_exists(conn, "kg_facts") and target.isdigit():
-        cur = conn.execute(
-            "DELETE FROM kg_facts WHERE id = ? AND tenant_id = ?",
-            (int(target), tenant_id),
-        )
-        deleted = cur.rowcount or 0
+        if target.isdigit():
+            cur = conn.execute(
+                "DELETE FROM kg_edges WHERE id = ? AND tenant_id = ?",
+                (int(target), tenant_id),
+            )
+            deleted = cur.rowcount or 0
+        else:
+            relation = str(payload.get("relation") or "").strip()
+            src_id_raw = payload.get("source_id") if "source_id" in payload else payload.get("sourceId")
+            dst_id_raw = payload.get("target_id") if "target_id" in payload else payload.get("targetId")
+            src_id = _parse_entity_id_int(src_id_raw, "source_id")
+            dst_id = _parse_entity_id_int(dst_id_raw, "target_id")
+            src_name = str(payload.get("source_name") or payload.get("sourceName") or "").strip()
+            dst_name = str(payload.get("target_name") or payload.get("targetName") or "").strip()
+            if src_id is None and src_name and _table_exists(conn, "kg_entities"):
+                srow = conn.execute(
+                    "SELECT id FROM kg_entities WHERE LOWER(name) = ? AND tenant_id = ? "
+                    "ORDER BY id ASC LIMIT 1",
+                    (src_name.lower(), tenant_id),
+                ).fetchone()
+                src_id = int(srow[0]) if srow else None
+            if dst_id is None and dst_name and _table_exists(conn, "kg_entities"):
+                drow = conn.execute(
+                    "SELECT id FROM kg_entities WHERE LOWER(name) = ? AND tenant_id = ? "
+                    "ORDER BY id ASC LIMIT 1",
+                    (dst_name.lower(), tenant_id),
+                ).fetchone()
+                dst_id = int(drow[0]) if drow else None
+            if src_id is not None and dst_id is not None and relation:
+                cur = conn.execute(
+                    "DELETE FROM kg_edges WHERE source_id = ? AND target_id = ? "
+                    "AND relation = ? AND tenant_id = ?",
+                    (src_id, dst_id, relation, tenant_id),
+                )
+                deleted = cur.rowcount or 0
+    elif kind == "kg_fact" and _table_exists(conn, "kg_facts"):
         table = "kg_facts"
+        if target.isdigit():
+            cur = conn.execute(
+                "DELETE FROM kg_facts WHERE id = ? AND tenant_id = ?",
+                (int(target), tenant_id),
+            )
+            deleted = cur.rowcount or 0
+        else:
+            subject = str(payload.get("subject") or "").strip()
+            predicate = str(payload.get("predicate") or "").strip()
+            obj = str(payload.get("object") or "").strip()
+            if subject and predicate and obj:
+                cur = conn.execute(
+                    "DELETE FROM kg_facts WHERE subject = ? AND predicate = ? AND object = ? "
+                    "AND tenant_id = ?",
+                    (subject, predicate, obj, tenant_id),
+                )
+                deleted = cur.rowcount or 0
     else:
         table = kind
     return {
@@ -579,6 +871,9 @@ def _handle_delete(
 
 
 __all__ = [
+    "AmiSyncConflictError",
     "SUPPORTED_AMI_SYNC_KINDS",
+    "SUPPORTED_AMI_SYNC_OPS",
+    "VALID_BELIEF_STATUSES",
     "route_ami_sync",
 ]

@@ -169,9 +169,16 @@ def memory_health_check(conn, format: str = "json") -> str:
         status["vec_index"] = {"error": str(exc)[:200]}
 
     try:
-        fts_count = conn.execute(
-            "SELECT COUNT(*) FROM memories_fts"
-        ).fetchone()[0]
+        from infra.fts import _is_external_content_fts
+
+        if _is_external_content_fts(conn):
+            fts_count = conn.execute(
+                "SELECT COUNT(*) FROM memories_fts_docsize"
+            ).fetchone()[0]
+        else:
+            fts_count = conn.execute(
+                "SELECT COUNT(*) FROM memories_fts"
+            ).fetchone()[0]
         status["fts"] = {"row_count": fts_count or 0}
     except Exception as exc:
         logger.warning("Unhandled exception in memory_health_check: %s", exc)

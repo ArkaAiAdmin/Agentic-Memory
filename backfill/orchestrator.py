@@ -182,7 +182,17 @@ def health_check(db_path: str | Path | None = None) -> dict:
                 result["stale_count"] += 1
                 continue
             try:
-                count = conn.execute(sql).fetchone()[0]
+                if table == "memories_fts":
+                    from infra.fts import _is_external_content_fts
+
+                    if _is_external_content_fts(conn):
+                        count = conn.execute(
+                            "SELECT COUNT(*) FROM memories_fts_docsize"
+                        ).fetchone()[0]
+                    else:
+                        count = conn.execute(sql).fetchone()[0]
+                else:
+                    count = conn.execute(sql).fetchone()[0]
                 if count == 0:
                     ok = False
                     reason = "empty — needs backfill"

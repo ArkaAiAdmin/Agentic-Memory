@@ -28,6 +28,7 @@ import os
 import sqlite3
 import time
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -94,7 +95,7 @@ _RETENTION_SPECS: tuple[_RetentionSpec, ...] = (
     _RetentionSpec(
         table="cron_runs",
         is_epoch=False,
-        where_sql="started_at < datetime('now', ?)",
+        where_sql="started_at < ?",
         rollup_sql=(
             "SELECT substr(started_at, 1, 10), 'cron_runs', "
             "COALESCE(job_name, 'unknown') || ':' || COALESCE(status, 'unknown'), "
@@ -103,7 +104,7 @@ _RETENTION_SPECS: tuple[_RetentionSpec, ...] = (
             "COALESCE(SUM(CASE WHEN duration_ms IS NOT NULL THEN duration_ms ELSE 0 END), 0.0), "
             "SUM(CASE WHEN duration_ms IS NOT NULL THEN 1 ELSE 0 END), "
             "MAX(duration_ms) "
-            "FROM cron_runs WHERE started_at < datetime('now', ?) "
+            "FROM cron_runs WHERE rowid IN ({placeholders}) "
             "GROUP BY 1, 3"
         ),
     ),
@@ -119,7 +120,7 @@ _RETENTION_SPECS: tuple[_RetentionSpec, ...] = (
             "0.0, "
             "SUM(CASE WHEN clicked_at IS NOT NULL THEN 1 ELSE 0 END), "
             "NULL "
-            "FROM memory_ctr_feedback WHERE returned_at < ? "
+            "FROM memory_ctr_feedback WHERE rowid IN ({placeholders}) "
             "GROUP BY 1, 3"
         ),
     ),
@@ -131,7 +132,7 @@ _RETENTION_SPECS: tuple[_RetentionSpec, ...] = (
             "SELECT date(ts, 'unixepoch'), 'memory_search_interaction', "
             "COALESCE(action, 'unknown'), "
             "COUNT(*), 0, 0.0, 0, NULL "
-            "FROM memory_search_interaction WHERE ts < ? "
+            "FROM memory_search_interaction WHERE rowid IN ({placeholders}) "
             "GROUP BY 1, 3"
         ),
     ),
@@ -146,7 +147,7 @@ _RETENTION_SPECS: tuple[_RetentionSpec, ...] = (
             "COALESCE(SUM(latency_ms), 0.0), "
             "SUM(CASE WHEN latency_ms IS NOT NULL THEN 1 ELSE 0 END), "
             "MAX(latency_ms) "
-            "FROM search_phase_stats WHERE created_at < ? "
+            "FROM search_phase_stats WHERE rowid IN ({placeholders}) "
             "GROUP BY 1, 3"
         ),
     ),
@@ -158,7 +159,7 @@ _RETENTION_SPECS: tuple[_RetentionSpec, ...] = (
             "SELECT date(access_ts, 'unixepoch'), 'user_access_log', "
             "COALESCE(source, 'unknown'), "
             "COUNT(*), 0, 0.0, 0, NULL "
-            "FROM user_access_log WHERE access_ts < ? "
+            "FROM user_access_log WHERE rowid IN ({placeholders}) "
             "GROUP BY 1, 3"
         ),
     ),
@@ -167,7 +168,7 @@ _RETENTION_SPECS: tuple[_RetentionSpec, ...] = (
         is_epoch=False,
         where_sql=(
             "status IN ('completed', 'failed') "
-            "AND COALESCE(completed_at, started_at, created_at) < datetime('now', ?)"
+            "AND COALESCE(completed_at, started_at, created_at) < ?"
         ),
         rollup_sql=(
             "SELECT substr(COALESCE(completed_at, started_at, created_at), 1, 10), 'task_queue', "
@@ -175,21 +176,19 @@ _RETENTION_SPECS: tuple[_RetentionSpec, ...] = (
             "COUNT(*), "
             "SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END), "
             "0.0, 0, NULL "
-            "FROM task_queue "
-            "WHERE status IN ('completed', 'failed') "
-            "AND COALESCE(completed_at, started_at, created_at) < datetime('now', ?) "
+            "FROM task_queue WHERE rowid IN ({placeholders}) "
             "GROUP BY 1, 3"
         ),
     ),
     _RetentionSpec(
         table="memory_events",
         is_epoch=False,
-        where_sql="created_at < datetime('now', ?)",
+        where_sql="created_at < ?",
         rollup_sql=(
             "SELECT substr(created_at, 1, 10), 'memory_events', "
             "COALESCE(event_type, 'unknown'), "
             "COUNT(*), 0, 0.0, 0, NULL "
-            "FROM memory_events WHERE created_at < datetime('now', ?) "
+            "FROM memory_events WHERE rowid IN ({placeholders}) "
             "GROUP BY 1, 3"
         ),
     ),
@@ -205,7 +204,7 @@ _RETENTION_SPECS: tuple[_RetentionSpec, ...] = (
             "COALESCE(SUM(latency_ms), 0.0), "
             "SUM(CASE WHEN latency_ms IS NOT NULL THEN 1 ELSE 0 END), "
             "MAX(latency_ms) "
-            "FROM memory_audit_log WHERE ts < ? "
+            "FROM memory_audit_log WHERE rowid IN ({placeholders}) "
             "GROUP BY 1, 3"
         ),
     ),
@@ -217,7 +216,7 @@ _RETENTION_SPECS: tuple[_RetentionSpec, ...] = (
             "SELECT date(created_at, 'unixepoch'), 'memory_revision_log', "
             "COALESCE(revision_type, 'unknown'), "
             "COUNT(*), 0, 0.0, 0, NULL "
-            "FROM memory_revision_log WHERE created_at < ? "
+            "FROM memory_revision_log WHERE rowid IN ({placeholders}) "
             "GROUP BY 1, 3"
         ),
     ),
@@ -246,23 +245,29 @@ def _resolve_ttls(overrides: Mapping[str, int] | None = None) -> dict[str, int]:
                 logger.warning("Ignoring invalid %s=%r", env_key, raw)
     if overrides:
         for table, days in overrides.items():
-            if table in resolved and isinstance(days, int) and days > 0:
-                resolved[table] = days
+            if table not in resolved:
+                raise ValueError(f"unknown telemetry table for TTL override: {table!r}")
+            if isinstance(days, bool) or not isinstance(days, int) or days <= 0:
+                raise ValueError(f"TTL days for {table!r} must be a positive integer, got {days!r}")
+            resolved[table] = days
     return resolved
 
 
 def _cutoff_param(spec: _RetentionSpec, ttl_days: int, now_ts: float) -> Any:
+    cutoff_ts = now_ts - (ttl_days * 86400.0)
     if spec.is_epoch:
-        return now_ts - (ttl_days * 86400.0)
-    return f"-{ttl_days} days"
+        return cutoff_ts
+    return datetime.fromtimestamp(cutoff_ts, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
 
 
-def _rollup_table_rows(
+def _rollup_batch_rows(
     conn: sqlite3.Connection,
     spec: _RetentionSpec,
-    cutoff: Any,
+    rowids: list[int],
 ) -> int:
-    rows = conn.execute(spec.rollup_sql, (cutoff,)).fetchall()
+    placeholders = ",".join("?" for _ in rowids)
+    sql = spec.rollup_sql.format(placeholders=placeholders)
+    rows = conn.execute(sql, rowids).fetchall()
     upserted = 0
     for r in rows:
         day = r[0] or "unknown"
@@ -283,38 +288,60 @@ def _rollup_table_rows(
     return upserted
 
 
-def _batched_delete(
+def _batched_rollup_and_delete(
     conn: sqlite3.Connection,
     spec: _RetentionSpec,
     cutoff: Any,
     batch_size: int,
     *,
+    rollup: bool = True,
     commit_batches: bool = True,
-) -> tuple[int, int]:
-    """Delete matching rows in ``batch_size`` chunks by rowid.
+) -> tuple[int, int, int]:
+    """Atomically roll up and delete matching rows in ``batch_size`` chunks.
 
-    Returns ``(total_deleted, batches)``.
+    Each batch selects candidate ``rowid``s, rolls up and deletes that exact
+    set inside a ``SAVEPOINT``, and commits only when ``commit_batches`` is
+    True (i.e., when the caller owns the connection).
+
+    Returns ``(total_deleted, batches, total_rollup_buckets)``.
     """
-    delete_sql = (
-        f"DELETE FROM {spec.table} "
-        f"WHERE rowid IN ("
-        f"SELECT rowid FROM {spec.table} WHERE {spec.where_sql} LIMIT ?"
-        f")"
-    )
+    chunk_limit = min(batch_size, 900)
+    select_sql = f"SELECT rowid FROM {spec.table} WHERE {spec.where_sql} LIMIT ?"
     total_deleted = 0
     batches = 0
+    total_rollup_buckets = 0
     while True:
-        cur = conn.execute(delete_sql, (cutoff, batch_size))
-        deleted = cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
-        if deleted == 0:
+        rowids = [int(r[0]) for r in conn.execute(select_sql, (cutoff, chunk_limit)).fetchall()]
+        if not rowids:
             break
-        total_deleted += deleted
-        batches += 1
+        placeholders = ",".join("?" for _ in rowids)
+        delete_sql = f"DELETE FROM {spec.table} WHERE rowid IN ({placeholders})"
+        conn.execute("SAVEPOINT telemetry_batch_sp")
+        try:
+            batch_buckets = _rollup_batch_rows(conn, spec, rowids) if rollup else 0
+            cur = conn.execute(delete_sql, rowids)
+            deleted = cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
+            conn.execute("RELEASE SAVEPOINT telemetry_batch_sp")
+        except sqlite3.Error:
+            try:
+                conn.execute("ROLLBACK TO SAVEPOINT telemetry_batch_sp")
+                conn.execute("RELEASE SAVEPOINT telemetry_batch_sp")
+            except sqlite3.Error:
+                pass
+            if commit_batches:
+                try:
+                    conn.rollback()
+                except sqlite3.Error:
+                    pass
+            raise
         if commit_batches:
             conn.commit()
-        if deleted < batch_size:
+        total_deleted += deleted
+        total_rollup_buckets += batch_buckets
+        batches += 1
+        if len(rowids) < chunk_limit or deleted == 0:
             break
-    return total_deleted, batches
+    return total_deleted, batches, total_rollup_buckets
 
 
 def run_telemetry_retention(
@@ -405,16 +432,18 @@ def run_telemetry_retention(
                 continue
 
             try:
-                if rollup:
-                    entry["rollup_buckets"] = _rollup_table_rows(conn, spec, cutoff)
-                    report["rollup_rows_upserted"] += entry["rollup_buckets"]
-                    conn.commit()
-
-                deleted, batches = _batched_delete(
-                    conn, spec, cutoff, batch_size, commit_batches=True
+                deleted, batches, rollup_buckets = _batched_rollup_and_delete(
+                    conn,
+                    spec,
+                    cutoff,
+                    batch_size,
+                    rollup=rollup,
+                    commit_batches=owns_conn,
                 )
                 entry["deleted"] = deleted
                 entry["batches"] = batches
+                entry["rollup_buckets"] = rollup_buckets
+                report["rollup_rows_upserted"] += rollup_buckets
                 report["total_deleted"] += deleted
             except sqlite3.Error as exc:
                 logger.warning("telemetry_retention failed for %s: %s", spec.table, exc)
@@ -423,8 +452,9 @@ def run_telemetry_retention(
             report["tables"][spec.table] = entry
 
         if not dry_run:
-            # Ensure no implicit transaction is open before incremental_vacuum / VACUUM.
-            if conn.in_transaction:
+            # Only commit when this function owns the connection; caller-owned
+            # connections retain control of their transaction boundary.
+            if owns_conn and conn.in_transaction:
                 conn.commit()
             if incremental_vacuum_pages > 0:
                 try:
@@ -437,7 +467,7 @@ def run_telemetry_retention(
 
             if vacuum:
                 try:
-                    if conn.in_transaction:
+                    if owns_conn and conn.in_transaction:
                         conn.commit()
                     conn.execute("VACUUM")
                     report["vacuumed"] = True

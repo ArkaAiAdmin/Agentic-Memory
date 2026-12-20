@@ -103,7 +103,10 @@ def _get_fts_indexed_count(db: AnyConnection, tables: set[str]) -> int | None:
             create_sql = sql_row[0].lower()
             # Check for external content FTS5 (both quoted and unquoted)
             if "content=memories" in create_sql or "content='memories'" in create_sql:
-                # External content FTS5 - use shadow table
+                # External content FTS5 - use memories_fts_docsize (one row per indexed doc)
+                if "memories_fts_docsize" in tables:
+                    cnt = db.execute("SELECT COUNT(*) FROM memories_fts_docsize").fetchone()
+                    return int(cnt[0]) if cnt else 0
                 if "memories_fts_idx" in tables:
                     cnt = db.execute("SELECT COUNT(*) FROM memories_fts_idx").fetchone()
                     return int(cnt[0]) if cnt else 0
