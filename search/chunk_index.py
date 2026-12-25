@@ -21,8 +21,8 @@ search_pipeline for backward compat.
 from __future__ import annotations
 
 import logging
-
 import re
+import sqlite3
 
 logger = logging.getLogger(__name__)
 
@@ -292,16 +292,122 @@ def _qw5_ensure_schema(db) -> None:
         logger.warning("Failed to create memory_chunks schema: %s", e)
 
 
+def _table_exists(db, table_name: str) -> bool:
+    """Return True if *table_name* exists in *db*."""
+    try:
+        return (
+            db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                (table_name,),
+            ).fetchone()
+            is not None
+        )
+    except sqlite3.OperationalError:
+        return False
+
+
+def _table_has_column(db, table_name: str, column_name: str) -> bool:
+    """Return True if *column_name* exists on *table_name*."""
+    try:
+        cols = {
+            r[1] for r in db.execute(f"PRAGMA table_info({table_name})").fetchall()
+        }
+        return column_name in cols
+    except sqlite3.OperationalError:
+        return False
+
+
 def _qw5_index_chunks_for(db, parent_id: str, content: str, tenant_id: str = "default") -> int:
     """QW5: replace the chunks for a parent with fresh ones derived
     from the given content. Returns the number of chunks written.
     """
     _qw5_ensure_schema(db)
-    db.execute("DELETE FROM memory_chunks WHERE parent_id = ?", (parent_id,))
+    eff_tenant = tenant_id or "default"
+    chunks_has_tenant = _table_has_column(db, "memory_chunks", "tenant_id")
+    other_tenant_chunks = False
+    old_chunk_ids: list[int] = []
+    try:
+        if chunks_has_tenant:
+            old_chunk_ids = [
+                int(r[0])
+                for r in db.execute(
+                    "SELECT id FROM memory_chunks "
+                    "WHERE parent_id = ? AND COALESCE(tenant_id, 'default') = ?",
+                    (parent_id, eff_tenant),
+                ).fetchall()
+            ]
+            other_tenant_chunks = (
+                db.execute(
+                    "SELECT 1 FROM memory_chunks "
+                    "WHERE parent_id = ? AND COALESCE(tenant_id, 'default') != ? LIMIT 1",
+                    (parent_id, eff_tenant),
+                ).fetchone()
+                is not None
+            )
+        else:
+            old_chunk_ids = [
+                int(r[0])
+                for r in db.execute(
+                    "SELECT id FROM memory_chunks WHERE parent_id = ?", (parent_id,)
+                ).fetchall()
+            ]
+    except sqlite3.OperationalError as e:
+        logger.debug("_qw5_index_chunks_for(%s) fetch old chunk ids: %s", parent_id, e)
+
+    # Delete dependent chunk vector keys before chunk embeddings (FK order)
+    # so replacing chunks leaves zero orphan rows in either table while
+    # preserving other-tenant rows when tenant_id columns are present.
+    for tbl in ("memory_chunk_vec_keys", "memory_chunk_embeddings"):
+        if not _table_exists(db, tbl):
+            continue
+        tbl_has_tenant = _table_has_column(db, tbl, "tenant_id")
+        if old_chunk_ids:
+            for i in range(0, len(old_chunk_ids), 900):
+                batch = old_chunk_ids[i : i + 900]
+                ph = ",".join("?" for _ in batch)
+                sql = f"DELETE FROM {tbl} WHERE chunk_id IN ({ph})"
+                params: list = list(batch)
+                if tbl_has_tenant:
+                    sql += " AND COALESCE(tenant_id, 'default') = ?"
+                    params.append(eff_tenant)
+                try:
+                    db.execute(sql, params)
+                except sqlite3.OperationalError as e:
+                    logger.debug("_qw5_index_chunks_for(%s) clean %s by chunk_id: %s", parent_id, tbl, e)
+        if tbl_has_tenant or not other_tenant_chunks:
+            sql = f"DELETE FROM {tbl} WHERE parent_id = ?"
+            params = [parent_id]
+            if tbl_has_tenant:
+                sql += " AND COALESCE(tenant_id, 'default') = ?"
+                params.append(eff_tenant)
+            try:
+                db.execute(sql, params)
+            except sqlite3.OperationalError as e:
+                logger.debug("_qw5_index_chunks_for(%s) clean %s by parent_id: %s", parent_id, tbl, e)
+
+    if chunks_has_tenant:
+        db.execute(
+            "DELETE FROM memory_chunks "
+            "WHERE parent_id = ? AND COALESCE(tenant_id, 'default') = ?",
+            (parent_id, eff_tenant),
+        )
+    else:
+        db.execute("DELETE FROM memory_chunks WHERE parent_id = ?", (parent_id,))
+
     chunks = _qw5_chunk_content(content)
     for idx, (s, e, text) in enumerate(chunks):
-        db.execute(
-            "INSERT INTO memory_chunks (parent_id, chunk_idx, start_offset, end_offset, content) VALUES (?,?,?,?,?)",
-            (parent_id, idx, s, e, text),
-        )
+        if chunks_has_tenant:
+            db.execute(
+                "INSERT INTO memory_chunks "
+                "(parent_id, chunk_idx, start_offset, end_offset, content, tenant_id) "
+                "VALUES (?,?,?,?,?,?)",
+                (parent_id, idx, s, e, text, eff_tenant),
+            )
+        else:
+            db.execute(
+                "INSERT INTO memory_chunks "
+                "(parent_id, chunk_idx, start_offset, end_offset, content) "
+                "VALUES (?,?,?,?,?)",
+                (parent_id, idx, s, e, text),
+            )
     return len(chunks)

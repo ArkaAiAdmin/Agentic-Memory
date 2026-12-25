@@ -73,19 +73,27 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         from tier_migration import (
-            consolidate_warm_sessions,
+            consolidate_consolidated_sessions,
             archive_cold_files,
             prune_superseded,
+            sync_db_tiers,
         )
 
-        # Warm tier: consolidate session logs (7-90 days)
-        consolidate_warm_sessions(memory_dir, dry_run=args.dry_run)
+        # Warm/consolidated tier: consolidate session logs (7-90 days)
+        consolidate_consolidated_sessions(memory_dir, dry_run=args.dry_run)
 
         # Cold tier: archive >90 days
         cold_stats = archive_cold_files(memory_dir, dry_run=args.dry_run)
 
         # Prune superseded notes to bundles
         prune_stats = prune_superseded(memory_dir, dry_run=args.dry_run)
+
+        # Sync DB memories.tier ('hot'/'warm'/'cold') matching self_directed.py
+        env_db = os.environ.get("MEMORY_DB_PATH")
+        db_path = Path(env_db) if env_db else memory_dir / "memory.db"
+        tier_stats = sync_db_tiers(
+            memory_dir, dry_run=args.dry_run, db_path=db_path
+        )
 
         elapsed = time.time() - t0
         prefix = "[DRY RUN] " if args.dry_run else ""
@@ -95,7 +103,12 @@ def main(argv: list[str] | None = None) -> int:
             f"skipped={cold_stats.get('skipped', 0)} "
             f"pinned_protected={cold_stats.get('pinned_protected', 0)}\n"
             f"  prune: pruned={prune_stats.get('pruned', 0)} "
-            f"skipped={prune_stats.get('skipped', 0)}"
+            f"skipped={prune_stats.get('skipped', 0)}\n"
+            f"  tier_sync: evaluated={tier_stats.get('evaluated', 0)} "
+            f"changed={tier_stats.get('changed', 0)} "
+            f"null_classified={tier_stats.get('null_classified', 0)} "
+            f"updated={tier_stats.get('updated', 0)} "
+            f"by_tier={tier_stats.get('by_tier', {})}"
         )
         return 0
     except Exception:

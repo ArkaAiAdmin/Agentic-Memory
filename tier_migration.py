@@ -71,7 +71,8 @@ def consolidate_consolidated_sessions(memory_dir: Path, dry_run: bool = False):
     today = datetime.date.today()
     sessions_dir = memory_dir / "sessions"
     lessons_dir = memory_dir / "lessons"
-    lessons_dir.mkdir(parents=True, exist_ok=True)
+    if not dry_run:
+        lessons_dir.mkdir(parents=True, exist_ok=True)
 
     if not sessions_dir.exists():
         return
@@ -135,7 +136,8 @@ def archive_cold_files(memory_dir: Path, dry_run: bool = False):
 
     today = datetime.date.today()
     archive_dir = memory_dir / "archive"
-    archive_dir.mkdir(parents=True, exist_ok=True)
+    if not dry_run:
+        archive_dir.mkdir(parents=True, exist_ok=True)
     stats: dict[str, Any] = {
         "archived": 0,
         "skipped": 0,
@@ -279,12 +281,184 @@ def archive_cold_files(memory_dir: Path, dry_run: bool = False):
     return stats
 
 
-def run_tier_migration(memory_dir: Path, dry_run: bool = False):
-    """Run full tier migration: consolidate warm, archive cold."""
+def sync_db_tiers(
+    memory_dir: Path,
+    dry_run: bool = False,
+    *,
+    db_path: Path | None = None,
+    batch_size: int = 500,
+) -> dict[str, Any]:
+    """Sync ``memories.tier`` ('hot', 'warm', 'cold') in SQLite during tier migration.
+
+    Uses ``self_directed.py`` importance scoring weights, recency decay, and
+    thresholds so DB tier classification stays consistent across both modules.
+    Pinned memories are never classified below ``'warm'``. Existing ``NULL``
+    (or stale) ``tier`` values are reclassified when ``dry_run=False``.
+
+    All writes route through ``save.pipeline.update_memory_columns_batch``
+    (Rule 1 compliant) and never delete memories (Rule 19). Dry-run opens the
+    DB read-only and performs zero writes.
+    """
+    import json
+    import math
+    import sqlite3
+    import time
+
+    resolved_db = Path(db_path) if db_path is not None else memory_dir / "memory.db"
+    stats: dict[str, Any] = {
+        "evaluated": 0,
+        "changed": 0,
+        "null_classified": 0,
+        "by_tier": {"hot": 0, "warm": 0, "cold": 0},
+        "dry_run": bool(dry_run),
+        "db_path": str(resolved_db),
+    }
+    if not resolved_db.exists():
+        stats["skipped_reason"] = "db_not_found"
+        return stats
+
+    safe_batch = max(1, int(batch_size))
+    conn: sqlite3.Connection | None = None
+    try:
+        if dry_run:
+            ro_uri = f"{resolved_db.resolve().as_uri()}?mode=ro"
+            conn = sqlite3.connect(ro_uri, uri=True, timeout=30.0)
+        else:
+            conn = sqlite3.connect(str(resolved_db), timeout=30.0)
+        conn.execute("PRAGMA busy_timeout = 30000")
+
+        cols = {
+            row[1] for row in conn.execute("PRAGMA table_info(memories)").fetchall()
+        }
+        if not cols:
+            stats["skipped_reason"] = "missing_memories_table"
+            return stats
+        if "tier" not in cols:
+            stats["skipped_reason"] = "missing_tier_column"
+            return stats
+
+        from self_directed import (
+            _W_ACCESS,
+            _W_PINNED,
+            _W_RECENCY,
+            _W_SUCCESS,
+            _assign_tier,
+            _parse_ts_to_epoch,
+        )
+
+        sel_cols = ["id", "tier"]
+        has_access = "access_count" in cols
+        has_success = "success_score" in cols
+        has_updated = "updated_at" in cols
+        has_pinned = "pinned" in cols
+        has_created = "created_at" in cols
+        has_metadata = "metadata" in cols
+        has_deleted = "deleted_at" in cols
+
+        sel_cols.append("access_count" if has_access else "0")
+        sel_cols.append("success_score" if has_success else "0.0")
+        sel_cols.append("updated_at" if has_updated else "NULL")
+        sel_cols.append("pinned" if has_pinned else "0")
+        sel_cols.append("created_at" if has_created else "NULL")
+        sel_cols.append("metadata" if has_metadata else "NULL")
+
+        where_sql = " WHERE deleted_at IS NULL" if has_deleted else ""
+        rows = conn.execute(
+            f"SELECT {', '.join(sel_cols)} FROM memories{where_sql}"
+        ).fetchall()
+
+        now = time.time()
+        updates_by_tier: dict[str, list[str]] = {"hot": [], "warm": [], "cold": []}
+
+        for (
+            memory_id,
+            current_tier,
+            access_count,
+            success_score,
+            updated_at,
+            pinned,
+            created_at,
+            metadata_json,
+        ) in rows:
+            acc = access_count or 0
+            succ = success_score or 0.0
+            access_score = min(1.0, math.log1p(max(0, acc)) / math.log1p(10))
+            success_norm = max(0.0, min(1.0, float(succ)))
+
+            ts = updated_at or created_at
+            epoch = _parse_ts_to_epoch(ts, now - 365 * 86400)
+            age_days = max(0.0, (now - epoch) / 86400)
+
+            half_life = 180.0
+            if metadata_json:
+                try:
+                    meta = json.loads(metadata_json or "{}")
+                    if isinstance(meta, dict):
+                        adaptive_hl = meta.get("adaptive_halflife_days")
+                        if adaptive_hl is not None:
+                            parsed_hl = float(adaptive_hl)
+                            if parsed_hl > 0:
+                                half_life = parsed_hl
+                except (json.JSONDecodeError, TypeError, ValueError):
+                    pass
+
+            recency_score = math.exp(-0.693 * age_days / half_life)
+            pinned_score = 1.0 if pinned else 0.0
+            importance = max(
+                0.0,
+                min(
+                    1.0,
+                    _W_ACCESS * access_score
+                    + _W_SUCCESS * success_norm
+                    + _W_RECENCY * recency_score
+                    + _W_PINNED * pinned_score,
+                ),
+            )
+            new_tier = _assign_tier(importance)
+            if pinned and new_tier == "cold":
+                new_tier = "warm"
+
+            stats["evaluated"] += 1
+            stats["by_tier"][new_tier] += 1
+            if new_tier != current_tier:
+                stats["changed"] += 1
+                if current_tier is None:
+                    stats["null_classified"] += 1
+                updates_by_tier[new_tier].append(memory_id)
+
+        if not dry_run and stats["changed"] > 0:
+            from save.pipeline import update_memory_columns_batch
+
+            updated_total = 0
+            for target_tier, ids in updates_by_tier.items():
+                if not ids:
+                    continue
+                for start in range(0, len(ids), safe_batch):
+                    chunk = ids[start : start + safe_batch]
+                    updated_total += update_memory_columns_batch(
+                        conn,
+                        chunk,
+                        {"tier": target_tier},
+                        require_not_deleted=has_deleted,
+                    )
+            conn.commit()
+            stats["updated"] = updated_total
+        else:
+            stats["updated"] = 0
+    finally:
+        if conn is not None:
+            conn.close()
+
+    return stats
+
+
+def run_tier_migration(memory_dir: Path, dry_run: bool = False, db_path: Path | None = None):
+    """Run full tier migration: consolidate warm, archive cold, sync DB tiers."""
     print(f"Running tier migration on {memory_dir}... (dry_run={dry_run})")
 
     consolidate_consolidated_sessions(memory_dir, dry_run)
     stats = archive_cold_files(memory_dir, dry_run)
+    tier_stats = sync_db_tiers(memory_dir, dry_run=dry_run, db_path=db_path)
 
     print(f"=== Tier Migration Report {'[DRY RUN]' if dry_run else ''} ===")
     print("  Hot  (<7 days):     N/A (unchanged)")
@@ -293,10 +467,17 @@ def run_tier_migration(memory_dir: Path, dry_run: bool = False):
         f"  Cold (>90 days):    {stats['archived']} archived, {stats['skipped']} skipped"
     )
     print(f"  Pinned (protected): {stats['pinned_protected']}")
+    print(
+        f"  DB tier sync:       evaluated={tier_stats['evaluated']} "
+        f"changed={tier_stats['changed']} "
+        f"null_classified={tier_stats['null_classified']} "
+        f"updated={tier_stats.get('updated', 0)}"
+    )
     if stats.get("arc_evictions_recorded", 0) > 0:
         print(
             f"  ARC evictions:      {stats['arc_evictions_recorded']} (recorded in arc_ghosts)"
         )
+    return {"cold": stats, "tier_sync": tier_stats}
 
 
 def prune_superseded(
@@ -402,7 +583,7 @@ def migrate_to_cold(memory_dir: Path, dry_run: bool = False):
 
     Alias for ``archive_cold_files`` to provide a verb-form name
     that pairs naturally with the lifecycle stages:
-    ``consolidate_warm_sessions`` / ``migrate_to_cold``.
+    ``consolidate_consolidated_sessions`` / ``migrate_to_cold``.
     """
     return archive_cold_files(memory_dir, dry_run=dry_run)
 

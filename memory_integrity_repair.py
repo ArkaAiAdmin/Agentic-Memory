@@ -451,3 +451,96 @@ def repair_vec_orphans(db_path: Path, *, dry_run: bool = False) -> dict[str, Any
             logger.warning("repair_vec_orphans: embeddings delete failed: %s", exc)
         db.commit()
     return result
+
+
+def repair_chunk_embedding_orphans(
+    db_path: Path, *, dry_run: bool = False
+) -> dict[str, Any]:
+    """Delete orphan memory_chunk_embeddings and memory_chunk_vec_keys rows.
+
+    Finds rows whose ``chunk_id`` is absent from ``memory_chunks`` and
+    removes ``memory_chunk_vec_keys`` children first, then
+    ``memory_chunk_embeddings`` rows.
+    """
+    db_path = Path(db_path)
+    result: dict[str, Any] = {
+        "was_orphaned": False,
+        "deleted_chunk_vec_keys": 0,
+        "deleted_chunk_embeddings": 0,
+        "needs_chunk_vec_rebuild": False,
+        "orphans": {"memory_chunk_vec_keys": [], "memory_chunk_embeddings": []},
+    }
+    if not db_path.exists():
+        return result
+    with open_db(db_path, write=not dry_run) as db:
+        tables = _diag()._get_table_names(db)
+        if "memory_chunks" not in tables:
+            return result
+        has_chunk_emb = "memory_chunk_embeddings" in tables
+        has_chunk_vk = "memory_chunk_vec_keys" in tables
+        if not has_chunk_emb and not has_chunk_vk:
+            return result
+
+        chunk_emb_orphans: list[int] = []
+        chunk_vk_orphans: list[int] = []
+        if has_chunk_emb:
+            chunk_emb_orphans = [
+                row[0]
+                for row in db.execute(
+                    "SELECT ce.chunk_id FROM memory_chunk_embeddings ce "
+                    "LEFT JOIN memory_chunks c ON c.id = ce.chunk_id "
+                    "WHERE c.id IS NULL"
+                ).fetchall()
+            ]
+        if has_chunk_vk:
+            chunk_vk_orphans = [
+                row[0]
+                for row in db.execute(
+                    "SELECT DISTINCT vk.chunk_id FROM memory_chunk_vec_keys vk "
+                    "LEFT JOIN memory_chunks c ON c.id = vk.chunk_id "
+                    "WHERE c.id IS NULL"
+                ).fetchall()
+            ]
+
+        result["orphans"] = {
+            "memory_chunk_vec_keys": chunk_vk_orphans,
+            "memory_chunk_embeddings": chunk_emb_orphans,
+        }
+        if not chunk_emb_orphans and not chunk_vk_orphans:
+            return result
+        result["was_orphaned"] = True
+        if dry_run:
+            return result
+
+        try:
+            if chunk_vk_orphans:
+                for i in range(0, len(chunk_vk_orphans), 900):
+                    batch = chunk_vk_orphans[i : i + 900]
+                    placeholders = ",".join("?" for _ in batch)
+                    cur = db.execute(
+                        f"DELETE FROM memory_chunk_vec_keys WHERE chunk_id IN ({placeholders})",
+                        batch,
+                    )
+                    result["deleted_chunk_vec_keys"] += int(cur.rowcount or 0)
+        except sqlite3.DatabaseError as exc:
+            logger.warning(
+                "repair_chunk_embedding_orphans: chunk_vec_keys delete failed: %s", exc
+            )
+        try:
+            if chunk_emb_orphans:
+                for i in range(0, len(chunk_emb_orphans), 900):
+                    batch = chunk_emb_orphans[i : i + 900]
+                    placeholders = ",".join("?" for _ in batch)
+                    cur = db.execute(
+                        f"DELETE FROM memory_chunk_embeddings WHERE chunk_id IN ({placeholders})",
+                        batch,
+                    )
+                    result["deleted_chunk_embeddings"] += int(cur.rowcount or 0)
+        except sqlite3.DatabaseError as exc:
+            logger.warning(
+                "repair_chunk_embedding_orphans: chunk_embeddings delete failed: %s",
+                exc,
+            )
+        result["needs_chunk_vec_rebuild"] = result["deleted_chunk_vec_keys"] > 0
+        db.commit()
+    return result

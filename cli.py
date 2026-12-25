@@ -485,7 +485,8 @@ def doctor_main() -> None:
                 add_check(
                     "fts5_drift",
                     "warning",
-                    fts_findings[0].get("detail", "FTS drift detected"),
+                    fts_findings[0].get("message")
+                    or fts_findings[0].get("detail", "FTS drift detected"),
                     fixable=True,
                 )
             else:
@@ -502,8 +503,8 @@ def doctor_main() -> None:
                 from memory_integrity import find_kg_orphans
 
                 kg = find_kg_orphans(conn)
-                orphan_ents = len(kg.get("orphan_entities", []))
-                orphan_edges = len(kg.get("orphan_edges", []))
+                orphan_ents = len(kg.get("kg_entities", []))
+                orphan_edges = len(kg.get("kg_edges", []))
                 if orphan_ents or orphan_edges:
                     add_check(
                         "kg_orphans",

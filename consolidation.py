@@ -12,7 +12,7 @@ import json
 import logging
 import re
 import sqlite3
-from typing import cast
+from typing import Any, cast
 
 logger = logging.getLogger(__name__)
 
@@ -23,7 +23,18 @@ __all__ = [
     "merge_suggestions",
     "consolidation_stats",
     "compact_episodic_traces",
+    "VALID_CONSOLIDATION_STATES",
+    "ALLOWED_CONSOLIDATION_TRANSITIONS",
+    "transition_consolidation_state",
+    "archive_memories_via_consolidation",
 ]
+
+VALID_CONSOLIDATION_STATES: tuple[str, ...] = ("working", "consolidated", "archived")
+ALLOWED_CONSOLIDATION_TRANSITIONS: dict[str, tuple[str, ...]] = {
+    "working": ("consolidated", "archived"),
+    "consolidated": ("archived",),
+    "archived": (),
+}
 
 # CONSOLIDATION_ENABLED is dynamically resolved via __getattr__
 
@@ -315,6 +326,143 @@ def consolidation_stats(conn: AnyConnection) -> dict:
 
 
 # ---------------------------------------------------------------------------
+# Consolidation State Transitions (Rule 1 & Rule 19 compliant)
+# ---------------------------------------------------------------------------
+
+
+def transition_consolidation_state(
+    conn: AnyConnection,
+    memory_ids: list[str],
+    new_state: str,
+    *,
+    dry_run: bool = True,
+    max_batch: int = 500,
+    tenant_id: str | None = None,
+) -> dict[str, Any]:
+    """Transition ``memories.consolidation_state`` in bounded batches without deleting content.
+
+    Valid transitions:
+      - ``'working'`` -> ``'consolidated'``
+      - ``'working'`` -> ``'archived'`` (only when explicitly archived)
+      - ``'consolidated'`` -> ``'archived'`` (only when explicitly archived)
+
+    Routes all writes strictly through ``save.pipeline.update_memory_columns_batch``
+    (Rule 1) and preserves memory content/rows intact (Rule 19). Dry-run mode is
+    strictly read-only and reports how many memories would transition.
+    """
+    if new_state not in ("consolidated", "archived"):
+        raise ValueError(
+            f"Invalid target consolidation_state {new_state!r}; "
+            "expected 'consolidated' or 'archived'"
+        )
+    safe_batch = max(0, int(max_batch))
+    # Deduplicate deterministically preserving first-seen order
+    seen: set[str] = set()
+    unique_ids: list[str] = []
+    for mid in memory_ids:
+        if mid and mid not in seen:
+            seen.add(mid)
+            unique_ids.append(mid)
+
+    result: dict[str, Any] = {
+        "target_state": new_state,
+        "dry_run": bool(dry_run),
+        "requested": len(unique_ids),
+        "eligible": 0,
+        "would_transition": 0,
+        "updated": 0,
+        "capped": False,
+        "max_batch": safe_batch,
+    }
+    if not unique_ids or safe_batch == 0:
+        return result
+
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(memories)").fetchall()}
+    if "consolidation_state" not in cols:
+        result["skipped_reason"] = "missing_consolidation_state_column"
+        return result
+
+    has_deleted = "deleted_at" in cols
+    has_tenant = "tenant_id" in cols and tenant_id is not None
+
+    eligible_ids: list[str] = []
+    chunk_size = 900
+    for start in range(0, len(unique_ids), chunk_size):
+        chunk = unique_ids[start : start + chunk_size]
+        ph = ",".join("?" for _ in chunk)
+        where_parts = [f"id IN ({ph})"]
+        params: list[Any] = list(chunk)
+        if has_deleted:
+            where_parts.append("deleted_at IS NULL")
+        if has_tenant:
+            where_parts.append("tenant_id = ?")
+            params.append(tenant_id)
+        rows = conn.execute(
+            f"SELECT id, consolidation_state FROM memories "
+            f"WHERE {' AND '.join(where_parts)}",
+            params,
+        ).fetchall()
+        for mid, cur_state in rows:
+            effective_state = cur_state if cur_state in VALID_CONSOLIDATION_STATES else "working"
+            if new_state in ALLOWED_CONSOLIDATION_TRANSITIONS.get(effective_state, ()):
+                eligible_ids.append(mid)
+
+    eligible_ids.sort()
+    if len(eligible_ids) > safe_batch:
+        result["capped"] = True
+        target_ids = eligible_ids[:safe_batch]
+    else:
+        target_ids = eligible_ids
+
+    result["eligible"] = len(eligible_ids)
+    result["would_transition"] = len(target_ids)
+    if dry_run or not target_ids:
+        return result
+
+    from save.pipeline import _UPDATABLE_MEMORY_COLUMNS, update_memory_columns_batch
+
+    if "consolidation_state" not in _UPDATABLE_MEMORY_COLUMNS:
+        msg = (
+            "consolidation_state is not allowlisted in "
+            "save.pipeline._UPDATABLE_MEMORY_COLUMNS; refusing raw UPDATE "
+            "to preserve Rule 1 compliance"
+        )
+        logger.error(msg)
+        result["blocked_reason"] = msg
+        return result
+
+    updated = update_memory_columns_batch(
+        conn,
+        target_ids,
+        {"consolidation_state": new_state},
+        tenant_id=tenant_id if has_tenant else None,
+        require_not_deleted=has_deleted,
+    )
+    conn.commit()
+    result["updated"] = updated
+    return result
+
+
+def archive_memories_via_consolidation(
+    conn: AnyConnection,
+    memory_ids: list[str],
+    *,
+    dry_run: bool = True,
+    max_batch: int = 500,
+    tenant_id: str | None = None,
+) -> dict[str, Any]:
+    """Explicitly mark memories as ``consolidation_state='archived'`` without deleting content."""
+    return transition_consolidation_state(
+        conn,
+        memory_ids,
+        "archived",
+        dry_run=dry_run,
+        max_batch=max_batch,
+        tenant_id=tenant_id,
+    )
+
+
+# ---------------------------------------------------------------------------
 # Episodic-to-Semantic Compaction (Sleep-Time Consolidation)
 # ---------------------------------------------------------------------------
 
@@ -492,6 +640,17 @@ def compact_episodic_traces(
                         epistemic_source="cron",
                     )
                     consolidated_entry["saved_id"] = saved_id
+                    if saved_id:
+                        consolidated_entry["consolidation_state_transition"] = (
+                            transition_consolidation_state(
+                                conn,
+                                derived_from_ids,
+                                "consolidated",
+                                dry_run=False,
+                                max_batch=max(500, len(derived_from_ids)),
+                                tenant_id=tenant_id,
+                            )
+                        )
                 except Exception as e:
                     logger.warning("Failed to save consolidated memory for %s: %s", sess_key, e)
 

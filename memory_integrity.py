@@ -29,6 +29,7 @@ __all__ = [
     "find_kg_orphans",
     "repair_kg_orphans",
     "repair_vec_orphans",
+    "repair_chunk_embedding_orphans",
 ]
 
 import argparse
@@ -566,6 +567,374 @@ def _add_required_table_findings(
             )
 
 
+def _check_embedding_drift(
+    db: AnyConnection, tables: set[str]
+) -> list[dict[str, Any]]:
+    """Detect memory_embeddings count, dimension, and mock-revision drift."""
+    if "memory_embeddings" not in tables or "memories" not in tables:
+        return []
+    findings: list[dict[str, Any]] = []
+    try:
+        emb_count = int(
+            db.execute("SELECT COUNT(*) FROM memory_embeddings").fetchone()[0]
+        )
+        vec_idx_dim: int | None = None
+        has_vec_idx = False
+        if "memory_vec_idx" in tables:
+            row = db.execute("SELECT dim FROM memory_vec_idx WHERE id = 1").fetchone()
+            if row is not None:
+                has_vec_idx = True
+                if row[0]:
+                    vec_idx_dim = int(row[0])
+
+        if (emb_count > 0 or has_vec_idx) and "memories" in tables:
+            mem_cols = {
+                r[1] for r in db.execute("PRAGMA table_info(memories)").fetchall()
+            }
+            has_deleted = "deleted_at" in mem_cols
+            m_active = "m.deleted_at IS NULL" if has_deleted else "1=1"
+            missing_cnt = int(
+                db.execute(
+                    f"SELECT COUNT(*) FROM memories m "
+                    f"LEFT JOIN memory_embeddings e ON e.memory_id = m.id "
+                    f"WHERE {m_active} AND COALESCE(m.content, '') != '' "
+                    "AND e.memory_id IS NULL"
+                ).fetchone()[0]
+            )
+            orphan_where = (
+                "m.id IS NULL OR m.deleted_at IS NOT NULL"
+                if has_deleted
+                else "m.id IS NULL"
+            )
+            orphan_cnt = int(
+                db.execute(
+                    f"SELECT COUNT(*) FROM memory_embeddings e "
+                    f"LEFT JOIN memories m ON m.id = e.memory_id "
+                    f"WHERE {orphan_where}"
+                ).fetchone()[0]
+            )
+            if missing_cnt > 0 or orphan_cnt > 0:
+                active_non_empty = int(
+                    db.execute(
+                        f"SELECT COUNT(*) FROM memories m "
+                        f"WHERE {m_active} AND COALESCE(m.content, '') != ''"
+                    ).fetchone()[0]
+                )
+                findings.append(
+                    {
+                        "id": "embedding-count-drift",
+                        "check": "embedding_drift",
+                        "severity": "warning",
+                        "message": (
+                            f"memory_embeddings drift: missing={missing_cnt}, "
+                            f"orphan={orphan_cnt} (embeddings={emb_count}, "
+                            f"active_non_empty={active_non_empty})"
+                        ),
+                    }
+                )
+
+        if emb_count > 0:
+            bad_blob_cnt = int(
+                db.execute(
+                    "SELECT COUNT(*) FROM memory_embeddings "
+                    "WHERE embedding IS NULL OR length(embedding) != dim * 4"
+                ).fetchone()[0]
+            )
+            dims = [
+                r[0]
+                for r in db.execute(
+                    "SELECT DISTINCT dim FROM memory_embeddings"
+                ).fetchall()
+            ]
+            vec_dim_mismatch = 0
+            if vec_idx_dim is not None:
+                vec_dim_mismatch = int(
+                    db.execute(
+                        "SELECT COUNT(*) FROM memory_embeddings WHERE dim != ?",
+                        (vec_idx_dim,),
+                    ).fetchone()[0]
+                )
+            if bad_blob_cnt > 0 or len(dims) > 1 or vec_dim_mismatch > 0:
+                findings.append(
+                    {
+                        "id": "embedding-dim-drift",
+                        "check": "embedding_dim_drift",
+                        "severity": "warning",
+                        "message": (
+                            f"memory_embeddings dim mismatch: bad_blobs={bad_blob_cnt}, "
+                            f"distinct_dims={dims}, vec_idx_mismatch={vec_dim_mismatch}"
+                        ),
+                    }
+                )
+
+            mock_cnt = int(
+                db.execute(
+                    "SELECT COUNT(*) FROM memory_embeddings "
+                    "WHERE LOWER(model_revision) LIKE 'mock-%' "
+                    "OR LOWER(model_revision) LIKE 'mock:%'"
+                ).fetchone()[0]
+            )
+            if mock_cnt > 0:
+                findings.append(
+                    {
+                        "id": "embedding-mock-revision",
+                        "check": "embedding_mock_revision",
+                        "severity": "warning",
+                        "message": (
+                            f"memory_embeddings contains {mock_cnt} rows encoded "
+                            "with a mock model revision"
+                        ),
+                    }
+                )
+    except sqlite3.DatabaseError as exc:
+        logger.debug("_check_embedding_drift failed: %s", exc)
+    return findings
+
+
+def _check_chunk_embedding_drift(
+    db: AnyConnection, tables: set[str]
+) -> list[dict[str, Any]]:
+    """Detect memory_chunk_embeddings orphans, dim drift, and chunk vec key drift."""
+    if "memory_chunk_embeddings" not in tables:
+        return []
+    findings: list[dict[str, Any]] = []
+    try:
+        chunk_emb_cnt = int(
+            db.execute("SELECT COUNT(*) FROM memory_chunk_embeddings").fetchone()[0]
+        )
+        if "memory_chunks" in tables:
+            orphan_cnt = int(
+                db.execute(
+                    "SELECT COUNT(*) FROM memory_chunk_embeddings ce "
+                    "LEFT JOIN memory_chunks c ON c.id = ce.chunk_id "
+                    "WHERE c.id IS NULL"
+                ).fetchone()[0]
+            )
+            if orphan_cnt > 0:
+                findings.append(
+                    {
+                        "id": "chunk-embedding-orphans",
+                        "check": "chunk_embedding_orphans",
+                        "severity": "warning",
+                        "message": (
+                            f"Found {orphan_cnt} orphan memory_chunk_embeddings rows "
+                            "absent from memory_chunks"
+                        ),
+                    }
+                )
+
+        if chunk_emb_cnt > 0:
+            cvec_dim: int | None = None
+            has_cvec_idx = False
+            if "memory_chunk_vec_idx" in tables:
+                row = db.execute(
+                    "SELECT dim FROM memory_chunk_vec_idx WHERE id = 1"
+                ).fetchone()
+                if row is not None:
+                    has_cvec_idx = True
+                    if row[0]:
+                        cvec_dim = int(row[0])
+
+            bad_blob_cnt = int(
+                db.execute(
+                    "SELECT COUNT(*) FROM memory_chunk_embeddings "
+                    "WHERE embedding IS NULL OR length(embedding) != dim * 4"
+                ).fetchone()[0]
+            )
+            dims = [
+                r[0]
+                for r in db.execute(
+                    "SELECT DISTINCT dim FROM memory_chunk_embeddings"
+                ).fetchall()
+            ]
+            dim_mismatch = 0
+            if cvec_dim is not None:
+                dim_mismatch = int(
+                    db.execute(
+                        "SELECT COUNT(*) FROM memory_chunk_embeddings WHERE dim != ?",
+                        (cvec_dim,),
+                    ).fetchone()[0]
+                )
+            if bad_blob_cnt > 0 or len(dims) > 1 or dim_mismatch > 0:
+                findings.append(
+                    {
+                        "id": "chunk-embedding-dim-drift",
+                        "check": "chunk_embedding_dim_drift",
+                        "severity": "warning",
+                        "message": (
+                            f"memory_chunk_embeddings dim mismatch: bad_blobs={bad_blob_cnt}, "
+                            f"distinct_dims={dims}, vec_idx_mismatch={dim_mismatch}"
+                        ),
+                    }
+                )
+
+            mock_cnt = int(
+                db.execute(
+                    "SELECT COUNT(*) FROM memory_chunk_embeddings "
+                    "WHERE LOWER(model_revision) LIKE 'mock-%' "
+                    "OR LOWER(model_revision) LIKE 'mock:%'"
+                ).fetchone()[0]
+            )
+            if mock_cnt > 0:
+                findings.append(
+                    {
+                        "id": "chunk-embedding-mock-revision",
+                        "check": "chunk_embedding_mock_revision",
+                        "severity": "warning",
+                        "message": (
+                            f"memory_chunk_embeddings contains {mock_cnt} rows "
+                            "encoded with a mock model revision"
+                        ),
+                    }
+                )
+
+            if "memory_chunk_vec_keys" in tables:
+                vk_cnt = int(
+                    db.execute(
+                        "SELECT COUNT(*) FROM memory_chunk_vec_keys"
+                    ).fetchone()[0]
+                )
+                if (vk_cnt > 0 or has_cvec_idx) and vk_cnt != chunk_emb_cnt:
+                    findings.append(
+                        {
+                            "id": "chunk-vec-keys-drift",
+                            "check": "chunk_vec_keys_drift",
+                            "severity": "warning",
+                            "message": (
+                                f"memory_chunk_vec_keys has {vk_cnt} rows but "
+                                f"memory_chunk_embeddings has {chunk_emb_cnt}"
+                            ),
+                        }
+                    )
+        elif "memory_chunk_vec_keys" in tables:
+            vk_cnt = int(
+                db.execute("SELECT COUNT(*) FROM memory_chunk_vec_keys").fetchone()[0]
+            )
+            if vk_cnt > 0:
+                findings.append(
+                    {
+                        "id": "chunk-vec-keys-drift",
+                        "check": "chunk_vec_keys_drift",
+                        "severity": "warning",
+                        "message": (
+                            f"memory_chunk_vec_keys has {vk_cnt} rows but "
+                            "memory_chunk_embeddings is empty"
+                        ),
+                    }
+                )
+    except sqlite3.DatabaseError as exc:
+        logger.debug("_check_chunk_embedding_drift failed: %s", exc)
+    return findings
+
+
+def _check_vec_key_tenant_mismatch(
+    db: AnyConnection, tables: set[str]
+) -> dict[str, Any] | None:
+    """Detect memory_vec_keys.tenant_id values disagreeing with memories.tenant_id."""
+    if "memory_vec_keys" not in tables or "memories" not in tables:
+        return None
+    if not (
+        _table_has_column(db, "memory_vec_keys", "tenant_id")
+        and _table_has_column(db, "memories", "tenant_id")
+    ):
+        return None
+    try:
+        cnt = int(
+            db.execute(
+                "SELECT COUNT(*) FROM memory_vec_keys vk "
+                "JOIN memories m ON m.id = vk.memory_id "
+                "WHERE COALESCE(vk.tenant_id, 'default') != COALESCE(m.tenant_id, 'default')"
+            ).fetchone()[0]
+        )
+    except sqlite3.DatabaseError as exc:
+        logger.debug("_check_vec_key_tenant_mismatch failed: %s", exc)
+        return None
+    if cnt == 0:
+        return None
+    return {
+        "id": "vec-key-tenant-mismatch",
+        "check": "vec_key_tenant_mismatch",
+        "severity": "warning",
+        "message": (
+            f"Found {cnt} memory_vec_keys rows whose tenant_id disagrees "
+            "with memories.tenant_id"
+        ),
+    }
+
+
+def _check_config_toml_divergence(
+    db_path: Path,
+    *,
+    app_support_toml: Path | None = None,
+    repo_toml: Path | None = None,
+) -> dict[str, Any] | None:
+    """Flag divergence between App Support config/memory.toml and repo memory.toml.
+
+    Guards against leaking live host config divergence into temp/test DBs
+    unless explicit paths or a ``MEMORY_HOME`` override are supplied.
+    """
+    import hashlib
+    import os
+    import tempfile
+
+    if app_support_toml is None and repo_toml is None:
+        try:
+            resolved_db = Path(db_path).resolve()
+        except OSError:
+            resolved_db = Path(db_path)
+        temp_roots = (
+            Path(tempfile.gettempdir()).resolve(),
+            Path("/tmp").resolve(),
+            Path("/private/tmp").resolve(),
+            Path("/var/folders").resolve(),
+        )
+        if any(resolved_db.is_relative_to(root) for root in temp_roots):
+            env_home = os.environ.get("MEMORY_HOME")
+            if not env_home:
+                return None
+            try:
+                resolved_home = Path(env_home).resolve()
+            except OSError:
+                return None
+            home_in_temp = any(resolved_home.is_relative_to(root) for root in temp_roots)
+            home_contains_db = resolved_db.is_relative_to(resolved_home)
+            if not (home_in_temp or home_contains_db):
+                return None
+        try:
+            from infra.memory_config import get_memory_home
+
+            app_support_toml = get_memory_home() / "config" / "memory.toml"
+        except Exception:
+            return None
+        repo_toml = Path(__file__).resolve().parent / "memory.toml"
+
+    if app_support_toml is None or repo_toml is None:
+        return None
+    try:
+        if not (app_support_toml.is_file() and repo_toml.is_file()):
+            return None
+        if app_support_toml.resolve() == repo_toml.resolve():
+            return None
+        app_bytes = app_support_toml.read_bytes()
+        repo_bytes = repo_toml.read_bytes()
+        if app_bytes == repo_bytes:
+            return None
+        app_sha = hashlib.sha256(app_bytes).hexdigest()[:12]
+        repo_sha = hashlib.sha256(repo_bytes).hexdigest()[:12]
+        return {
+            "id": "config-toml-divergence",
+            "check": "config_toml_divergence",
+            "severity": "warning",
+            "message": (
+                f"Active config/memory.toml (sha256:{app_sha}, {len(app_bytes)}B) "
+                f"diverges from repo memory.toml (sha256:{repo_sha}, {len(repo_bytes)}B)"
+            ),
+        }
+    except OSError as exc:
+        logger.debug("_check_config_toml_divergence skipped: %s", exc)
+        return None
+
+
 def check_index_integrity(db_path: str | Path, deep: bool = False) -> dict[str, Any]:
     """Check the integrity of the memory DB at db_path.
 
@@ -622,6 +991,41 @@ def check_index_integrity(db_path: str | Path, deep: bool = False) -> dict[str, 
 
             if "memories" in tables:
                 findings.extend(_get_orphaned_notes(db, tables))
+
+            findings.extend(_check_embedding_drift(db, tables))
+            findings.extend(_check_chunk_embedding_drift(db, tables))
+            tenant_finding = _check_vec_key_tenant_mismatch(db, tables)
+            if tenant_finding:
+                findings.append(tenant_finding)
+
+            kg_orphans = find_kg_orphans(db)
+            if kg_orphans.get("kg_entities"):
+                findings.append(
+                    {
+                        "id": "kg-orphan-entities",
+                        "check": "kg_orphans",
+                        "severity": "warning",
+                        "message": (
+                            f"Found {len(kg_orphans['kg_entities'])} isolated orphan "
+                            "kg_entities rows"
+                        ),
+                    }
+                )
+            if kg_orphans.get("kg_edges"):
+                findings.append(
+                    {
+                        "id": "kg-orphan-edges",
+                        "check": "kg_orphans",
+                        "severity": "warning",
+                        "message": (
+                            f"Found {len(kg_orphans['kg_edges'])} orphan kg_edges rows"
+                        ),
+                    }
+                )
+
+            toml_finding = _check_config_toml_divergence(db_path)
+            if toml_finding:
+                findings.append(toml_finding)
 
             # Scenario 7 (2026-06-22): surface backward orphans
             # (memories with no .md file on disk) as warnings.  This is
@@ -734,6 +1138,7 @@ from memory_integrity_repair import (
     reap_forward_orphan_files as reap_forward_orphan_files,
     reconcile_orphan_files as reconcile_orphan_files,
     repair_vec_orphans as repair_vec_orphans,
+    repair_chunk_embedding_orphans as repair_chunk_embedding_orphans,
 )
 
 
@@ -990,7 +1395,7 @@ def find_kg_orphans(db: AnyConnection) -> dict[str, list[dict[str, Any]]]:
                 AND NOT EXISTS (
                     SELECT 1 FROM kg_edges e2
                     JOIN kg_entities mid ON mid.id = e2.source_id OR mid.id = e2.target_id
-                    WHERE e2.source_id = e.id OR e2.target_id = e.id
+                    WHERE (e2.source_id = e.id OR e2.target_id = e.id)
                       AND (mid.name IN (SELECT subject FROM kg_facts WHERE subject IS NOT NULL)
                            OR mid.name IN (SELECT object FROM kg_facts WHERE object IS NOT NULL))
                 )

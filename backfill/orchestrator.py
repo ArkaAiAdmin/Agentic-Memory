@@ -77,9 +77,11 @@ from backfill.index_backfills import (  # noqa: E402, F401
     _backfill_fts,
     _backfill_embeddings,
     _backfill_chunks,
+    _backfill_chunk_embeddings,
     _backfill_chunks_fts,
     _backfill_backlinks,
     _backfill_vec_index_raw,
+    _backfill_chunk_vec_index_raw,
     _backfill_crdt_vectors,
     _backfill_tiers,
     _backfill_shared_memories,
@@ -121,6 +123,7 @@ def health_check(db_path: str | Path | None = None) -> dict:
     result: dict[str, Any] = {
         "db_path": str(db_path),
         "tables": {},
+        "drift": {},
         "all_healthy": True,
         "stale_count": 0,
     }
@@ -238,6 +241,306 @@ def health_check(db_path: str | Path | None = None) -> dict:
                 }
                 result["all_healthy"] = False
                 result["stale_count"] += 1
+
+        # Extra drift checks beyond bare row counts
+        drift: dict[str, int] = {
+            "unchunked_memories": 0,
+            "null_tier_memories": 0,
+            "embeddings_missing": 0,
+            "embeddings_dim_mismatch": 0,
+            "embeddings_mock_revision": 0,
+            "chunk_embeddings_missing": 0,
+            "chunk_embeddings_orphan": 0,
+            "chunk_embeddings_dim_mismatch": 0,
+            "chunk_embeddings_mock_revision": 0,
+            "chunk_vec_keys_missing": 0,
+            "chunk_vec_keys_orphan": 0,
+            "vec_key_tenant_mismatch": 0,
+            "chunks_fts_missing": 0,
+        }
+
+        def _mark_table_stale(tbl: str, extra_reason: str) -> None:
+            info = result["tables"].get(tbl)
+            if info is None:
+                result["tables"][tbl] = {
+                    "count": 0,
+                    "ok": False,
+                    "reason": extra_reason,
+                }
+                result["all_healthy"] = False
+                result["stale_count"] += 1
+                return
+            if info["ok"]:
+                info["ok"] = False
+                info["reason"] = extra_reason
+                result["all_healthy"] = False
+                result["stale_count"] += 1
+            else:
+                info["reason"] = f"{info['reason']}; {extra_reason}"
+
+        if "memories" in existing:
+            mem_cols = {
+                r[1] for r in conn.execute("PRAGMA table_info(memories)").fetchall()
+            }
+            active_where = "deleted_at IS NULL" if "deleted_at" in mem_cols else "1=1"
+            if "tier" in mem_cols:
+                drift["null_tier_memories"] = int(
+                    conn.execute(
+                        f"SELECT COUNT(*) FROM memories WHERE {active_where} AND tier IS NULL"
+                    ).fetchone()[0]
+                )
+            if "memory_chunks" in existing:
+                drift["unchunked_memories"] = int(
+                    conn.execute(
+                        f"SELECT COUNT(*) FROM memories m "
+                        f"WHERE {'m.deleted_at IS NULL' if 'deleted_at' in mem_cols else '1=1'} "
+                        "AND COALESCE(m.content, '') != '' "
+                        "AND NOT EXISTS (SELECT 1 FROM memory_chunks c WHERE c.parent_id = m.id)"
+                    ).fetchone()[0]
+                )
+                if drift["unchunked_memories"] > 0:
+                    _mark_table_stale(
+                        "memory_chunks",
+                        f"{drift['unchunked_memories']} active memories unchunked",
+                    )
+
+            if "memory_embeddings" in existing:
+                emb_cols = {
+                    r[1]
+                    for r in conn.execute("PRAGMA table_info(memory_embeddings)").fetchall()
+                }
+                drift["embeddings_missing"] = int(
+                    conn.execute(
+                        f"SELECT COUNT(*) FROM memories m "
+                        f"WHERE {'m.deleted_at IS NULL' if 'deleted_at' in mem_cols else '1=1'} "
+                        "AND COALESCE(m.content, '') != '' "
+                        "AND NOT EXISTS (SELECT 1 FROM memory_embeddings e WHERE e.memory_id = m.id)"
+                    ).fetchone()[0]
+                )
+                expected_vec_dim: int | None = None
+                if "memory_vec_idx" in existing:
+                    vidx_cols = {
+                        r[1]
+                        for r in conn.execute("PRAGMA table_info(memory_vec_idx)").fetchall()
+                    }
+                    if "dim" in vidx_cols:
+                        row = conn.execute(
+                            "SELECT dim FROM memory_vec_idx WHERE id = 1"
+                        ).fetchone()
+                        if row and row[0]:
+                            expected_vec_dim = int(row[0])
+                if "dim" in emb_cols:
+                    dim_clause = (
+                        "length(embedding) != dim * 4"
+                        + (f" OR dim != {expected_vec_dim}" if expected_vec_dim else "")
+                    )
+                    drift["embeddings_dim_mismatch"] = int(
+                        conn.execute(
+                            f"SELECT COUNT(*) FROM memory_embeddings WHERE {dim_clause}"
+                        ).fetchone()[0]
+                    )
+                elif expected_vec_dim:
+                    drift["embeddings_dim_mismatch"] = int(
+                        conn.execute(
+                            "SELECT COUNT(*) FROM memory_embeddings WHERE length(embedding) != ?",
+                            (expected_vec_dim * 4,),
+                        ).fetchone()[0]
+                    )
+                if "model_revision" in emb_cols:
+                    drift["embeddings_mock_revision"] = int(
+                        conn.execute(
+                            "SELECT COUNT(*) FROM memory_embeddings "
+                            "WHERE LOWER(model_revision) LIKE 'mock-%' "
+                            "OR LOWER(model_revision) LIKE 'mock:%'"
+                        ).fetchone()[0]
+                    )
+                emb_issues = []
+                if drift["embeddings_missing"] > 0:
+                    emb_issues.append(f"{drift['embeddings_missing']} missing")
+                if drift["embeddings_dim_mismatch"] > 0:
+                    emb_issues.append(f"{drift['embeddings_dim_mismatch']} dim-mismatch")
+                if drift["embeddings_mock_revision"] > 0:
+                    emb_issues.append(f"{drift['embeddings_mock_revision']} mock-revision")
+                if emb_issues:
+                    _mark_table_stale("memory_embeddings", ", ".join(emb_issues))
+
+            if "memory_vec_keys" in existing and "tenant_id" in mem_cols:
+                vk_cols = {
+                    r[1]
+                    for r in conn.execute("PRAGMA table_info(memory_vec_keys)").fetchall()
+                }
+                if "tenant_id" in vk_cols:
+                    drift["vec_key_tenant_mismatch"] = int(
+                        conn.execute(
+                            "SELECT COUNT(*) FROM memory_vec_keys vk "
+                            "JOIN memories m ON m.id = vk.memory_id "
+                            "WHERE COALESCE(vk.tenant_id, 'default') != COALESCE(m.tenant_id, 'default')"
+                        ).fetchone()[0]
+                    )
+                    if drift["vec_key_tenant_mismatch"] > 0:
+                        _mark_table_stale(
+                            "memory_vec_keys",
+                            f"{drift['vec_key_tenant_mismatch']} tenant_id mismatches",
+                        )
+
+        if "memory_chunks" in existing and "memory_chunks_fts" in existing:
+            fts_sql_row = conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='memory_chunks_fts'"
+            ).fetchone()
+            fts_sql = (fts_sql_row[0] or "").lower() if fts_sql_row else ""
+            is_ext = (
+                "content=memory_chunks" in fts_sql or "content='memory_chunks'" in fts_sql
+            )
+            if is_ext and "memory_chunks_fts_docsize" in existing:
+                drift["chunks_fts_missing"] = int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM memory_chunks c "
+                        "WHERE COALESCE(c.content, '') != '' "
+                        "AND c.id NOT IN (SELECT id FROM memory_chunks_fts_docsize)"
+                    ).fetchone()[0]
+                )
+            elif not is_ext:
+                drift["chunks_fts_missing"] = int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM memory_chunks c "
+                        "WHERE COALESCE(c.content, '') != '' "
+                        "AND c.id NOT IN (SELECT rowid FROM memory_chunks_fts)"
+                    ).fetchone()[0]
+                )
+            if drift["chunks_fts_missing"] > 0:
+                _mark_table_stale(
+                    "memory_chunks_fts",
+                    f"{drift['chunks_fts_missing']} missing chunk FTS rows",
+                )
+
+        if "memory_chunks" in existing and "memory_chunk_embeddings" in existing:
+            ce_cols = {
+                r[1]
+                for r in conn.execute(
+                    "PRAGMA table_info(memory_chunk_embeddings)"
+                ).fetchall()
+            }
+            if "memories" in existing:
+                mem_cols_ce = {
+                    r[1]
+                    for r in conn.execute("PRAGMA table_info(memories)").fetchall()
+                }
+                ce_mem_where = (
+                    "AND m.deleted_at IS NULL " if "deleted_at" in mem_cols_ce else ""
+                )
+                drift["chunk_embeddings_missing"] = int(
+                    conn.execute(
+                        f"SELECT COUNT(*) FROM memory_chunks c "
+                        f"JOIN memories m ON m.id = c.parent_id "
+                        f"LEFT JOIN memory_chunk_embeddings ce ON ce.chunk_id = c.id "
+                        f"WHERE ce.chunk_id IS NULL "
+                        f"AND COALESCE(c.content, '') != '' "
+                        f"{ce_mem_where}"
+                    ).fetchone()[0]
+                )
+            else:
+                drift["chunk_embeddings_missing"] = int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM memory_chunks c "
+                        "LEFT JOIN memory_chunk_embeddings ce ON ce.chunk_id = c.id "
+                        "WHERE ce.chunk_id IS NULL AND COALESCE(c.content, '') != ''"
+                    ).fetchone()[0]
+                )
+            drift["chunk_embeddings_orphan"] = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM memory_chunk_embeddings ce "
+                    "LEFT JOIN memory_chunks c ON c.id = ce.chunk_id "
+                    "WHERE c.id IS NULL"
+                ).fetchone()[0]
+            )
+            expected_cvec_dim: int | None = None
+            if "memory_chunk_vec_idx" in existing:
+                cvidx_cols = {
+                    r[1]
+                    for r in conn.execute(
+                        "PRAGMA table_info(memory_chunk_vec_idx)"
+                    ).fetchall()
+                }
+                if "dim" in cvidx_cols:
+                    row = conn.execute(
+                        "SELECT dim FROM memory_chunk_vec_idx WHERE id = 1"
+                    ).fetchone()
+                    if row and row[0]:
+                        expected_cvec_dim = int(row[0])
+            if "dim" in ce_cols:
+                cdim_clause = (
+                    "length(embedding) != dim * 4"
+                    + (f" OR dim != {expected_cvec_dim}" if expected_cvec_dim else "")
+                )
+                drift["chunk_embeddings_dim_mismatch"] = int(
+                    conn.execute(
+                        f"SELECT COUNT(*) FROM memory_chunk_embeddings WHERE {cdim_clause}"
+                    ).fetchone()[0]
+                )
+            elif expected_cvec_dim:
+                drift["chunk_embeddings_dim_mismatch"] = int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM memory_chunk_embeddings "
+                        "WHERE length(embedding) != ?",
+                        (expected_cvec_dim * 4,),
+                    ).fetchone()[0]
+                )
+            if "model_revision" in ce_cols:
+                drift["chunk_embeddings_mock_revision"] = int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM memory_chunk_embeddings "
+                        "WHERE LOWER(model_revision) LIKE 'mock-%' "
+                        "OR LOWER(model_revision) LIKE 'mock:%'"
+                    ).fetchone()[0]
+                )
+            if "memory_chunk_vec_keys" in existing:
+                drift["chunk_vec_keys_missing"] = int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM memory_chunk_embeddings ce "
+                        "JOIN memory_chunks c ON c.id = ce.chunk_id "
+                        "LEFT JOIN memory_chunk_vec_keys vk ON vk.chunk_id = ce.chunk_id "
+                        "WHERE vk.chunk_id IS NULL"
+                    ).fetchone()[0]
+                )
+                drift["chunk_vec_keys_orphan"] = int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM memory_chunk_vec_keys vk "
+                        "LEFT JOIN memory_chunk_embeddings ce ON ce.chunk_id = vk.chunk_id "
+                        "LEFT JOIN memory_chunks c ON c.id = vk.chunk_id "
+                        "WHERE ce.chunk_id IS NULL OR c.id IS NULL"
+                    ).fetchone()[0]
+                )
+
+            ce_issues = []
+            if drift["chunk_embeddings_missing"] > 0:
+                ce_issues.append(f"{drift['chunk_embeddings_missing']} missing")
+            if drift["chunk_embeddings_orphan"] > 0:
+                ce_issues.append(f"{drift['chunk_embeddings_orphan']} orphan")
+            if drift["chunk_embeddings_dim_mismatch"] > 0:
+                ce_issues.append(f"{drift['chunk_embeddings_dim_mismatch']} dim-mismatch")
+            if drift["chunk_embeddings_mock_revision"] > 0:
+                ce_issues.append(f"{drift['chunk_embeddings_mock_revision']} mock-revision")
+            if drift["chunk_vec_keys_missing"] > 0:
+                ce_issues.append(f"{drift['chunk_vec_keys_missing']} vec keys missing")
+            if drift["chunk_vec_keys_orphan"] > 0:
+                ce_issues.append(f"{drift['chunk_vec_keys_orphan']} vec keys orphan")
+            ce_count = int(
+                conn.execute("SELECT COUNT(*) FROM memory_chunk_embeddings").fetchone()[0]
+            )
+            result["tables"]["memory_chunk_embeddings"] = {
+                "count": ce_count,
+                "ok": not ce_issues,
+                "reason": ", ".join(ce_issues) if ce_issues else "populated",
+            }
+            if ce_issues:
+                result["all_healthy"] = False
+                result["stale_count"] += 1
+
+        if drift["null_tier_memories"] > 0:
+            result["all_healthy"] = False
+            result["stale_count"] += 1
+
+        result["drift"] = drift
     finally:
         safe_close_db(conn)
 
@@ -300,21 +603,48 @@ def backfill_incremental(
             stats["operations"].append({"op": "memories_fts", "result": "ok"})
 
         # 3. memory_embeddings
+        embeddings_rebuilt = False
         if not h["tables"]["memory_embeddings"]["ok"]:
-            _backfill_embeddings(conn)
+            n_emb = _backfill_embeddings(conn)
+            embeddings_rebuilt = n_emb is None or int(n_emb) > 0
             stats["operations"].append({"op": "memory_embeddings", "result": "rebuilt"})
         else:
             stats["operations"].append({"op": "memory_embeddings", "result": "ok"})
 
         # 4. memory_chunks
-        if not h["tables"]["memory_chunks"]["ok"]:
+        drift = h.get("drift", {})
+        chunks_rebuilt = False
+        if not h["tables"]["memory_chunks"]["ok"] or drift.get("unchunked_memories", 0) > 0:
             _backfill_chunks(conn)
+            chunks_rebuilt = True
             stats["operations"].append({"op": "memory_chunks", "result": "rebuilt"})
         else:
             stats["operations"].append({"op": "memory_chunks", "result": "ok"})
 
+        # 4b. memory_chunk_embeddings (must finish BEFORE vec rebuild — Rule 3)
+        chunk_emb_rebuilt = False
+        chunk_emb_info = h["tables"].get("memory_chunk_embeddings")
+        if (
+            chunks_rebuilt
+            or (chunk_emb_info is not None and not chunk_emb_info["ok"])
+            or drift.get("chunk_embeddings_missing", 0) > 0
+            or drift.get("chunk_embeddings_dim_mismatch", 0) > 0
+            or drift.get("chunk_embeddings_mock_revision", 0) > 0
+        ):
+            n_ce = _backfill_chunk_embeddings(conn)
+            chunk_emb_rebuilt = n_ce is None or int(n_ce) > 0
+            stats["operations"].append(
+                {"op": "memory_chunk_embeddings", "result": "rebuilt", "count": n_ce}
+            )
+        else:
+            stats["operations"].append({"op": "memory_chunk_embeddings", "result": "ok"})
+
         # 5. memory_chunks_fts
-        if not h["tables"]["memory_chunks_fts"]["ok"]:
+        if (
+            chunks_rebuilt
+            or not h["tables"]["memory_chunks_fts"]["ok"]
+            or drift.get("chunks_fts_missing", 0) > 0
+        ):
             _backfill_chunks_fts(conn)
             stats["operations"].append({"op": "memory_chunks_fts", "result": "rebuilt"})
         else:
@@ -357,15 +687,28 @@ def backfill_incremental(
     finally:
         safe_close_db(conn)
 
-    # 9. Vector index (must run outside pool connection to avoid lock conflicts)
+    # 9. Vector indexes (must run strictly AFTER commit + close to avoid lock conflicts — Rule 3)
     if (
-        not h["tables"]["memory_vec_idx"]["ok"]
+        embeddings_rebuilt
+        or not h["tables"]["memory_vec_idx"]["ok"]
         or not h["tables"]["memory_vec_keys"]["ok"]
     ):
         _backfill_vec_index_raw(db_path)
         stats["operations"].append({"op": "vec_index", "result": "rebuilt"})
     else:
         stats["operations"].append({"op": "vec_index", "result": "ok"})
+
+    if (
+        chunks_rebuilt
+        or chunk_emb_rebuilt
+        or drift.get("chunk_vec_keys_missing", 0) > 0
+        or drift.get("chunk_vec_keys_orphan", 0) > 0
+        or drift.get("chunk_embeddings_orphan", 0) > 0
+    ):
+        _backfill_chunk_vec_index_raw(db_path)
+        stats["operations"].append({"op": "chunk_vec_index", "result": "rebuilt"})
+    else:
+        stats["operations"].append({"op": "chunk_vec_index", "result": "ok"})
 
     stats["result"] = "completed"
     rebuilt = [op for op in stats["operations"] if op["result"] == "rebuilt"]
@@ -448,6 +791,10 @@ def backfill_full(
                     "SELECT name FROM sqlite_master WHERE type='table'"
                 ).fetchall()
             }
+            if "memory_chunk_vec_keys" in tables:
+                conn.execute("DELETE FROM memory_chunk_vec_keys")
+            if "memory_chunk_embeddings" in tables:
+                conn.execute("DELETE FROM memory_chunk_embeddings")
             if "memory_chunks" in tables:
                 conn.execute("DELETE FROM memory_chunks")
             if "memory_chunks_fts" in tables:
@@ -480,6 +827,11 @@ def backfill_full(
         _backfill_chunks_fts(conn)
         stats["operations"].append({"op": "memory_chunks_fts", "result": "rebuilt"})
 
+        n_ce = _backfill_chunk_embeddings(conn)
+        stats["operations"].append(
+            {"op": "memory_chunk_embeddings", "result": "rebuilt", "count": n_ce}
+        )
+
         # 2026-06-19: pass commit_every / progress_every so the
         # 2-3 hour LLM run is killable and observable.
         n_facts = _backfill_kg_facts(
@@ -511,9 +863,11 @@ def backfill_full(
     finally:
         safe_close_db(conn)
 
-    # Vector index (runs outside pool connection)
+    # Vector indexes (must run strictly AFTER commit + close — Rule 3)
     _backfill_vec_index_raw(db_path)
     stats["operations"].append({"op": "vec_index", "result": "rebuilt"})
+    _backfill_chunk_vec_index_raw(db_path)
+    stats["operations"].append({"op": "chunk_vec_index", "result": "rebuilt"})
 
     stats["result"] = "completed"
     _run_post_backfill_cleanup(db_path, stats)

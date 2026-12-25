@@ -98,38 +98,116 @@ def _backfill_fts(conn, tenant_id: str | None = None):
     logger.info("FTS backfilled: %d rows", len(rows))
 
 
+def _is_mock_revision_str(rev: str | None) -> bool:
+    """Return True if *rev* identifies a synthetic/mock embedding revision."""
+    if not rev:
+        return False
+    low = str(rev).lower()
+    return low.startswith("mock-") or low.startswith("mock:")
+
+
 def _backfill_embeddings(conn, tenant_id: str | None = None):
-    """Batch-encode all memories into memory_embeddings."""
+    """Batch-encode missing, dim-mismatched, or mock-revision memories into memory_embeddings.
+
+    Always triggers ``es._ensure_model()`` so fresh CLI invocations load the
+    configured embedding model instead of silently skipping. Preserves each
+    memory's own ``memories.tenant_id`` when ``tenant_id`` is None.
+    """
     try:
-        from infra.embedding_search import get_embedding_search
+        from infra.embedding_search import _is_mock_model, get_embedding_search
 
         es = get_embedding_search()
-        if es.model is None:
+        if not es._ensure_model():
             logger.warning("Embedding model unavailable — skipping embeddings backfill")
-            return
+            return 0
     except Exception as e:
         logger.warning("Cannot load embedding model: %s", e)
-        return
+        return 0
 
-    if tenant_id is not None:
-        rows = conn.execute(
-            "SELECT id, content FROM memories WHERE deleted_at IS NULL AND tenant_id = ?",
-            (tenant_id,),
-        ).fetchall()
-    else:
-        rows = conn.execute(
-            "SELECT id, content FROM memories WHERE deleted_at IS NULL"
-        ).fetchall()
+    if not _has_table(conn, "memories") or not _has_table(conn, "memory_embeddings"):
+        return 0
+
+    expected_dim = int(es.model.dim)
+    expected_rev = (
+        es._effective_model_revision()
+        if hasattr(es, "_effective_model_revision")
+        else str(getattr(es, "_model_revision", ""))
+    )
+    is_real_model = not _is_mock_model(es.model)
+
+    mem_cols = {
+        r[1] for r in conn.execute("PRAGMA table_info(memories)").fetchall()
+    }
+    has_mem_tenant = "tenant_id" in mem_cols
+    has_deleted_at = "deleted_at" in mem_cols
+    where_parts = ["deleted_at IS NULL"] if has_deleted_at else []
+    params: list = []
+    if tenant_id is not None and has_mem_tenant:
+        where_parts.append("tenant_id = ?")
+        params.append(tenant_id)
+    where_sql = f"WHERE {' AND '.join(where_parts)}" if where_parts else ""
+    tenant_expr = "tenant_id" if has_mem_tenant else "'default'"
+    rows = conn.execute(
+        f"SELECT id, content, {tenant_expr} FROM memories {where_sql}",
+        params,
+    ).fetchall()
     if not rows:
-        return
+        return 0
 
-    items = [(mid, content) for mid, content in rows if content]
-    written = es.index_embeddings_batch(conn, items, tenant_id=tenant_id or "default")
+    emb_cols = {
+        r[1] for r in conn.execute("PRAGMA table_info(memory_embeddings)").fetchall()
+    }
+    has_emb_dim = "dim" in emb_cols
+    has_emb_rev = "model_revision" in emb_cols
+    dim_expr = "dim" if has_emb_dim else "NULL"
+    rev_expr = "model_revision" if has_emb_rev else "NULL"
+    existing_meta: dict[str, tuple[int | None, int | None, str]] = {}
+    for mid, dim, blob_len, rev in conn.execute(
+        f"SELECT memory_id, {dim_expr}, length(embedding), {rev_expr} FROM memory_embeddings"
+    ).fetchall():
+        existing_meta[mid] = (dim, blob_len, rev or "")
+
+    by_tenant: dict[str, list[tuple[str, str]]] = {}
+    for mid, content, row_tenant in rows:
+        if not content:
+            continue
+        meta = existing_meta.get(mid)
+        needs_embed = False
+        if meta is None:
+            needs_embed = True
+        else:
+            stored_dim, stored_len, stored_rev = meta
+            dim_bad = (has_emb_dim and stored_dim != expected_dim) or (
+                stored_len != expected_dim * 4
+            )
+            rev_bad = has_emb_rev and is_real_model and (
+                not stored_rev
+                or _is_mock_revision_str(stored_rev)
+                or (expected_rev and stored_rev != expected_rev)
+            )
+            if dim_bad or rev_bad:
+                needs_embed = True
+        if needs_embed:
+            eff_tenant = tenant_id if tenant_id is not None else (row_tenant or "default")
+            by_tenant.setdefault(eff_tenant, []).append((mid, content))
+
+    if not by_tenant:
+        logger.info("Embeddings backfill: all %d active memories up to date", len(rows))
+        return 0
+
+    written = 0
+    for eff_tenant, items in by_tenant.items():
+        written += int(es.index_embeddings_batch(conn, items, tenant_id=eff_tenant) or 0)
     logger.info("Embeddings backfilled: %d rows", written)
+    return written
 
 
 def _backfill_chunks(conn, tenant_id: str | None = None):
-    """Create memory_chunks for all memories that lack them."""
+    """Incrementally create memory_chunks for active memories lacking them.
+
+    Never early-returns when ``memory_chunks`` is already non-empty; preserves
+    each memory's own ``memories.tenant_id`` when the column exists.
+    """
     try:
         from search.chunk_index import _qw5_index_chunks_for
     except ImportError:
@@ -137,65 +215,228 @@ def _backfill_chunks(conn, tenant_id: str | None = None):
             from search_pipeline import _qw5_index_chunks_for
         except ImportError:
             logger.warning("Cannot import _qw5_index_chunks_for — skipping chunks")
-            return
+            return 0
 
-    if tenant_id is not None:
-        rows = conn.execute(
-            "SELECT id, content FROM memories WHERE deleted_at IS NULL AND tenant_id = ?",
-            (tenant_id,),
-        ).fetchall()
-    else:
-        rows = conn.execute(
-            "SELECT id, content FROM memories WHERE deleted_at IS NULL"
-        ).fetchall()
+    if not _has_table(conn, "memories"):
+        return 0
+
+    mem_cols = {
+        r[1] for r in conn.execute("PRAGMA table_info(memories)").fetchall()
+    }
+    has_mem_tenant = "tenant_id" in mem_cols
+    has_deleted_at = "deleted_at" in mem_cols
+    where_parts = ["deleted_at IS NULL"] if has_deleted_at else []
+    params: list = []
+    if tenant_id is not None and has_mem_tenant:
+        where_parts.append("tenant_id = ?")
+        params.append(tenant_id)
+    where_sql = f"WHERE {' AND '.join(where_parts)}" if where_parts else ""
+    tenant_expr = "tenant_id" if has_mem_tenant else "'default'"
+    rows = conn.execute(
+        f"SELECT id, content, {tenant_expr} FROM memories {where_sql}",
+        params,
+    ).fetchall()
+
+    existing_parents: set[str] = set()
+    if _has_table(conn, "memory_chunks"):
+        existing_parents = {
+            r[0]
+            for r in conn.execute("SELECT DISTINCT parent_id FROM memory_chunks").fetchall()
+        }
+
     count = 0
-    for mem_id, content in rows:
+    for mem_id, content, row_tenant in rows:
+        if not content or mem_id in existing_parents:
+            continue
+        eff_tenant = tenant_id if tenant_id is not None else (row_tenant or "default")
+        try:
+            _qw5_index_chunks_for(conn, mem_id, content, tenant_id=eff_tenant)
+            count += 1
+        except Exception as e:
+            logger.warning("Chunk backfill failed for %s: %s", mem_id, e)
+    logger.info("Chunks backfilled: %d memories processed", count)
+    return count
+
+
+def _backfill_chunk_embeddings(conn, tenant_id: str | None = None) -> int:
+    """Populate missing, dim-mismatched, or mock-revision rows in memory_chunk_embeddings."""
+    if not _has_table(conn, "memory_chunks") or not _has_table(
+        conn, "memory_chunk_embeddings"
+    ):
+        return 0
+    try:
+        from infra.embedding_search import _is_mock_model, get_embedding_search
+
+        es = get_embedding_search()
+        if not es._ensure_model():
+            logger.warning(
+                "Embedding model unavailable — skipping chunk embeddings backfill"
+            )
+            return 0
+    except Exception as e:
+        logger.warning("Cannot load embedding model for chunk embeddings: %s", e)
+        return 0
+
+    expected_dim = int(es.model.dim)
+    expected_rev = (
+        es._effective_model_revision()
+        if hasattr(es, "_effective_model_revision")
+        else str(getattr(es, "_model_revision", ""))
+    )
+    is_real_model = not _is_mock_model(es.model)
+
+    has_memories = _has_table(conn, "memories")
+    mem_cols = (
+        {r[1] for r in conn.execute("PRAGMA table_info(memories)").fetchall()}
+        if has_memories
+        else set()
+    )
+    join_sql = "JOIN memories m ON m.id = c.parent_id" if has_memories else ""
+    where_parts: list[str] = []
+    params: list = []
+    if has_memories and "deleted_at" in mem_cols:
+        where_parts.append("m.deleted_at IS NULL")
+    if tenant_id is not None and has_memories and "tenant_id" in mem_cols:
+        where_parts.append("m.tenant_id = ?")
+        params.append(tenant_id)
+    where_sql = f"WHERE {' AND '.join(where_parts)}" if where_parts else ""
+
+    ce_cols = {
+        r[1]
+        for r in conn.execute("PRAGMA table_info(memory_chunk_embeddings)").fetchall()
+    }
+    has_ce_dim = "dim" in ce_cols
+    has_ce_rev = "model_revision" in ce_cols
+    ce_dim_expr = "e.dim" if has_ce_dim else "NULL"
+    ce_rev_expr = "e.model_revision" if has_ce_rev else "NULL"
+
+    rows = conn.execute(
+        f"""
+        SELECT c.id, c.parent_id, c.content, e.chunk_id, {ce_dim_expr},
+               length(e.embedding), {ce_rev_expr}
+        FROM memory_chunks c
+        {join_sql}
+        LEFT JOIN memory_chunk_embeddings e ON e.chunk_id = c.id
+        {where_sql}
+        """,
+        params,
+    ).fetchall()
+
+    to_embed: list[dict] = []
+    for cid, pid, content, e_cid, e_dim, e_len, e_rev in rows:
         if not content:
             continue
-        existing = conn.execute(
-            "SELECT COUNT(*) FROM memory_chunks WHERE parent_id = ?", (mem_id,)
-        ).fetchone()[0]
-        if existing == 0:
-            try:
-                _qw5_index_chunks_for(conn, mem_id, content, tenant_id=tenant_id or "default")
-                count += 1
-            except Exception as e:
-                logger.warning("Chunk backfill failed for %s: %s", mem_id, e)
-    logger.info("Chunks backfilled: %d memories processed", count)
+        rev = e_rev or ""
+        needs_embed = (
+            e_cid is None
+            or (has_ce_dim and e_dim != expected_dim)
+            or e_len != expected_dim * 4
+            or (
+                has_ce_rev
+                and is_real_model
+                and (
+                    not rev
+                    or _is_mock_revision_str(rev)
+                    or (expected_rev and rev != expected_rev)
+                )
+            )
+        )
+        if needs_embed:
+            to_embed.append({"chunk_id": cid, "parent_id": pid, "content": content})
+
+    if not to_embed:
+        logger.info("Chunk embeddings backfill: all chunks up to date")
+        return 0
+
+    written = 0
+    for i in range(0, len(to_embed), 256):
+        batch = to_embed[i : i + 256]
+        written += int(es.index_chunk_embeddings_batch(conn, batch) or 0)
+    logger.info("Chunk embeddings backfilled: %d rows", written)
+    return written
 
 
 def _backfill_chunks_fts(conn):
-    """Populate memory_chunks_fts from memory_chunks."""
+    """Populate missing memory_chunks_fts rows from memory_chunks (heals partial drift)."""
+    if not _has_table(conn, "memory_chunks") or not _has_table(
+        conn, "memory_chunks_fts"
+    ):
+        return 0
     try:
-        existing = conn.execute("SELECT COUNT(*) FROM memory_chunks_fts").fetchone()[0]
+        fts_sql_row = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='memory_chunks_fts'"
+        ).fetchone()
+        fts_sql = (fts_sql_row[0] or "").lower() if fts_sql_row else ""
+        is_external = (
+            "content=memory_chunks" in fts_sql or "content='memory_chunks'" in fts_sql
+        )
+        fts_cols = {
+            row[1]
+            for row in conn.execute("PRAGMA table_info(memory_chunks_fts)").fetchall()
+        }
+        has_parent_idx = "parent_id" in fts_cols and "chunk_idx" in fts_cols
+        cols_sel = (
+            "c.id, c.content, c.parent_id, c.chunk_idx"
+            if has_parent_idx
+            else "c.id, c.content"
+        )
+
+        if is_external and _has_table(conn, "memory_chunks_fts_docsize"):
+            rows = conn.execute(
+                f"SELECT {cols_sel} FROM memory_chunks c "
+                "WHERE c.id NOT IN (SELECT id FROM memory_chunks_fts_docsize)"
+            ).fetchall()
+        elif not is_external:
+            rows = conn.execute(
+                f"SELECT {cols_sel} FROM memory_chunks c "
+                "WHERE c.id NOT IN (SELECT rowid FROM memory_chunks_fts)"
+            ).fetchall()
+        else:
+            conn.execute(
+                "INSERT INTO memory_chunks_fts(memory_chunks_fts) VALUES('rebuild')"
+            )
+            logger.info("Chunks FTS rebuilt via VALUES('rebuild')")
+            return 0
     except Exception as e:
         logger.warning("_backfill_chunks_fts failed: %s", e)
-        return
-    if existing > 0:
-        return
+        return 0
 
-    rows = conn.execute("SELECT id, content FROM memory_chunks").fetchall()
-    for cid, content in rows:
-        if content:
-            try:
+    inserted = 0
+    for row in rows:
+        cid, content = row[0], row[1]
+        if not content:
+            continue
+        try:
+            if has_parent_idx:
+                conn.execute(
+                    "INSERT INTO memory_chunks_fts(rowid, content, parent_id, chunk_idx) "
+                    "VALUES (?, ?, ?, ?)",
+                    (cid, content, row[2], row[3]),
+                )
+            else:
                 conn.execute(
                     "INSERT INTO memory_chunks_fts(rowid, content) VALUES (?, ?)",
                     (cid, content),
                 )
-            except Exception as e:
-                logger.warning("_backfill_chunks_fts failed: %s", e)
-    logger.info("Chunks FTS backfilled: %d rows", len(rows))
+            inserted += 1
+        except Exception as e:
+            logger.warning("_backfill_chunks_fts failed for chunk %s: %s", cid, e)
+    logger.info("Chunks FTS backfilled: %d missing rows", inserted)
+    return inserted
 
 
 def _backfill_backlinks(conn):
-    """Rebuild backlinks from [[wiki-links]] in memory content."""
+    """Incrementally backfill backlinks from [[wiki-links]] without duplicates."""
+    if not _has_table(conn, "backlinks") or not _has_table(conn, "memories"):
+        return 0
     try:
-        existing = conn.execute("SELECT COUNT(*) FROM backlinks").fetchone()[0]
+        existing_edges = {
+            (r[0], r[1])
+            for r in conn.execute("SELECT source_id, target_id FROM backlinks").fetchall()
+        }
     except Exception as e:
         logger.warning("_backfill_backlinks failed: %s", e)
-        return
-    if existing > 0:
-        return
+        return 0
 
     rows = conn.execute(
         "SELECT id, content, source_file FROM memories WHERE deleted_at IS NULL"
@@ -210,15 +451,17 @@ def _backfill_backlinks(conn):
             target = (
                 link.split("|")[0].strip().replace(".md", "").lower().replace("\\", "/")
             )
-            if target in all_ids and target != mid:
+            if target in all_ids and target != mid and (mid, target) not in existing_edges:
                 try:
                     from save.backlinks import insert_backlink
 
                     insert_backlink(conn, mid, target)
+                    existing_edges.add((mid, target))
                     count += 1
                 except Exception as e:
                     logger.warning("_backfill_backlinks failed: %s", e)
     logger.info("Backlinks backfilled: %d links", count)
+    return count
 
 
 def _backfill_vec_index_raw(db_path: Path):
@@ -236,11 +479,29 @@ def _backfill_vec_index_raw(db_path: Path):
         logger.warning("Vector index rebuild failed: %s", e)
 
 
+def _backfill_chunk_vec_index_raw(db_path: Path):
+    """Build chunk-level usearch vector index from memory_chunk_embeddings.
+
+    Runs outside the connection pool to avoid lock conflicts —
+    rebuild_chunk_vec_index opens its own connections internally.
+    """
+    try:
+        from rebuild_vec_index import rebuild_chunk_vec_index
+
+        stats = rebuild_chunk_vec_index(str(db_path))
+        logger.info("Chunk vector index rebuilt: %s", stats.get("n_indexed", 0))
+    except Exception as e:
+        logger.warning("Chunk vector index rebuild failed: %s", e)
+
+
 def _backfill_crdt_vectors(conn: AnyConnection) -> dict:
     """Backfill version vectors and logical clocks for memories lacking them."""
-
+    _predicate = (
+        "(version_vector IS NULL OR version_vector = '{}') "
+        "AND COALESCE(logical_clock, 0) = 0"
+    )
     missing_row = conn.execute(
-        "SELECT COUNT(*) FROM memories WHERE tier IS NULL"
+        f"SELECT COUNT(*) FROM memories WHERE {_predicate}"
     ).fetchone()
     missing = int(missing_row[0]) if missing_row is not None else 0
 
@@ -254,7 +515,7 @@ def _backfill_crdt_vectors(conn: AnyConnection) -> dict:
     count = 0
 
     rows = conn.execute(
-        "SELECT id, created_at FROM memories WHERE version_vector = '{}' AND logical_clock = 0"
+        f"SELECT id, created_at FROM memories WHERE {_predicate}"
     ).fetchall()
 
     from save.pipeline import update_memory_columns

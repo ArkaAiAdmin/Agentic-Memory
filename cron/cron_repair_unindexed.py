@@ -15,6 +15,8 @@ pending.
 
 from __future__ import annotations
 
+import argparse
+import json
 import logging
 import os
 import sqlite3
@@ -22,6 +24,10 @@ import sys
 from pathlib import Path
 
 from typing import Any
+
+# Default cap on per-note indexing tasks enqueued in a single cron run so
+# repair never floods tens of thousands of synchronous INSERT+COMMIT rows.
+DEFAULT_MAX_BATCH = 200
 
 # Ensure repo root is on sys.path for imports.
 _repo_root = Path(__file__).resolve().parent.parent
@@ -108,6 +114,7 @@ def _eligible_active_memory_ids(conn) -> list[str]:
         for row in conn.execute(
             "SELECT id FROM memories "
             "WHERE deleted_at IS NULL "
+            "AND COALESCE(content, '') != '' "
             "AND created_at < datetime('now', '-1 hour')"
         ).fetchall()
     ]
@@ -126,6 +133,7 @@ def inspect_vec_index_health(
         eligible_active_count = conn.execute(
             "SELECT COUNT(*) FROM memories "
             "WHERE deleted_at IS NULL "
+            "AND COALESCE(content, '') != '' "
             "AND created_at < datetime('now', '-1 hour')"
         ).fetchone()[0]
 
@@ -266,6 +274,7 @@ def find_unindexed_memories(
                 "LEFT JOIN memory_embeddings e ON e.memory_id = m.id "
                 "WHERE e.memory_id IS NULL "
                 "AND m.deleted_at IS NULL "
+                "AND COALESCE(m.content, '') != '' "
                 "AND m.created_at < datetime('now', '-1 hour')"
             ).fetchall()
         ]
@@ -300,7 +309,7 @@ def find_unindexed_memories(
 def find_unvectorized_memories(conn) -> list[str]:
     """Find memory IDs that exist but lack vec_keys.
 
-    Only considers memories older than 1 hour.
+    Only considers active non-empty memories older than 1 hour.
     """
     try:
         return [row[0] for row in conn.execute(
@@ -308,6 +317,7 @@ def find_unvectorized_memories(conn) -> list[str]:
             "LEFT JOIN memory_vec_keys v ON v.memory_id = m.id "
             "WHERE v.memory_id IS NULL "
             "AND m.deleted_at IS NULL "
+            "AND COALESCE(m.content, '') != '' "
             "AND m.created_at < datetime('now', '-1 hour')"
         ).fetchall()]
     except Exception as exc:
@@ -318,21 +328,212 @@ def find_unvectorized_memories(conn) -> list[str]:
 def cleanup_permanently_failed_tasks(conn, days: int = 7) -> int:
     """Remove permanently-failed tasks older than `days` days.
 
+    Preserves any caller-owned outer transaction using a SAVEPOINT.
     Returns the number of rows deleted.
     """
+    safe_days = max(0, int(days))
+    in_outer = bool(getattr(conn, "in_transaction", False))
+    sp_open = False
     try:
+        if in_outer:
+            conn.execute("SAVEPOINT repair_cleanup_failed_sp")
+            sp_open = True
         cur = conn.execute(
             "DELETE FROM task_queue "
             "WHERE status = 'failed' "
             "AND attempts >= max_attempts "
             "AND created_at < datetime('now', ?)",
-            (f"-{days} days",),
+            (f"-{safe_days} days",),
         )
-        conn.commit()
-        return cur.rowcount
+        deleted = int(cur.rowcount or 0)
+        if sp_open:
+            conn.execute("RELEASE SAVEPOINT repair_cleanup_failed_sp")
+        else:
+            conn.commit()
+        return deleted
     except Exception as exc:
+        if sp_open:
+            try:
+                conn.execute("ROLLBACK TO SAVEPOINT repair_cleanup_failed_sp")
+                conn.execute("RELEASE SAVEPOINT repair_cleanup_failed_sp")
+            except Exception:
+                pass
         logger.warning("cleanup_permanently_failed_tasks failed: %s", exc)
         return 0
+
+
+def _fetch_memory_payloads(conn, memory_ids: list[str]) -> tuple[dict[str, dict[str, Any]], int]:
+    """Fetch ``{memory_id, content, tenant_id}`` payloads in bounded SQL chunks.
+
+    Returns ``(payloads_by_id, skipped_empty_content)``. Gracefully defaults
+    ``tenant_id`` to ``'default'`` on legacy/test schemas without that column.
+    """
+    if not memory_ids:
+        return {}, 0
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(memories)").fetchall()}
+    has_tenant = "tenant_id" in cols
+    tenant_expr = "COALESCE(tenant_id, 'default')" if has_tenant else "'default'"
+    has_deleted = "deleted_at" in cols
+    deleted_clause = " AND deleted_at IS NULL" if has_deleted else ""
+
+    payloads: dict[str, dict[str, Any]] = {}
+    skipped_empty = 0
+    chunk_size = 900
+    for start in range(0, len(memory_ids), chunk_size):
+        chunk = memory_ids[start : start + chunk_size]
+        ph = ",".join("?" for _ in chunk)
+        rows = conn.execute(
+            f"SELECT id, content, {tenant_expr} FROM memories "
+            f"WHERE id IN ({ph}){deleted_clause}",
+            chunk,
+        ).fetchall()
+        for mid, content, tenant_id in rows:
+            if not content:
+                skipped_empty += 1
+                continue
+            payloads[mid] = {
+                "memory_id": mid,
+                "content": content,
+                "tenant_id": tenant_id or "default",
+            }
+    return payloads, skipped_empty
+
+
+def _has_active_vec_rebuild(conn) -> bool:
+    """Return True if a ``vec_index_rebuild`` task is already pending or processing."""
+    row = conn.execute(
+        "SELECT 1 FROM task_queue "
+        "WHERE task_type = 'vec_index_rebuild' "
+        "AND status IN ('pending', 'processing') "
+        "LIMIT 1"
+    ).fetchone()
+    return row is not None
+
+
+def _canonicalize_payload(raw: str | dict[str, Any]) -> tuple[str, str | None]:
+    """Return ``(canonical_json, memory_id_or_none)`` for deduplication."""
+    if isinstance(raw, dict):
+        obj: Any = raw
+        canonical = json.dumps(raw, sort_keys=True, default=str)
+    else:
+        try:
+            obj = json.loads(raw)
+            canonical = json.dumps(obj, sort_keys=True, default=str)
+        except (TypeError, ValueError):
+            obj = None
+            canonical = str(raw)
+    mem_id = obj.get("memory_id") if isinstance(obj, dict) else None
+    return canonical, (str(mem_id) if mem_id is not None else None)
+
+
+def _batch_enqueue_tasks(
+    conn,
+    tasks: list[tuple[str, dict[str, Any], int]],
+    *,
+    vec_rebuild_task: tuple[dict[str, Any], int] | None = None,
+) -> dict[str, Any]:
+    """Deduplicate and insert ``(task_type, payload, priority)`` rows in one transaction.
+
+    Checks active ``vec_index_rebuild`` tasks (``pending`` or ``processing``)
+    inside the same ``BEGIN IMMEDIATE`` / ``SAVEPOINT`` transaction to close
+    TOCTOU races, and deduplicates against both ``pending`` and ``processing``
+    rows using canonicalized JSON and ``(task_type, memory_id)``.
+    """
+    if not tasks and vec_rebuild_task is None:
+        return {
+            "count": 0,
+            "vec_rebuild_inserted": False,
+            "inserted_memory_ids": set(),
+        }
+
+    in_outer = bool(getattr(conn, "in_transaction", False))
+    if in_outer:
+        conn.execute("SAVEPOINT repair_batch_enqueue_sp")
+        sp_open = True
+    else:
+        conn.execute("BEGIN IMMEDIATE")
+        sp_open = False
+
+    try:
+        all_tasks = list(tasks)
+        if vec_rebuild_task is not None and not _has_active_vec_rebuild(conn):
+            vr_payload, vr_priority = vec_rebuild_task
+            all_tasks.insert(0, ("vec_index_rebuild", vr_payload, vr_priority))
+
+        if not all_tasks:
+            if sp_open:
+                conn.execute("RELEASE SAVEPOINT repair_batch_enqueue_sp")
+            else:
+                conn.commit()
+            return {
+                "count": 0,
+                "vec_rebuild_inserted": False,
+                "inserted_memory_ids": set(),
+            }
+
+        serialized: list[tuple[str, str, int, str | None]] = []
+        for task_type, payload, priority in all_tasks:
+            canonical, mem_id = _canonicalize_payload(payload)
+            serialized.append((task_type, canonical, int(priority), mem_id))
+        task_types = sorted({t[0] for t in serialized})
+
+        ph = ",".join("?" for _ in task_types)
+        existing_canonical: set[tuple[str, str]] = set()
+        existing_mem_ids: set[tuple[str, str]] = set()
+        for row_type, row_payload in conn.execute(
+            f"SELECT task_type, payload FROM task_queue "
+            f"WHERE status IN ('pending', 'processing') AND task_type IN ({ph})",
+            task_types,
+        ).fetchall():
+            canon, mem_id = _canonicalize_payload(row_payload)
+            existing_canonical.add((row_type, canon))
+            if mem_id is not None:
+                existing_mem_ids.add((row_type, mem_id))
+
+        to_insert: list[tuple[str, str, int]] = []
+        seen_canonical: set[tuple[str, str]] = set()
+        seen_mem_ids: set[tuple[str, str]] = set()
+        vec_rebuild_inserted = False
+        inserted_memory_ids: set[str] = set()
+        for task_type, payload_json, priority, mem_id in serialized:
+            key = (task_type, payload_json)
+            mem_key = (task_type, mem_id) if mem_id is not None else None
+            if (
+                key in existing_canonical
+                or key in seen_canonical
+                or (mem_key is not None and (mem_key in existing_mem_ids or mem_key in seen_mem_ids))
+            ):
+                continue
+            seen_canonical.add(key)
+            if mem_key is not None:
+                seen_mem_ids.add(mem_key)
+                inserted_memory_ids.add(mem_id)
+            if task_type == "vec_index_rebuild":
+                vec_rebuild_inserted = True
+            to_insert.append((task_type, payload_json, priority))
+
+        if to_insert:
+            conn.executemany(
+                "INSERT INTO task_queue (task_type, payload, priority) VALUES (?, ?, ?)",
+                to_insert,
+            )
+
+        if sp_open:
+            conn.execute("RELEASE SAVEPOINT repair_batch_enqueue_sp")
+        else:
+            conn.commit()
+        return {
+            "count": len(to_insert),
+            "vec_rebuild_inserted": vec_rebuild_inserted,
+            "inserted_memory_ids": inserted_memory_ids,
+        }
+    except Exception:
+        if sp_open:
+            conn.execute("ROLLBACK TO SAVEPOINT repair_batch_enqueue_sp")
+            conn.execute("RELEASE SAVEPOINT repair_batch_enqueue_sp")
+        else:
+            conn.rollback()
+        raise
 
 
 def repair_unindexed(
@@ -340,11 +541,27 @@ def repair_unindexed(
     *,
     expected_model_id: str | None = None,
     expected_dim: int | None = None,
+    max_batch: int = DEFAULT_MAX_BATCH,
 ) -> dict:
-    """Main repair logic. Returns a summary dict."""
-    from background.background_queue import init_task_queue, enqueue_task
+    """Main repair logic with bounded single-transaction batch enqueue.
 
-    init_task_queue(conn)
+    Emits ``{"memory_id": id, "content": content, "tenant_id": tenant_id}``
+    matching ``background/background_worker.py`` handlers. When
+    ``inspect_vec_index_health`` reports an unhealthy index (e.g., dim/count
+    mismatch), enqueues a single deduplicated ``vec_index_rebuild`` task plus
+    at most ``max_batch`` ``embedding_index`` tasks instead of ``3 * N`` tasks.
+    """
+    from background.background_queue import init_task_queue
+
+    has_task_queue = (
+        conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_queue'"
+        ).fetchone()
+        is not None
+    )
+    if not has_task_queue:
+        init_task_queue(conn)
+    safe_max_batch = max(0, int(max_batch))
 
     health = inspect_vec_index_health(
         conn,
@@ -359,28 +576,55 @@ def repair_unindexed(
         )
     )
     unvectorized = set(find_unvectorized_memories(conn))
-    all_needing_repair = unindexed | unvectorized
+    all_needing_repair = sorted(unindexed | unvectorized)
+    capped = len(all_needing_repair) > safe_max_batch
+    batch_ids = all_needing_repair[:safe_max_batch]
 
-    enqueued = 0
-    for note_id in all_needing_repair:
-        try:
-            if note_id in unindexed or note_id in unvectorized:
-                enqueue_task(conn, "embedding_index", {"note_id": note_id})
-                enqueue_task(conn, "kg_and_fact_index", {"note_id": note_id})
-            enqueue_task(conn, "semantic_backlinks", {"note_id": note_id})
-            enqueued += 1
-        except Exception as exc:
-            logger.warning(
-                "repair_unindexed: failed to enqueue tasks for %s: %s",
-                note_id, exc,
-            )
+    payloads_by_id, skipped_empty = _fetch_memory_payloads(conn, batch_ids)
 
+    tasks_to_enqueue: list[tuple[str, dict[str, Any], int]] = []
+    vec_rebuild_task: tuple[dict[str, Any], int] | None = None
+
+    if not health["healthy"]:
+        reasons_tag = ",".join(str(r) for r in health.get("reasons", [])[:5])
+        vec_rebuild_task = (
+            {
+                "force": True,
+                "reason": f"repair_unindexed:{reasons_tag or 'unhealthy'}",
+            },
+            10,
+        )
+        for memory_id in batch_ids:
+            payload = payloads_by_id.get(memory_id)
+            if payload is None:
+                continue
+            tasks_to_enqueue.append(("embedding_index", payload, 0))
+    else:
+        for memory_id in batch_ids:
+            payload = payloads_by_id.get(memory_id)
+            if payload is None:
+                continue
+            if memory_id in unindexed or memory_id in unvectorized:
+                tasks_to_enqueue.append(("embedding_index", payload, 0))
+                tasks_to_enqueue.append(("kg_and_fact_index", payload, 0))
+            tasks_to_enqueue.append(("semantic_backlinks", payload, 0))
+
+    batch_result = _batch_enqueue_tasks(
+        conn,
+        tasks_to_enqueue,
+        vec_rebuild_task=vec_rebuild_task,
+    )
     cleaned = cleanup_permanently_failed_tasks(conn)
 
     summary = {
         "unindexed_found": len(unindexed),
         "unvectorized_found": len(unvectorized),
-        "total_repaired": enqueued,
+        "total_repaired": len(batch_result["inserted_memory_ids"]),
+        "tasks_enqueued": batch_result["count"],
+        "vec_index_rebuild_enqueued": batch_result["vec_rebuild_inserted"],
+        "max_batch": safe_max_batch,
+        "capped": capped,
+        "skipped_empty_content": skipped_empty,
         "stale_tasks_cleaned": cleaned,
         "vec_index_health": health,
     }
@@ -388,9 +632,21 @@ def repair_unindexed(
     return summary
 
 
-def main():
+def main(argv: list[str] | None = None):
     """Entry point when run as a standalone cron script."""
     logging.basicConfig(level=logging.INFO)
+    parser = argparse.ArgumentParser(
+        description="Repair unindexed/unvectorized memories in bounded batches."
+    )
+    parser.add_argument(
+        "--max-batch",
+        type=int,
+        default=DEFAULT_MAX_BATCH,
+        help=f"Maximum memories to enqueue per run (default: {DEFAULT_MAX_BATCH}).",
+    )
+    args = parser.parse_args(argv)
+    if args.max_batch < 0:
+        parser.error("--max-batch must be >= 0")
 
     # Flock protection: ensure only one instance runs at a time.
     try:
@@ -411,7 +667,7 @@ def main():
     env_db = os.environ.get("MEMORY_DB_PATH")
     db_path = Path(env_db) if env_db else resolve_active_memory_dir() / "memory.db"
     with open_db(db_path) as conn:
-        result = repair_unindexed(conn)
+        result = repair_unindexed(conn, max_batch=args.max_batch)
 
     print(f"Repair complete: {result}")
 

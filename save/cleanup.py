@@ -447,25 +447,80 @@ def cleanup_memory_relations(
 def remove_chunks_and_embeddings_for_note(
     conn: AnyConnection, note_id: str, tenant_id: str | None = None
 ) -> dict[str, int]:
-    """Remove ``memory_chunks`` and ``memory_embeddings`` for *note_id*.
+    """Remove chunks, chunk embeddings/vec keys, and note embeddings for *note_id*.
 
     Needed for UPDATE-style saga rollback: the ``memories`` row is
     restored (not deleted), so the ON DELETE CASCADE FK does not fire.
-    Without explicit cleanup, chunks and embeddings written between the
-    upsert and the rollback become orphans.
+    Without explicit cleanup, chunks, chunk embeddings/vec keys, and
+    embeddings written between the upsert and the rollback become orphans.
 
-    Best-effort: each table is wrapped in try/except so a schema
-    mismatch on a legacy DB logs and continues.
+    Best-effort: each table is guarded by table/column checks and wrapped
+    in try/except so a minimal or legacy schema logs and continues.
     """
     counts: dict[str, int] = {}
+    chunk_ids: list[object] = []
+    other_tenant_chunks = False
+
+    if _table_exists(conn, "memory_chunks"):
+        try:
+            chunks_has_tenant = _has_column(conn, "memory_chunks", "tenant_id")
+            sel_sql = "SELECT id FROM memory_chunks WHERE parent_id = ?"
+            sel_params: list[object] = [note_id]
+            if tenant_id is not None and chunks_has_tenant:
+                sel_sql += " AND tenant_id = ?"
+                sel_params.append(tenant_id)
+                other_tenant_chunks = (
+                    conn.execute(
+                        "SELECT 1 FROM memory_chunks "
+                        "WHERE parent_id = ? AND COALESCE(tenant_id, 'default') != ? LIMIT 1",
+                        (note_id, tenant_id),
+                    ).fetchone()
+                    is not None
+                )
+            chunk_ids = [r[0] for r in conn.execute(sel_sql, sel_params).fetchall()]
+        except Exception as exc:
+            logger.warning("remove memory_chunks(%s) fetch ids: %r", note_id, exc)
+
+    # Delete chunk vec keys before chunk embeddings (FK order), and before
+    # deleting memory_chunks so chunk_ids remain resolvable.
+    for table in ("memory_chunk_vec_keys", "memory_chunk_embeddings"):
+        if not _table_exists(conn, table):
+            continue
+        deleted = 0
+        try:
+            tbl_has_tenant = tenant_id is not None and _has_column(conn, table, "tenant_id")
+            if chunk_ids and _has_column(conn, table, "chunk_id"):
+                for batch in _iter_chunks(chunk_ids, 900):
+                    ph = ",".join("?" for _ in batch)
+                    sql = f"DELETE FROM {table} WHERE chunk_id IN ({ph})"
+                    params: list[object] = list(batch)
+                    if tbl_has_tenant:
+                        sql += " AND tenant_id = ?"
+                        params.append(tenant_id)
+                    cur = conn.execute(sql, params)
+                    deleted += int(cur.rowcount or 0)
+            if _has_column(conn, table, "parent_id") and (tbl_has_tenant or not other_tenant_chunks):
+                sql = f"DELETE FROM {table} WHERE parent_id = ?"
+                params = [note_id]
+                if tbl_has_tenant:
+                    sql += " AND tenant_id = ?"
+                    params.append(tenant_id)
+                cur = conn.execute(sql, params)
+                deleted += int(cur.rowcount or 0)
+            counts[table] = deleted
+        except Exception as exc:
+            logger.warning("remove %s(%s): %r", table, note_id, exc)
+
     for table, col in (
         ("memory_chunks", "parent_id"),
         ("memory_embeddings", "memory_id"),
         ("memory_vec_keys", "memory_id"),
     ):
+        if not _table_exists(conn, table):
+            continue
         try:
             sql = f"DELETE FROM {table} WHERE {col} = ?"
-            params: list[object] = [note_id]
+            params = [note_id]
             if tenant_id is not None and _has_column(conn, table, "tenant_id"):
                 sql += " AND tenant_id = ?"
                 params.append(tenant_id)

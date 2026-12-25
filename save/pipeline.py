@@ -1967,7 +1967,7 @@ def _save_memory_core(
     # Defense-in-depth RBAC check
     try:
         from infra.authorizer import mcp_authorize
-        if not mcp_authorize(principal_id, "write", "memory", db_path):
+        if not mcp_authorize(principal_id, "write", "memory", db_path, tenant_id=tenant_id):
             return _err(ErrorCode.AUTHORIZATION_DENIED, f"Not authorized for 'write' on 'memory'. Principal '{principal_id or 'anonymous'}' lacks the required role.")
     except Exception as auth_exc:
         # Fail-closed by default; set MEMORY_AUTH_FAIL_OPEN=1 for backward compat
@@ -1976,7 +1976,7 @@ def _save_memory_core(
             logger.warning("RBAC auth failed (fail-open mode): %r", auth_exc)
         else:
             logger.error("RBAC auth failed (fail-closed mode): %r", auth_exc)
-            return _err(ErrorCode.AUTHORIZATION_DENIED, f"Authorization system error: {auth_exc}")
+            return _err(ErrorCode.AUTHORIZATION_DENIED, "Authorization system error.")
 
     # CHANGE 6: resolve the GDPR data-subject tag.  If the caller supplied one
     # use it verbatim; otherwise fall back to a stable per-principal default so
@@ -2725,6 +2725,7 @@ _UPDATABLE_MEMORY_COLUMNS = frozenset({
     "logical_clock",
     "access_count",
     "last_accessed",
+    "consolidation_state",
 })
 
 

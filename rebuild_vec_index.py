@@ -38,11 +38,15 @@ import numpy as np
 from usearch.index import Index as USearchIndex
 
 from infra.embedding_search import (
+    MOCK_MODEL_REVISION,
     MODEL_ID,
     MODEL_REVISION,
     _cache_text,
+    _can_write_model_embeddings,
     _chunk_cache_text,
     _chunk_content_hash,
+    _content_hash,
+    _table_has_column,
     get_embedding_search,
 )
 from typing import TYPE_CHECKING
@@ -135,19 +139,81 @@ def _ensure_schema(conn: AnyConnection) -> None:
         logger.warning("Could not run migrations: %s", e)
 
 
-def _load_cached_embeddings(conn: AnyConnection) -> dict:
-    """Read memory_embeddings into {memory_id: (content_hash, blob)}.
+def _effective_model_revision(es, model) -> str:
+    """Return the active model revision tag (never masking a mock model)."""
+    if _is_mock_model(model):
+        return str(getattr(model, "model_revision", MOCK_MODEL_REVISION))
+    fn = getattr(es, "_effective_model_revision", None)
+    if callable(fn):
+        rev = fn()
+        if rev:
+            return str(rev)
+    return str(getattr(model, "model_revision", None) or MODEL_REVISION)
 
-    Missing table -> empty dict (no cache available). Stale cache rows
-    (mismatched content_hash) are skipped at the use site.
+
+def _is_mock_revision(rev: str | None) -> bool:
+    """Return True if *rev* identifies a synthetic/mock embedding revision."""
+    if not rev:
+        return False
+    low = str(rev).lower()
+    return low == MOCK_MODEL_REVISION or low.startswith("mock-") or low.startswith("mock:")
+
+
+def _is_valid_cached_revision(
+    cached_rev: str | None,
+    model_rev: str,
+    *,
+    allow_mock: bool,
+    has_rev_col: bool = True,
+) -> bool:
+    """Return True when a cached embedding's model_revision matches *model_rev*.
+
+    Legacy DBs lacking the ``model_revision`` column (pre-migration schemas)
+    should be migrated; when ``has_rev_col`` is False, a ``None`` cached
+    revision is allowed only for non-mock models.
+    """
+    if not cached_rev:
+        return (not has_rev_col) and (not _is_mock_revision(model_rev))
+    if _is_mock_revision(cached_rev) and not allow_mock:
+        return False
+    return str(cached_rev) == model_rev
+
+
+def _table_exists(conn: AnyConnection, table_name: str) -> bool:
+    """Return True if *table_name* exists in *conn*."""
+    try:
+        return (
+            conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                (table_name,),
+            ).fetchone()
+            is not None
+        )
+    except sqlite3.OperationalError:
+        return False
+
+
+def _load_cached_embeddings(conn: AnyConnection) -> dict:
+    """Read memory_embeddings into {memory_id: (content_hash, blob, model_revision, dim)}.
+
+    Missing table -> empty dict (no cache available). Legacy schemas lacking
+    model_revision/dim fall back cleanly with None for missing fields.
     """
     try:
+        has_rev = _table_has_column(conn, "memory_embeddings", "model_revision")
+        has_dim = _table_has_column(conn, "memory_embeddings", "dim")
+        if has_rev and has_dim:
+            rows = conn.execute(
+                "SELECT memory_id, content_hash, embedding, model_revision, dim "
+                "FROM memory_embeddings"
+            ).fetchall()
+            return {mid: (chash, blob, rev, dim) for mid, chash, blob, rev, dim in rows}
         rows = conn.execute(
             "SELECT memory_id, content_hash, embedding FROM memory_embeddings"
         ).fetchall()
+        return {mid: (chash, blob, None, None) for mid, chash, blob in rows}
     except sqlite3.OperationalError:
         return {}
-    return {mid: (chash, blob) for mid, chash, blob in rows}
 
 
 def _open_db_for_rebuild(db_path: Path) -> sqlite3.Connection:
@@ -249,14 +315,46 @@ def rebuild_vec_index(db_path, *, force: bool = False, allow_mock: bool = False)
             )
         dim = int(es.model.dim)
         model_id = _effective_model_id(es.model)
+        model_rev = _effective_model_revision(es, es.model)
+        model_is_mock = _is_mock_model(es.model)
 
-        # Read memories + cached embeddings.
+        # Read memories (preserving tenant_id and contextual metadata) + cached embeddings.
+        import infra.embedding_search as _es_mod
+
+        contextual_enabled = bool(getattr(_es_mod, "_CONTEXTUAL_ENABLED", False))
         conn = _open_db_for_rebuild(db_path)
         try:
             _ensure_schema(conn)
+            if model_is_mock and allow_mock and not _can_write_model_embeddings(conn, es.model):
+                logger.warning(
+                    "Refusing rebuild_vec_index: DB forbids mock model writes"
+                )
+                return {
+                    "status": "blocked_mock_write",
+                    "blocked_reason": "mock_writes_forbidden",
+                    "n_memories": 0,
+                    "n_indexed": 0,
+                    "n_skipped": 0,
+                    "dim": dim,
+                    "quantization": VEC_INDEX_DTYPE,
+                    "metric": VEC_INDEX_METRIC,
+                    "serialized_bytes": 0,
+                    "elapsed_s": time.time() - t0,
+                    "collisions_resolved": 0,
+                    "model_id": model_id,
+                    "n_embeddings_written": 0,
+                }
+            mem_has_tenant = _table_has_column(conn, "memories", "tenant_id")
+            mem_has_tags = contextual_enabled and _table_has_column(conn, "memories", "tags")
+            mem_has_source = contextual_enabled and _table_has_column(conn, "memories", "source_file")
+            tenant_expr = "COALESCE(tenant_id, 'default')" if mem_has_tenant else "'default'"
+            tags_expr = "tags" if mem_has_tags else "NULL"
+            source_expr = "source_file" if mem_has_source else "NULL"
             memory_rows = conn.execute(
-                "SELECT id, content FROM memories WHERE deleted_at IS NULL"
+                f"SELECT id, content, {tenant_expr}, {tags_expr}, {source_expr} "
+                "FROM memories WHERE deleted_at IS NULL"
             ).fetchall()
+            has_emb_rev_col = _table_has_column(conn, "memory_embeddings", "model_revision")
             cached = _load_cached_embeddings(conn)
         finally:
             safe_close_db(conn)
@@ -275,38 +373,66 @@ def rebuild_vec_index(db_path, *, force: bool = False, allow_mock: bool = False)
                 "serialized_bytes": 0,
                 "elapsed_s": elapsed,
                 "collisions_resolved": 0,
+                "n_embeddings_written": 0,
             }
 
-        # Build a single (n, dim) float32 array. Cache hits copy from
-        # cached bytes; misses get fresh model2vec encodings in one
-        # batch call. The cache key is the same _cache_text() the
-        # search() path uses, so the vectors we index match the vectors
-        # the search will produce.
+        # Build a single (n, dim) float32 array. Cache hits must match
+        # content_hash, dim (byte length and stored dim), and model_revision
+        # (rejecting mock revisions when not allow_mock). Misses are freshly
+        # encoded in one batch and written back so memory_embeddings converges
+        # with memory_vec_idx.
         vec_array = np.empty((n, dim), dtype=np.float32)
         to_encode_texts: list[str] = []
         to_encode_indices: list[int] = []
         n_cache_hits = 0
         n_cache_misses = 0
-        for i, (_mid, content) in enumerate(memory_rows):
-            text = _cache_text(content)
-            entry = cached.get(_mid)
-            if entry is not None and entry[1] is not None:
-                try:
-                    vec = np.frombuffer(entry[1], dtype=np.float32)
-                    if vec.size == dim:
-                        vec_array[i] = vec
-                        n_cache_hits += 1
-                        continue
-                except Exception as e:
-                    logger.warning("rebuild_vec_index failed: %s", e)
+        for i, (mid, content, _tenant_id, tags_json, source_file) in enumerate(memory_rows):
+            if contextual_enabled:
+                tags = _es_mod._parse_tags(tags_json) if tags_json else []
+                category = mid.split("/")[0] if "/" in mid else ""
+                text = _es_mod._embed_text_with_context(
+                    content, category, tags, source_file or ""
+                )
+            else:
+                text = _cache_text(content)
+            chash = _content_hash(text)
+            entry = cached.get(mid)
+            if entry is not None:
+                cached_hash = entry[0]
+                cached_blob = entry[1]
+                cached_rev = entry[2] if len(entry) > 2 else None
+                cached_dim = entry[3] if len(entry) > 3 else None
+                if (
+                    cached_blob is not None
+                    and cached_hash == chash
+                    and len(cached_blob) == dim * 4
+                    and (cached_dim is None or int(cached_dim) == dim)
+                    and _is_valid_cached_revision(
+                        cached_rev,
+                        model_rev,
+                        allow_mock=allow_mock,
+                        has_rev_col=has_emb_rev_col,
+                    )
+                ):
+                    try:
+                        vec = np.frombuffer(cached_blob, dtype=np.float32)
+                        if vec.size == dim:
+                            vec_array[i] = vec
+                            n_cache_hits += 1
+                            continue
+                    except Exception as e:
+                        logger.warning("rebuild_vec_index failed: %s", e)
             to_encode_texts.append(text)
             to_encode_indices.append(i)
             n_cache_misses += 1
 
+        fresh_vecs: list[np.ndarray] = []
         if to_encode_texts:
             fresh = es.model.encode(to_encode_texts)
             for j, idx in enumerate(to_encode_indices):
-                vec_array[idx] = fresh[j]
+                vec = np.asarray(fresh[j], dtype=np.float32)
+                vec_array[idx] = vec
+                fresh_vecs.append(vec)
 
         # Build the usearch Index. usearch accepts the (n, dim) float32
         # array and casts to the index's f16 dtype internally.
@@ -323,10 +449,10 @@ def rebuild_vec_index(db_path, *, force: bool = False, allow_mock: bool = False)
         # by bumping the colliding key by 1 (mod 2^63 so it stays in
         # SQLite's signed int64 range).
         used_keys: set[int] = set()
-        key_to_id: list[tuple[int, str]] = []
+        key_to_id: list[tuple[int, str, str]] = []
         keys_list: list[int] = []
         collisions_resolved = 0
-        for mid, _content in memory_rows:
+        for mid, _content, tenant_id, _tags, _source in memory_rows:
             key = _md5_to_uint64(mid)
             while key in used_keys:
                 key = (key + 1) % (1 << 63)
@@ -335,7 +461,7 @@ def rebuild_vec_index(db_path, *, force: bool = False, allow_mock: bool = False)
                 collisions_resolved += 1
             used_keys.add(key)
             keys_list.append(key)
-            key_to_id.append((key, mid))
+            key_to_id.append((key, mid, tenant_id))
 
         # Batch C++ add (P-017) — far faster than per-vector Python loop.
         if keys_list:
@@ -354,15 +480,90 @@ def rebuild_vec_index(db_path, *, force: bool = False, allow_mock: bool = False)
             f"elapsed={elapsed:.2f}s"
         )
 
-        # Persist: DELETE old, INSERT new, all in one transaction.
-        # We use the context-manager form of the connection so the
-        # writes commit atomically. The fp32 vectors in
-        # memory_embeddings are untouched — the search path reranks
-        # against them.
+        # Persist: DELETE old vec keys/idx, INSERT new, and write back
+        # refreshed memory_embeddings rows for cache/dim/revision misses
+        # inside one atomic transaction. Valid cached fp32 vectors stay
+        # untouched. Mock-model writes respect _can_write_model_embeddings.
+        n_embeddings_written = 0
         conn = _open_db_for_rebuild(db_path)
         try:
             _ensure_schema(conn)
+            if model_is_mock and allow_mock and not _can_write_model_embeddings(conn, es.model):
+                logger.warning(
+                    "Refusing rebuild_vec_index commit: DB forbids mock model writes"
+                )
+                return {
+                    "status": "blocked_mock_write",
+                    "blocked_reason": "mock_writes_forbidden",
+                    "n_memories": 0,
+                    "n_indexed": 0,
+                    "n_skipped": 0,
+                    "dim": dim,
+                    "quantization": VEC_INDEX_DTYPE,
+                    "metric": VEC_INDEX_METRIC,
+                    "serialized_bytes": 0,
+                    "elapsed_s": time.time() - t0,
+                    "collisions_resolved": 0,
+                    "model_id": model_id,
+                    "n_embeddings_written": 0,
+                }
+            vec_keys_has_tenant = _table_has_column(conn, "memory_vec_keys", "tenant_id")
+            emb_table_exists = _table_exists(conn, "memory_embeddings")
+            emb_cols = (
+                [
+                    c
+                    for c in (
+                        "memory_id",
+                        "content_hash",
+                        "embedding",
+                        "model_revision",
+                        "dim",
+                        "updated_at",
+                        "tenant_id",
+                    )
+                    if _table_has_column(conn, "memory_embeddings", c)
+                ]
+                if emb_table_exists
+                else []
+            )
+            can_write_embeddings = (
+                bool(fresh_vecs)
+                and emb_table_exists
+                and {"memory_id", "content_hash", "embedding"}.issubset(emb_cols)
+                and (
+                    not model_is_mock
+                    or (allow_mock and _can_write_model_embeddings(conn, es.model))
+                )
+            )
+            now = time.time()
             with conn:
+                if can_write_embeddings:
+                    refresh_ids = [(memory_rows[idx][0],) for idx in to_encode_indices]
+                    conn.executemany(
+                        "DELETE FROM memory_embeddings WHERE memory_id = ?",
+                        refresh_ids,
+                    )
+                    emb_rows = []
+                    for j, (idx, vec) in enumerate(zip(to_encode_indices, fresh_vecs)):
+                        values = {
+                            "memory_id": memory_rows[idx][0],
+                            "content_hash": _content_hash(to_encode_texts[j]),
+                            "embedding": vec.tobytes(),
+                            "model_revision": model_rev,
+                            "dim": int(vec.size),
+                            "updated_at": now,
+                            "tenant_id": memory_rows[idx][2],
+                        }
+                        emb_rows.append(tuple(values[c] for c in emb_cols))
+                    col_sql = ", ".join(emb_cols)
+                    ph_sql = ", ".join("?" for _ in emb_cols)
+                    conn.executemany(
+                        f"INSERT OR REPLACE INTO memory_embeddings ({col_sql}) "
+                        f"VALUES ({ph_sql})",
+                        emb_rows,
+                    )
+                    n_embeddings_written = len(emb_rows)
+
                 conn.execute("DELETE FROM memory_vec_keys")
                 conn.execute("DELETE FROM memory_vec_idx")
                 conn.execute(
@@ -384,10 +585,16 @@ def rebuild_vec_index(db_path, *, force: bool = False, allow_mock: bool = False)
                         model_id,
                     ),
                 )
-                conn.executemany(
-                    "INSERT INTO memory_vec_keys (key, memory_id) VALUES (?, ?)",
-                    key_to_id,
-                )
+                if vec_keys_has_tenant:
+                    conn.executemany(
+                        "INSERT INTO memory_vec_keys (key, memory_id, tenant_id) VALUES (?, ?, ?)",
+                        key_to_id,
+                    )
+                else:
+                    conn.executemany(
+                        "INSERT INTO memory_vec_keys (key, memory_id) VALUES (?, ?)",
+                        [(k, mid) for k, mid, _tid in key_to_id],
+                    )
         finally:
             safe_close_db(conn)
 
@@ -402,6 +609,9 @@ def rebuild_vec_index(db_path, *, force: bool = False, allow_mock: bool = False)
             "elapsed_s": elapsed,
             "collisions_resolved": collisions_resolved,
             "model_id": model_id,
+            "n_cache_hits": n_cache_hits,
+            "n_cache_misses": n_cache_misses,
+            "n_embeddings_written": n_embeddings_written,
         }
     finally:
         if lock_file is not None:
@@ -421,22 +631,32 @@ def _md5_chunk_key(parent_id: str, chunk_idx: int) -> int:
 
 
 def _load_chunk_cached_embeddings(conn: AnyConnection) -> dict:
-    """Read memory_chunk_embeddings into {chunk_id: (content_hash, blob, parent_id)}."""
+    """Read memory_chunk_embeddings into {chunk_id: (content_hash, blob, parent_id, model_revision, dim)}."""
     try:
+        has_rev = _table_has_column(conn, "memory_chunk_embeddings", "model_revision")
+        has_dim = _table_has_column(conn, "memory_chunk_embeddings", "dim")
+        if has_rev and has_dim:
+            rows = conn.execute(
+                "SELECT chunk_id, content_hash, embedding, parent_id, model_revision, dim "
+                "FROM memory_chunk_embeddings"
+            ).fetchall()
+            return {cid: (ch, blob, pid, rev, dim) for cid, ch, blob, pid, rev, dim in rows}
         rows = conn.execute(
             "SELECT chunk_id, content_hash, embedding, parent_id FROM memory_chunk_embeddings"
         ).fetchall()
+        return {cid: (ch, blob, pid, None, None) for cid, ch, blob, pid in rows}
     except sqlite3.OperationalError:
         return {}
-    return {cid: (ch, blob, pid) for cid, ch, blob, pid in rows}
 
 
 def rebuild_chunk_vec_index(db_path, *, force: bool = False, allow_mock: bool = False) -> dict:
     """Rebuild the chunk-level usearch HNSW vector index in-place.
 
-    Reads memory_chunks + memory_chunk_embeddings, embeds any chunks not
-    in the cache, builds a separate usearch index, and persists it to
-    memory_chunk_vec_idx + memory_chunk_vec_keys.
+    Prunes orphan memory_chunk_embeddings / memory_chunk_vec_keys rows,
+    validates cached chunk embeddings against content_hash, dim, and
+    model_revision, re-encodes and writes back misses, builds a separate
+    usearch index, and persists it to memory_chunk_vec_idx +
+    memory_chunk_vec_keys (preserving tenant_id when present).
     """
     db_path = Path(db_path).resolve()
     if not db_path.exists():
@@ -469,13 +689,87 @@ def rebuild_chunk_vec_index(db_path, *, force: bool = False, allow_mock: bool = 
             )
         dim = int(es.model.dim)
         model_id = _effective_model_id(es.model)
+        model_rev = _effective_model_revision(es, es.model)
+        model_is_mock = _is_mock_model(es.model)
 
+        n_orphan_vec_keys_pruned = 0
+        n_orphan_embeddings_pruned = 0
         conn = _open_db_for_rebuild(db_path)
         try:
             _ensure_schema(conn)
-            chunk_rows = conn.execute(
-                "SELECT id, parent_id, content FROM memory_chunks ORDER BY parent_id, chunk_idx"
-            ).fetchall()
+            if model_is_mock and allow_mock and not _can_write_model_embeddings(conn, es.model):
+                logger.warning(
+                    "Refusing rebuild_chunk_vec_index: DB forbids mock model writes"
+                )
+                return {
+                    "status": "blocked_mock_write",
+                    "blocked_reason": "mock_writes_forbidden",
+                    "n_chunks": 0,
+                    "n_indexed": 0,
+                    "n_skipped": 0,
+                    "dim": dim,
+                    "quantization": CHUNK_VEC_INDEX_DTYPE,
+                    "metric": CHUNK_VEC_INDEX_METRIC,
+                    "serialized_bytes": 0,
+                    "elapsed_s": time.time() - t0,
+                    "collisions_resolved": 0,
+                    "model_id": model_id,
+                    "n_orphan_vec_keys_pruned": 0,
+                    "n_orphan_embeddings_pruned": 0,
+                    "n_embeddings_written": 0,
+                }
+            # Prune orphans (FK order: vec keys before chunk embeddings)
+            # before loading cached vectors or rebuilding.
+            with conn:
+                if _table_exists(conn, "memory_chunk_vec_keys"):
+                    cur = conn.execute(
+                        "DELETE FROM memory_chunk_vec_keys "
+                        "WHERE chunk_id NOT IN (SELECT id FROM memory_chunks)"
+                    )
+                    n_orphan_vec_keys_pruned = int(cur.rowcount or 0)
+                if _table_exists(conn, "memory_chunk_embeddings"):
+                    cur = conn.execute(
+                        "DELETE FROM memory_chunk_embeddings "
+                        "WHERE chunk_id NOT IN (SELECT id FROM memory_chunks)"
+                    )
+                    n_orphan_embeddings_pruned = int(cur.rowcount or 0)
+
+            mem_exists = _table_exists(conn, "memories")
+            mem_has_tenant = mem_exists and _table_has_column(conn, "memories", "tenant_id")
+            mem_has_deleted = mem_exists and _table_has_column(conn, "memories", "deleted_at")
+            chunk_has_tenant = _table_has_column(conn, "memory_chunks", "tenant_id")
+            mem_where = "WHERE m.deleted_at IS NULL " if mem_has_deleted else ""
+            if mem_exists:
+                if mem_has_tenant and chunk_has_tenant:
+                    tenant_expr = "COALESCE(m.tenant_id, c.tenant_id, 'default')"
+                elif mem_has_tenant:
+                    tenant_expr = "COALESCE(m.tenant_id, 'default')"
+                elif chunk_has_tenant:
+                    tenant_expr = "COALESCE(c.tenant_id, 'default')"
+                else:
+                    tenant_expr = "'default'"
+                chunk_rows = conn.execute(
+                    f"SELECT c.id, c.parent_id, c.content, {tenant_expr} "
+                    "FROM memory_chunks c "
+                    "JOIN memories m ON m.id = c.parent_id "
+                    f"{mem_where}"
+                    "ORDER BY c.parent_id, c.chunk_idx"
+                ).fetchall()
+            elif chunk_has_tenant:
+                chunk_rows = conn.execute(
+                    "SELECT id, parent_id, content, COALESCE(tenant_id, 'default') "
+                    "FROM memory_chunks ORDER BY parent_id, chunk_idx"
+                ).fetchall()
+            else:
+                chunk_rows = [
+                    (cid, pid, content, "default")
+                    for cid, pid, content in conn.execute(
+                        "SELECT id, parent_id, content FROM memory_chunks ORDER BY parent_id, chunk_idx"
+                    ).fetchall()
+                ]
+            has_cemb_rev_col = _table_has_column(
+                conn, "memory_chunk_embeddings", "model_revision"
+            )
             cached = _load_chunk_cached_embeddings(conn)
         finally:
             safe_close_db(conn)
@@ -489,6 +783,9 @@ def rebuild_chunk_vec_index(db_path, *, force: bool = False, allow_mock: bool = 
                 "dim": dim, "quantization": CHUNK_VEC_INDEX_DTYPE,
                 "metric": CHUNK_VEC_INDEX_METRIC, "serialized_bytes": 0,
                 "elapsed_s": elapsed, "collisions_resolved": 0,
+                "n_orphan_vec_keys_pruned": n_orphan_vec_keys_pruned,
+                "n_orphan_embeddings_pruned": n_orphan_embeddings_pruned,
+                "n_embeddings_written": 0,
             }
 
         vec_array = np.empty((n, dim), dtype=np.float32)
@@ -496,26 +793,46 @@ def rebuild_chunk_vec_index(db_path, *, force: bool = False, allow_mock: bool = 
         to_encode_indices: list[int] = []
         n_cache_hits = 0
         n_cache_misses = 0
-        for i, (chunk_id, parent_id, content) in enumerate(chunk_rows):
+        for i, (chunk_id, _parent_id, content, _tenant_id) in enumerate(chunk_rows):
             text = _chunk_cache_text(content)
+            chash = _chunk_content_hash(text)
             entry = cached.get(chunk_id)
-            if entry is not None and entry[1] is not None:
-                try:
-                    vec = np.frombuffer(entry[1], dtype=np.float32)
-                    if vec.size == dim:
-                        vec_array[i] = vec
-                        n_cache_hits += 1
-                        continue
-                except Exception as e:
-                    logger.warning("rebuild_chunk_vec_index failed: %s", e)
+            if entry is not None:
+                cached_hash = entry[0]
+                cached_blob = entry[1]
+                cached_rev = entry[3] if len(entry) > 3 else None
+                cached_dim = entry[4] if len(entry) > 4 else None
+                if (
+                    cached_blob is not None
+                    and cached_hash == chash
+                    and len(cached_blob) == dim * 4
+                    and (cached_dim is None or int(cached_dim) == dim)
+                    and _is_valid_cached_revision(
+                        cached_rev,
+                        model_rev,
+                        allow_mock=allow_mock,
+                        has_rev_col=has_cemb_rev_col,
+                    )
+                ):
+                    try:
+                        vec = np.frombuffer(cached_blob, dtype=np.float32)
+                        if vec.size == dim:
+                            vec_array[i] = vec
+                            n_cache_hits += 1
+                            continue
+                    except Exception as e:
+                        logger.warning("rebuild_chunk_vec_index failed: %s", e)
             to_encode_texts.append(text)
             to_encode_indices.append(i)
             n_cache_misses += 1
 
+        fresh_vecs: list[np.ndarray] = []
         if to_encode_texts:
             fresh = es.model.encode(to_encode_texts)
             for j, idx in enumerate(to_encode_indices):
-                vec_array[idx] = fresh[j]
+                vec = np.asarray(fresh[j], dtype=np.float32)
+                vec_array[idx] = vec
+                fresh_vecs.append(vec)
 
         index = USearchIndex(
             ndim=dim,
@@ -527,10 +844,10 @@ def rebuild_chunk_vec_index(db_path, *, force: bool = False, allow_mock: bool = 
         )
 
         used_keys: set[int] = set()
-        key_to_chunk: list[tuple[int, int, str]] = []
+        key_to_chunk: list[tuple[int, int, str, str]] = []
         chunk_keys_list: list[int] = []
         collisions_resolved = 0
-        for chunk_id, parent_id, _content in chunk_rows:
+        for chunk_id, parent_id, _content, tenant_id in chunk_rows:
             key = _md5_chunk_key(parent_id, chunk_id)
             while key in used_keys:
                 key = (key + 1) % (1 << 63)
@@ -539,7 +856,7 @@ def rebuild_chunk_vec_index(db_path, *, force: bool = False, allow_mock: bool = 
                 collisions_resolved += 1
             used_keys.add(key)
             chunk_keys_list.append(key)
-            key_to_chunk.append((key, chunk_id, parent_id))
+            key_to_chunk.append((key, chunk_id, parent_id, tenant_id))
 
         if chunk_keys_list:
             index.add(np.asarray(chunk_keys_list, dtype=np.uint64), vec_array)
@@ -551,43 +868,92 @@ def rebuild_chunk_vec_index(db_path, *, force: bool = False, allow_mock: bool = 
             f"  Built chunk index: {n} vectors, dim={dim}, "
             f"dtype={CHUNK_VEC_INDEX_DTYPE}, serialized={serialized_len} bytes, "
             f"cache_hits={n_cache_hits}, cache_misses={n_cache_misses}, "
-            f"elapsed={elapsed:.2f}s"
+            f"orphans_pruned={n_orphan_embeddings_pruned}, elapsed={elapsed:.2f}s"
         )
 
-        # Persist new embeddings for cache misses
-        if to_encode_texts:
-            try:
-                now = time.time()
-                conn = _open_db_for_rebuild(db_path)
-                try:
-                    miss_indices = to_encode_indices
-                    chunk_ids = [chunk_rows[i][0] for i in miss_indices]
-                    parent_ids = [chunk_rows[i][1] for i in miss_indices]
-                    contents = [_chunk_cache_text(chunk_rows[i][2]) for i in miss_indices]
-                    chashes = [_chunk_content_hash(c) for c in contents]
-                    rows = [
-                        (cid, pid, ch, fresh[j].tobytes(), MODEL_REVISION, dim, now)
-                        for j, (cid, pid, ch) in enumerate(zip(chunk_ids, parent_ids, chashes))
-                    ]
-                    with conn:
-                        conn.executemany(
-                            "INSERT OR REPLACE INTO memory_chunk_embeddings "
-                            "(chunk_id, parent_id, content_hash, embedding, model_revision, dim, updated_at) "
-                            "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                            rows,
-                        )
-                finally:
-                    safe_close_db(conn)
-            except Exception as e:
-                logger.warning("failed to write chunk embeddings back: %s", e)
-
-        # Persist index
+        # Persist embedding writeback, vec keys, and index blob atomically
+        # in a single transaction (deleting vec keys first to respect FK
+        # ON DELETE CASCADE from memory_chunk_embeddings to memory_chunk_vec_keys).
+        n_embeddings_written = 0
         conn = _open_db_for_rebuild(db_path)
         try:
             _ensure_schema(conn)
+            if model_is_mock and allow_mock and not _can_write_model_embeddings(conn, es.model):
+                logger.warning(
+                    "Refusing rebuild_chunk_vec_index commit: DB forbids mock model writes"
+                )
+                return {
+                    "status": "blocked_mock_write",
+                    "blocked_reason": "mock_writes_forbidden",
+                    "n_chunks": 0,
+                    "n_indexed": 0,
+                    "n_skipped": 0,
+                    "dim": dim,
+                    "quantization": CHUNK_VEC_INDEX_DTYPE,
+                    "metric": CHUNK_VEC_INDEX_METRIC,
+                    "serialized_bytes": 0,
+                    "elapsed_s": time.time() - t0,
+                    "collisions_resolved": 0,
+                    "model_id": model_id,
+                    "n_orphan_vec_keys_pruned": n_orphan_vec_keys_pruned,
+                    "n_orphan_embeddings_pruned": n_orphan_embeddings_pruned,
+                    "n_embeddings_written": 0,
+                }
+            chunk_vec_keys_has_tenant = _table_has_column(
+                conn, "memory_chunk_vec_keys", "tenant_id"
+            )
+            cemb_table_exists = _table_exists(conn, "memory_chunk_embeddings")
+            cemb_cols = (
+                [
+                    c
+                    for c in (
+                        "chunk_id",
+                        "parent_id",
+                        "content_hash",
+                        "embedding",
+                        "model_revision",
+                        "dim",
+                        "updated_at",
+                        "tenant_id",
+                    )
+                    if _table_has_column(conn, "memory_chunk_embeddings", c)
+                ]
+                if cemb_table_exists
+                else []
+            )
+            can_write_embeddings = (
+                bool(fresh_vecs)
+                and cemb_table_exists
+                and {"chunk_id", "parent_id", "content_hash", "embedding"}.issubset(cemb_cols)
+            )
+            emb_rows_to_write = []
+            if can_write_embeddings:
+                now = time.time()
+                for j, (idx, vec) in enumerate(zip(to_encode_indices, fresh_vecs)):
+                    values = {
+                        "chunk_id": chunk_rows[idx][0],
+                        "parent_id": chunk_rows[idx][1],
+                        "content_hash": _chunk_content_hash(to_encode_texts[j]),
+                        "embedding": vec.tobytes(),
+                        "model_revision": model_rev,
+                        "dim": int(vec.size),
+                        "updated_at": now,
+                        "tenant_id": chunk_rows[idx][3],
+                    }
+                    emb_rows_to_write.append(tuple(values[c] for c in cemb_cols))
+                col_sql = ", ".join(cemb_cols)
+                ph_sql = ", ".join("?" for _ in cemb_cols)
+
             with conn:
                 conn.execute("DELETE FROM memory_chunk_vec_keys")
                 conn.execute("DELETE FROM memory_chunk_vec_idx")
+                if emb_rows_to_write:
+                    conn.executemany(
+                        f"INSERT OR REPLACE INTO memory_chunk_embeddings ({col_sql}) "
+                        f"VALUES ({ph_sql})",
+                        emb_rows_to_write,
+                    )
+                    n_embeddings_written = len(emb_rows_to_write)
                 conn.execute(
                     "INSERT INTO memory_chunk_vec_idx "
                     "(id, n_vectors, dim, metric, quantization, connectivity, "
@@ -599,10 +965,18 @@ def rebuild_chunk_vec_index(db_path, *, force: bool = False, allow_mock: bool = 
                         CHUNK_VEC_INDEX_EXPANSION_SEARCH, time.time(), serialized, len(key_to_chunk),
                     ),
                 )
-                conn.executemany(
-                    "INSERT INTO memory_chunk_vec_keys (key, chunk_id, parent_id) VALUES (?, ?, ?)",
-                    key_to_chunk,
-                )
+                if chunk_vec_keys_has_tenant:
+                    conn.executemany(
+                        "INSERT INTO memory_chunk_vec_keys (key, chunk_id, parent_id, tenant_id) "
+                        "VALUES (?, ?, ?, ?)",
+                        key_to_chunk,
+                    )
+                else:
+                    conn.executemany(
+                        "INSERT INTO memory_chunk_vec_keys (key, chunk_id, parent_id) "
+                        "VALUES (?, ?, ?)",
+                        [(k, cid, pid) for k, cid, pid, _tid in key_to_chunk],
+                    )
         finally:
             safe_close_db(conn)
 
@@ -617,6 +991,11 @@ def rebuild_chunk_vec_index(db_path, *, force: bool = False, allow_mock: bool = 
             "elapsed_s": elapsed,
             "collisions_resolved": collisions_resolved,
             "model_id": model_id,
+            "n_cache_hits": n_cache_hits,
+            "n_cache_misses": n_cache_misses,
+            "n_orphan_vec_keys_pruned": n_orphan_vec_keys_pruned,
+            "n_orphan_embeddings_pruned": n_orphan_embeddings_pruned,
+            "n_embeddings_written": n_embeddings_written,
         }
     finally:
         if lock_file is not None:
