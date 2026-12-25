@@ -306,6 +306,19 @@ def _is_skill_worthy_ast(content: str) -> Optional[bool]:
     return None
 
 
+_ONNX_SKILL_VOCAB: dict[str, int] = {
+    "run": 2,
+    "install": 3,
+    "setup": 4,
+    "configure": 5,
+    "git": 6,
+    "make": 7,
+    "docker": 8,
+    "build": 9,
+    "deploy": 10,
+}
+
+
 def _is_skill_worthy_onnx(content: str) -> Optional[bool]:
     """1-Layer ONNX Classifier fallback check.
 
@@ -325,23 +338,7 @@ def _is_skill_worthy_onnx(content: str) -> Optional[bool]:
 
     try:
         words = re.findall(r"\b\w+\b", content.lower())
-        mapping = {
-            "run": 2,
-            "install": 3,
-            "setup": 4,
-            "configure": 5,
-            "git": 6,
-            "make": 7,
-            "docker": 8,
-            "build": 9,
-            "deploy": 10,
-        }
-        input_ids = []
-        for w in words:
-            if w in mapping:
-                input_ids.append(mapping[w])
-            else:
-                input_ids.append(1)
+        input_ids = [_ONNX_SKILL_VOCAB.get(w, 1) for w in words]
         max_len = 128
         if len(input_ids) < max_len:
             input_ids += [0] * (max_len - len(input_ids))
@@ -399,7 +396,7 @@ def is_skill_worthy(content: str, category: str = "") -> bool:
         onnx_vocab_hits = {
             w
             for w in re.findall(r"\b\w+\b", content.lower())
-            if w in ("run", "install", "setup", "configure", "git", "make", "docker", "build", "deploy")
+            if w in _ONNX_SKILL_VOCAB
         }
         if len(onnx_vocab_hits) >= 3:
             weak += 1

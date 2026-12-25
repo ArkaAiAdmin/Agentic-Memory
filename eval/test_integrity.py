@@ -545,6 +545,121 @@ class TestFts5DriftRepair(unittest.TestCase):
         # FTS count must now match memories count.
         self.assertEqual(result["indexed_after"], 2)
 
+    def test_fts5_external_content_info_three_state_modes(self) -> None:
+        """_fts5_external_content_info distinguishes external, contentless, and internal."""
+        from memory_integrity_repair import _fts5_external_content_info
+
+        db_path = self.tmp_dir / "modes.db"
+        with open_db(db_path) as db:
+            db.execute("CREATE TABLE src (id TEXT, content TEXT)")
+            db.execute(
+                "CREATE VIRTUAL TABLE ext_fts USING fts5(id, content, content='src', content_rowid='rowid')"
+            )
+            db.execute(
+                "CREATE VIRTUAL TABLE cless_fts USING fts5(id, content, content='')"
+            )
+            db.execute("CREATE VIRTUAL TABLE int_fts USING fts5(id, content)")
+            self.assertEqual(
+                _fts5_external_content_info(db, "ext_fts"), ("external", "src", "rowid")
+            )
+            self.assertEqual(
+                _fts5_external_content_info(db, "cless_fts"), ("contentless", None, "rowid")
+            )
+            self.assertEqual(
+                _fts5_external_content_info(db, "int_fts"), ("internal", None, "rowid")
+            )
+
+    def test_contentless_fts_repair_uses_delete_all(self) -> None:
+        """repair_fts_drift clears contentless FTS5 with delete-all and repopulates."""
+        from memory_integrity import repair_fts_drift
+
+        db_path = self.tmp_dir / "contentless.db"
+        bootstrap_temp_db_clean(db_path)
+        with open_db(db_path) as db:
+            db.execute("DROP TRIGGER IF EXISTS memories_ai")
+            db.execute("DROP TRIGGER IF EXISTS memories_ad")
+            db.execute("DROP TRIGGER IF EXISTS memories_au")
+            db.execute("DROP TABLE IF EXISTS memories_fts")
+            db.execute(
+                "CREATE VIRTUAL TABLE memories_fts USING fts5("
+                "id, content, content='')"
+            )
+            db.execute(
+                "INSERT INTO memories (id, content, tags, source_file, "
+                "created_at, updated_at, observed_at, deleted_at) "
+                "VALUES ('m1', 'active token alpha', '[]', 'm1.md', "
+                "datetime('now'), datetime('now'), datetime('now'), NULL)"
+            )
+            db.execute(
+                "INSERT INTO memories (id, content, tags, source_file, "
+                "created_at, updated_at, observed_at, deleted_at) "
+                "VALUES ('m2', 'deleted token beta', '[]', 'm2.md', "
+                "datetime('now'), datetime('now'), datetime('now'), '2025-01-01')"
+            )
+            # Populate two stale rows so contentless count (2) != active count (1)
+            db.execute(
+                "INSERT INTO memories_fts (rowid, id, content) "
+                "VALUES (99, 'stale1', 'stale token gamma')"
+            )
+            db.execute(
+                "INSERT INTO memories_fts (rowid, id, content) "
+                "VALUES (100, 'stale2', 'stale token delta')"
+            )
+            db.commit()
+
+        result = repair_fts_drift(db_path)
+        self.assertTrue(result["was_drifted"], f"Expected drift, got {result}")
+        self.assertTrue(result["rebuild_ran"], f"Expected rebuild, got {result}")
+        self.assertTrue(result["was_repaired"], f"Expected repair, got {result}")
+        with open_db(db_path, write=False) as db:
+            # Active token present, deleted and stale tokens absent
+            active = db.execute(
+                "SELECT rowid FROM memories_fts WHERE memories_fts MATCH 'alpha'"
+            ).fetchall()
+            deleted = db.execute(
+                "SELECT rowid FROM memories_fts WHERE memories_fts MATCH 'beta'"
+            ).fetchall()
+            stale = db.execute(
+                "SELECT rowid FROM memories_fts WHERE memories_fts MATCH 'gamma OR delta'"
+            ).fetchall()
+            self.assertEqual(len(active), 1)
+            self.assertEqual(len(deleted), 0)
+            self.assertEqual(len(stale), 0)
+
+    def test_internal_fts_repair_excludes_soft_deleted_memories(self) -> None:
+        """Non-external memories_fts repair filters WHERE deleted_at IS NULL."""
+        from memory_integrity import repair_fts_drift
+
+        db_path = self.tmp_dir / "internal.db"
+        bootstrap_temp_db_clean(db_path)
+        with open_db(db_path) as db:
+            db.execute("DROP TRIGGER IF EXISTS memories_ai")
+            db.execute("DROP TRIGGER IF EXISTS memories_ad")
+            db.execute("DROP TRIGGER IF EXISTS memories_au")
+            db.execute("DROP TABLE IF EXISTS memories_fts")
+            db.execute("CREATE VIRTUAL TABLE memories_fts USING fts5(id, content)")
+            db.execute(
+                "INSERT INTO memories (id, content, tags, source_file, "
+                "created_at, updated_at, observed_at, deleted_at) "
+                "VALUES ('m1', 'live entry', '[]', 'm1.md', "
+                "datetime('now'), datetime('now'), datetime('now'), NULL)"
+            )
+            db.execute(
+                "INSERT INTO memories (id, content, tags, source_file, "
+                "created_at, updated_at, observed_at, deleted_at) "
+                "VALUES ('m2', 'soft deleted entry', '[]', 'm2.md', "
+                "datetime('now'), datetime('now'), datetime('now'), '2025-01-01')"
+            )
+            db.commit()
+
+        result = repair_fts_drift(db_path)
+        self.assertTrue(result["was_drifted"], f"Expected drift, got {result}")
+        self.assertTrue(result["rebuild_ran"], f"Expected rebuild, got {result}")
+        self.assertTrue(result["was_repaired"], f"Expected repair, got {result}")
+        with open_db(db_path, write=False) as db:
+            rows = db.execute("SELECT id FROM memories_fts").fetchall()
+            self.assertEqual([r[0] for r in rows], ["m1"])
+
 
 # ===========================================================================
 # M3 (2026-07-07): find_kg_orphans — AND semantics and bridge-edge exclusion

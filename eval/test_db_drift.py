@@ -860,6 +860,70 @@ class TestSyncInvariant(unittest.TestCase):
             f"FTS drift not detected: {drifted}",
         )
 
+    def test_is_external_content_memories_fts_accepts_spaces(self):
+        import sqlite3
+        from infra.sync_invariant import _is_external_content_memories_fts
+
+        c = sqlite3.connect(":memory:")
+        try:
+            c.execute("CREATE TABLE memories (id TEXT, content TEXT)")
+            c.execute(
+                "CREATE VIRTUAL TABLE memories_fts USING fts5("
+                "id, content, content = 'memories', content_rowid = 'rowid')"
+            )
+            self.assertTrue(_is_external_content_memories_fts(c))
+        finally:
+            c.close()
+
+    def test_get_fts_indexed_count_falls_back_to_memories_fts_without_docsize(self):
+        import sqlite3
+        from unittest.mock import patch
+        from infra.sync_invariant import _get_fts_indexed_count, _table_exists
+
+        c = sqlite3.connect(":memory:")
+        try:
+            c.execute("CREATE TABLE memories (id TEXT, content TEXT)")
+            c.execute(
+                "CREATE VIRTUAL TABLE memories_fts USING fts5("
+                "id, content, content='memories', content_rowid='rowid')"
+            )
+            c.executemany(
+                "INSERT INTO memories (id, content) VALUES (?, ?)",
+                [("m1", "alpha beta gamma"), ("m2", "delta epsilon zeta")],
+            )
+            c.execute("INSERT INTO memories_fts(memories_fts) VALUES('rebuild')")
+            c.commit()
+            # Ensure memories_fts_idx has more rows than documents (or exists)
+            idx_count = c.execute("SELECT COUNT(*) FROM memories_fts_idx").fetchone()[0]
+            self.assertGreaterEqual(idx_count, 1)
+
+            def _fake_table_exists(conn, name):
+                if name == "memories_fts_docsize":
+                    return False
+                return _table_exists(conn, name)
+
+            with patch("infra.sync_invariant._table_exists", side_effect=_fake_table_exists):
+                # Must fall back directly to memories_fts (2), never memories_fts_idx
+                self.assertEqual(_get_fts_indexed_count(c), 2)
+        finally:
+            c.close()
+
+    def test_detect_reverse_ghosts_includes_hard_deleted_orphans(self):
+        from infra.sync_invariant import _detect_reverse_ghosts
+
+        conn = self._get_conn()
+        conn.execute(
+            "INSERT OR IGNORE INTO memories (id, content, tags, category) VALUES (?, ?, '[]', 'test')",
+            ("test/orphan-1", "orphan content token"),
+        )
+        conn.commit()
+        # Drop delete trigger and hard-delete memory row so docsize retains an orphan
+        conn.execute("DROP TRIGGER IF EXISTS memories_ad")
+        conn.execute("DELETE FROM memories WHERE id = 'test/orphan-1'")
+        conn.commit()
+        ghosts = _detect_reverse_ghosts(conn)
+        self.assertGreaterEqual(ghosts["fts"], 1)
+
     def test_drifted_embeddings_detected(self):
         """Missing embedding for an existing memory is detected as drift."""
         from infra.sync_invariant import check_sync_invariant, get_drifted_subsystems

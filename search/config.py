@@ -161,6 +161,15 @@ _cache_cfg_ref: object = None
 _lock = threading.Lock()
 
 
+def _current_raw_config() -> object:
+    try:
+        from infra._lazy_imports import get_config
+
+        return get_config()
+    except Exception:
+        return None
+
+
 def get_search_config() -> SearchConfig:
     """Return the process-wide ``SearchConfig``.
 
@@ -172,14 +181,10 @@ def get_search_config() -> SearchConfig:
     first call.
     """
     global _cache, _cache_cfg_ref
-    try:
-        from infra._lazy_imports import get_config
-
-        cfg = get_config()
-    except Exception:
-        cfg = None
+    cfg = _current_raw_config()
     if _cache is None or cfg is not _cache_cfg_ref:
         with _lock:
+            cfg = _current_raw_config()
             if _cache is None or cfg is not _cache_cfg_ref:
                 _cache = _build_search_config(cfg)
                 _cache_cfg_ref = cfg

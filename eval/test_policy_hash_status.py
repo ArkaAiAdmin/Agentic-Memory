@@ -30,7 +30,16 @@ class TestPolicyHashStatus(unittest.TestCase):
         )
         self._cache_persist_patcher.start()
 
+        class _NoPeerSyncManager:
+            def status(self):
+                return {"peers": []}
+
+        fake_sync = type("sync", (), {"SyncManager": _NoPeerSyncManager})()
+        self._sync_module_patcher = patch.dict(sys.modules, {"sync": fake_sync})
+        self._sync_module_patcher.start()
+
     def tearDown(self):
+        self._sync_module_patcher.stop()
         self._cache_persist_patcher.stop()
         self._cache_load_patcher.stop()
         self._rl_patcher.stop()
@@ -42,14 +51,7 @@ class TestPolicyHashStatus(unittest.TestCase):
         return memory_maintenance("policy_hash_status", **kwargs)
 
     def test_no_peers_returns_empty_summary(self):
-        class _NoPeerSyncManager:
-            def status(self):
-                return {"peers": []}
-
-        fake_sync = type("sync", (), {"SyncManager": _NoPeerSyncManager})()
-        with patch.dict(os.environ, _clean_memory_env(), clear=False), patch.dict(
-            sys.modules, {"sync": fake_sync}
-        ):
+        with patch.dict(os.environ, _clean_memory_env(), clear=False):
             out = json.loads(self._call())
         self.assertEqual(out["summary"]["total_peers"], 0)
 

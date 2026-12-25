@@ -429,3 +429,71 @@ class TestAttributeExtractor:
         assert result is not None
         assert "50 pages" in result
         assert "$75" in result
+
+
+class TestPluralStemmingAndWordBoundary:
+    def test_stem_plural_preserves_ss_us_is_and_strips_es(self):
+        from search.phases.math_aggregator import _stem_plural
+
+        assert _stem_plural("classes") == "class"
+        assert _stem_plural("buses") == "bus"
+        assert _stem_plural("boxes") == "box"
+        assert _stem_plural("bus") == "bus"
+        assert _stem_plural("boss") == "boss"
+        assert _stem_plural("pass") == "pass"
+        assert _stem_plural("gas") == "gas"
+        assert _stem_plural("class") == "class"
+        assert _stem_plural("glass") == "glass"
+        assert _stem_plural("dress") == "dress"
+
+    def test_how_many_uses_word_boundary_prefix_not_substring(self):
+        # "class" must not match "claim" or "declare"
+        res = extract_and_aggregate_quantities(
+            "How many class did I attend?",
+            [("m1", "I will claim the prize."), ("m2", "I declare victory.")],
+        )
+        assert res is None
+
+        # "glass" must not match "glad"
+        res = extract_and_aggregate_quantities(
+            "How many glass did I buy?",
+            [("m1", "I am glad we met.")],
+        )
+        assert res is None
+
+        # "dress" must not match "hundred" or "address"
+        res = extract_and_aggregate_quantities(
+            "How many dress did I buy?",
+            [("m1", "The address is one hundred main street.")],
+        )
+        assert res is None
+
+        # "classes" matches "class" and "buses" matches "bus"
+        res = extract_and_aggregate_quantities(
+            "How many classes did I attend?",
+            [("m1", "I joined a yoga class."), ("m2", "Morning dance classes are fun.")],
+        )
+        assert res is not None
+        assert res.startswith("2 ")
+
+        res = extract_and_aggregate_quantities(
+            "How many buses did I ride?",
+            [("m1", "I took the city bus today."), ("m2", "Two buses passed by.")],
+        )
+        assert res is not None
+        assert res.startswith("2 ")
+
+        # Short nouns preserved ("bus", "gas", "pass", "boss")
+        res = extract_and_aggregate_quantities(
+            "How many bus did I take?",
+            [("m1", "Missed the bus this morning.")],
+        )
+        assert res is not None
+        assert res.startswith("1 ")
+
+        res = extract_and_aggregate_quantities(
+            "How many boxes did I buy?",
+            [("m1", "Packed a box."), ("m2", "Moved three boxes.")],
+        )
+        assert res is not None
+        assert res.startswith("2 ")

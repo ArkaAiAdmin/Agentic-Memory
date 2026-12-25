@@ -27,29 +27,32 @@ _FTS5_CONTENT_ROWID_RE = re.compile(
 )
 
 
-def _fts5_external_content_info(db: Any, fts_name: str) -> tuple[bool, str | None, str]:
-    """Return ``(is_external_content, content_table, rowid_col)`` for an FTS5 table."""
+def _fts5_external_content_info(db: Any, fts_name: str) -> tuple[str, str | None, str]:
+    """Return ``(content_mode, content_table, rowid_col)`` for an FTS5 table.
+
+    ``content_mode`` is ``"external"``, ``"contentless"``, or ``"internal"``.
+    """
     row = db.execute(
         "SELECT sql FROM sqlite_master WHERE type='table' AND name=?",
         (fts_name,),
     ).fetchone()
     if not row or not row[0]:
-        return False, None, "rowid"
+        return "internal", None, "rowid"
     sql = str(row[0])
     content_match = _FTS5_CONTENT_RE.search(sql)
     if not content_match:
-        return False, None, "rowid"
+        return "internal", None, "rowid"
     content_table = next((g for g in content_match.groups() if g is not None), "")
     if not content_table:
         # content='' denotes a contentless FTS5 table, not external content.
-        return False, None, "rowid"
+        return "contentless", None, "rowid"
     rowid_match = _FTS5_CONTENT_ROWID_RE.search(sql)
     rowid_col = (
         next((g for g in rowid_match.groups() if g is not None), "rowid")
         if rowid_match
         else "rowid"
     )
-    return True, content_table, rowid_col
+    return "external", content_table, rowid_col
 
 
 def _diag():
@@ -103,14 +106,14 @@ def repair_fts_drift(db_path: Path, *, dry_run: bool = False) -> dict[str, Any]:
         result["was_drifted"] = True
         if dry_run:
             return result
-        # The standard ``INSERT INTO fts(fts) VALUES('rebuild')`` is
-        # only effective for external-content FTS5 tables — for
-        # regular content FTS5 tables it just re-reads the FTS
-        # table's own content, which is exactly the drifted set.
-        # For content FTS5 we must wipe + re-insert from the source
-        # table.  This works for both: external-content tables
-        # don't have rows to wipe (so DELETE is a no-op), and
-        # content tables get repopulated.
+        # Choose clearing strategy per FTS5 content mode:
+        #   - external: clear via VALUES('delete-all') and repopulate active
+        #     rows for soft-deletable sources (memories), or VALUES('rebuild')
+        #     for unconditional external-content tables.
+        #   - contentless (content=''): DELETE FROM raises OperationalError,
+        #     so clear via VALUES('delete-all') and repopulate from source.
+        #   - internal: DELETE FROM and repopulate from source (filtering out
+        #     soft-deleted rows when rebuilding from memories).
         try:
             fts_tables = [
                 row[0]
@@ -120,14 +123,14 @@ def repair_fts_drift(db_path: Path, *, dry_run: bool = False) -> dict[str, Any]:
                 ).fetchall()
             ]
             for fts_name in fts_tables:
-                is_external, content_table, rowid_col = _fts5_external_content_info(
+                content_mode, content_table, rowid_col = _fts5_external_content_info(
                     db, fts_name
                 )
                 # Prefer explicit content= target for external-content FTS5;
                 # fall back to the ``<source>_fts`` naming convention.
                 source = (
                     content_table
-                    if is_external and content_table
+                    if content_mode == "external" and content_table
                     else fts_name[: -len("_fts")] if fts_name.endswith("_fts") else ""
                 )
                 if not source or source not in tables:
@@ -150,11 +153,12 @@ def repair_fts_drift(db_path: Path, *, dry_run: bool = False) -> dict[str, Any]:
                     )
                     continue
                 cols_sql = ", ".join(f'"{c}"' for c in common)
-                if is_external:
-                    # External-content FTS5 must never be cleared with DELETE FROM.
-                    # Use the FTS5 'delete-all' command, then repopulate active rows
-                    # for tables with soft-delete triggers (memories) or issue
-                    # 'rebuild' for unconditional content tables.
+                where_clause = (
+                    " WHERE deleted_at IS NULL"
+                    if source == "memories" and "deleted_at" in source_cols
+                    else ""
+                )
+                if content_mode == "external":
                     if source == "memories" and "deleted_at" in source_cols:
                         db.execute(
                             f'INSERT INTO "{fts_name}"("{fts_name}") '
@@ -162,19 +166,30 @@ def repair_fts_drift(db_path: Path, *, dry_run: bool = False) -> dict[str, Any]:
                         )
                         db.execute(
                             f'INSERT INTO "{fts_name}"(rowid, {cols_sql}) '
-                            f'SELECT "{rowid_col}", {cols_sql} FROM "{source}" '
-                            "WHERE deleted_at IS NULL"
+                            f'SELECT "{rowid_col}", {cols_sql} FROM "{source}"'
+                            f"{where_clause}"
                         )
                     else:
                         db.execute(
                             f'INSERT INTO "{fts_name}"("{fts_name}") '
                             "VALUES('rebuild')"
                         )
+                elif content_mode == "contentless":
+                    db.execute(
+                        f'INSERT INTO "{fts_name}"("{fts_name}") '
+                        "VALUES('delete-all')"
+                    )
+                    db.execute(
+                        f'INSERT INTO "{fts_name}"(rowid, {cols_sql}) '
+                        f'SELECT "{rowid_col}", {cols_sql} FROM "{source}"'
+                        f"{where_clause}"
+                    )
                 else:
                     db.execute(f'DELETE FROM "{fts_name}"')
                     db.execute(
                         f'INSERT INTO "{fts_name}"(rowid, {cols_sql}) '
                         f'SELECT rowid, {cols_sql} FROM "{source}"'
+                        f"{where_clause}"
                     )
             db.commit()
             result["rebuild_ran"] = True

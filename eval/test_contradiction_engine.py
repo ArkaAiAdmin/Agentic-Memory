@@ -213,7 +213,7 @@ class TestResolveCandidateContradictions:
         # m1 matches location pattern, first seen: P2 keeps score unchanged (no unprovoked 5x+5 inflation)
         assert r_dict["m1"] == pytest.approx(1.0)
 
-    def test_conflicting_newer_gets_10x_plus_10(self):
+    def test_conflicting_newer_gets_proportional_boost(self):
         candidates = [
             _make_candidate("m1", "Alice moved to NYC", "2024-01-01", 5.0),
             _make_candidate("m2", "Alice moved to SF", "2024-06-01", 5.0),

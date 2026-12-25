@@ -68,6 +68,19 @@ WORD_TO_NUM: dict[str, float] = {
 }
 
 
+def _stem_plural(word: str) -> str:
+    """Strip a single English plural suffix without corrupting -ss/-us/-is nouns."""
+    w = word.lower()
+    if len(w) <= 3 or w.endswith(("ss", "us", "is")):
+        return w
+    if w.endswith("es") and len(w) > 4:
+        if w.endswith(("sses", "shes", "ches", "xes", "zes", "uses")):
+            return w[:-2]
+    if w.endswith("s"):
+        return w[:-1]
+    return w
+
+
 def parse_num_word(s: str) -> float | None:
     s_clean = s.lower().replace(",", "").replace("$", "").strip()
     if s_clean in WORD_TO_NUM:
@@ -905,16 +918,21 @@ def extract_and_aggregate_quantities(query: str, candidates: list) -> str | None
         # 8. Distinct session count fallback for 'how many <noun>'
         if unit_name and "how many" in query_lower:
             target_noun_words = [
-                w.rstrip("s")
+                stem
                 for w in re.findall(r"\w+", unit_name)
-                if len(w.rstrip("s")) > 2
-                and w not in {"total", "different", "distinct", "many", "how", "item", "items"}
+                if w.lower()
+                not in {"total", "different", "distinct", "many", "how", "item", "items"}
+                and len(stem := _stem_plural(w)) > 2
+            ]
+            target_patterns = [
+                re.compile(rf"\b{re.escape(w)}", re.IGNORECASE)
+                for w in target_noun_words
             ]
             matching_cids = set()
             for c in candidates[:25]:
                 cid = c[0] if isinstance(c, (list, tuple)) and len(c) > 0 else str(id(c))
                 cnt_lower = _get_item_content(c).lower()
-                if target_noun_words and any(w in cnt_lower for w in target_noun_words):
+                if target_patterns and any(p.search(cnt_lower) for p in target_patterns):
                     matching_cids.add(cid)
             if len(matching_cids) >= 1:
                 count = len(matching_cids)

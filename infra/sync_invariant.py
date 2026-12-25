@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import re
 """Sync invariant checker — detects drift across memory subsystems.
 
 Compares row counts between the memories table and its satellite tables
@@ -71,6 +72,12 @@ def _check_subsystem(
         }
 
 
+_EXTERNAL_CONTENT_MEMORIES_RE = re.compile(
+    r"\bcontent\s*=\s*['\"]?memories['\"]?\b",
+    re.IGNORECASE,
+)
+
+
 def _is_external_content_memories_fts(conn: AnyConnection) -> bool:
     """Return True if ``memories_fts`` is configured with external content."""
     try:
@@ -79,12 +86,7 @@ def _is_external_content_memories_fts(conn: AnyConnection) -> bool:
         ).fetchone()
         if not row or not row[0]:
             return False
-        create_sql = str(row[0]).lower()
-        return (
-            "content=memories" in create_sql
-            or "content='memories'" in create_sql
-            or 'content="memories"' in create_sql
-        )
+        return bool(_EXTERNAL_CONTENT_MEMORIES_RE.search(str(row[0])))
     except Exception as e:
         logger.warning("_is_external_content_memories_fts failed: %s", e)
         return False
@@ -105,14 +107,13 @@ def _get_fts_indexed_count(conn: AnyConnection) -> int:
 
     For external-content FTS5, ``SELECT COUNT(*) FROM memories_fts`` queries
     the backing ``memories`` table and masks index drift. Query the shadow
-    ``memories_fts_docsize`` table (one row per indexed doc) instead, with
-    ``memories_fts_idx`` as fallback.
+    ``memories_fts_docsize`` table (one row per indexed doc) instead, and
+    fall back directly to ``memories_fts`` when it is absent.
     """
-    if _is_external_content_memories_fts(conn):
-        if _table_exists(conn, "memories_fts_docsize"):
-            return _count(conn, "SELECT COUNT(*) FROM memories_fts_docsize")
-        if _table_exists(conn, "memories_fts_idx"):
-            return _count(conn, "SELECT COUNT(*) FROM memories_fts_idx")
+    if _is_external_content_memories_fts(conn) and _table_exists(
+        conn, "memories_fts_docsize"
+    ):
+        return _count(conn, "SELECT COUNT(*) FROM memories_fts_docsize")
     return _count(conn, "SELECT COUNT(*) FROM memories_fts")
 
 
@@ -132,8 +133,8 @@ def _detect_reverse_ghosts(conn: AnyConnection) -> dict:
             ghosts["fts"] = _count(
                 conn,
                 "SELECT COUNT(*) FROM memories_fts_docsize d "
-                "JOIN memories m ON m.rowid = d.id "
-                "WHERE m.deleted_at IS NOT NULL",
+                "LEFT JOIN memories m ON m.rowid = d.id "
+                "WHERE m.rowid IS NULL OR m.deleted_at IS NOT NULL",
             )
         else:
             ghosts["fts"] = _count(
