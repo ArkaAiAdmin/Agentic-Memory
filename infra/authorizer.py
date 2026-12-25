@@ -249,19 +249,19 @@ def _normalize_resource(resource: str) -> str:
 
 
 def _is_cross_tenant_admin(conn, principal_id) -> bool:
-    """True if *principal_id* holds a role granting cross-tenant admin.
+    """True only if *principal_id* holds a global/platform ``ops:admin`` role.
 
-    Used to allow compliance/ops administrators to act outside their own
-    tenant (e.g. a global compliance officer performing a GDPR erase for any
-    tenant). Without this, tenant scoping would wrongly block legitimate
-    administrators.
+    Matches ``api_server._is_global_rbac_admin``: tenant-scoped
+    ``memory:admin`` and tenant-local ``ops:admin`` roles MUST NOT grant
+    cross-tenant admin access.
     """
     try:
         row = conn.execute(
             "SELECT 1 FROM role_bindings rb "
             "JOIN roles r ON r.id = rb.role_id "
             "WHERE rb.principal_id = ? "
-            "  AND r.name IN ('memory:admin', 'ops:admin') "
+            "  AND r.name = 'ops:admin' "
+            "  AND r.tenant_id IN ('default', 'global') "
             "LIMIT 1",
             (principal_id,),
         ).fetchone()

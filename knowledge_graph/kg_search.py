@@ -531,7 +531,7 @@ def index_kg_for_memory_db(
         from fact import ensure_facts_schema, index_facts_for_memory
 
         ensure_facts_schema(conn)
-        index_facts_for_memory(conn, memory_id, content)
+        index_facts_for_memory(conn, memory_id, content, tenant_id=effective_tenant)
         conn.commit()
         return result
     finally:

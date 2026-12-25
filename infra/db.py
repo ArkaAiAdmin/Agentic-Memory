@@ -474,6 +474,18 @@ class _ConnectionPool:
             except Exception as exc:
                 logger.warning("db: schema ensure_failed: %s", exc)
 
+    def _pop_active_tenant_locked(self, pt_key: tuple[str, int], tenant: str) -> None:
+        """Pop the most recent (LIFO) entry matching *tenant* from active stack."""
+        active = self._active_by_path_thread.get(pt_key)
+        if not active:
+            return
+        for idx in range(len(active) - 1, -1, -1):
+            if active[idx] == tenant:
+                active.pop(idx)
+                break
+        if not active:
+            self._active_by_path_thread.pop(pt_key, None)
+
     def _evict_and_close_conn(self, key: tuple[str, int, str], conn: AnyConnection) -> None:
         """Close and purge a connection from all pool bookkeeping structures."""
         conn_id = id(conn)
@@ -489,15 +501,7 @@ class _ConnectionPool:
                 self._lru.remove(key)
             except ValueError:
                 pass
-            pt_key = (key[0], key[1])
-            active = self._active_by_path_thread.get(pt_key)
-            if active:
-                try:
-                    active.remove(key[2])
-                except ValueError:
-                    pass
-                if not active:
-                    self._active_by_path_thread.pop(pt_key, None)
+            self._pop_active_tenant_locked((key[0], key[1]), key[2])
         try:
             conn.close()
         except Exception as close_exc:
@@ -687,15 +691,7 @@ class _ConnectionPool:
                     break
             if key is not None:
                 d = self._depth.get(key, 0)
-                pt_key = (key[0], key[1])
-                active = self._active_by_path_thread.get(pt_key)
-                if active:
-                    try:
-                        active.remove(key[2])
-                    except ValueError:
-                        pass
-                    if not active:
-                        self._active_by_path_thread.pop(pt_key, None)
+                self._pop_active_tenant_locked((key[0], key[1]), key[2])
                 if d > 1:
                     self._depth[key] = d - 1
                     stack = self._tenant_stack.get(key)
@@ -772,7 +768,7 @@ class _ConnectionPool:
                     conn = self._pool.pop(key)
                     conn_id = id(conn)
                     self._pooled_ids.discard(conn_id)
-                    self._migrated.discard(key)
+                    self._migrated.discard((key[0], conn_id))
                     self._depth.pop(key, None)
                     self._inodes.pop(key, None)
                     self._tenant_stack.pop(key, None)
@@ -787,6 +783,12 @@ class _ConnectionPool:
                         self._lru.remove(key)
                     except ValueError:
                         pass
+            for key in list(self._tenant_stack):
+                if key[0] == path:
+                    self._tenant_stack.pop(key, None)
+            for pt_key in list(self._active_by_path_thread):
+                if pt_key[0] == path:
+                    self._active_by_path_thread.pop(pt_key, None)
 
     def close_all(self) -> None:
         """Close every pooled connection."""

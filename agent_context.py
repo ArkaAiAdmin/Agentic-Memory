@@ -65,8 +65,14 @@ def temporary_agent_context(
     state (which would break other instances sharing the same thread).
     """
     prev = getattr(_AGENT_CONTEXT, "current", None)
+    prev_from_env = getattr(_AGENT_CONTEXT, "from_env", None)
     try:
-        if prev and prev.agent_id == agent_id and (tenant_id is None or prev.tenant_id == tenant_id):
+        if (
+            prev
+            and not prev_from_env
+            and prev.agent_id == agent_id
+            and (tenant_id is None or prev.tenant_id == tenant_id)
+        ):
             yield prev
             return
         ctx = AgentContext(
@@ -77,6 +83,7 @@ def temporary_agent_context(
             tenant_id=tenant_id,
         )
         _AGENT_CONTEXT.current = ctx
+        _AGENT_CONTEXT.from_env = False
         yield ctx
     finally:
         if prev is not None:
@@ -84,6 +91,13 @@ def temporary_agent_context(
         else:
             try:
                 del _AGENT_CONTEXT.current
+            except AttributeError:
+                pass
+        if prev_from_env is not None:
+            _AGENT_CONTEXT.from_env = prev_from_env
+        else:
+            try:
+                del _AGENT_CONTEXT.from_env
             except AttributeError:
                 pass
 

@@ -3101,6 +3101,38 @@ class APIRequestHandler(BaseHTTPRequestHandler):
             logger.warning("_handle_rbac_create_role: %s", e)
             self._error("RBAC role creation failed", 500)
 
+    @staticmethod
+    def _role_has_ops_admin_policy(conn: sqlite3.Connection, role_id: str) -> bool:
+        """True if *role_id* carries any non-deny policy granting ops/wildcard admin."""
+        try:
+            has_effect = any(
+                col[1] == "effect"
+                for col in conn.execute("PRAGMA table_info(policies)").fetchall()
+            )
+            if has_effect:
+                row = conn.execute(
+                    "SELECT 1 FROM policies "
+                    "WHERE role_id = ? "
+                    "  AND LOWER(TRIM(resource)) IN ('ops', '*') "
+                    "  AND LOWER(TRIM(action)) IN ('admin', '*') "
+                    "  AND (effect IS NULL OR LOWER(TRIM(effect)) != 'deny') "
+                    "LIMIT 1",
+                    (role_id,),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT 1 FROM policies "
+                    "WHERE role_id = ? "
+                    "  AND LOWER(TRIM(resource)) IN ('ops', '*') "
+                    "  AND LOWER(TRIM(action)) IN ('admin', '*') "
+                    "LIMIT 1",
+                    (role_id,),
+                ).fetchone()
+            return row is not None
+        except Exception as exc:
+            logger.warning("_role_has_ops_admin_policy failed (fail-closed): %s", exc)
+            return True
+
     def _handle_rbac_grant(self) -> None:
         """POST /api/v1/rbac/bindings — grant a role to a principal (tenant-scoped)."""
         try:
@@ -3127,10 +3159,16 @@ class APIRequestHandler(BaseHTTPRequestHandler):
                 p_tenant = str(p_row[0] or "default")
                 r_tenant = str(r_row[0] or "default")
                 r_name = str(r_row[1] or "")
-                can_bind_role = (
-                    self._can_mutate_rbac_tenant(conn, r_tenant)
-                    or (r_tenant in ("default", "global") and r_name != "ops:admin")
-                )
+                is_global_admin = self._is_global_rbac_admin(conn, getattr(self, "_principal_id", None))
+                if is_global_admin:
+                    can_bind_role = True
+                elif r_tenant in ("default", "global"):
+                    can_bind_role = (
+                        r_name.strip().lower() != "ops:admin"
+                        and not self._role_has_ops_admin_policy(conn, role_id)
+                    )
+                else:
+                    can_bind_role = r_tenant == self._resolve_tenant_id()
                 if not self._can_mutate_rbac_tenant(conn, p_tenant) or not can_bind_role:
                     self._error("Forbidden: cross-tenant role binding denied", 403)
                     return

@@ -1353,3 +1353,94 @@ def test_r1_p2_and_nits_worker_safety_frontmatter_and_db_path_guard(
     assert _strip_leading_frontmatter(hr_md) == hr_md
     fm_md = "---\ntitle: X\n---\nHello world\n"
     assert _strip_leading_frontmatter(fm_md) == "Hello world\n"
+
+
+def test_r2_2_index_kg_for_memory_db_scopes_facts_to_tenant(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from knowledge_graph.kg_search import index_kg_for_memory_db
+
+    monkeypatch.setenv("MEMORY_KNOWLEDGE_GRAPH", "1")
+    monkeypatch.setenv("MEMORY_LLM_HYBRID", "0")
+    db_path = tmp_path / "memory.db"
+    _bootstrap_db(db_path)
+
+    conn = sqlite3.connect(str(db_path))
+    try:
+        conn.execute(
+            "INSERT INTO memories (id, content, category, tenant_id, tags, metadata, created_at, updated_at) "
+            "VALUES ('lessons/r2-2', 'Alice works at Acme Corp and Bob is an engineer.', "
+            "'lessons', 'tenant-a', '[]', '{}', datetime('now'), datetime('now'))"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    index_kg_for_memory_db(
+        db_path,
+        "lessons/r2-2",
+        "Alice works at Acme Corp and Bob is an engineer.",
+        tenant_id="tenant-a",
+    )
+
+    conn = sqlite3.connect(str(db_path))
+    try:
+        rows = conn.execute(
+            "SELECT subject, predicate, object, tenant_id FROM kg_facts WHERE source_memory = ?",
+            ("lessons/r2-2",),
+        ).fetchall()
+    finally:
+        conn.close()
+
+    assert len(rows) > 0, "Expected at least one extracted fact for lessons/r2-2"
+    assert all(r[3] == "tenant-a" for r in rows), f"Expected all facts scoped to tenant-a, got {rows}"
+
+
+def test_r2_n2_pool_lifo_pop_and_close_cleanup(tmp_path: Path) -> None:
+    import threading
+
+    from infra.db import _ConnectionPool
+
+    db_path = tmp_path / "pool_n2.db"
+    _bootstrap_db(db_path)
+    path_str = str(db_path)
+    tid = threading.current_thread().ident or 0
+    pt_key = (path_str, tid)
+
+    pool = _ConnectionPool(max_size=8)
+    try:
+        # 3-deep interleaved same-thread checkouts: A -> B -> A
+        conn_a1 = pool.get(path_str, tenant_id="tenant-a")
+        conn_b1 = pool.get(path_str, tenant_id="tenant-b")
+        conn_a2 = pool.get(path_str, tenant_id="tenant-a")
+        assert conn_a1 is conn_a2
+        assert conn_a1 is not conn_b1
+        assert pool._active_by_path_thread[pt_key] == ["tenant-a", "tenant-b", "tenant-a"]
+
+        # Returning inner A must pop the LAST 'tenant-a' (LIFO), leaving 'tenant-b' on top.
+        pool.put(conn_a2)
+        assert pool._active_by_path_thread[pt_key] == ["tenant-a", "tenant-b"]
+
+        # Untyped checkout now inherits 'tenant-b' from top of stack.
+        conn_inherited = pool.get(path_str)
+        assert conn_inherited is conn_b1
+        assert pool._active_by_path_thread[pt_key] == ["tenant-a", "tenant-b", "tenant-b"]
+
+        pool.put(conn_inherited)
+        pool.put(conn_b1)
+        assert pool._active_by_path_thread[pt_key] == ["tenant-a"]
+
+        pool.put(conn_a1)
+        assert pt_key not in pool._active_by_path_thread
+
+        # close(path) must prune _active_by_path_thread and _tenant_stack entries for path.
+        _ = pool.get(path_str, tenant_id="tenant-a")
+        _ = pool.get(path_str, tenant_id="tenant-b")
+        pool.close(path_str)
+        assert not [k for k in pool._pool if k[0] == path_str]
+        assert not [k for k in pool._inodes if k[0] == path_str]
+        assert not [k for k in pool._depth if k[0] == path_str]
+        assert not [k for k in pool._tenant_stack if k[0] == path_str]
+        assert not [k for k in pool._active_by_path_thread if k[0] == path_str]
+    finally:
+        pool.close_all()

@@ -186,3 +186,61 @@ def _set_and_restore_write_queue_env():
     os.environ["MEMORY_WRITE_QUEUE_RESP_TIMEOUT_S"] = "5"
     yield
     _restore_env()
+
+
+def test_r2_n1_proxy_connection_propagates_include_global_without_leak(tmp_path: Path):
+    """Caller's include_global must apply on write=True ProxyConnection with zero cross-thread bleed."""
+    from infra.db import get_include_global, set_include_global
+
+    db_path = tmp_path / "proxy_global.db"
+    with open_db(db_path, write=True, tenant_id="default") as conn:
+        conn.execute(
+            "INSERT INTO memories (id, content, category, tenant_id, tags, metadata, created_at, updated_at) "
+            "VALUES ('m-def', 'global row', 'lessons', 'default', '[]', '{}', datetime('now'), datetime('now'))"
+        )
+        conn.execute(
+            "INSERT INTO memories (id, content, category, tenant_id, tags, metadata, created_at, updated_at) "
+            "VALUES ('m-a', 'tenant a row', 'lessons', 'tenant-a', '[]', '{}', datetime('now'), datetime('now'))"
+        )
+        conn.execute(
+            "INSERT INTO memories (id, content, category, tenant_id, tags, metadata, created_at, updated_at) "
+            "VALUES ('m-b', 'tenant b row', 'lessons', 'tenant-b', '[]', '{}', datetime('now'), datetime('now'))"
+        )
+
+    prev = get_include_global()
+    try:
+        with open_db(db_path, write=True, tenant_id="tenant-a") as conn:
+            set_include_global(False)
+            ids_false = {r[0] for r in conn.execute("SELECT id FROM tenant_memories").fetchall()}
+            assert ids_false == {"m-a"}
+
+            set_include_global(True)
+            ids_true = {r[0] for r in conn.execute("SELECT id FROM tenant_memories").fetchall()}
+            assert ids_true == {"m-a", "m-def"}
+
+            other_ids: dict[str, set[str]] = {}
+            other_err: list[BaseException] = []
+
+            def other_thread() -> None:
+                try:
+                    set_include_global(False)
+                    other_ids["rows"] = {
+                        r[0] for r in conn.execute("SELECT id FROM tenant_memories").fetchall()
+                    }
+                except BaseException as exc:
+                    other_err.append(exc)
+                finally:
+                    set_include_global(False)
+
+            th = threading.Thread(target=other_thread)
+            th.start()
+            th.join(timeout=5.0)
+            assert not other_err, f"other_thread raised: {other_err}"
+            assert other_ids.get("rows") == {"m-a"}
+
+            # Original thread still sees include_global=True; switching back to False immediately hides default.
+            assert {r[0] for r in conn.execute("SELECT id FROM tenant_memories").fetchall()} == {"m-a", "m-def"}
+            set_include_global(False)
+            assert {r[0] for r in conn.execute("SELECT id FROM tenant_memories").fetchall()} == {"m-a"}
+    finally:
+        set_include_global(prev)

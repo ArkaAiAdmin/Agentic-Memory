@@ -723,7 +723,13 @@ def index_facts_for_memory(
     conn: AnyConnection, memory_id: str, content: str,
     belief_status: str = "active", epistemic_source: str = "agent",
     fact_type: str = "observation",
+    tenant_id: str | None = None,
 ) -> dict:
+    effective_tenant = (
+        str(tenant_id).strip()
+        if tenant_id is not None and str(tenant_id).strip()
+        else "default"
+    )
     # Use config system for feature flag
     if get_config is not None:
         if not get_config().knowledge_graph:
@@ -859,6 +865,7 @@ def index_facts_for_memory(
             belief_status=belief_status,
             epistemic_source=epistemic_source,
             fact_type=effective_fact_type,
+            tenant_id=effective_tenant,
         )
         # G1 (2026-07-11): create belief_assertions at fact-creation time.
         # Single source of truth — previously in save/indexers.py behind a

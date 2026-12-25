@@ -147,12 +147,18 @@ class ProxyConnection:
         if self._session_id is not None and self._session_id in sqlite_write_queue._dead_sessions:
             raise sqlite3.OperationalError("write session timed out; transaction rolled back")
 
+    @staticmethod
+    def _caller_include_global() -> bool:
+        from infra.db import get_include_global
+
+        return get_include_global()
+
     def execute(self, sql: str, params: Any = ()) -> ProxyCursor:
         self._check_dead()
         if sql.strip().upper().startswith("BEGIN"):
             self._in_txn = True
             return ProxyCursor(None, [], None, None)
-        self._cmd_queue.put(("execute", (sql, params)))
+        self._cmd_queue.put(("execute", (sql, params), self._caller_include_global()))
         timeout = float(os.environ.get("MEMORY_WRITE_QUEUE_RESP_TIMEOUT_S", "30.0"))
         try:
             status, res = self._resp_queue.get(timeout=timeout)
@@ -176,7 +182,7 @@ class ProxyConnection:
 
     def executemany(self, sql: str, params_seq: Any) -> ProxyCursor:
         self._check_dead()
-        self._cmd_queue.put(("executemany", (sql, list(params_seq))))
+        self._cmd_queue.put(("executemany", (sql, list(params_seq)), self._caller_include_global()))
         timeout = float(os.environ.get("MEMORY_WRITE_QUEUE_RESP_TIMEOUT_S", "30.0"))
         try:
             status, res = self._resp_queue.get(timeout=timeout)
@@ -195,7 +201,7 @@ class ProxyConnection:
         executing script statements. Take care when calling on an active session.
         """
         self._check_dead()
-        self._cmd_queue.put(("executescript", sql_script))
+        self._cmd_queue.put(("executescript", sql_script, self._caller_include_global()))
         timeout = float(os.environ.get("MEMORY_WRITE_QUEUE_RESP_TIMEOUT_S", "30.0"))
         try:
             status, res = self._resp_queue.get(timeout=timeout)
@@ -529,54 +535,66 @@ class SQLiteWriteQueue:
                                 pass
                             break
 
-                        action, act_payload = cmd
+                        if len(cmd) == 3:
+                            action, act_payload, req_include_global = cmd
+                        else:
+                            action, act_payload = cmd
+                            req_include_global = False
                         with db_path_flock(db_path):
                             try:
-                                if action == "execute":
-                                    sql, params = act_payload
-                                    if not conn.in_transaction and not sql.strip().upper().startswith("BEGIN"):
-                                        for _retry in range(5):
-                                            try:
+                                if action in ("execute", "executemany", "executescript"):
+                                    from infra.db import get_include_global, set_include_global
+
+                                    prev_include_global = get_include_global()
+                                    set_include_global(bool(req_include_global))
+                                    try:
+                                        if action == "execute":
+                                            sql, params = act_payload
+                                            if not conn.in_transaction and not sql.strip().upper().startswith("BEGIN"):
+                                                for _retry in range(5):
+                                                    try:
+                                                        conn.execute("BEGIN IMMEDIATE")
+                                                        break
+                                                    except sqlite3.OperationalError as _oe:
+                                                        if "locked" in str(_oe).lower() and _retry < 4:
+                                                            time.sleep(0.05 * (2 ** _retry))
+                                                        else:
+                                                            raise
+                                            cursor = conn.execute(sql, params)
+                                            res_rows = cursor.fetchall()
+                                            resp_queue.put(
+                                                (
+                                                    "success",
+                                                    (
+                                                        cursor.lastrowid,
+                                                        cursor.rowcount,
+                                                        res_rows,
+                                                        cursor.description,
+                                                    ),
+                                                )
+                                            )
+                                        elif action == "executemany":
+                                            sql, params_seq = act_payload
+                                            if not conn.in_transaction and not sql.strip().upper().startswith("BEGIN"):
                                                 conn.execute("BEGIN IMMEDIATE")
-                                                break
-                                            except sqlite3.OperationalError as _oe:
-                                                if "locked" in str(_oe).lower() and _retry < 4:
-                                                    time.sleep(0.05 * (2 ** _retry))
-                                                else:
-                                                    raise
-                                    cursor = conn.execute(sql, params)
-                                    res_rows = cursor.fetchall()
-                                    resp_queue.put(
-                                        (
-                                            "success",
-                                            (
-                                                cursor.lastrowid,
-                                                cursor.rowcount,
-                                                res_rows,
-                                                cursor.description,
-                                            ),
-                                        )
-                                    )
-                                elif action == "executemany":
-                                    sql, params_seq = act_payload
-                                    if not conn.in_transaction and not sql.strip().upper().startswith("BEGIN"):
-                                        conn.execute("BEGIN IMMEDIATE")
-                                    cursor = conn.executemany(sql, params_seq)
-                                    resp_queue.put(
-                                        (
-                                            "success",
-                                            (
-                                                cursor.lastrowid,
-                                                cursor.rowcount,
-                                                [],
-                                                cursor.description,
-                                            ),
-                                        )
-                                    )
-                                elif action == "executescript":
-                                    sql_script = act_payload
-                                    conn.executescript(sql_script)
-                                    resp_queue.put(("success", (None, None, [], None)))
+                                            cursor = conn.executemany(sql, params_seq)
+                                            resp_queue.put(
+                                                (
+                                                    "success",
+                                                    (
+                                                        cursor.lastrowid,
+                                                        cursor.rowcount,
+                                                        [],
+                                                        cursor.description,
+                                                    ),
+                                                )
+                                            )
+                                        else:
+                                            sql_script = act_payload
+                                            conn.executescript(sql_script)
+                                            resp_queue.put(("success", (None, None, [], None)))
+                                    finally:
+                                        set_include_global(prev_include_global)
                                 elif action == "create_function":
                                     fn_name, num_params, fn_cb, deterministic = act_payload
                                     conn.create_function(

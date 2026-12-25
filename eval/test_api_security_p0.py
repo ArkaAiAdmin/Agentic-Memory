@@ -1049,6 +1049,251 @@ class TestLane1A2ApiSecurityP0(unittest.TestCase):
         mock_ssrf.assert_called_once_with("https://idp.example.com/token")
         self.assertIs(mock_post.call_args.kwargs.get("allow_redirects"), False)
 
+    def test_r2_1_cross_tenant_admin_escalation_blocked(self) -> None:
+        from agent_context import temporary_agent_context
+        from infra.authorizer import _is_cross_tenant_admin, mcp_authorize
+        from mcp_surface import mcp_memory, mcp_verbs
+
+        conn = sqlite3.connect(str(self.db_path))
+        try:
+            _seed_principal(
+                conn,
+                "ta-mem-admin",
+                "tenant-a",
+                roles=(
+                    (
+                        "r-r2-ta-mem-adm",
+                        "memory:admin",
+                        "tenant-a",
+                        [
+                            ("memory", "read", "allow"),
+                            ("memory", "write", "allow"),
+                            ("memory", "delete", "allow"),
+                            ("memory", "admin", "allow"),
+                        ],
+                    ),
+                ),
+            )
+            sub_ta_mem = conn.execute(
+                "SELECT external_sub FROM principal_identities WHERE principal_id = 'ta-mem-admin'"
+            ).fetchone()[0]
+            _seed_principal(
+                conn,
+                "ta-local-ops",
+                "tenant-a",
+                roles=(
+                    (
+                        "r-r2-ta-ops",
+                        "ops:admin",
+                        "tenant-a",
+                        [
+                            ("ops", "admin", "allow"),
+                            ("memory", "read", "allow"),
+                            ("memory", "write", "allow"),
+                            ("memory", "admin", "allow"),
+                        ],
+                    ),
+                ),
+            )
+            _seed_principal(
+                conn,
+                "default-mem-only",
+                "default",
+                roles=(
+                    (
+                        "r-r2-def-mem-adm",
+                        "memory:admin",
+                        "default",
+                        [
+                            ("memory", "read", "allow"),
+                            ("memory", "write", "allow"),
+                            ("memory", "admin", "allow"),
+                        ],
+                    ),
+                ),
+            )
+            sub_def_mem = conn.execute(
+                "SELECT external_sub FROM principal_identities WHERE principal_id = 'default-mem-only'"
+            ).fetchone()[0]
+            _seed_principal(conn, "global-ops-r2", "default")
+            existing_ops = conn.execute(
+                "SELECT id FROM roles WHERE name = 'ops:admin' AND tenant_id IN ('default', 'global') LIMIT 1"
+            ).fetchone()
+            if existing_ops is not None:
+                global_ops_rid = existing_ops[0]
+            else:
+                global_ops_rid = "r-r2-global-ops"
+                conn.execute(
+                    "INSERT INTO roles (id, name, tenant_id, description) VALUES (?, 'ops:admin', 'global', '')",
+                    (global_ops_rid,),
+                )
+            for res, act in (("ops", "admin"), ("memory", "read"), ("memory", "write"), ("memory", "admin")):
+                conn.execute(
+                    "INSERT OR IGNORE INTO policies (role_id, resource, action) VALUES (?, ?, ?)",
+                    (global_ops_rid, res, act),
+                )
+            conn.execute(
+                "INSERT OR IGNORE INTO role_bindings (principal_id, role_id, granted_at, granted_by) "
+                "VALUES ('global-ops-r2', ?, datetime('now'), 'test')",
+                (global_ops_rid,),
+            )
+            sub_global_ops = conn.execute(
+                "SELECT external_sub FROM principal_identities WHERE principal_id = 'global-ops-r2'"
+            ).fetchone()[0]
+            _seed_principal(conn, "ta-target", "tenant-a")
+            _seed_principal(conn, "def-target", "default")
+
+            # Custom shared default/global roles carrying privileged policies under innocuous names
+            # (migration 045 CHECK allows 'admin' action; wildcard action '*' tested below on legacy schema).
+            for rid, rtenant, res, act in (
+                ("shared-ops-admin", "default", "ops", "admin"),
+                ("shared-star-admin", "global", "*", "admin"),
+            ):
+                conn.execute(
+                    "INSERT OR REPLACE INTO roles (id, name, tenant_id, description) "
+                    "VALUES (?, ?, ?, '')",
+                    (rid, f"custom:{rid}", rtenant),
+                )
+                conn.execute(
+                    "INSERT INTO policies (role_id, resource, action) VALUES (?, ?, ?)",
+                    (rid, res, act),
+                )
+            conn.commit()
+
+            # (a) _is_cross_tenant_admin must deny tenant-a memory:admin, tenant-a ops:admin, and default memory:admin.
+            self.assertFalse(_is_cross_tenant_admin(conn, "ta-mem-admin"))
+            self.assertFalse(_is_cross_tenant_admin(conn, "ta-local-ops"))
+            self.assertFalse(_is_cross_tenant_admin(conn, "default-mem-only"))
+            # (d) global ops:admin (tenant_id IN ('default', 'global')) stays cross-tenant admin.
+            self.assertTrue(_is_cross_tenant_admin(conn, "global-ops-r2"))
+        finally:
+            conn.close()
+
+        with patch.dict(os.environ, {"MEMORY_AUTH_MODE": "closed", "MEMORY_DB_PATH": str(self.db_path)}):
+            # (a) & (b) mcp_authorize tenant checks.
+            self.assertTrue(
+                mcp_authorize("ta-mem-admin", "write", "memory", str(self.db_path), tenant_id="tenant-a")
+            )
+            self.assertFalse(
+                mcp_authorize("ta-mem-admin", "write", "memory", str(self.db_path), tenant_id="tenant-b")
+            )
+            self.assertTrue(
+                mcp_authorize("ta-local-ops", "write", "memory", str(self.db_path), tenant_id="tenant-a")
+            )
+            self.assertFalse(
+                mcp_authorize("ta-local-ops", "write", "memory", str(self.db_path), tenant_id="tenant-b")
+            )
+            self.assertTrue(
+                mcp_authorize("global-ops-r2", "write", "memory", str(self.db_path), tenant_id="tenant-b")
+            )
+
+            # (a) memory_note and memory_save block cross-tenant tenant_id for tenant-a memory:admin & ops:admin.
+            for pid in ("ta-mem-admin", "ta-local-ops"):
+                with temporary_agent_context(agent_id=pid, principal_id=pid, tenant_id="tenant-a"):
+                    note_res = mcp_verbs.memory_note(
+                        note_id="lessons/x",
+                        action="patch",
+                        additions=["hi"],
+                        rationale="r",
+                        tenant_id="tenant-b",
+                    )
+                    self.assertIn("error", note_res.lower())
+                    self.assertIn("cross-tenant", note_res.lower())
+
+                    # mcp_memory.memory_save ignores caller kwargs['tenant_id'] and binds RBAC tenant;
+                    # verify both that a spoofed kwargs['tenant_id'] cannot write to tenant-b AND that
+                    # a mismatched principal/tenant pair ('tenant-b') is denied by mcp_authorize.
+                    with patch(
+                        "infra.memory_common.get_memory_paths",
+                        return_value=(self.db_path.parent, self.db_path.parent, self.db_path.parent),
+                    ):
+                        with patch(
+                            "mcp_surface.mcp_memory._resolve_principal_for_rbac",
+                            return_value=(pid, "tenant-b"),
+                        ):
+                            save_res = mcp_memory.memory_save(
+                                content="cross tenant test",
+                                category="lessons",
+                                title_slug="r2-cross-tenant",
+                                tenant_id="tenant-b",
+                            )
+                            self.assertIn("error", save_res.lower())
+                            self.assertIn("not authorized", save_res.lower())
+
+                        # Same admin CAN save inside own tenant-a.
+                        with patch(
+                            "mcp_surface.mcp_memory._resolve_principal_for_rbac",
+                            return_value=(pid, "tenant-a"),
+                        ), patch("save_pipeline.save_memory_auto", return_value="lessons/r2-own-ok") as mock_save:
+                            own_res = mcp_memory.memory_save(
+                                content="own tenant test",
+                                category="lessons",
+                                title_slug="r2-own-ok",
+                                tenant_id="tenant-b",
+                            )
+                            self.assertIn("success", own_res.lower())
+                            mock_save.assert_called_once()
+                            self.assertEqual(mock_save.call_args.kwargs.get("tenant_id"), "tenant-a")
+
+            # (d) global ops:admin passes _resolve_tenant_for_verb for tenant-b.
+            with temporary_agent_context(
+                agent_id="global-ops-r2", principal_id="global-ops-r2", tenant_id="default"
+            ):
+                resolved, err = mcp_verbs._resolve_tenant_for_verb("tenant-b")
+                self.assertIsNone(err)
+                self.assertEqual(resolved, "tenant-b")
+
+        # (c) _handle_rbac_grant rejects non-global admin binding shared roles with ops/wildcard admin policy.
+        jwt_ta_mem = _mint_jwt(self.db_path, {"sub": sub_ta_mem, "provider": "oidc"})
+        jwt_def_mem = _mint_jwt(self.db_path, {"sub": sub_def_mem, "provider": "oidc"})
+        jwt_global_ops = _mint_jwt(self.db_path, {"sub": sub_global_ops, "provider": "oidc"})
+
+        for rid in ("shared-ops-admin", "shared-star-admin"):
+            st_ta, _ = self._req(
+                "POST",
+                "/api/v1/rbac/bindings",
+                {"principal_id": "ta-target", "role_id": rid},
+                token=jwt_ta_mem,
+            )
+            self.assertEqual(st_ta, 403, f"tenant-a memory:admin must not bind {rid}")
+
+            st_def, _ = self._req(
+                "POST",
+                "/api/v1/rbac/bindings",
+                {"principal_id": "def-target", "role_id": rid},
+                token=jwt_def_mem,
+            )
+            self.assertEqual(st_def, 403, f"default memory:admin must not bind {rid}")
+
+        # Legacy unconstrained policies schema carrying (*, *) and (ops, *) must also be blocked.
+        legacy_conn = sqlite3.connect(":memory:")
+        try:
+            legacy_conn.execute("CREATE TABLE policies (role_id TEXT, resource TEXT, action TEXT, effect TEXT)")
+            legacy_conn.executemany(
+                "INSERT INTO policies (role_id, resource, action, effect) VALUES (?, ?, ?, ?)",
+                [
+                    ("legacy-star-star", "*", "*", "allow"),
+                    ("legacy-ops-star", "ops", "*", "allow"),
+                    ("legacy-read-only", "memory", "read", "allow"),
+                ],
+            )
+            from infra.api_server import APIRequestHandler
+
+            self.assertTrue(APIRequestHandler._role_has_ops_admin_policy(legacy_conn, "legacy-star-star"))
+            self.assertTrue(APIRequestHandler._role_has_ops_admin_policy(legacy_conn, "legacy-ops-star"))
+            self.assertFalse(APIRequestHandler._role_has_ops_admin_policy(legacy_conn, "legacy-read-only"))
+        finally:
+            legacy_conn.close()
+
+        # (d) Global ops:admin can bind shared privileged role cross-tenant.
+        st_global, _ = self._req(
+            "POST",
+            "/api/v1/rbac/bindings",
+            {"principal_id": "ta-target", "role_id": "shared-ops-admin"},
+            token=jwt_global_ops,
+        )
+        self.assertEqual(st_global, 200)
+
 
 if __name__ == "__main__":
     unittest.main()
