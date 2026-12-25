@@ -131,9 +131,12 @@ def resolve_temporal_contradiction(
                 ).fetchone()
                 if row and row[0] is None and row[1] is None:
                     # Note is currently "valid" — close its time window
-                    conn.execute(
-                        "UPDATE memories SET valid_to=?, superseded_by=? WHERE id=?",
-                        (now_iso, new_note_id, note_id),
+                    from save.pipeline import update_memory_columns
+
+                    update_memory_columns(
+                        conn,
+                        note_id,
+                        {"valid_to": now_iso, "superseded_by": new_note_id},
                     )
                     closed_notes.append(note_id)
                     superseded.append(note_id)

@@ -123,10 +123,15 @@ def _abs_db_path(raw: str) -> str:
     p = Path(raw)
     if p.is_absolute():
         return str(p)
-    global_dir = get_global_memory_dir()
     if raw in ("memory/memory.db", "memory.db"):
-        if (global_dir / "memory.db").exists() or os.environ.get("MEMORY_HOME"):
-            return str((global_dir / "memory.db").resolve())
+        base_override = os.environ.get("AGENTIC_MEMORY_BASE")
+        if base_override:
+            return str((Path(base_override).expanduser() / "memory.db").resolve())
+        if os.environ.get("GLOBAL_MEM_DIR") or os.environ.get("MEMORY_HOME"):
+            return str((get_global_memory_dir() / "memory.db").resolve())
+        # Prefer canonical App Support data/memory.db instead of creating a
+        # split-brain repo-local memory/memory.db (F-030 / BS-010).
+        return str((get_memory_home() / "data" / "memory.db").resolve())
     return str((_CONFIG_DIR / p).resolve())
 
 

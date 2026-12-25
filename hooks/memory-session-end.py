@@ -188,13 +188,9 @@ def _try_promote_session_drafts() -> None:
                 ).fetchone()[0]
                 if cnt >= 1:
                     now_iso = _dt.now(_tz.utc).isoformat()
-                    conn.execute(
-                        "UPDATE memories SET importance=4, tags = "
-                        "json_insert(COALESCE(tags,'[]'), '$[#]', 'promoted'), "
-                        "metadata = json_set(COALESCE(metadata,'{}'), '$.promoted_at', ?), "
-                        "updated_at=? WHERE id=?",
-                        (now_iso, now_iso, nid),
-                    )
+                    from save.pipeline import promote_session_draft_row
+
+                    promote_session_draft_row(conn, nid, now_iso)
                     promoted_any = True
             if promoted_any:
                 conn.commit()

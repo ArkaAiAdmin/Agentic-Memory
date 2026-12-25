@@ -140,7 +140,8 @@ def _archive_one_autosave(
                     conn.execute(
                         "DELETE FROM memories_fts WHERE rowid = ?", (rowid[0],)
                     )
-            conn.execute("DELETE FROM memories WHERE id = ?", (note_id,))
+            from save.cleanup import delete_memory_row
+            delete_memory_row(conn, note_id)
             fk_violations = conn.execute("PRAGMA foreign_key_check").fetchall()
             if fk_violations:
                 logger.warning(

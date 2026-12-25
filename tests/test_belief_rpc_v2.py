@@ -75,10 +75,49 @@ class TestBeliefLifecycleRPCv2(unittest.TestCase):
             conn.close()
 
     def _auth_headers(self, tenant_id: str | None = None) -> dict[str, str]:
-        headers = {"Authorization": f"Bearer {self.token}"}
-        if tenant_id:
-            headers["X-Tenant-ID"] = tenant_id
-        return headers
+        if tenant_id and tenant_id != "default":
+            from infra.authlib_sso import sign_token
+
+            pid = f"belief-user-{tenant_id}"
+            sub = f"sub-{pid}"
+            role_id = f"role-{pid}"
+            conn = sqlite3.connect(str(self.db_path))
+            try:
+                conn.execute(
+                    "INSERT OR REPLACE INTO principals (id, kind, display_name, tenant_id, created_at, updated_at) "
+                    "VALUES (?, 'user', ?, ?, datetime('now'), datetime('now'))",
+                    (pid, pid, tenant_id),
+                )
+                conn.execute(
+                    "INSERT OR REPLACE INTO principal_identities (principal_id, provider, external_sub, tenant_id, created_at) "
+                    "VALUES (?, 'oidc', ?, ?, datetime('now'))",
+                    (pid, sub, tenant_id),
+                )
+                conn.execute(
+                    "INSERT OR IGNORE INTO roles (id, name, tenant_id, description) "
+                    "VALUES (?, 'memory:admin', ?, '')",
+                    (role_id, tenant_id),
+                )
+                for action in ("read", "write", "delete", "admin"):
+                    conn.execute(
+                        "INSERT OR IGNORE INTO policies (role_id, resource, action) VALUES (?, 'memory', ?)",
+                        (role_id, action),
+                    )
+                conn.execute(
+                    "INSERT OR IGNORE INTO role_bindings (principal_id, role_id, granted_at, granted_by) "
+                    "VALUES (?, ?, datetime('now'), 'test')",
+                    (pid, role_id),
+                )
+                conn.commit()
+                tok, _kid = sign_token(
+                    conn,
+                    {"sub": sub, "provider": "oidc", "tenant_id": tenant_id},
+                    expires_in=3600,
+                )
+            finally:
+                conn.close()
+            return {"Authorization": f"Bearer {tok}"}
+        return {"Authorization": f"Bearer {self.token}"}
 
     def test_auth_required_on_all_belief_endpoints(self) -> None:
         for method, path, body in (

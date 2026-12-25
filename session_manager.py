@@ -193,6 +193,21 @@ def _scrub_metadata(d: Optional[dict]) -> dict:
 # ---------------------------------------------------------------------------
 
 
+def _resolve_session_db_path(db_path: Optional[Path] = None) -> str:
+    """Resolve session DB path honoring explicit args, env overrides, and canonical App Support."""
+    if db_path is not None:
+        return str(db_path)
+    env_db = os.environ.get("MEMORY_DB_PATH")
+    if env_db:
+        return env_db
+    env_base = os.environ.get("AGENTIC_MEMORY_BASE")
+    if env_base:
+        return str((Path(env_base).expanduser() / "memory.db").resolve())
+    from infra.config import get_config
+
+    return str(get_config().db_path)
+
+
 def _mark_audit_pending(
     db_path: Optional[Path],
     table: str,
@@ -207,7 +222,7 @@ def _mark_audit_pending(
     if table not in _TABLE_DML:
         return
     pk = _TABLE_DML[table][0]
-    path = str(db_path) if db_path else str(Path.cwd() / "memory" / "memory.db")
+    path = _resolve_session_db_path(db_path)
     _dbp = Path(path)
     conn = None
     try:
@@ -241,7 +256,7 @@ def reconcile_audit(db_path: Optional[Path] = None) -> str:
 
     Returns a JSON report of pending rows.
     """
-    path = str(db_path) if db_path else str(Path.cwd() / "memory" / "memory.db")
+    path = _resolve_session_db_path(db_path)
     conn = None
     pending: dict[str, list[str]] = {}
     try:
@@ -317,7 +332,7 @@ def _save_system_record(
     try:
         from infra.db import connection_pool
 
-        path = str(db_path) if db_path else str(Path.cwd() / "memory" / "memory.db")
+        path = _resolve_session_db_path(db_path)
         conn = connection_pool.get(path, timeout=30.0)
         conn.execute("PRAGMA foreign_keys = ON")
         _upsert_v22_table(conn, table, _row_for_v22)
@@ -413,17 +428,7 @@ class SessionManager:
         return connection_pool.get(self._pool_path(), timeout=30.0)
 
     def _pool_path(self) -> str:
-        if self._db_path:
-            return str(self._db_path)
-        if os.environ.get("MEMORY_DB_PATH"):
-            return os.environ["MEMORY_DB_PATH"]
-        try:
-            from infra.memory_common import get_memory_paths
-
-            _, _, db_path = get_memory_paths()
-            return str(db_path)
-        except Exception:
-            return str(Path.cwd() / "memory" / "memory.db")
+        return _resolve_session_db_path(self._db_path)
 
     def _now(self) -> str:
         return datetime.now(timezone.utc).isoformat()
@@ -513,11 +518,7 @@ class SessionManager:
         try:
             from infra.db import connection_pool
 
-            path = (
-                str(self._db_path)
-                if self._db_path
-                else str(Path.cwd() / "memory" / "memory.db")
-            )
+            path = _resolve_session_db_path(self._db_path)
             conn = connection_pool.get(path, timeout=30.0)
             conn.execute("BEGIN IMMEDIATE")
             # Check for an existing active session within the same transaction

@@ -176,16 +176,52 @@ def _parse_tags(tags_json: str) -> list:
 
 
 def _get_memories_table(db: Any) -> str:
-    """Return 'tenant_memories' if present in db, otherwise fallback to 'memories'."""
+    """Return 'tenant_memories' if present in TEMP or main schema, else 'memories'."""
+    for master in ("sqlite_temp_master", "sqlite_master"):
+        try:
+            row = db.execute(
+                f"SELECT 1 FROM {master} WHERE (type='view' OR type='table') AND name='tenant_memories'"
+            ).fetchone()
+            if row is not None:
+                return "tenant_memories"
+        except Exception:
+            continue
+    return "memories"
+
+
+def _resolve_tenant_id(db: Any, tenant_id: str | None) -> str:
+    """Resolve effective tenant ID for vector queries, failing closed to 'default'."""
+    if tenant_id:
+        return str(tenant_id)
     try:
-        row = db.execute(
-            "SELECT 1 FROM sqlite_master WHERE (type='view' OR type='table') AND name='tenant_memories'"
-        ).fetchone()
-        if row is not None:
-            return "tenant_memories"
+        from agent_context import get_agent
+
+        ctx = get_agent()
+        ctx_tenant = getattr(ctx, "tenant_id", None) or getattr(ctx, "agent_id", None)
+        if ctx_tenant and ctx_tenant != "default":
+            return str(ctx_tenant)
     except Exception:
         pass
-    return "memories"
+    if db is not None:
+        try:
+            row = db.execute("SELECT tenant_id()").fetchone()
+            if row and row[0]:
+                return str(row[0])
+        except Exception:
+            pass
+    return "default"
+
+
+def _tenant_where_clause(
+    alias: str,
+    tenant_id: str,
+    include_global: bool = False,
+) -> tuple[str, tuple[str, ...]]:
+    """Build an explicit parameterized tenant filter SQL fragment."""
+    col = f"{alias}.tenant_id" if alias else "tenant_id"
+    if include_global and tenant_id != "default":
+        return (f" AND ({col} = ? OR {col} = 'default')", (tenant_id,))
+    return (f" AND {col} = ?", (tenant_id,))
 
 
 # ---------------------------------------------------------------------------
@@ -660,6 +696,7 @@ class EmbeddingSearch:
         category: str = "",
         tags: Optional[list] = None,
         source_file: str = "",
+        tenant_id: str | None = None,
     ) -> None:
         """Compute and persist the embedding for a single memory row.
 
@@ -679,9 +716,11 @@ class EmbeddingSearch:
         try:
             if not category or not tags or not source_file:
                 try:
+                    effective_tenant = _resolve_tenant_id(db, tenant_id)
                     row = db.execute(
-                        "SELECT category, tags, source_file FROM memories WHERE id = ? AND deleted_at IS NULL",
-                        (memory_id,),
+                        "SELECT category, tags, source_file FROM memories "
+                        "WHERE id = ? AND deleted_at IS NULL AND tenant_id = ?",
+                        (memory_id, effective_tenant),
                     ).fetchone()
                     if row:
                         db_category, db_tags_json, db_source_file = row
@@ -935,7 +974,19 @@ class EmbeddingSearch:
         self._vec_index_cache[cache_key] = (idx, meta)
         return idx, meta
 
-    def _search_via_index(self, idx, meta, db, query, limit, category="", tags=None, source_file="", tenant_id=None) -> str | list[dict] | None:
+    def _search_via_index(
+        self,
+        idx,
+        meta,
+        db,
+        query,
+        limit,
+        category="",
+        tags=None,
+        source_file="",
+        tenant_id=None,
+        include_global: bool = False,
+    ) -> str | list[dict] | None:
         """ANN top-K + FP32 rerank. Returns list[dict] like _search_full_scan,
         or None if the indexed path should fall back (any error inside).
 
@@ -992,16 +1043,18 @@ class EmbeddingSearch:
         # `memories` but not in `memory_vec_keys` — without this merge
         # step it would be invisible to search.
         tbl = _get_memories_table(db)
+        effective_tenant = _resolve_tenant_id(db, tenant_id)
+        unindexed_clause, unindexed_tparams = _tenant_where_clause(
+            "m", effective_tenant, include_global
+        )
         try:
-            unindexed_tenant = " AND m.tenant_id = ?" if tenant_id else ""
-            unindexed_params = (tenant_id, UNINDEXED_SAFETY_NET_LIMIT) if tenant_id else (UNINDEXED_SAFETY_NET_LIMIT,)
             unindexed = db.execute(
                 f"SELECT m.id FROM {tbl} m "
-                f"WHERE m.deleted_at IS NULL{unindexed_tenant} "
+                f"WHERE m.deleted_at IS NULL{unindexed_clause} "
                 f"AND NOT EXISTS "
                 f"  (SELECT 1 FROM memory_vec_keys k WHERE k.memory_id = m.id) "
                 f"LIMIT ?",
-                unindexed_params,
+                (*unindexed_tparams, UNINDEXED_SAFETY_NET_LIMIT),
             ).fetchall()
         except sqlite3.OperationalError:
             unindexed = []
@@ -1023,30 +1076,32 @@ class EmbeddingSearch:
         if not candidate_mids:
             return []
 
-        # Fetch memory rows for the candidate set.
+        # Fetch memory rows for the candidate set with explicit tenant filter.
         placeholders = ",".join("?" for _ in candidate_mids)
+        tenant_filter, fetch_tparams = _tenant_where_clause(
+            "", effective_tenant, include_global
+        )
         try:
-            tenant_filter = " AND tenant_id = ?" if tenant_id else ""
-            fetch_params = list(candidate_mids)
-            if tenant_id:
-                fetch_params.append(tenant_id)
             mem_rows = db.execute(
                 f"SELECT id, content, source_file, tags FROM {tbl} "
                 f"WHERE id IN ({placeholders}) AND deleted_at IS NULL{tenant_filter}",
-                fetch_params,
+                (*candidate_mids, *fetch_tparams),
             ).fetchall()
         except sqlite3.OperationalError:
             return []
         mem_by_id = {r[0]: r for r in mem_rows}
+        if not mem_by_id:
+            return []
 
-        # Fetch FP32 cache rows for the candidates. Cache miss /
-        # stale rows get re-encoded in the rerank loop below.
+        # Fetch FP32 cache rows strictly for tenant-authorized candidates.
         cached: dict = {}
+        allowed_mids = list(mem_by_id.keys())
+        emb_placeholders = ",".join("?" for _ in allowed_mids)
         try:
             for mid, chash, emb_blob, rev in db.execute(
                 f"SELECT memory_id, content_hash, embedding, model_revision "
-                f"FROM memory_embeddings WHERE memory_id IN ({placeholders})",
-                candidate_mids,
+                f"FROM memory_embeddings WHERE memory_id IN ({emb_placeholders})",
+                allowed_mids,
             ).fetchall():
                 cached[mid] = (chash, emb_blob, rev)
         except sqlite3.OperationalError:
@@ -1161,42 +1216,52 @@ class EmbeddingSearch:
             )
         return results
 
-    def _search_full_scan(self, db, query, limit, category="", tags=None, source_file="", tenant_id=None) -> str | list[dict]:
+    def _search_full_scan(
+        self,
+        db,
+        query,
+        limit,
+        category="",
+        tags=None,
+        source_file="",
+        tenant_id=None,
+        include_global: bool = False,
+    ) -> str | list[dict]:
         """The pre-Sprint-4 search path: encode every memory and dot-product.
 
         Used as the fallback whenever the index is absent, corrupt, or
-        the indexed path returns None. Kept verbatim from the original
-        search() implementation so behavior is bit-for-bit identical.
+        the indexed path returns None. Always enforces explicit tenant filtering.
         """
         if not self._ensure_model():
             return "Embedding model not loaded."
-        # Get all memories (the candidate set).
+        # Get all memories (the candidate set) scoped to the resolved tenant.
         tbl = _get_memories_table(db)
-        if tenant_id:
-            rows = db.execute(
-                f"SELECT id, content, source_file, tags FROM {tbl} WHERE deleted_at IS NULL AND tenant_id = ?",
-                (tenant_id,)
-            ).fetchall()
-        else:
-            rows = db.execute(
-                f"SELECT id, content, source_file, tags FROM {tbl} WHERE deleted_at IS NULL"
-            ).fetchall()
+        effective_tenant = _resolve_tenant_id(db, tenant_id)
+        tenant_clause, tenant_params = _tenant_where_clause(
+            "", effective_tenant, include_global
+        )
+        rows = db.execute(
+            f"SELECT id, content, source_file, tags FROM {tbl} "
+            f"WHERE deleted_at IS NULL{tenant_clause}",
+            tenant_params,
+        ).fetchall()
         if not rows:
             return "No memories found."
 
-        # LEFT-JOIN the embedding cache. Rows missing from the cache or
-        # stale (content_hash or model_revision mismatch) get re-encoded
-        # on the fly and best-effort written back.
-        cached = {}
+        # LEFT-JOIN the embedding cache strictly for tenant-authorized row IDs.
+        cached: dict = {}
+        allowed_ids = [r[0] for r in rows]
         try:
-            for mid, chash, emb_blob, rev in db.execute(
-                "SELECT memory_id, content_hash, embedding, model_revision "
-                "FROM memory_embeddings"
-            ).fetchall():
-                cached[mid] = (chash, emb_blob, rev)
+            for i in range(0, len(allowed_ids), 900):
+                chunk = allowed_ids[i : i + 900]
+                ph = ",".join("?" for _ in chunk)
+                for mid, chash, emb_blob, rev in db.execute(
+                    f"SELECT memory_id, content_hash, embedding, model_revision "
+                    f"FROM memory_embeddings WHERE memory_id IN ({ph})",
+                    chunk,
+                ).fetchall():
+                    cached[mid] = (chash, emb_blob, rev)
         except sqlite3.OperationalError:
-            # memory_embeddings table missing — open_db didn't run or
-            # migration hasn't been applied. Treat as empty cache.
             cached = {}
 
         vectors = []
@@ -1293,33 +1358,32 @@ class EmbeddingSearch:
         return results
 
     def search_by_vector(
-        self, query_vec, db_path, limit=5, db=None
+        self,
+        query_vec,
+        db_path,
+        limit=5,
+        db=None,
+        tenant_id: str | None = None,
+        include_global: bool = False,
     ) -> list[dict] | str:
         """Search by vector directly (no text encoding needed).
 
         Uses the usearch index (with ANN + FP32 rerank) when available.
-        Falls back to a full scan if the index is missing or corrupt.
-
-        Args:
-            query_vec: numpy float32 array of shape (dim,).
-            db_path: Path to memory.db.
-            limit: Number of results.
-            db: Optional pre-existing DB connection. If None, opens one.
-
-        Returns list of dicts with id, source, tags, score, preview.
-        Falls back to ``search()`` with a dummy query if the model is not
-        loaded, since the text-based path's full scan handles raw encoding.
+        Falls back to a tenant-scoped full scan if the index is missing or corrupt.
         """
         from infra._lazy_imports import connection_pool
 
         own_db = False
+        effective_tenant = _resolve_tenant_id(db, tenant_id)
         if db is None:
-            db = connection_pool.get(str(db_path), timeout=30.0)
-            db.execute("PRAGMA busy_timeout = 30000;")
-            db.execute("PRAGMA journal_mode = WAL;")
+            db = connection_pool.get(str(db_path), timeout=30.0, tenant_id=effective_tenant)
             own_db = True
 
         try:
+            if own_db:
+                db.execute("PRAGMA busy_timeout = 30000;")
+                db.execute("PRAGMA journal_mode = WAL;")
+            effective_tenant = _resolve_tenant_id(db, tenant_id)
             idx, meta = self._load_vec_index(db_path, db)
             if idx is not None and meta is not None and meta.get("n_vectors", 0) > 0:
                 try:
@@ -1354,19 +1418,26 @@ class EmbeddingSearch:
                 if candidate_mids:
                     tbl = _get_memories_table(db)
                     placeholders = ",".join("?" for _ in candidate_mids)
+                    tenant_filter, fetch_tparams = _tenant_where_clause(
+                        "", effective_tenant, include_global
+                    )
                     mem_rows = db.execute(
                         f"SELECT id, content, source_file, tags FROM {tbl} "
-                        f"WHERE id IN ({placeholders}) AND deleted_at IS NULL",
-                        candidate_mids,
+                        f"WHERE id IN ({placeholders}) AND deleted_at IS NULL{tenant_filter}",
+                        (*candidate_mids, *fetch_tparams),
                     ).fetchall()
                     mem_by_id = {r[0]: r for r in mem_rows}
+                    if not mem_by_id:
+                        return []
 
                     cached = {}
+                    allowed_mids = list(mem_by_id.keys())
+                    emb_placeholders = ",".join("?" for _ in allowed_mids)
                     try:
                         for mid, chash, emb_blob, rev in db.execute(
                             f"SELECT memory_id, content_hash, embedding, model_revision "
-                            f"FROM memory_embeddings WHERE memory_id IN ({placeholders})",
-                            candidate_mids,
+                            f"FROM memory_embeddings WHERE memory_id IN ({emb_placeholders})",
+                            allowed_mids,
                         ).fetchall():
                             cached[mid] = (chash, emb_blob, rev)
                     except sqlite3.OperationalError:
@@ -1388,7 +1459,6 @@ class EmbeddingSearch:
                                 logger.warning(
                                     "Failed to decode cached vector for rerank"
                                 )
-                                pass
 
                     if valid:
                         vec_matrix = self.np.stack([v for _row, v in valid])
@@ -1407,18 +1477,41 @@ class EmbeddingSearch:
                                 }
                             )
                         return results
-            return self._search_full_scan_memories(db, query_vec, limit)
+            return self._search_full_scan_memories(
+                db,
+                query_vec,
+                limit,
+                tenant_id=effective_tenant,
+                include_global=include_global,
+            )
         finally:
             if own_db:
                 from infra._lazy_imports import safe_close_db
 
                 safe_close_db(db)
 
-    def _search_full_scan_memories(self, db, query_vec, limit) -> list[dict]:
-        """Fallback: scan all memory_embeddings and compute cosine similarity."""
+    def _search_full_scan_memories(
+        self,
+        db,
+        query_vec,
+        limit,
+        tenant_id: str | None = None,
+        include_global: bool = False,
+    ) -> list[dict]:
+        """Fallback: scan tenant-scoped memory_embeddings and compute cosine similarity."""
+        tbl = _get_memories_table(db)
+        effective_tenant = _resolve_tenant_id(db, tenant_id)
+        tenant_clause, tenant_params = _tenant_where_clause(
+            "m", effective_tenant, include_global
+        )
         try:
             rows = db.execute(
-                "SELECT memory_id, embedding FROM memory_embeddings LIMIT 500"
+                f"SELECT me.memory_id, me.embedding "
+                f"FROM memory_embeddings me "
+                f"JOIN {tbl} m ON m.id = me.memory_id "
+                f"WHERE m.deleted_at IS NULL{tenant_clause} "
+                f"LIMIT 500",
+                tenant_params,
             ).fetchall()
         except sqlite3.OperationalError:
             return []
@@ -1445,49 +1538,92 @@ class EmbeddingSearch:
             results.append({"id": mid, "score": sim, "preview": ""})
         return results
 
-    def search(self, query, db_path, limit=5, category="", tags=None, source_file="", tenant_id=None) -> str | list[dict]:
+    def search(
+        self,
+        query,
+        db_path,
+        limit=5,
+        category="",
+        tags=None,
+        source_file="",
+        tenant_id=None,
+        include_global: bool = False,
+    ) -> str | list[dict]:
         if not self._ensure_model():
             return "Embedding search unavailable. Install model2vec: pip install model2vec numpy"
 
         from infra.memory_common import connection_pool
 
-        # TTL cache for vector search results. The full-scan path is
-        # O(N) over all embeddings; caching helps when an agent issues
-        # the same query many times in a loop. TTL is short (30s) so
-        # newly-added memories are reflected quickly.
-        _cache_extras = (category, tuple(tags or []), source_file, tenant_id)
-        cache_key = (str(db_path), query, limit, _cache_extras)
-        cached = _vec_cache_get(cache_key)
-        if cached is not None:
-            return cached
-
-        db = connection_pool.get(str(db_path), timeout=30.0)
-        db.execute("PRAGMA busy_timeout = 30000;")
-        db.execute("PRAGMA journal_mode = WAL;")
+        if tenant_id is not None:
+            effective_tenant = _resolve_tenant_id(None, tenant_id)
+            _cache_extras = (
+                category,
+                tuple(tags or []),
+                source_file,
+                effective_tenant,
+                bool(include_global),
+            )
+            cache_key = (str(db_path), query, limit, _cache_extras)
+            cached = _vec_cache_get(cache_key)
+            if cached is not None:
+                return cached
+            db = connection_pool.get(str(db_path), timeout=30.0, tenant_id=effective_tenant)
+        else:
+            # When tenant_id is omitted, check out db first so SELECT tenant_id()
+            # on a nested same-thread connection informs the cache key.
+            db = connection_pool.get(str(db_path), timeout=30.0, tenant_id=None)
+            effective_tenant = _resolve_tenant_id(db, None)
+            _cache_extras = (
+                category,
+                tuple(tags or []),
+                source_file,
+                effective_tenant,
+                bool(include_global),
+            )
+            cache_key = (str(db_path), query, limit, _cache_extras)
 
         try:
+            db.execute("PRAGMA busy_timeout = 30000;")
+            db.execute("PRAGMA journal_mode = WAL;")
+            cached = _vec_cache_get(cache_key)
+            if cached is not None:
+                return cached
             # Try the indexed path first. Any failure inside
             # _search_via_index returns None, which we treat as
-            # "fall back to full scan". The full-scan path is the
-            # pre-Sprint-4 implementation, bit-for-bit identical.
+            # "fall back to full scan".
             idx, meta = self._load_vec_index(db_path, db)
             if idx is not None and meta is not None and meta.get("n_vectors", 0) > 0:
                 try:
-                    indexed_result = self._search_via_index(idx, meta, db, query, limit, category=category, tags=tags, source_file=source_file, tenant_id=tenant_id)
+                    indexed_result = self._search_via_index(
+                        idx,
+                        meta,
+                        db,
+                        query,
+                        limit,
+                        category=category,
+                        tags=tags,
+                        source_file=source_file,
+                        tenant_id=effective_tenant,
+                        include_global=include_global,
+                    )
                     if indexed_result is not None:
-                        # P0 fix #4: record each non-empty result as a
-                        # recent hit on the T1/T2 side of ARC, so the
-                        # ghost-list pressure signal reflects real
-                        # workload.
                         self._arc_track_hits(indexed_result, db_path)
                         _vec_cache_put(cache_key, indexed_result)
                         return indexed_result
-                    # None here = the indexed path errored; fall through.
                 except Exception as e:
                     logger.warning(
                         "indexed search failed, falling back to full scan: %s", e
                     )
-            result = self._search_full_scan(db, query, limit, category=category, tags=tags, source_file=source_file, tenant_id=tenant_id)
+            result = self._search_full_scan(
+                db,
+                query,
+                limit,
+                category=category,
+                tags=tags,
+                source_file=source_file,
+                tenant_id=effective_tenant,
+                include_global=include_global,
+            )
             if isinstance(result, list):
                 self._arc_track_hits(result, db_path)
             _vec_cache_put(cache_key, result)
@@ -1623,7 +1759,19 @@ class EmbeddingSearch:
         self._chunk_index_cache[cache_key] = (idx, meta)
         return idx, meta
 
-    def _search_chunks_via_index(self, idx, meta, db, query, limit, category="", tags=None, source_file="") -> list[dict] | None:
+    def _search_chunks_via_index(
+        self,
+        idx,
+        meta,
+        db,
+        query,
+        limit,
+        category="",
+        tags=None,
+        source_file="",
+        tenant_id: str | None = None,
+        include_global: bool = False,
+    ) -> list[dict] | None:
         if not self._ensure_model():
             return None
         n_vectors = meta["n_vectors"]
@@ -1641,12 +1789,19 @@ class EmbeddingSearch:
         candidate_keys = [int(k) for k in matches.keys.tolist()]
         if not candidate_keys:
             return []
+        tbl = _get_memories_table(db)
+        effective_tenant = _resolve_tenant_id(db, tenant_id)
+        tenant_clause, tenant_params = _tenant_where_clause(
+            "m", effective_tenant, include_global
+        )
         placeholders = ",".join("?" for _ in candidate_keys)
         try:
             rows = db.execute(
-                f"SELECT key, chunk_id, parent_id FROM memory_chunk_vec_keys "
-                f"WHERE key IN ({placeholders})",
-                candidate_keys,
+                f"SELECT k.key, k.chunk_id, k.parent_id "
+                f"FROM memory_chunk_vec_keys k "
+                f"JOIN {tbl} m ON m.id = k.parent_id "
+                f"WHERE k.key IN ({placeholders}) AND m.deleted_at IS NULL{tenant_clause}",
+                (*candidate_keys, *tenant_params),
             ).fetchall()
         except sqlite3.OperationalError:
             return None
@@ -1664,13 +1819,32 @@ class EmbeddingSearch:
         ranked = sorted(mid_scores.values(), key=lambda x: x["score"], reverse=True)[:limit]
         return ranked
 
-    def _search_chunks_full_scan(self, db, query, limit, category="", tags=None, source_file="") -> list[dict]:
+    def _search_chunks_full_scan(
+        self,
+        db,
+        query,
+        limit,
+        category="",
+        tags=None,
+        source_file="",
+        tenant_id: str | None = None,
+        include_global: bool = False,
+    ) -> list[dict]:
         if not self._ensure_model():
             return []
+        tbl = _get_memories_table(db)
+        effective_tenant = _resolve_tenant_id(db, tenant_id)
+        tenant_clause, tenant_params = _tenant_where_clause(
+            "m", effective_tenant, include_global
+        )
         try:
             rows = db.execute(
-                "SELECT mc.chunk_id, mc.parent_id, mc.embedding FROM memory_chunk_embeddings mc "
-                "JOIN memory_chunks ck ON ck.id = mc.chunk_id"
+                f"SELECT mc.chunk_id, mc.parent_id, mc.embedding "
+                f"FROM memory_chunk_embeddings mc "
+                f"JOIN memory_chunks ck ON ck.id = mc.chunk_id "
+                f"JOIN {tbl} m ON m.id = mc.parent_id "
+                f"WHERE m.deleted_at IS NULL{tenant_clause}",
+                tenant_params,
             ).fetchall()
         except sqlite3.OperationalError:
             return []
@@ -1695,7 +1869,15 @@ class EmbeddingSearch:
         ranked = sorted(mid_scores.values(), key=lambda x: x["score"], reverse=True)[:limit]
         return ranked
 
-    def search_chunks(self, db, query, limit=5, db_path=None) -> list[dict]:
+    def search_chunks(
+        self,
+        db,
+        query,
+        limit=5,
+        db_path=None,
+        tenant_id: str | None = None,
+        include_global: bool = False,
+    ) -> list[dict]:
         from infra.memory_common import connection_pool as _cp
         _path = Path(db_path) if db_path else None
         if _path is None:
@@ -1708,20 +1890,43 @@ class EmbeddingSearch:
                 _path = Path("memory/memory.db")
         _db = db
         own_db = False
+        effective_tenant = _resolve_tenant_id(_db, tenant_id)
         if _db is None:
-            _db = _cp.get(str(_path), timeout=30.0)
-            _db.execute("PRAGMA busy_timeout = 30000;")
-            _db.execute("PRAGMA journal_mode = WAL;")
+            _db = _cp.get(str(_path), timeout=30.0, tenant_id=effective_tenant)
             own_db = True
         try:
+            if own_db:
+                _db.execute("PRAGMA busy_timeout = 30000;")
+                _db.execute("PRAGMA journal_mode = WAL;")
+            effective_tenant = _resolve_tenant_id(_db, tenant_id)
             if not self._CHUNK_SEARCH_ENABLED:
-                return self._search_chunks_full_scan(_db, query, limit)
+                return self._search_chunks_full_scan(
+                    _db,
+                    query,
+                    limit,
+                    tenant_id=effective_tenant,
+                    include_global=include_global,
+                )
             idx, meta = self._load_chunk_vec_index(_path, _db)
             if idx is not None and meta is not None and meta.get("n_vectors", 0) > 0:
-                result = self._search_chunks_via_index(idx, meta, _db, query, limit)
+                result = self._search_chunks_via_index(
+                    idx,
+                    meta,
+                    _db,
+                    query,
+                    limit,
+                    tenant_id=effective_tenant,
+                    include_global=include_global,
+                )
                 if result is not None:
                     return result
-            return self._search_chunks_full_scan(_db, query, limit)
+            return self._search_chunks_full_scan(
+                _db,
+                query,
+                limit,
+                tenant_id=effective_tenant,
+                include_global=include_global,
+            )
         finally:
             if own_db:
                 from infra.memory_common import safe_close_db

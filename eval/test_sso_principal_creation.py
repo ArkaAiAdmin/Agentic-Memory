@@ -392,7 +392,11 @@ class TestCallbackPrincipalIntegration(unittest.TestCase):
         saml-user@example.com
       </saml2:NameID>
     </saml2:Subject>
-    <saml2:Conditions NotBefore="2020-01-01T00:00:00Z" NotOnOrAfter="2099-12-31T23:59:59Z"/>
+    <saml2:Conditions NotBefore="2020-01-01T00:00:00Z" NotOnOrAfter="2099-12-31T23:59:59Z">
+      <saml2:AudienceRestriction>
+        <saml2:Audience>https://sp.example.com</saml2:Audience>
+      </saml2:AudienceRestriction>
+    </saml2:Conditions>
   </saml2:Assertion>
 </saml2p:Response>"""
         saml_b64 = base64.b64encode(saml_xml.encode()).decode()

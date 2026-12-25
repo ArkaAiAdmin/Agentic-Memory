@@ -63,23 +63,15 @@ def tenant_filtered_query(conn, base_sql: str, params: tuple = ()) -> tuple[str,
 
 
 def _replace_from_memories_select(sql: str) -> str:
-    """Replace ``FROM memories`` with ``FROM tenant_memories`` in SELECT queries.
+    """Replace ``FROM memories`` and ``JOIN memories`` with ``tenant_memories``.
 
-    Uses word-boundary matching to avoid false positives on ``FROM memories``
-    inside strings or other contexts.  Only matches the exact pattern
-    ``FROM memories`` (case-insensitive) as a standalone table reference.
-
-    Does NOT match:
-    - ``FROM memories_fts`` (FTS5 virtual table)
-    - ``FROM memory_chunks`` / ``FROM memory_embeddings`` etc.
-    - ``UPDATE memories`` or ``INSERT INTO memories``
+    Uses word-boundary matching to avoid false positives on ``memories_fts``,
+    ``memory_chunks``, ``UPDATE memories``, or ``INSERT INTO memories``.
     """
     import re
 
-    # Match "FROM memories" followed by a word boundary (space, comma, newline,
-    # paren, or end-of-string) but NOT followed by _ (to avoid memories_fts etc.)
-    pattern = r'\bFROM\s+memories\b(?!\s*_)'
-    return re.sub(pattern, 'FROM tenant_memories', sql, flags=re.IGNORECASE)
+    pattern = r'\b(FROM|JOIN)\s+memories\b(?!\s*_)'
+    return re.sub(pattern, r'\1 tenant_memories', sql, flags=re.IGNORECASE)
 
 
 def tenant_memories_for(conn) -> str:
@@ -142,13 +134,23 @@ def install_tenant_context(conn, tenant_id: str | None = None) -> str:
     if not resolved:
         resolved = os.environ.get("MEMORY_TENANT_ID") or "default"
 
+    closed_mode = os.environ.get("MEMORY_AUTH_MODE", "").lower() == "closed"
     try:
         conn.create_function("tenant_id", 0, lambda: resolved)
+        conn.execute("DROP VIEW IF EXISTS tenant_memories")
         conn.execute(
-            "CREATE TEMP VIEW IF NOT EXISTS tenant_memories AS "
+            "CREATE TEMP VIEW tenant_memories AS "
             "SELECT * FROM memories WHERE tenant_id = tenant_id()"
         )
-    except Exception as e:  # pragma: no cover - defensive
+    except Exception as e:
+        if closed_mode:
+            logger.error(
+                "install_tenant_context failed closed for tenant=%s on %s: %s",
+                resolved,
+                type(conn).__name__,
+                e,
+            )
+            raise
         logger.warning(
             "install_tenant_context: failed to install tenant view "
             "for tenant=%s on %s: %s",

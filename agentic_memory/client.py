@@ -133,6 +133,7 @@ class MemoryClient:
         light: bool = False,
         category: str = "",
         project: str = "",
+        tenant_id: str | None = None,
     ) -> SearchResults:
         """Search memories by semantic and keyword relevance.
 
@@ -180,6 +181,7 @@ class MemoryClient:
             search_extra["category"] = category
         if project:
             search_extra["project"] = project
+        resolved_tenant = tenant_id if tenant_id else _resolve_tenant()
         raw = search_memories(
             db_path=self._db_path,
             query=query,
@@ -193,6 +195,7 @@ class MemoryClient:
             synthesize=synthesize,
             max_synthesis_sentences=max_synthesis_sentences,
             tags=tags,
+            tenant_id=resolved_tenant,
             mode=mode,
             light=light,
             **search_extra,
@@ -328,27 +331,21 @@ class MemoryClient:
         if metadata is not None and not isinstance(metadata, dict):
             raise ValidationError("Metadata must be a JSON object")
 
-        updates: list[str] = []
-        params: list[Any] = []
+        fields: dict[str, Any] = {}
 
         if content is not None:
             if not content.strip():
                 raise ValidationError("Content must be non-empty")
-            updates.append("content = ?")
-            params.append(content)
+            fields["content"] = content
         if tags is not None:
-            updates.append("tags = ?")
-            params.append(json.dumps(tags) if isinstance(tags, list) else str(tags))
+            fields["tags"] = json.dumps(tags) if isinstance(tags, list) else str(tags)
         if pinned is not None:
-            updates.append("pinned = ?")
-            params.append(1 if pinned else 0)
+            fields["pinned"] = 1 if pinned else 0
         if importance is not None:
-            updates.append("importance = ?")
-            params.append(int(importance))
+            fields["importance"] = int(importance)
         if category is not None:
-            updates.append("category = ?")
-            params.append(category.strip())
-        if not updates and metadata is None and project is None:
+            fields["category"] = category.strip()
+        if not fields and metadata is None and project is None:
             conn = get_db_connection(self._db_path)
             try:
                 row = conn.execute(
@@ -385,20 +382,17 @@ class MemoryClient:
                     merged_meta = dict(existing_meta)
                 if project is not None:
                     merged_meta["project"] = project
-                updates.append("metadata = ?")
-                params.append(json.dumps(merged_meta))
+                fields["metadata"] = json.dumps(merged_meta)
 
             from datetime import datetime, timezone
-            now = datetime.now(timezone.utc).isoformat()
-            updates.append("updated_at = ?")
-            params.append(now)
+            from save.pipeline import update_memory_columns
 
-            params.extend([note_id, tenant_id])
-
-            sql = f"UPDATE memories SET {', '.join(updates)} WHERE id = ? AND tenant_id = ? AND deleted_at IS NULL"
-            cur = conn.execute(sql, params)
+            fields["updated_at"] = datetime.now(timezone.utc).isoformat()
+            changed = update_memory_columns(
+                conn, note_id, fields, tenant_id=tenant_id, require_not_deleted=True
+            )
             conn.commit()
-            return cur.rowcount > 0
+            return changed > 0
         except Exception:
             try:
                 conn.rollback()
@@ -513,17 +507,28 @@ class MemoryClient:
         try:
             conn.execute("PRAGMA foreign_keys=ON")
             if hard:
-                n = conn.execute(
-                    "DELETE FROM memories WHERE (source_file LIKE 'sdk-%' OR source_file LIKE 'sdk/%') AND tenant_id=?",
-                    (tenant_id,),
-                ).rowcount
+                from save.cleanup import delete_memories_by_source_prefix
+
+                n = delete_memories_by_source_prefix(
+                    conn, ("sdk-%", "sdk/%"), tenant_id=tenant_id
+                )
             else:
                 from datetime import datetime, timezone
+                from save.pipeline import update_memory_columns_batch
+
                 now = datetime.now(timezone.utc).isoformat()
-                n = conn.execute(
-                    "UPDATE memories SET deleted_at=?, updated_at=? WHERE (source_file LIKE 'sdk-%' OR source_file LIKE 'sdk/%') AND tenant_id=? AND deleted_at IS NULL",
-                    (now, now, tenant_id),
-                ).rowcount
+                rows = conn.execute(
+                    "SELECT id FROM memories WHERE (source_file LIKE 'sdk-%' OR source_file LIKE 'sdk/%') "
+                    "AND tenant_id = ? AND deleted_at IS NULL",
+                    (tenant_id,),
+                ).fetchall()
+                n = update_memory_columns_batch(
+                    conn,
+                    [r[0] for r in rows],
+                    {"deleted_at": now, "updated_at": now},
+                    tenant_id=tenant_id,
+                    require_not_deleted=True,
+                )
             conn.commit()
             return int(n) if n is not None else 0
         finally:

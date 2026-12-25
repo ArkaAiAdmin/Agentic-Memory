@@ -193,10 +193,18 @@ def promote_drafts(db_path: Path, threshold: int = 2, dry_run: bool = False) -> 
             tags_json = json.dumps(new_tags, ensure_ascii=False)
 
             now_iso = datetime.now(timezone.utc).isoformat()
-            conn.execute(
-                "UPDATE memories SET importance = 4, tags = ?, metadata = ?, "
-                "updated_at = ?, superseded_by = NULL WHERE id = ?",
-                (tags_json, md_json, now_iso, note_id),
+            from save.pipeline import update_memory_columns
+
+            update_memory_columns(
+                conn,
+                note_id,
+                {
+                    "importance": 4,
+                    "tags": tags_json,
+                    "metadata": md_json,
+                    "updated_at": now_iso,
+                    "superseded_by": None,
+                },
             )
             promoted.append({"id": note_id, "reason": reason})
 

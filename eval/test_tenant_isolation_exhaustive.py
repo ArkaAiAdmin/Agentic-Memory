@@ -1171,62 +1171,65 @@ class TestSyncIsolation:
         assert has, "SyncServer must reference tenant_id for tenant isolation"
 
     def test_sync_client_tenant(self, db_path: Path):
-        try:
-            from infra.sync_client import SyncClient  # type: ignore[attr-defined]
-            import inspect
-            has = "tenant_id" in inspect.getsource(SyncClient)
-        except (ImportError, Exception):
-            pytest.skip("SyncClient not importable")
-            return
-        assert has, "SyncClient must reference tenant_id for tenant isolation"
+        import infra.sync_client as sync_client
+        import inspect
+        has = "tenant_id" in inspect.getsource(sync_client)
+        assert has, "sync_client must reference tenant_id for tenant isolation"
 
     def test_crdt_sync_tenant(self, db_path: Path):
-        try:
-            from mcp_surface.mcp_verbs import memory_advanced
-            import inspect
-            has = "tenant_id" in inspect.getsource(memory_advanced)
-        except (ImportError, Exception):
-            pytest.skip("memory_advanced not importable")
-            return
+        from mcp_surface.mcp_verbs import memory_advanced
+        import inspect
+        has = "tenant_id" in inspect.getsource(memory_advanced)
         assert has, "memory_advanced must reference tenant_id for tenant isolation"
 
     def test_sync_no_broadcast(self, db_path: Path):
         _insert(db_path, "lessons/sa", "Sync A", tenant_id="agent-a")
         _insert(db_path, "lessons/sb", "Sync B", tenant_id="agent-b")
+        from infra.db import connection_pool
+        conn = connection_pool.get(str(db_path), timeout=5.0, tenant_id="agent-a")
         try:
-            from infra.db import connection_pool
-            conn = connection_pool.get(str(db_path), timeout=5.0, tenant_id="agent-a")
-            try:
-                ids = {r[0] for r in conn.execute(
-                    "SELECT id FROM tenant_memories WHERE deleted_at IS NULL").fetchall()}
-                assert "lessons/sa" in ids
-                assert "lessons/sb" not in ids
-            finally:
-                connection_pool.put(conn)
-        except Exception as e:
-            pytest.skip(f"pool not available: {e}")
+            ids = {r[0] for r in conn.execute(
+                "SELECT id FROM tenant_memories WHERE deleted_at IS NULL").fetchall()}
+            assert "lessons/sa" in ids
+            assert "lessons/sb" not in ids
+        finally:
+            connection_pool.put(conn)
 
     def test_pooled_connections_isolated(self, db_path: Path):
+        import threading
         from infra.db import connection_pool
         _insert(db_path, "lessons/pa", "Pool A", tenant_id="agent-a")
         _insert(db_path, "lessons/pb", "Pool B", tenant_id="agent-b")
-        try:
-            ca = connection_pool.get(str(db_path), timeout=5.0, tenant_id="agent-a")
-            cb = connection_pool.get(str(db_path), timeout=5.0, tenant_id="agent-b")
+        results: dict[str, set[str]] = {}
+        errors: list[BaseException] = []
+        barrier = threading.Barrier(2)
+
+        def _query(tid: str) -> None:
             try:
-                ia = {r[0] for r in ca.execute(
-                    "SELECT id FROM tenant_memories WHERE deleted_at IS NULL").fetchall()}
-                ib = {r[0] for r in cb.execute(
-                    "SELECT id FROM tenant_memories WHERE deleted_at IS NULL").fetchall()}
-                assert "lessons/pa" in ia
-                assert "lessons/pb" not in ia
-                assert "lessons/pb" in ib
-                assert "lessons/pa" not in ib
-            finally:
-                connection_pool.put(ca)
-                connection_pool.put(cb)
-        except Exception as e:
-            pytest.skip(f"pool not available: {e}")
+                conn = connection_pool.get(str(db_path), timeout=5.0, tenant_id=tid)
+                try:
+                    barrier.wait(timeout=5.0)
+                    results[tid] = {
+                        r[0] for r in conn.execute(
+                            "SELECT id FROM tenant_memories WHERE deleted_at IS NULL"
+                        ).fetchall()
+                    }
+                finally:
+                    connection_pool.put(conn)
+            except BaseException as exc:
+                errors.append(exc)
+
+        t1 = threading.Thread(target=_query, args=("agent-a",))
+        t2 = threading.Thread(target=_query, args=("agent-b",))
+        t1.start()
+        t2.start()
+        t1.join(timeout=10.0)
+        t2.join(timeout=10.0)
+        assert not errors, f"pooled isolation threads failed: {errors}"
+        assert "lessons/pa" in results["agent-a"]
+        assert "lessons/pb" not in results["agent-a"]
+        assert "lessons/pb" in results["agent-b"]
+        assert "lessons/pa" not in results["agent-b"]
 
     def test_memories_has_tenant_col(self, db_path: Path):
         cols = _col_set(db_path, "memories")
@@ -1269,39 +1272,36 @@ class TestSyncIsolation:
         from infra.db import connection_pool
         _insert(db_path, "lessons/tda", "TDA", tenant_id="agent-a",
                 source_file="agents/agent-a/lessons/tda")
-        soft_delete_note(str(db_path), "lessons/tda", deleted_by="agent-a")
+        ok = soft_delete_note(str(db_path), "lessons/tda", deleted_by="agent-a", tenant_id="agent-a")
+        assert ok is True, "soft_delete_note must succeed for owning tenant"
+        conn = connection_pool.get(str(db_path), timeout=5.0, tenant_id="agent-a")
         try:
-            conn = connection_pool.get(str(db_path), timeout=5.0, tenant_id="agent-a")
-            try:
-                rows = conn.execute(
-                    "SELECT id FROM tenant_memories WHERE deleted_at IS NULL"
-                ).fetchall()
-                ids = {r[0] for r in rows}
-                assert "lessons/tda" not in ids
-            finally:
-                connection_pool.put(conn)
-        except Exception as e:
-            pytest.skip(f"pool not available: {e}")
+            rows = conn.execute(
+                "SELECT id FROM tenant_memories WHERE deleted_at IS NULL"
+            ).fetchall()
+            ids = {r[0] for r in rows}
+            assert "lessons/tda" not in ids
+        finally:
+            connection_pool.put(conn)
 
     def test_connection_pool_returns_different_views(self, db_path: Path):
         """Different tenant_ids on connection pool should yield different views."""
         from infra.db import connection_pool
         _insert(db_path, "lessons/cpv", "CPV", tenant_id="agent-a",
                 source_file="agents/agent-a/lessons/cpv")
+        ca = connection_pool.get(str(db_path), timeout=5.0, tenant_id="agent-a")
         try:
-            ca = connection_pool.get(str(db_path), timeout=5.0, tenant_id="agent-a")
-            cb = connection_pool.get(str(db_path), timeout=5.0, tenant_id="agent-b")
-            try:
-                ra = set(r[0] for r in ca.execute(
-                    "SELECT id FROM tenant_memories").fetchall())
-                rb = set(r[0] for r in cb.execute(
-                    "SELECT id FROM tenant_memories").fetchall())
-                assert ra != rb, "Different tenants should see different views"
-            finally:
-                connection_pool.put(ca)
-                connection_pool.put(cb)
-        except Exception as e:
-            pytest.skip(f"pool not available: {e}")
+            ra = {r[0] for r in ca.execute("SELECT id FROM tenant_memories").fetchall()}
+        finally:
+            connection_pool.put(ca)
+        cb = connection_pool.get(str(db_path), timeout=5.0, tenant_id="agent-b")
+        try:
+            rb = {r[0] for r in cb.execute("SELECT id FROM tenant_memories").fetchall()}
+        finally:
+            connection_pool.put(cb)
+        assert "lessons/cpv" in ra
+        assert "lessons/cpv" not in rb
+        assert ra != rb, "Different tenants should see different views"
 
 
 # ===================================================================

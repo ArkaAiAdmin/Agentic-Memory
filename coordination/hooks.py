@@ -581,11 +581,9 @@ def _send_import_feedback(
                 ),
             )
 
-            pconn.execute(
-                "UPDATE memories SET fitness_score = MIN(COALESCE(fitness_score, 0.5) + 0.05, 1.0) "
-                "WHERE id = ? AND tenant_id = ?",
-                (shared_note_id, tenant_id),
-            )
+            from save.pipeline import add_memory_fitness_delta
+
+            add_memory_fitness_delta(pconn, shared_note_id, 0.05, tenant_id=tenant_id)
             pconn.commit()
         finally:
             pconn.close()

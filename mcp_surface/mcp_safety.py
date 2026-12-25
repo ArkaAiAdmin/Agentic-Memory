@@ -68,7 +68,7 @@ def memory_strip_provenance(content: str) -> str:
 @mcp.tool()
 @with_audit("memory_check_contradictions")
 def memory_check_contradictions(
-    content: str, note_id: str = "preview", top_n: int = 20
+    content: str = "", note_id: str = "preview", top_n: int = 20
 ) -> str:
     """Scan recent memories for phrase-mode contradictions against content.
 

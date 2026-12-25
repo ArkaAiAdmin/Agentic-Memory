@@ -211,9 +211,8 @@ class Memory:
                     int(pending),
                 )
                 return int(pending) if dry_run else 0
-            n = conn.execute(
-                "DELETE FROM memories WHERE source_file LIKE 'sdk-%' AND tenant_id = tenant_id()"
-            ).rowcount
+            from save.cleanup import delete_memories_by_source_prefix
+            n = delete_memories_by_source_prefix(conn, ("sdk-%",), tenant_scoped=True)
             conn.commit()
             cleared = int(n) if n is not None else 0
             logger.info("Memory.clear() confirmed: cleared %d SDK memories.", cleared)

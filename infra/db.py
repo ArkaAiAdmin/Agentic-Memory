@@ -59,20 +59,25 @@ _MEMORIES_COLUMNS = (
     "data_subject_sub",
 )
 
-# Module-level flag for tenant_memories view: when True, the view returns
-# ALL memories (bypassing tenant filtering). Set via set_include_global().
-_include_global = False
+# Thread-local flag for tenant_memories view: when True, the view returns
+# the active tenant's rows plus global ('default') rows — never another
+# tenant's private rows. Set via set_include_global().
+_tenant_local = threading.local()
+
+
+def get_include_global() -> bool:
+    """Return the current thread's include_global flag."""
+    return bool(getattr(_tenant_local, "include_global", False))
 
 
 def set_include_global(enabled: bool) -> None:
-    """Set the global flag for the tenant_memories view.
+    """Set the thread-local flag for the tenant_memories view.
 
-    When enabled=True, the view returns all memories regardless of tenant.
-    Must be called before executing queries that use tenant_memories.
-    Reset to False after the query completes.
+    When enabled=True on the current thread, tenant_memories returns the
+    active tenant's rows plus global ('default') rows.
+    Must be reset to False after the query completes.
     """
-    global _include_global
-    _include_global = enabled
+    _tenant_local.include_global = bool(enabled)
 
 
 def _setup_tenant_view(conn: Any, tenant_id: str) -> None:
@@ -82,18 +87,19 @@ def _setup_tenant_view(conn: Any, tenant_id: str) -> None:
     ``_crdt_bump_version`` and ``_enrich_context`` can write through
     the view transparently (SQLite views are not directly writable).
 
-    The view respects ``set_include_global()``: when the global flag is
-    set, the view returns ALL memories (bypassing tenant filtering).
-    This allows ``include_global=True`` searches to see memories across
-    all tenants.
+    The view respects thread-local ``set_include_global()``: when enabled,
+    it returns the active tenant's memories plus global (``'default'``)
+    memories, never another tenant's private rows.
     """
+    effective_tenant = str(tenant_id or "default")
     try:
-        conn.create_function("tenant_id", 0, lambda: tenant_id)
-        conn.create_function("is_global", 0, lambda: int(_include_global))
+        conn.create_function("tenant_id", 0, lambda: effective_tenant)
+        conn.create_function("is_global", 0, lambda: int(get_include_global()))
         conn.execute("DROP VIEW IF EXISTS tenant_memories")
         conn.execute(
             "CREATE TEMP VIEW tenant_memories AS "
-            "SELECT * FROM memories WHERE tenant_id = tenant_id() OR is_global() = 1"
+            "SELECT * FROM memories "
+            "WHERE tenant_id = tenant_id() OR (is_global() = 1 AND tenant_id = 'default')"
         )
         # INSTEAD OF UPDATE trigger: redirect writes to the base table.
         cols = ", ".join(f"NEW.{c}" for c in _MEMORIES_COLUMNS)
@@ -122,8 +128,13 @@ def _setup_tenant_view(conn: Any, tenant_id: str) -> None:
                     f"WHEN NEW.tenant_id IS NULL OR NEW.tenant_id = '' "
                     f"BEGIN SELECT RAISE(ABORT, 'tenant_id isolation violation'); END;"
                 )
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning(
+            "_setup_tenant_view failed for tenant=%s on %s: %s",
+            effective_tenant,
+            type(conn).__name__,
+            exc,
+        )
 
 __all__ = [
     "connection_pool",
@@ -153,6 +164,7 @@ class _ConnectionPool:
         self._lru: deque[tuple[str, int]] = deque()
         self._migrated: set[tuple[str, int]] = set()  # (db_path, conn_id) pairs with full schema
         self._depth: dict[tuple[str, int], int] = {}
+        self._tenant_stack: dict[tuple[str, int], list[str]] = {}
         self._migration_locks: dict[str, threading.Lock] = {}
         self._migration_locks_lock = threading.Lock()
         # 2026-06-26 fix: track the inode each connection was opened
@@ -197,6 +209,8 @@ class _ConnectionPool:
                         self._pooled_ids.discard(conn_id)
                         self._migrated.discard(key)
                         self._inodes.pop(key, None)
+                        self._depth.pop(key, None)
+                        self._tenant_stack.pop(key, None)
                         try:
                             conn.close()
                             logger.info("db pool: evicted connection for %s in background due to inode drift", key[0])
@@ -278,6 +292,9 @@ class _ConnectionPool:
             conn_id = id(conn)
             self._pooled_ids.discard(conn_id)
             self._migrated.discard((key[0], conn_id))
+            self._depth.pop(key, None)
+            self._inodes.pop(key, None)
+            self._tenant_stack.pop(key, None)
             try:
                 conn.close()
             except Exception:
@@ -446,7 +463,8 @@ class _ConnectionPool:
         with self._lock:
             conn = self._pool.get(key)
             if conn is not None:
-                self._depth[key] = self._depth.get(key, 0) + 1
+                prev_depth = self._depth.get(key, 0)
+                self._depth[key] = prev_depth + 1
                 conn_id = id(conn)
                 # B17 fix: remove any prior occurrence of this key to keep
                 # the deque bounded; previous behaviour appended without
@@ -473,6 +491,7 @@ class _ConnectionPool:
                     self._pool.pop(key, None)
                     self._depth.pop(key, None)
                     self._inodes.pop(key, None)
+                    self._tenant_stack.pop(key, None)
                 else:
                     # 2026-06-26: also evict if the on-disk inode changed
                     # (e.g. rebuild_index.py os.replace()'d the db file).
@@ -496,14 +515,25 @@ class _ConnectionPool:
                         self._pool.pop(key, None)
                         self._depth.pop(key, None)
                         self._inodes.pop(key, None)
+                        self._tenant_stack.pop(key, None)
                     else:
-                        # Only update tenant_id when explicitly provided.
-                        # Many callers don't pass tenant_id — they should
-                        # not reset the VIEW to 'default' and break queries
-                        # that relied on a previous tenant setting.
-                        if tenant_id is not None:
-                            t_id = tenant_id
-                            _setup_tenant_view(conn, t_id)
+                        if prev_depth == 0:
+                            # Idle connection reuse: always bind tenant view
+                            # (fail-closed to 'default' when tenant_id is None).
+                            effective_tenant = str(tenant_id or "default")
+                            self._tenant_stack[key] = [effective_tenant]
+                            _setup_tenant_view(conn, effective_tenant)
+                        else:
+                            # Re-entrant nested checkout on the same thread:
+                            # push/restore so inner put() restores the outer tenant.
+                            stack = self._tenant_stack.setdefault(key, [])
+                            if tenant_id is not None:
+                                effective_tenant = str(tenant_id)
+                                stack.append(effective_tenant)
+                                _setup_tenant_view(conn, effective_tenant)
+                            else:
+                                active_tenant = stack[-1] if stack else "default"
+                                stack.append(active_tenant)
                         return conn
             # Reuse an idle connection from another thread holding the same path
             for other_key in list(self._pool):
@@ -511,6 +541,7 @@ class _ConnectionPool:
                     candidate = self._pool.pop(other_key)
                     self._depth.pop(other_key, None)
                     self._inodes.pop(other_key, None)
+                    self._tenant_stack.pop(other_key, None)
                     try:
                         self._lru.remove(other_key)
                     except ValueError:
@@ -537,7 +568,8 @@ class _ConnectionPool:
                     self._depth[key] = 1
                     self._inodes[key] = self._inode_of(path)
                     self._lru.append(key)
-                    t_id = tenant_id or "default"
+                    t_id = str(tenant_id or "default")
+                    self._tenant_stack[key] = [t_id]
                     _setup_tenant_view(candidate, t_id)
                     return candidate
             self._evict_lru()
@@ -587,13 +619,16 @@ class _ConnectionPool:
         self._ensure_full_schema(conn)
 
         # Bind tenant_id and configure view routing
-        t_id = tenant_id or "default"
+        t_id = str(tenant_id or "default")
+        with self._lock:
+            if self._pool.get(key) is conn:
+                self._tenant_stack[key] = [t_id]
         _setup_tenant_view(conn, t_id)
 
         return conn
 
     def put(self, conn: AnyConnection) -> None:
-        """Return a pooled connection for reuse. Validates before accepting."""
+        """Return a pooled connection for reuse. Resets tenant view on idle return."""
         conn_id = id(conn)
         with self._lock:
             key = None
@@ -605,15 +640,20 @@ class _ConnectionPool:
                 d = self._depth.get(key, 0)
                 if d > 1:
                     self._depth[key] = d - 1
+                    stack = self._tenant_stack.get(key)
+                    if stack:
+                        popped = stack.pop()
+                        restore_tenant = stack[-1] if stack else "default"
+                        if restore_tenant != popped:
+                            _setup_tenant_view(conn, restore_tenant)
                     return
-                else:
-                    self._depth[key] = 0
+                self._depth[key] = 0
+                self._tenant_stack.pop(key, None)
             if conn_id not in self._pooled_ids:
                 try:
                     conn.close()
                 except Exception:
                     logger.warning("db: connection non_pooled_close_failed during put")
-                    pass
                 self._migrated.discard(key)
                 return
             try:
@@ -624,7 +664,6 @@ class _ConnectionPool:
                     conn.close()
                 except Exception:
                     logger.warning("db: connection stale_close_failed during pool put")
-                    pass
                 self._pooled_ids.discard(conn_id)
                 self._migrated.discard(key)
                 for k, v in list(self._pool.items()):
@@ -632,7 +671,11 @@ class _ConnectionPool:
                         self._pool.pop(k, None)
                         self._depth.pop(k, None)
                         self._inodes.pop(k, None)
+                        self._tenant_stack.pop(k, None)
                         break
+                return
+            # Reset tenant view/context before the connection becomes idle.
+            _setup_tenant_view(conn, "default")
 
     def close(self, path: str) -> None:
         """Close and remove the pooled connection for *path*."""
@@ -645,6 +688,7 @@ class _ConnectionPool:
                     self._migrated.discard(key)
                     self._depth.pop(key, None)
                     self._inodes.pop(key, None)
+                    self._tenant_stack.pop(key, None)
                     try:
                         conn.close()
                     except Exception:
@@ -672,6 +716,7 @@ class _ConnectionPool:
             self._depth.clear()
             self._lru.clear()
             self._inodes.clear()
+            self._tenant_stack.clear()
         self._close_journal_conns()
 
     def get_state(self) -> dict:

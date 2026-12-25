@@ -289,14 +289,17 @@ def consolidate(dry_run: bool = True):
             continue
         for loser in losers_for_keep:
             if not dry_run:
-                db.execute(
-                    "UPDATE memories SET superseded_by=?, updated_at=? WHERE id=?",
-                    (keep, now_iso, loser),
-                )
-                # soft-delete the loser (recoverable 30d)
-                db.execute(
-                    "UPDATE memories SET deleted_at=?, deleted_by=? WHERE id=?",
-                    (now_iso, "consolidation", loser),
+                from save.pipeline import update_memory_columns
+
+                update_memory_columns(
+                    db,
+                    loser,
+                    {
+                        "superseded_by": keep,
+                        "updated_at": now_iso,
+                        "deleted_at": now_iso,
+                        "deleted_by": "consolidation",
+                    },
                 )
                 # Clean up dependent chunk and embedding rows
                 db.execute("DELETE FROM memory_chunks WHERE parent_id=?", (loser,))
@@ -314,13 +317,17 @@ def consolidate(dry_run: bool = True):
         keep = _keep_id(a, [b], rows_by_id)
         loser = b if keep == a else a
         if not dry_run:
-            db.execute(
-                "UPDATE memories SET superseded_by=?, updated_at=? WHERE id=?",
-                (keep, now_iso, loser),
-            )
-            db.execute(
-                "UPDATE memories SET deleted_at=?, deleted_by=? WHERE id=?",
-                (now_iso, "consolidation", loser),
+            from save.pipeline import update_memory_columns
+
+            update_memory_columns(
+                db,
+                loser,
+                {
+                    "superseded_by": keep,
+                    "updated_at": now_iso,
+                    "deleted_at": now_iso,
+                    "deleted_by": "consolidation",
+                },
             )
             db.execute("DELETE FROM memory_chunks WHERE parent_id=?", (loser,))
             db.execute("DELETE FROM memory_chunk_embeddings WHERE parent_id=?", (loser,))
@@ -333,9 +340,12 @@ def consolidate(dry_run: bool = True):
     # --- Stale sessions: soft-delete ---
     for sid in stale:
         if not dry_run:
-            db.execute(
-                "UPDATE memories SET deleted_at=?, deleted_by=? WHERE id=?",
-                (now_iso, "consolidation-stale", sid),
+            from save.pipeline import update_memory_columns
+
+            update_memory_columns(
+                db,
+                sid,
+                {"deleted_at": now_iso, "deleted_by": "consolidation-stale"},
             )
             db.execute("DELETE FROM memory_chunks WHERE parent_id=?", (sid,))
             db.execute("DELETE FROM memory_chunk_embeddings WHERE parent_id=?", (sid,))

@@ -685,6 +685,15 @@ def main():
         run_daemon()
         sys.exit(0)
     elif args.cmd == "daily-digest":
+        # Hard Rule 12: install SIGTERM/SIGINT handlers BEFORE acquiring flock
+        # so termination while waiting on or holding the lock exits cleanly.
+        import signal
+
+        def _on_daily_digest_signal(signum, _frame):
+            raise SystemExit(128 + signum)
+
+        signal.signal(signal.SIGTERM, _on_daily_digest_signal)
+        signal.signal(signal.SIGINT, _on_daily_digest_signal)
         # H9 fix: serialize against a manual invocation so the
         # auto-roll at 00:00 and a user-triggered roll can never
         # both move the same auto-*.md files into the archive.

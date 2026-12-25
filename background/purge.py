@@ -92,11 +92,9 @@ def purge_auto_saves(dry_run: bool = False) -> dict:
             except Exception:
                 return {"deleted": 0, "message": "no auto-save entries found"}
 
+        from save.pipeline import update_memory_columns_batch
         now_ts = _now_iso()
-        db.executemany(
-            "UPDATE memories SET deleted_at = ? WHERE id = ?",
-            [(now_ts, nid) for nid in note_ids],
-        )
+        update_memory_columns_batch(db, list(note_ids), {"deleted_at": now_ts})
         db.commit()
 
         sessions_dir = _get_sessions_dir()

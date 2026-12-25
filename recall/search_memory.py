@@ -153,14 +153,10 @@ def search_memories(
             continue
         try:
             from infra._lazy_imports import open_db
+            from save.pipeline import bump_memory_access_batch
 
-            placeholders = ",".join("?" * len(note_ids))
             with open_db(db_path) as conn:
-                conn.execute(
-                    f"UPDATE memories SET access_count = access_count + 1 "
-                    f"WHERE id IN ({placeholders})",
-                    note_ids,
-                )
+                bump_memory_access_batch(conn, note_ids, increment_count=True)
                 conn.commit()
         except Exception as e:
             logger.warning("search_memories failed: %s", e)

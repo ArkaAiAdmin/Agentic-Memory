@@ -405,10 +405,8 @@ def batch_update_retention(db_path: str | Path, limit: int = 500) -> dict:
         for note_id, content in rows:
             try:
                 rate = compute_forgetting_rate(note_id, db_path, content=content, conn=conn)
-                conn.execute(
-                    "UPDATE memories SET score=? WHERE id=?",
-                    (round(rate, 4), note_id),
-                )
+                from save.pipeline import update_memory_columns
+                update_memory_columns(conn, note_id, {"score": round(rate, 4)})
                 updated += 1
             except Exception as e:
                 logger.warning("batch_update_retention failed: %s", e)

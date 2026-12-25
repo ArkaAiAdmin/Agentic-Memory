@@ -18,6 +18,29 @@ if TYPE_CHECKING:
 _ENTITY_MIN_OCCURRENCES = 2
 
 
+def _resolve_tenant_id(conn: Any, tenant_id: str | None) -> str:
+    """Resolve effective tenant ID for KG traversal, failing closed to 'default'."""
+    if tenant_id:
+        return str(tenant_id)
+    try:
+        from agent_context import get_agent
+
+        ctx = get_agent()
+        ctx_tenant = getattr(ctx, "tenant_id", None) or getattr(ctx, "agent_id", None)
+        if ctx_tenant and ctx_tenant != "default":
+            return str(ctx_tenant)
+    except Exception:
+        pass
+    if conn is not None:
+        try:
+            row = conn.execute("SELECT tenant_id()").fetchone()
+            if row and row[0]:
+                return str(row[0])
+        except Exception:
+            pass
+    return "default"
+
+
 def find_shortest_path(
     conn: AnyConnection,
     source_name: str,
@@ -27,47 +50,19 @@ def find_shortest_path(
 ) -> Optional[List[Dict[str, Any]]]:
     """Find the shortest path between two entities by name using a Recursive CTE BFS.
 
-    Returns:
-        List of dicts alternating between entities and relations:
-        [
-            {"id": 1, "name": "A", "entity_type": "concept"},
-            {"relation": "defines"},
-            {"id": 2, "name": "B", "entity_type": "code"}
-        ]
-        or None if no path is found.
+    Fails closed to ``'default'`` when tenant_id is omitted.
     """
-    resolved_tenant = tenant_id
-    if not resolved_tenant:
-        try:
-            from agent_context import get_agent
-            _ctx = get_agent()
-            resolved_tenant = getattr(_ctx, "tenant_id", None)
-        except Exception:
-            pass
-    if not resolved_tenant and conn is not None:
-        try:
-            _trow = conn.execute("SELECT tenant_id()").fetchone()
-            val = _trow[0] if _trow is not None else None
-            if val:
-                resolved_tenant = str(val)
-        except Exception:
-            pass
+    resolved_tenant = _resolve_tenant_id(conn, tenant_id)
 
-    # 1. Resolve source and target IDs
-    if resolved_tenant:
-        source_row = conn.execute(
-            "SELECT id FROM kg_entities WHERE name = ? AND tenant_id = ?", (source_name, resolved_tenant)
-        ).fetchone()
-        target_row = conn.execute(
-            "SELECT id FROM kg_entities WHERE name = ? AND tenant_id = ?", (target_name, resolved_tenant)
-        ).fetchone()
-    else:
-        source_row = conn.execute(
-            "SELECT id FROM kg_entities WHERE name = ?", (source_name,)
-        ).fetchone()
-        target_row = conn.execute(
-            "SELECT id FROM kg_entities WHERE name = ?", (target_name,)
-        ).fetchone()
+    # 1. Resolve source and target IDs strictly within resolved_tenant
+    source_row = conn.execute(
+        "SELECT id FROM kg_entities WHERE name = ? AND tenant_id = ?",
+        (source_name, resolved_tenant),
+    ).fetchone()
+    target_row = conn.execute(
+        "SELECT id FROM kg_entities WHERE name = ? AND tenant_id = ?",
+        (target_name, resolved_tenant),
+    ).fetchone()
 
     if not source_row or not target_row:
         return None
@@ -76,23 +71,16 @@ def find_shortest_path(
     target_id = target_row[0]
 
     if source_id == target_id:
-        if resolved_tenant:
-            entity_info_row = conn.execute(
-                "SELECT id, name, entity_type FROM kg_entities WHERE id = ? AND tenant_id = ?", (source_id, resolved_tenant)
-            ).fetchone()
-        else:
-            entity_info_row = conn.execute(
-                "SELECT id, name, entity_type FROM kg_entities WHERE id = ?", (source_id,)
-            ).fetchone()
+        entity_info_row = conn.execute(
+            "SELECT id, name, entity_type FROM kg_entities WHERE id = ? AND tenant_id = ?",
+            (source_id, resolved_tenant),
+        ).fetchone()
         if entity_info_row is None:
             return None
         return [{"id": entity_info_row[0], "name": entity_info_row[1], "entity_type": entity_info_row[2]}]
 
     # 2. Run recursive CTE to find shortest path of IDs and relations
-    # path_ids matches: ,id1,id2,id3,
-    # path_rels matches: ,relation1,relation2,
-    tenant_edge_filter = "AND e.tenant_id = :tenant_id" if resolved_tenant else ""
-    query = f"""
+    query = """
     WITH RECURSIVE bfs(entity_id, visited, depth, path_ids, path_rels) AS (
         SELECT
             id,
@@ -101,7 +89,7 @@ def find_shortest_path(
             ',' || id || ',',
             ','
         FROM kg_entities
-        WHERE id = :source_id
+        WHERE id = :source_id AND tenant_id = :tenant_id
 
         UNION ALL
 
@@ -113,10 +101,11 @@ def find_shortest_path(
             bfs.path_rels || e.relation || ','
         FROM bfs
         JOIN kg_edges e ON e.source_id = bfs.entity_id
+        JOIN kg_entities nxt ON nxt.id = e.target_id AND nxt.tenant_id = :tenant_id
         WHERE bfs.depth < :max_depth
           AND instr(bfs.visited, ',' || e.target_id || ',') = 0
           AND (e.invalid_at IS NULL OR e.invalid_at = '')
-          {tenant_edge_filter}
+          AND e.tenant_id = :tenant_id
     )
     SELECT path_ids, path_rels, depth
     FROM bfs
@@ -125,13 +114,12 @@ def find_shortest_path(
     LIMIT 1
     """
 
-    params = {
+    params: Dict[str, Any] = {
         "source_id": source_id,
         "target_id": target_id,
         "max_depth": max_depth,
+        "tenant_id": resolved_tenant,
     }
-    if resolved_tenant:
-        params["tenant_id"] = resolved_tenant
 
     row = conn.execute(query, params).fetchone()
 
@@ -146,16 +134,10 @@ def find_shortest_path(
 
     # Bulk-fetch all entity metadata for the path to avoid N+1 queries
     placeholders = ",".join("?" for _ in path_ids)
-    if resolved_tenant:
-        entities_rows = conn.execute(
-            f"SELECT id, name, entity_type FROM kg_entities WHERE id IN ({placeholders}) AND tenant_id = ?",
-            path_ids + [resolved_tenant],
-        ).fetchall()
-    else:
-        entities_rows = conn.execute(
-            f"SELECT id, name, entity_type FROM kg_entities WHERE id IN ({placeholders})",
-            path_ids,
-        ).fetchall()
+    entities_rows = conn.execute(
+        f"SELECT id, name, entity_type FROM kg_entities WHERE id IN ({placeholders}) AND tenant_id = ?",
+        [*path_ids, resolved_tenant],
+    ).fetchall()
 
     entities_map = {r[0]: {"id": r[0], "name": r[1], "entity_type": r[2]} for r in entities_rows}
 
@@ -202,31 +184,11 @@ def find_neighbors(
             }
         ]
     """
-    resolved_tenant = tenant_id
-    if not resolved_tenant:
-        try:
-            from agent_context import get_agent
-            _ctx = get_agent()
-            resolved_tenant = getattr(_ctx, "tenant_id", None)
-        except Exception:
-            pass
-    if not resolved_tenant and conn is not None:
-        try:
-            _trow = conn.execute("SELECT tenant_id()").fetchone()
-            val = _trow[0] if _trow is not None else None
-            if val:
-                resolved_tenant = str(val)
-        except Exception:
-            pass
-
-    if resolved_tenant:
-        start_row = conn.execute(
-            "SELECT id FROM kg_entities WHERE name = ? AND tenant_id = ?", (entity_name, resolved_tenant)
-        ).fetchone()
-    else:
-        start_row = conn.execute(
-            "SELECT id FROM kg_entities WHERE name = ?", (entity_name,)
-        ).fetchone()
+    resolved_tenant = _resolve_tenant_id(conn, tenant_id)
+    start_row = conn.execute(
+        "SELECT id FROM kg_entities WHERE name = ? AND tenant_id = ?",
+        (entity_name, resolved_tenant),
+    ).fetchone()
     if not start_row:
         return []
 
@@ -238,9 +200,8 @@ def find_neighbors(
     if max_depth < 1:
         max_depth = 1
 
-    # CTE query to traverse edges. We track depth and avoid cycles.
-    tenant_edge_filter = "AND e.tenant_id = :tenant_id" if resolved_tenant else ""
-    query = f"""
+    # CTE query to traverse edges scoped strictly to resolved_tenant.
+    query = """
     WITH RECURSIVE neighbors(entity_id, visited, depth, edge_id, source_id, target_id, relation, weight) AS (
         SELECT
             id,
@@ -252,7 +213,7 @@ def find_neighbors(
             NULL,
             NULL
         FROM kg_entities
-        WHERE id = :start_id
+        WHERE id = :start_id AND tenant_id = :tenant_id
 
         UNION ALL
 
@@ -283,7 +244,7 @@ def find_neighbors(
         )
         WHERE n.depth < :max_depth
           AND (e.invalid_at IS NULL OR e.invalid_at = '')
-          {tenant_edge_filter}
+          AND e.tenant_id = :tenant_id
           AND instr(n.visited, ',' || (
               CASE
                   WHEN :direction = 'out' THEN e.target_id
@@ -297,13 +258,12 @@ def find_neighbors(
     WHERE edge_id IS NOT NULL
     """
 
-    params = {
+    params: Dict[str, Any] = {
         "start_id": start_id,
         "direction": direction,
         "max_depth": max_depth,
+        "tenant_id": resolved_tenant,
     }
-    if resolved_tenant:
-        params["tenant_id"] = resolved_tenant
 
     rows = conn.execute(query, params).fetchall()
 
@@ -322,16 +282,10 @@ def find_neighbors(
         entity_ids.add(r[2])
 
     placeholders = ",".join("?" for _ in entity_ids)
-    if resolved_tenant:
-        entities_rows = conn.execute(
-            f"SELECT id, name, entity_type FROM kg_entities WHERE id IN ({placeholders}) AND tenant_id = ?",
-            list(entity_ids) + [resolved_tenant],
-        ).fetchall()
-    else:
-        entities_rows = conn.execute(
-            f"SELECT id, name, entity_type FROM kg_entities WHERE id IN ({placeholders})",
-            list(entity_ids),
-        ).fetchall()
+    entities_rows = conn.execute(
+        f"SELECT id, name, entity_type FROM kg_entities WHERE id IN ({placeholders}) AND tenant_id = ?",
+        [*list(entity_ids), resolved_tenant],
+    ).fetchall()
     entities_map = {r[0]: {"name": r[1], "entity_type": r[2]} for r in entities_rows}
 
     results = []
@@ -371,36 +325,21 @@ def traverse_graph(
     if not edge_patterns:
         return []
 
-    resolved_tenant = tenant_id
-    if not resolved_tenant:
-        try:
-            from agent_context import get_agent
-            _ctx = get_agent()
-            resolved_tenant = getattr(_ctx, "tenant_id", None)
-        except Exception:
-            pass
-    if not resolved_tenant and conn is not None:
-        try:
-            _trow = conn.execute("SELECT tenant_id()").fetchone()
-            val = _trow[0] if _trow is not None else None
-            if val:
-                resolved_tenant = str(val)
-        except Exception:
-            pass
+    resolved_tenant = _resolve_tenant_id(conn, tenant_id)
 
     # We dynamically build the query with joins to maximize SQLite planner speed.
-    # We join N edges and N entities.
+    # We join N edges and N entities, scoped strictly to resolved_tenant.
     num_joins = len(edge_patterns)
     select_parts = ["e0.id as id0, e0.name as name0, e0.entity_type as type0"]
     join_parts = []
-    params = []
+    params: List[Any] = []
 
     for idx, rel in enumerate(edge_patterns):
         select_parts.append(f"edge{idx}.relation as rel{idx}")
         select_parts.append(f"e{idx+1}.id as id{idx+1}, e{idx+1}.name as name{idx+1}, e{idx+1}.entity_type as type{idx+1}")
 
-        tenant_edge_join = f" AND edge{idx}.tenant_id = ?" if resolved_tenant else ""
-        tenant_ent_join = f" AND e{idx+1}.tenant_id = ?" if resolved_tenant else ""
+        tenant_edge_join = f" AND edge{idx}.tenant_id = ?"
+        tenant_ent_join = f" AND e{idx+1}.tenant_id = ?"
         if rel == "*":
             join_parts.append(
                 f"JOIN kg_edges edge{idx} ON edge{idx}.source_id = e{idx}.id AND (edge{idx}.invalid_at IS NULL OR edge{idx}.invalid_at = ''){tenant_edge_join}"
@@ -413,24 +352,21 @@ def traverse_graph(
         join_parts.append(
             f"JOIN kg_entities e{idx+1} ON e{idx+1}.id = edge{idx}.target_id{tenant_ent_join}"
         )
-        if resolved_tenant:
-            params.append(resolved_tenant)
-            params.append(resolved_tenant)
+        params.append(resolved_tenant)
+        params.append(resolved_tenant)
 
     select_clause = ", ".join(select_parts)
     joins_clause = "\n    ".join(join_parts)
 
-    tenant_start = " AND e0.tenant_id = ?" if resolved_tenant else ""
     query = f"""
     SELECT
         {select_clause}
     FROM kg_entities e0
     {joins_clause}
-    WHERE e0.name = ?{tenant_start}
+    WHERE e0.name = ? AND e0.tenant_id = ?
     """
     params.append(start_name)
-    if resolved_tenant:
-        params.append(resolved_tenant)
+    params.append(resolved_tenant)
 
     rows = conn.execute(query, params).fetchall()
 
@@ -468,14 +404,11 @@ def find_cross_session_graph_walk(
     max_hops: int = 2,
     decay_factor: float = 0.7,
     limit: int = 20,
+    tenant_id: str | None = None,
 ) -> list[dict[str, Any]]:
     """Traverse graph starting from seed entities across session boundaries up to max_hops.
 
-    Discovers indirect entity connections, associated facts, and source memories.
-    Computes graph proximity score with exponential hop decay: score = edge_weight * (decay_factor ** hop).
-
-    Returns:
-        List of discovered multi-hop nodes with provenance paths, facts, and relevance scores.
+    Strictly scoped to ``resolved_tenant`` (fails closed to ``'default'``).
     """
     if not seed_entities or max_hops < 1:
         return []
@@ -484,17 +417,21 @@ def find_cross_session_graph_walk(
     if not clean_seeds:
         return []
 
+    resolved_tenant = _resolve_tenant_id(conn, tenant_id)
     placeholders = ",".join("?" for _ in clean_seeds)
     seed_rows = conn.execute(
-        f"SELECT id, name, entity_type FROM kg_entities WHERE name IN ({placeholders})",
-        clean_seeds,
+        f"SELECT id, name, entity_type FROM kg_entities "
+        f"WHERE name IN ({placeholders}) AND tenant_id = ?",
+        [*clean_seeds, resolved_tenant],
     ).fetchall()
+    if not seed_rows:
+        return []
 
     seed_ids = {r[0] for r in seed_rows}
     seed_id_list = list(seed_ids)
     seed_ph = ",".join("?" for _ in seed_id_list)
 
-    # CTE recursive search for multi-hop neighbors
+    # CTE recursive search for multi-hop neighbors within resolved_tenant
     query = f"""
     WITH RECURSIVE walk(current_id, visited, depth, edge_id, path_ids, path_rels, weight_prod) AS (
         SELECT
@@ -506,7 +443,7 @@ def find_cross_session_graph_walk(
             ',',
             1.0
         FROM kg_entities
-        WHERE id IN ({seed_ph})
+        WHERE id IN ({seed_ph}) AND tenant_id = ?
 
         UNION ALL
 
@@ -521,6 +458,7 @@ def find_cross_session_graph_walk(
         FROM walk w
         JOIN kg_edges e ON (e.source_id = w.current_id OR e.target_id = w.current_id)
         WHERE w.depth < ?
+          AND e.tenant_id = ?
           AND (e.invalid_at IS NULL OR e.invalid_at = '')
           AND instr(w.visited, ',' || (CASE WHEN w.current_id = e.source_id THEN e.target_id ELSE e.source_id END) || ',') = 0
     )
@@ -530,7 +468,10 @@ def find_cross_session_graph_walk(
     ORDER BY depth ASC, weight_prod DESC
     """
 
-    rows = conn.execute(query, seed_id_list + [max_hops]).fetchall()
+    rows = conn.execute(
+        query,
+        [*seed_id_list, resolved_tenant, max_hops, resolved_tenant],
+    ).fetchall()
     if not rows:
         return []
 
@@ -559,12 +500,13 @@ def find_cross_session_graph_walk(
 
     all_ph = ",".join("?" for _ in all_entity_ids)
     ent_rows = conn.execute(
-        f"SELECT id, name, entity_type FROM kg_entities WHERE id IN ({all_ph})",
-        list(all_entity_ids),
+        f"SELECT id, name, entity_type FROM kg_entities "
+        f"WHERE id IN ({all_ph}) AND tenant_id = ?",
+        [*list(all_entity_ids), resolved_tenant],
     ).fetchall()
     ent_dict = {r[0]: {"id": r[0], "name": r[1], "entity_type": r[2]} for r in ent_rows}
 
-    # Fetch active facts for target entities
+    # Fetch active facts for target entities within resolved_tenant
     target_ids = [w["target_id"] for w in walk_records]
     target_id_set = set(target_ids)
     fact_dict: dict[int, list[dict]] = {}
@@ -576,10 +518,11 @@ def find_cross_session_graph_walk(
                           subject_entity_id, object_entity_id
                    FROM kg_facts
                    WHERE (subject_entity_id IN ({tgt_ph}) OR object_entity_id IN ({tgt_ph}))
+                     AND tenant_id = ?
                      AND (superseded_by IS NULL)
                      AND (invalid_at IS NULL OR invalid_at = '')
                    LIMIT 50""",
-                target_ids + target_ids,
+                [*target_ids, *target_ids, resolved_tenant],
             ).fetchall()
             for fr in fact_rows:
                 f_item = {

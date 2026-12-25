@@ -30,9 +30,11 @@ The server runs in a daemon thread managed by ``SyncServer``. Call
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import json
 import logging
 import os
+import re
 import socket
 import sqlite3
 import ssl
@@ -40,13 +42,24 @@ import threading
 import time
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Callable, Optional
 
 if TYPE_CHECKING:
     from infra.mdns_discovery import MDNSAdvertiser, MDNSBrowser
-from urllib.parse import urlparse, parse_qs
+from urllib.parse import parse_qs, quote, urlparse
 
 logger = logging.getLogger(__name__)
+
+# Gate 3 = Option A: network listeners default fail-closed.
+DEFAULT_AUTH_MODE = "closed"
+os.environ.setdefault("MEMORY_AUTH_MODE", DEFAULT_AUTH_MODE)
+
+
+def _sync_auth_mode() -> str:
+    """Return effective auth mode, defaulting fail-closed."""
+    mode = os.environ.get("MEMORY_AUTH_MODE", DEFAULT_AUTH_MODE).strip().lower()
+    return mode or DEFAULT_AUTH_MODE
+
 
 # B8 fix: require a bearer token for all mutating endpoints.
 # Health is still unauthenticated; /crdt/changes and /crdt/push check.
@@ -72,30 +85,366 @@ if _TOKEN_REQUIRED_ENV:
 else:
     _TOKEN_REQUIRED = not _ALLOW_UNAUTH_LOOPBACK
 
-# Y1 fix: configurable CORS allowlist.  Default = no CORS (empty list).
+
+def _effective_sync_token() -> str:
+    if "MEMORY_SYNC_TOKEN" in os.environ or "MEMORY_API_TOKEN" in os.environ:
+        return (
+            os.environ.get("MEMORY_SYNC_TOKEN", "").strip()
+            or os.environ.get("MEMORY_API_TOKEN", "").strip()
+        )
+    return SYNC_AUTH_TOKEN
+
+
+def _effective_allow_unauth_loopback() -> bool:
+    if "MEMORY_SYNC_ALLOW_UNAUTHENTICATED_LOOPBACK" in os.environ:
+        return os.environ["MEMORY_SYNC_ALLOW_UNAUTHENTICATED_LOOPBACK"].lower() in (
+            "1",
+            "true",
+            "yes",
+            "on",
+        )
+    return _ALLOW_UNAUTH_LOOPBACK
+
+
+# Y1 fix: configurable CORS allowlist.  Default = no external CORS.
 # Set MEMORY_SYNC_CORS_ORIGINS="https://a.example,https://b.example"
-# to allow specific origins.  Never set "*" implicitly.
+# to allow specific origins.  Never set "*" implicitly or match prefixes.
 SYNC_CORS_ORIGINS = frozenset(
     o.strip()
     for o in os.environ.get("MEMORY_SYNC_CORS_ORIGINS", "").split(",")
-    if o.strip()
+    if o.strip() and o.strip() != "*"
 )
+
+_LOCAL_ORIGIN_HOSTS = {
+    "http": frozenset({"localhost", "127.0.0.1", "::1", "tauri.localhost"}),
+    "https": frozenset({"tauri.localhost"}),
+    "tauri": frozenset({"localhost"}),
+    "asset": frozenset({"localhost"}),
+}
+
+
+def _configured_cors_origins() -> frozenset[str]:
+    if "MEMORY_SYNC_CORS_ORIGINS" in os.environ:
+        return frozenset(
+            o.strip()
+            for o in os.environ["MEMORY_SYNC_CORS_ORIGINS"].split(",")
+            if o.strip() and o.strip() != "*"
+        )
+    return SYNC_CORS_ORIGINS
 
 
 def _is_allowed_origin(origin: str) -> bool:
-    if not origin:
+    """Validate an Origin header via exact allowlist and parsed host match."""
+    if not origin or origin in ("*", "null"):
         return False
-    if origin in SYNC_CORS_ORIGINS:
+    if any(ch in origin for ch in ("\r", "\n", " ", "\t", "@")):
+        return False
+    if origin in _configured_cors_origins():
         return True
-    return (
-        origin.startswith("http://localhost")
-        or origin.startswith("http://127.0.0.1")
-        or origin.startswith("http://[::1]")
-        or origin.startswith("tauri://")
-        or origin.startswith("http://tauri.localhost")
-        or origin.startswith("https://tauri.localhost")
-        or origin.startswith("asset://")
-    )
+    try:
+        parsed = urlparse(origin)
+        port = parsed.port
+    except ValueError:
+        return False
+    if port is not None and not (1 <= port <= 65535):
+        return False
+    if parsed.username is not None or parsed.password is not None:
+        return False
+    if parsed.path or parsed.params or parsed.query or parsed.fragment:
+        return False
+    allowed_hosts = _LOCAL_ORIGIN_HOSTS.get(parsed.scheme.lower())
+    if not allowed_hosts:
+        return False
+    host = (parsed.hostname or "").lower()
+    return host in allowed_hosts
+
+
+# SEC-002 constants for /api/v1/query validation and SQLite authorizer.
+_TENANT_ID_RE = re.compile(r"^[a-zA-Z0-9_\-]+$")
+_MAX_QUERY_SQL_LEN = 4096
+_MAX_QUERY_PARAMS = 50
+_QUERY_TIMEOUT_S = 2.0
+
+_QUERY_TENANT_TABLES = frozenset(
+    {
+        "memories",
+        "memory_chunks",
+        "memory_embeddings",
+        "chunks",
+        "kg_entities",
+        "kg_edges",
+        "kg_facts",
+        "facts",
+        "kg_entity_crdt",
+        "kg_edge_crdt",
+        "kg_entity_crdt_append",
+        "kg_edge_crdt_append",
+        "memory_field_crdt",
+        "agent_registry_crdt",
+        "sessions",
+        "decision_threads",
+        "thread_events",
+        "belief_assertions",
+        "entailment_chains",
+        "memory_skills",
+        "shared_memories",
+        "shared_tasks",
+        "agent_messages",
+    }
+)
+
+_QUERY_BLOCKED_TABLES = frozenset(
+    {
+        "sqlite_master",
+        "sqlite_schema",
+        "sqlite_temp_master",
+        "sqlite_temp_schema",
+        "principals",
+        "principal_identities",
+        "principal_roles_audit",
+        "roles",
+        "role_bindings",
+        "policies",
+        "acl_overrides",
+        "api_tokens",
+        "users",
+        "tenants",
+        "secrets",
+        "idem_token_key",
+        "sso_idp_cache",
+        "saga_log",
+        "saga_audit_log",
+        "file_locks",
+        "system_locks",
+        "distributed_locks",
+        "coordination_audit",
+        "memory_audit_log",
+        "sync_log",
+        "agent_messages",
+    }
+)
+
+_QUERY_BLOCKED_FUNCTIONS = frozenset(
+    {
+        "load_extension",
+        "fts3_tokenizer",
+        "fts5_source_id",
+        "sqlite_version",
+        "sqlite_source_id",
+        "sqlite_compileoption_used",
+        "sqlite_compileoption_get",
+        "readfile",
+        "writefile",
+        "edit",
+        "sqlar_compress",
+        "sqlar_uncompress",
+        "randomblob",
+        "zeroblob",
+    }
+)
+
+_QUERY_DISALLOWED_KEYWORDS = frozenset(
+    {
+        "INSERT",
+        "UPDATE",
+        "DELETE",
+        "REPLACE",
+        "DROP",
+        "ALTER",
+        "CREATE",
+        "ATTACH",
+        "DETACH",
+        "PRAGMA",
+        "VACUUM",
+        "REINDEX",
+        "ANALYZE",
+        "BEGIN",
+        "COMMIT",
+        "ROLLBACK",
+        "SAVEPOINT",
+        "RELEASE",
+    }
+)
+
+_TENANT_ALIAS_AS_RE = re.compile(
+    r"\bAS\s+[\"'`\[]?tenant_id[\"'`\]]?\b", re.IGNORECASE
+)
+_TENANT_ALIAS_IMPLICIT_RE = re.compile(
+    r"(?:'__STR__'|\b\d+(?:\.\d+)?)\s+[\"'`\[]?tenant_id[\"'`\]]?\b",
+    re.IGNORECASE,
+)
+
+
+def _strip_sql_comments_and_mask_literals(sql: str) -> tuple[str | None, str | None]:
+    """Return (comment_stripped_sql, literal_masked_sql) or (None, error)."""
+    if "\x00" in sql:
+        return None, "Forbidden: NUL byte in query"
+    stripped_parts: list[str] = []
+    masked_parts: list[str] = []
+    i = 0
+    n = len(sql)
+    while i < n:
+        ch = sql[i]
+        nxt = sql[i + 1] if i + 1 < n else ""
+        if ch == "'":
+            stripped_parts.append("'")
+            masked_parts.append("'__STR__'")
+            i += 1
+            closed = False
+            while i < n:
+                c = sql[i]
+                stripped_parts.append(c)
+                if c == "'":
+                    if i + 1 < n and sql[i + 1] == "'":
+                        stripped_parts.append("'")
+                        i += 2
+                        continue
+                    closed = True
+                    i += 1
+                    break
+                i += 1
+            if not closed:
+                return None, "Invalid SQL: unterminated string literal"
+        elif ch == "-" and nxt == "-":
+            i += 2
+            while i < n and sql[i] != "\n":
+                i += 1
+            stripped_parts.append(" ")
+            masked_parts.append(" ")
+        elif ch == "/" and nxt == "*":
+            i += 2
+            closed = False
+            while i + 1 < n:
+                if sql[i] == "*" and sql[i + 1] == "/":
+                    i += 2
+                    closed = True
+                    break
+                i += 1
+            if not closed:
+                return None, "Invalid SQL: unterminated block comment"
+            stripped_parts.append(" ")
+            masked_parts.append(" ")
+        else:
+            stripped_parts.append(ch)
+            masked_parts.append(ch)
+            i += 1
+    return "".join(stripped_parts).strip(), "".join(masked_parts).strip()
+
+
+def _validate_readonly_query(sql: str) -> tuple[str | None, str | None, int]:
+    """Validate client SQL for read-only tenant-scoped execution.
+
+    Returns ``(clean_sql, error_message, http_status)``.
+    """
+    if not isinstance(sql, str) or not sql.strip():
+        return None, "sql (str) required", 400
+    if len(sql) > _MAX_QUERY_SQL_LEN:
+        return None, "Query exceeds maximum length", 400
+
+    clean_sql, masked_sql = _strip_sql_comments_and_mask_literals(sql)
+    if clean_sql is None or masked_sql is None:
+        return None, masked_sql or "Invalid SQL", 403
+
+    if ";" in masked_sql:
+        before, after = masked_sql.split(";", 1)
+        if after.strip() or ";" in after:
+            return None, "Forbidden: multi-statement queries are not allowed", 403
+        # Trim single trailing semicolon from clean_sql safely.
+        clean_sql = clean_sql.rstrip().rstrip(";").rstrip()
+        masked_sql = before.strip()
+
+    head_candidate = masked_sql.lstrip("(").strip()
+    head = head_candidate.split(None, 1)[0].upper() if head_candidate else ""
+    if head not in ("SELECT", "WITH"):
+        return None, "Forbidden: only SELECT/WITH queries are allowed", 403
+
+    for kw in _QUERY_DISALLOWED_KEYWORDS:
+        if re.search(rf"\b{kw}\b", masked_sql, re.IGNORECASE):
+            return None, "Forbidden SQL keyword", 403
+
+    if re.search(r"\bpragma_[a-zA-Z0-9_]+\b", masked_sql, re.IGNORECASE):
+        return None, "Forbidden: PRAGMA functions are not allowed", 403
+
+    for fn in _QUERY_BLOCKED_FUNCTIONS:
+        if re.search(rf"\b{fn}\s*\(", masked_sql, re.IGNORECASE):
+            return None, "Forbidden SQL function", 403
+
+    if re.search(r"\bsqlite_[a-zA-Z0-9_]*\b", masked_sql, re.IGNORECASE):
+        return None, "Forbidden: system tables are not allowed", 403
+
+    for tbl in _QUERY_BLOCKED_TABLES:
+        if re.search(rf"\b{tbl}\b", masked_sql, re.IGNORECASE):
+            return None, "Forbidden: access to restricted table denied", 403
+
+    if _TENANT_ALIAS_AS_RE.search(masked_sql) or _TENANT_ALIAS_IMPLICIT_RE.search(
+        masked_sql
+    ):
+        return None, "Forbidden: overriding tenant_id is not allowed", 403
+
+    return clean_sql, None, 200
+
+
+def _build_query_authorizer(
+    tenant_tables: frozenset[str],
+    unmapped_tenant_tables: frozenset[str] = frozenset(),
+) -> Callable[[int, Optional[str], Optional[str], Optional[str], Optional[str]], int]:
+    """Build a strict SQLite authorizer blocking bypasses and writes."""
+
+    def _authorize(
+        action: int,
+        arg1: Optional[str],
+        arg2: Optional[str],
+        dbname: Optional[str],
+        source: Optional[str],
+    ) -> int:
+        if action not in (
+            sqlite3.SQLITE_SELECT,
+            sqlite3.SQLITE_READ,
+            sqlite3.SQLITE_FUNCTION,
+        ):
+            return sqlite3.SQLITE_DENY
+
+        if action == sqlite3.SQLITE_FUNCTION:
+            fn_name = (arg2 or "").lower()
+            if not fn_name or fn_name.startswith("pragma_") or fn_name in _QUERY_BLOCKED_FUNCTIONS:
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        if action == sqlite3.SQLITE_READ:
+            table_name = (arg1 or "").lower()
+            if (
+                table_name.startswith("pragma_")
+                or table_name.startswith("sqlite_")
+                or table_name in _QUERY_BLOCKED_TABLES
+                or table_name in unmapped_tenant_tables
+            ):
+                return sqlite3.SQLITE_DENY
+            if (
+                isinstance(dbname, str)
+                and dbname.lower() == "main"
+                and table_name in tenant_tables
+            ):
+                if not isinstance(source, str) or source.lower() != table_name:
+                    return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        return sqlite3.SQLITE_OK
+
+    return _authorize
+
+
+class _BodyReadError(Exception):
+    """Typed HTTP body read failure mapping cleanly to 400 or 413."""
+
+    def __init__(self, status: int, message: str) -> None:
+        super().__init__(message)
+        self.status = status
+        self.message = message
+
+
+def _epoch_to_utc_iso(epoch: int) -> str:
+    """Format a unix epoch integer as canonical UTC ISO-8601."""
+    return datetime.fromtimestamp(epoch, timezone.utc).isoformat(timespec="seconds")
 
 # Y2 fix: optional HMAC secret for payload integrity.  When set, every
 # mutating request must include X-Sync-Signature: sha256=<hex>.  The HMAC
@@ -154,43 +503,57 @@ def _open_server_db(db_path: str, write: bool = True, tenant_id: str = "default"
 
     conn = sqlite_write_queue.start_session(Path(db_path))
     try:
+        if not hasattr(conn, "create_function"):
+            # ProxyConnection cannot host the tenant_id() UDF required for
+            # fail-closed install_tenant_context(); use the flock-guarded
+            # direct SQLite connection instead.
+            raise TypeError(
+                f"{type(conn).__name__} does not support create_function"
+            )
         run_schema_setup(conn)
         conn.execute("PRAGMA busy_timeout = 30000;")
     except Exception as _wp_exc:
-        logger.warning("_open_server_db: broad except swallowed: %s", _wp_exc)
+        logger.debug("_open_server_db: falling back to flock-guarded conn: %s", _wp_exc)
         try:
             conn.close()
-        except Exception:
-            pass
-        # 2026-07-20 (write-contention hardening): the write-queue session is
-        # the single serialization point for memory.db writes. When it is
-        # unavailable, DO NOT open a bare raw connection that contends with
-        # the reconciler — instead take the same per-DB-path flock the write
-        # path uses so the two never hold the SQLite write lock concurrently
-        # (which produced the "database is locked" retry storm + CPU spin).
+        except Exception as close_exc:
+            logger.debug("_open_server_db: session close failed: %s", close_exc)
         from infra.db_path_flock import acquire_db_path_flock, release_db_path_flock
 
-        acquire_db_path_flock(Path(db_path))
-        fallback = sqlite3.connect(str(db_path), timeout=5.0)
-        fallback.execute("PRAGMA journal_mode=WAL")
-        fallback.execute("PRAGMA busy_timeout=5000")
-        fallback.execute("PRAGMA foreign_keys = ON")
+        db_p = Path(db_path)
 
-        # Release the flock when the connection is closed so we don't hold
-        # it for the connection's whole lifetime.
-        _orig_close = fallback.close
+        class _FlockSQLiteConnection(sqlite3.Connection):
+            _flock_released: bool = False
 
-        def _flock_aware_close() -> None:
-            try:
-                _orig_close()
-            finally:
+            def close(self) -> None:
                 try:
-                    release_db_path_flock(Path(db_path))
-                except Exception:
-                    pass
+                    super().close()
+                finally:
+                    if not self._flock_released:
+                        self._flock_released = True
+                        try:
+                            release_db_path_flock(db_p)
+                        except Exception as rel_exc:
+                            logger.debug(
+                                "_open_server_db: flock release failed: %s", rel_exc
+                            )
 
-        fallback.close = _flock_aware_close  # type: ignore[method-assign]
-        install_tenant_context(fallback, tenant_id)
+        acquire_db_path_flock(db_p)
+        try:
+            fallback = sqlite3.connect(
+                str(db_p), timeout=5.0, factory=_FlockSQLiteConnection
+            )
+        except Exception:
+            release_db_path_flock(db_p)
+            raise
+        try:
+            fallback.execute("PRAGMA journal_mode=WAL")
+            fallback.execute("PRAGMA busy_timeout=5000")
+            fallback.execute("PRAGMA foreign_keys = ON")
+            install_tenant_context(fallback, tenant_id)
+        except Exception:
+            fallback.close()
+            raise
         return fallback
     install_tenant_context(conn, tenant_id)
     return conn
@@ -203,33 +566,134 @@ class _SyncHandler(BaseHTTPRequestHandler):
     db_path: str = ""
     server_agent_id: str = ""
     server_tenant_id: str = "default"
+    server_version: str = "agentic-memory-sync"
+    sys_version: str = ""
 
     # ------------------------------------------------------------------
     # Helpers
     # ------------------------------------------------------------------
 
+    def _send_security_headers(self) -> None:
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Vary", "Origin")
+
     def _json_response(self, data: object, status: int = 200) -> None:
+        if (
+            status >= 400
+            and getattr(self, "command", "") == "POST"
+            and not getattr(self, "_body_consumed", False)
+        ):
+            self._body_consumed = True
+            self.close_connection = True
+            cl_headers = self.headers.get_all("Content-Length") or []
+            if len(cl_headers) == 1:
+                raw_cl = cl_headers[0].strip()
+                if re.fullmatch(r"[0-9]+", raw_cl):
+                    cl_len = int(raw_cl)
+                    if 0 < cl_len <= 4096:
+                        try:
+                            _ = self.rfile.read(cl_len)
+                        except OSError as drain_exc:
+                            logger.debug("sync_server: drain on error failed: %s", drain_exc)
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
-        # Y1 fix: only echo origin if it's in the allowlist.  Default
-        # deny is the secure posture.
+        self._send_security_headers()
+        if status == 413 or (status >= 400 and getattr(self, "close_connection", False)):
+            self.send_header("Connection", "close")
+            self.close_connection = True
+        # Y1 fix: only echo origin if it matches the exact allowlist.
         origin = self.headers.get("Origin", "")
         if _is_allowed_origin(origin):
             self.send_header("Access-Control-Allow-Origin", origin)
         self.end_headers()
         self.wfile.write(json.dumps(data).encode("utf-8"))
+        self.wfile.flush()
 
     def _error(self, message: str, status: int = 400) -> None:
         self._json_response({"error": message}, status)
 
+    def _check_request_tenant(
+        self,
+        query: Optional[dict] = None,
+        payload: Optional[dict] = None,
+    ) -> bool:
+        """Reject requests explicitly targeting another tenant with 403."""
+        hdr_tid = self.headers.get("X-Tenant-ID", "").strip()
+        if hdr_tid and hdr_tid != self.server_tenant_id:
+            self._error("Cross-tenant access forbidden", 403)
+            return False
+        if query:
+            q_tid = (query.get("tenant_id", [""])[0] or "").strip()
+            if q_tid and q_tid != self.server_tenant_id:
+                self._error("Cross-tenant access forbidden", 403)
+                return False
+        if payload is not None and "tenant_id" in payload:
+            raw_tid = payload.get("tenant_id")
+            if raw_tid is not None and (
+                not isinstance(raw_tid, str)
+                or (raw_tid.strip() and raw_tid.strip() != self.server_tenant_id)
+            ):
+                self._error("Cross-tenant access forbidden", 403)
+                return False
+        return True
+
     def _read_body(self) -> str:
-        # Y4 fix: enforce max body size to prevent DoS via large payloads.
-        length = int(self.headers.get("Content-Length", 0))
-        if length > SYNC_MAX_BODY_SIZE:
-            raise ValueError(f"Request body too large: {length} > {SYNC_MAX_BODY_SIZE}")
-        if length == 0:
+        # F-036 / Y4: reject Transfer-Encoding, conflicting/invalid/negative
+        # Content-Length (400), and oversized bodies (413).
+        if self.headers.get("Transfer-Encoding"):
+            raise _BodyReadError(400, "Unsupported Transfer-Encoding header")
+        cl_headers = self.headers.get_all("Content-Length")
+        if not cl_headers:
             return ""
-        return self.rfile.read(length).decode("utf-8")
+        normalized = [h.strip() for h in cl_headers]
+        if len(set(normalized)) != 1:
+            raise _BodyReadError(400, "Conflicting Content-Length headers")
+        raw_cl = normalized[0]
+        if not re.fullmatch(r"[0-9]+", raw_cl):
+            raise _BodyReadError(400, "Invalid Content-Length header")
+        length = int(raw_cl)
+        if length > SYNC_MAX_BODY_SIZE:
+            # Drain tiny rejected payloads (<= 4 KiB) so peers read the 413
+            # instead of seeing a TCP RST, without buffering large bodies.
+            self._body_consumed = True
+            if length <= 4096:
+                _ = self.rfile.read(length)
+            raise _BodyReadError(413, "Request body too large")
+        if length == 0:
+            self._body_consumed = True
+            return ""
+        self._body_consumed = True
+        raw_bytes = self.rfile.read(length)
+        try:
+            return raw_bytes.decode("utf-8")
+        except UnicodeDecodeError:
+            raise _BodyReadError(400, "Invalid UTF-8 request body")
+
+    def _read_json_object(self) -> Optional[dict]:
+        """Read and parse a JSON object body, sending 400/413 on failure."""
+        try:
+            body = self._read_body()
+        except _BodyReadError as exc:
+            self._error(exc.message, exc.status)
+            return None
+        if not body:
+            self._error("Empty request body", 400)
+            return None
+        if not self._check_hmac(body):
+            return None
+        try:
+            data = json.loads(body)
+        except json.JSONDecodeError as exc:
+            logger.debug("sync_server: invalid JSON body: %s", exc)
+            self._error("Invalid JSON payload", 400)
+            return None
+        if not isinstance(data, dict):
+            self._error("JSON body must be an object", 400)
+            return None
+        return data
 
     def log_message(self, format: str, *args) -> None:
         logger.debug("sync_server: " + format, *args)
@@ -243,15 +707,8 @@ class _SyncHandler(BaseHTTPRequestHandler):
         into via MEMORY_SYNC_ALLOW_UNAUTHENTICATED_LOOPBACK=1.
         """
         peer = getattr(self, "host", None) or getattr(self, "client_address", ("127.0.0.1",))[0]
-        effective_token = (
-            os.environ.get("MEMORY_SYNC_TOKEN", "").strip()
-            or os.environ.get("MEMORY_API_TOKEN", "").strip()
-            or SYNC_AUTH_TOKEN
-        )
-        allow_unauth = (
-            os.environ.get("MEMORY_SYNC_ALLOW_UNAUTHENTICATED_LOOPBACK", "").lower() in ("1", "true", "yes", "on")
-            or _ALLOW_UNAUTH_LOOPBACK
-        )
+        effective_token = _effective_sync_token()
+        allow_unauth = _effective_allow_unauth_loopback()
         if not effective_token:
             if not (_is_loopback(peer) and allow_unauth):
                 logger.warning(
@@ -387,8 +844,8 @@ class _SyncHandler(BaseHTTPRequestHandler):
         elif path == "/api/v1/query":
             try:
                 body = self._read_body()
-            except ValueError as exc:
-                self._error(str(exc), 413)
+            except _BodyReadError as exc:
+                self._error(exc.message, exc.status)
                 return
             self._handle_query({}, body=body)
         else:
@@ -396,11 +853,15 @@ class _SyncHandler(BaseHTTPRequestHandler):
 
     def do_OPTIONS(self) -> None:
         self.send_response(204)
+        self._send_security_headers()
         origin = self.headers.get("Origin", "")
         if _is_allowed_origin(origin):
             self.send_header("Access-Control-Allow-Origin", origin)
             self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-            self.send_header("Access-Control-Allow-Headers", "Content-Type")
+            self.send_header(
+                "Access-Control-Allow-Headers",
+                "Authorization, Content-Type, X-Sync-Timestamp, X-Sync-Signature, X-Tenant-ID",
+            )
         self.end_headers()
 
     # ------------------------------------------------------------------
@@ -456,13 +917,23 @@ class _SyncHandler(BaseHTTPRequestHandler):
 
         try:
             body = self._read_body()
+        except _BodyReadError as exc:
+            self._error(exc.message, exc.status)
+            return
+        try:
             data = json.loads(body)
+            if not isinstance(data, dict):
+                self._error("JSON body must be an object", 400)
+                return
             peers = data.get("peers") or []
+            if not isinstance(peers, list):
+                self._error("'peers' must be a list", 400)
+                return
             added = peer_directory.merge_peers(peers, source="gossip")
             self._json_response({"status": "ok", "added": added})
         except Exception as e:
-            logger.warning("_handle_gossip_peers: broad except swallowed: %s", e)
-            self._error(f"Gossip processing failed: {e}", 400)
+            logger.warning("_handle_gossip_peers failed: %s", e)
+            self._error("Gossip processing failed", 400)
 
     # ------------------------------------------------------------------
     # GET /crdt/policy_hash[?include_full=1]
@@ -489,7 +960,7 @@ class _SyncHandler(BaseHTTPRequestHandler):
             self._json_response(body)
         except Exception as e:
             logger.warning("_handle_policy_hash failed: %s", e)
-            self._error(f"policy_hash failed: {e}", 500)
+            self._error("Policy hash unavailable", 500)
 
     # ------------------------------------------------------------------
     # GET /crdt/changes?since=...&agent=...&limit=...
@@ -498,95 +969,155 @@ class _SyncHandler(BaseHTTPRequestHandler):
     def _handle_query(self, query: dict, body: str | None) -> None:
         """Read-only SELECT proxy for the dashboard (display-only view of this agent).
 
-        Mirrors infra/api_server.py:_handle_query semantics: requires Bearer auth,
-        rejects any non-SELECT/WITH or multi-statement input with 403, returns
-        ``{"results":[{"col":val, ...}, ...]}`` so the dashboard's ApiClient.query
-        parser consumes it without changes. Filters rows by ``server_tenant_id``
-        to prevent cross-tenant leakage (matches _handle_changes).
+        Enforces Bearer auth, replay/HMAC checks, strict structured SQL
+        validation, tenant-scoped TEMP VIEWs on a read-only SQLite URI
+        connection, and a SQLite authorizer blocking writes, PRAGMAs, ATTACH,
+        system/secret tables, dangerous functions, and direct ``main.*`` reads.
         """
         if not self._require_auth():
             return
-        # Y2/Y3: enforce HMAC and replay protection (same as other endpoints).
         if not self._check_replay():
+            return
+        if not self._check_request_tenant(query=query):
             return
         if body is not None and not self._check_hmac(body):
             return
         if body is not None:
             try:
-                import json as _json
-                payload = _json.loads(body or "{}")
-            except Exception as exc:
-                self._error(f"invalid JSON: {exc}", 400)
+                payload = json.loads(body or "{}")
+            except json.JSONDecodeError as exc:
+                logger.debug("sync_server: invalid query JSON: %s", exc)
+                self._error("Invalid JSON payload", 400)
                 return
-            sql = payload.get("sql") if isinstance(payload, dict) else None
-            raw_params = payload.get("params") if isinstance(payload, dict) else None
-            params = list(raw_params) if isinstance(raw_params, list) else []
+            if not isinstance(payload, dict):
+                self._error("JSON body must be an object", 400)
+                return
+            if not self._check_request_tenant(payload=payload):
+                return
+            sql = payload.get("sql")
+            raw_params = payload.get("params")
+            if raw_params is None:
+                params: list = []
+            elif isinstance(raw_params, list):
+                params = raw_params
+            else:
+                self._error("'params' must be a list", 400)
+                return
         else:
             sql = query.get("sql", [""])[0]
-            raw_params = query.get("params", [""])[0]
-            try:
-                import json as _json
-                params = list(_json.loads(raw_params)) if raw_params else []
-            except Exception:
+            raw_params_str = query.get("params", [""])[0]
+            if raw_params_str:
+                try:
+                    parsed_params = json.loads(raw_params_str)
+                except json.JSONDecodeError:
+                    self._error("Invalid JSON in params", 400)
+                    return
+                if not isinstance(parsed_params, list):
+                    self._error("'params' must be a list", 400)
+                    return
+                params = parsed_params
+            else:
                 params = []
 
-        if not isinstance(sql, str) or not sql.strip():
-            self._error("sql (str) required", 400)
+        if len(params) > _MAX_QUERY_PARAMS or any(
+            not isinstance(p, (str, int, float, bytes, type(None))) for p in params
+        ):
+            self._error("Invalid query parameters", 400)
             return
 
-        stripped = sql.strip().lstrip("(")
-        head = stripped.split(None, 1)[0].upper() if stripped else ""
-        if head not in ("SELECT", "WITH"):
-            self._error(
-                f"Forbidden: only SELECT/WITH queries are allowed (got {head!r})",
-                403,
-            )
+        single_sql, err_msg, err_status = _validate_readonly_query(
+            sql if isinstance(sql, str) else ""
+        )
+        if single_sql is None:
+            self._error(err_msg or "Forbidden query", err_status)
             return
-        # M52: Ban writable CTEs — SQLite 3.35+ allows INSERT/UPDATE/DELETE
-        # inside CTEs, which would bypass the SELECT-only guard.
-        if head == "WITH":
-            _cte_body = stripped.split(None, 1)[1].upper() if len(stripped.split(None, 1)) > 1 else ""
-            _writable_kw = ("INSERT", "UPDATE", "DELETE", "CREATE", "DROP", "ALTER")
-            if any(_kw in _cte_body for _kw in _writable_kw):
-                self._error("Forbidden: writable CTEs (INSERT/UPDATE/DELETE in WITH) are not allowed", 403)
-                return
-        if ";" in stripped:
-            tail = stripped.split(";", 1)[1].strip()
-            if tail:
-                self._error("Forbidden: multi-statement queries are not allowed", 403)
-                return
 
-        # P0-3 fix: enforce server-side tenant scoping by wrapping user SQL.
-        # This prevents cross-tenant data leaks even if the caller forgets
-        # to include a WHERE tenant_id filter.
-        safe_sql = f"SELECT * FROM ({sql}) WHERE tenant_id = ?"
-        params = list(params) + [self.server_tenant_id]
+        if not _TENANT_ID_RE.match(self.server_tenant_id):
+            self._error("Invalid tenant configuration", 403)
+            return
 
+        db = Path(self.db_path)
+        if not db.exists():
+            self._error("Service storage unavailable", 500)
+            return
+
+        conn: Optional[sqlite3.Connection] = None
         try:
-            import sqlite3
-            db = Path(self.db_path)
-            if not db.exists():
-                self._error("memory.db not found", 500)
-                return
-            conn = sqlite3.connect(str(db), timeout=10)
-            try:
-                cur = conn.execute(safe_sql, params)
-                rows = cur.fetchall()
-                cols = [d[0] for d in cur.description] if cur.description else []
-                results = [dict(zip(cols, row)) for row in rows]
-                self._json_response({"results": results})
-            finally:
+            db_uri = f"file:{quote(str(db.resolve()), safe='/:')}?mode=ro"
+            conn = sqlite3.connect(db_uri, uri=True, timeout=10.0)
+            existing_tables = {
+                r[0].lower()
+                for r in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                ).fetchall()
+            }
+            scoped_tables: set[str] = set()
+            unmapped_tenant_tables: set[str] = set()
+            for tbl in sorted(_QUERY_TENANT_TABLES & existing_tables):
+                cols = {
+                    r[1].lower()
+                    for r in conn.execute(f"PRAGMA table_info({tbl})").fetchall()
+                }
+                if "tenant_id" in cols:
+                    conn.execute(
+                        f"CREATE TEMP VIEW {tbl} AS "
+                        f"SELECT * FROM main.{tbl} WHERE tenant_id = '{self.server_tenant_id}'"
+                    )
+                    scoped_tables.add(tbl)
+                else:
+                    unmapped_tenant_tables.add(tbl)
+
+            deadline = time.monotonic() + _QUERY_TIMEOUT_S
+
+            def _progress() -> int:
+                return 1 if time.monotonic() > deadline else 0
+
+            conn.set_progress_handler(_progress, 1000)
+            conn.set_authorizer(
+                _build_query_authorizer(
+                    frozenset(scoped_tables),
+                    frozenset(unmapped_tenant_tables),
+                )
+            )
+            cur = conn.execute(single_sql, params)
+            rows = cur.fetchall()
+            result_cols = [d[0] for d in cur.description] if cur.description else []
+            results = [dict(zip(result_cols, row)) for row in rows]
+            self._json_response({"results": results})
+        except sqlite3.DatabaseError as exc:
+            logger.warning("sync_server: query rejected/failed: %s", exc)
+            msg = str(exc).lower()
+            if (
+                "not authorized" in msg
+                or "is prohibited" in msg
+                or "authorization denied" in msg
+            ):
+                self._error("Query forbidden", 403)
+            elif "interrupted" in msg:
+                self._error("Query timed out", 408)
+            else:
+                self._error("Query execution failed", 400)
+        except Exception as exc:
+            logger.error("sync_server: unexpected query error: %s", exc)
+            self._error("Query execution failed", 500)
+        finally:
+            if conn is not None:
+                try:
+                    conn.set_authorizer(None)
+                    conn.set_progress_handler(None, 0)
+                except Exception as reset_exc:
+                    logger.debug("sync_server: authorizer reset failed: %s", reset_exc)
                 try:
                     conn.close()
-                except Exception:
-                    pass
-        except Exception as exc:
-            self._error(f"Query failed: {exc}", 500)
+                except Exception as close_exc:
+                    logger.debug("sync_server: query conn close failed: %s", close_exc)
 
     def _handle_changes(self, query: dict):
         if not self._require_auth():
             return
         if not self._check_replay():
+            return
+        if not self._check_request_tenant(query=query):
             return
         since_str = query.get("since", [""])[0]
         limit_str = query.get("limit", ["200"])[0]
@@ -603,48 +1134,45 @@ class _SyncHandler(BaseHTTPRequestHandler):
         since_epoch = self._parse_since(since_str)
         if since_epoch is None:
             self._error(
-                f"Invalid 'since' value: {since_str!r}. "
-                f"Use ISO-8601 ('2026-06-17T12:00:00') or unix epoch integer."
+                "Invalid 'since' parameter. Use ISO-8601 or unix epoch integer."
+            )
+            return
+        try:
+            since_iso = _epoch_to_utc_iso(since_epoch)
+        except (OSError, OverflowError, ValueError):
+            self._error(
+                "Invalid 'since' parameter. Use ISO-8601 or unix epoch integer."
             )
             return
 
         try:
-            import sqlite3
-
             db = Path(self.db_path)
             if not db.exists():
-                self._error("memory.db not found", 500)
+                self._error("Service storage unavailable", 500)
                 return
 
             conn = sqlite3.connect(str(db), timeout=10)
             conn.execute("PRAGMA foreign_keys=ON")
             try:
-                # SEC fix: query base memories table directly with
-                # explicit tenant_id filter to prevent cross-tenant
-                # data leaks. Raw sqlite3.connect() does not have the
-                # tenant_memories TEMP VIEW.
+                # SEC fix & P-019: query base memories table with explicit
+                # tenant_id filter and index-friendly UTC ISO-8601 predicate.
                 rows = conn.execute(
                     """SELECT id, content, source_file, logical_clock,
                               version_vector, updated_at, tenant_id
                        FROM memories
                        WHERE deleted_at IS NULL
                          AND tenant_id = ?
-                         AND CAST(strftime('%s', updated_at) AS INTEGER) > ?
+                         AND updated_at > ?
                        ORDER BY updated_at ASC
                        LIMIT ?""",
-                    (self.server_tenant_id, since_epoch, limit),
+                    (self.server_tenant_id, since_iso, limit),
                 ).fetchall()
                 note_ids = [r[0] for r in rows]
 
                 # 2026-06-20 (v13): also pull the per-field CRDT
-                # state for each note. The client applies these
-                # field-level updates with crdt_field.crdt_field_save
-                # so concurrent edits to different fields of the
-                # same note both win (the v12 bug).
+                # state for each note.
                 field_crdt: dict = {}
                 if note_ids:
-                    # Use the server's tenant_id for the field-crdt
-                    # read — consistent with the main query filter.
                     placeholders = ",".join("?" for _ in note_ids)
                     field_rows = conn.execute(
                         f"""SELECT memory_id, field_name, value,
@@ -653,8 +1181,8 @@ class _SyncHandler(BaseHTTPRequestHandler):
                             FROM memory_field_crdt
                             WHERE memory_id IN ({placeholders})
                               AND tenant_id = ?
-                              AND CAST(strftime('%s', updated_at) AS INTEGER) > ?""",
-                        (*note_ids, self.server_tenant_id, since_epoch),
+                              AND updated_at > ?""",
+                        (*note_ids, self.server_tenant_id, since_iso),
                     ).fetchall()
                     for fr in field_rows:
                         field_crdt.setdefault(fr[0], []).append(
@@ -680,10 +1208,6 @@ class _SyncHandler(BaseHTTPRequestHandler):
                         "logical_clock": row[3] or 0,
                         "version_vector": row[4] or "{}",
                         "updated_at": row[5] or "",
-                        # v13: per-field CRDT state for this note.
-                        # Empty list on pre-v13 servers (graceful
-                        # back-compat — the client falls back to the
-                        # note-level merge when the list is empty).
                         "field_crdt": field_crdt.get(row[0], []),
                     }
                 )
@@ -692,26 +1216,28 @@ class _SyncHandler(BaseHTTPRequestHandler):
 
         except Exception as e:
             logger.error("sync_server: changes query failed: %s", e)
-            self._error(str(e), 500)
+            self._error("Failed to fetch changes", 500)
 
     @staticmethod
     def _parse_since(value: str) -> Optional[int]:
-        """Parse ``since`` as ISO-8601 string or integer unix epoch."""
+        """Parse ``since`` as canonical UTC ISO-8601 string or unix epoch."""
         value = value.strip()
         if not value:
             return None
-        # Try integer (unix epoch).
         try:
-            return int(value)
-        except ValueError:
+            epoch = int(value)
+            _epoch_to_utc_iso(epoch)
+            return epoch
+        except (ValueError, OSError, OverflowError):
             pass
-        # Try ISO-8601.
         try:
-            from datetime import datetime
-
             dt = datetime.fromisoformat(value)
-            return int(dt.timestamp())
-        except (ValueError, TypeError):
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            epoch = int(dt.astimezone(timezone.utc).timestamp())
+            _epoch_to_utc_iso(epoch)
+            return epoch
+        except (ValueError, TypeError, OSError, OverflowError):
             return None
 
     # ------------------------------------------------------------------
@@ -723,77 +1249,139 @@ class _SyncHandler(BaseHTTPRequestHandler):
             return
         if not self._check_replay():
             return
-        body = self._read_body()
-        if not body:
-            self._error("Empty request body")
+        if not self._check_request_tenant():
             return
-        if not self._check_hmac(body):
+        data = self._read_json_object()
+        if data is None:
             return
-
-        try:
-            data = json.loads(body)
-        except json.JSONDecodeError as e:
-            self._error(f"Invalid JSON: {e}")
+        if not self._check_request_tenant(payload=data):
             return
 
-        # SECURITY (M22): agent_id is self-asserted by the client.  A
-        # malicious peer can claim any identity.  This is acceptable when
-        # the sync channel is authenticated (SYNC_AUTH_TOKEN) or loopback-
-        # only; otherwise treat all remote claims as untrusted.
+        # SECURITY (M22): agent_id is self-asserted by the client.
         remote_agent = data.get("agent_id", "")
         remote_notes = data.get("notes", {})
-        if not remote_agent:
+        if not isinstance(remote_agent, str) or not remote_agent:
             self._error("'agent_id' is required")
             return
         if not isinstance(remote_notes, dict) or not remote_notes:
             self._error("'notes' must be a non-empty dict")
             return
 
+        # SEC-010: reject per-note cross-tenant claims.
+        for note_id, entry in remote_notes.items():
+            if not isinstance(note_id, str) or not note_id:
+                self._error("Invalid note id", 400)
+                return
+            if isinstance(entry, dict) and "tenant_id" in entry:
+                note_tid = entry.get("tenant_id")
+                if note_tid is not None and (
+                    not isinstance(note_tid, str)
+                    or (note_tid.strip() and note_tid.strip() != self.server_tenant_id)
+                ):
+                    self._error("Cross-tenant push forbidden", 403)
+                    return
+
+        # SEC-003: validate every synced source_file (or fallback note_id)
+        # stays strictly inside memory_root before touching the DB.
+        from crdt.crdt_common import resolve_safe_source_path
+
+        memory_root = Path(self.db_path).parent
+        for note_id, entry in remote_notes.items():
+            raw_source: object
+            if isinstance(entry, dict):
+                raw_source = entry.get("source_file", note_id)
+                if raw_source == "" or raw_source is None:
+                    raw_source = note_id
+            elif isinstance(entry, (list, tuple)) and len(entry) >= 5:
+                raw_source = entry[1] if entry[1] else note_id
+            else:
+                self._error("Invalid note entry format", 400)
+                return
+            if not isinstance(raw_source, str):
+                self._error("Invalid source_file path", 400)
+                return
+            try:
+                resolve_safe_source_path(memory_root, raw_source, ensure_md=True)
+            except ValueError as path_exc:
+                logger.warning(
+                    "sync_server: rejected unsafe source_file for %s: %s",
+                    note_id,
+                    path_exc,
+                )
+                self._error("Invalid source_file path", 400)
+                return
+
+        try:
+            notes, field_crdt_map = self._normalize_notes(remote_notes)
+        except (ValueError, TypeError) as norm_exc:
+            logger.debug("sync_server: invalid push payload fields: %s", norm_exc)
+            self._error("Invalid note entry format", 400)
+            return
+
+        # SEC-010: block PK collision overwrites against another tenant's rows.
+        if notes and Path(self.db_path).exists():
+            try:
+                _tconn = sqlite3.connect(str(self.db_path), timeout=10.0)
+                try:
+                    note_keys = list(notes.keys())
+                    placeholders = ",".join("?" for _ in note_keys)
+                    foreign_row = _tconn.execute(
+                        f"SELECT 1 FROM memories WHERE id IN ({placeholders}) AND tenant_id != ? LIMIT 1",
+                        (*note_keys, self.server_tenant_id),
+                    ).fetchone()
+                finally:
+                    _tconn.close()
+                if foreign_row is not None:
+                    self._error("Cross-tenant push forbidden", 403)
+                    return
+            except sqlite3.OperationalError as _texc:
+                logger.debug("sync_server: tenant ownership check skipped: %s", _texc)
+
         try:
             from crdt.crdt_merge import crdt_sync_all
 
-            notes, field_crdt_map = self._normalize_notes(remote_notes)
             result = crdt_sync_all(
                 self.db_path,
                 remote_agent,
                 self.server_agent_id,
                 notes,
+                tenant_id=self.server_tenant_id,
             )
 
-            # Sprint 1.4: Apply field_crdt data after note-level merge.
-            # Use the field-level LWWES merge (per-field registers in
-            # memory_field_crdt) rather than crdt_field_save, which would
-            # collapse every field onto the note-level ``content`` column
-            # and destroy the field discriminator.
-            #
-            # Consistency guard: verify the note actually exists in
-            # memories before applying field_crdt.  If crdt_sync_all
-            # rejected the note (e.g. conflict), field_crdt data
-            # should not be applied to a non-existent row.
             field_applied = 0
             field_skipped = 0
             for note_id, field_entries in field_crdt_map.items():
                 if note_id in notes:
-                    # Verify note exists in memories before applying field_crdt
+                    # Verify note exists for THIS tenant before applying field_crdt.
                     try:
-                        _vconn = _open_server_db(self.db_path, write=False, tenant_id=self.server_tenant_id)
+                        _vconn = _open_server_db(
+                            self.db_path,
+                            write=False,
+                            tenant_id=self.server_tenant_id,
+                        )
                         try:
                             _exists = _vconn.execute(
-                                "SELECT 1 FROM memories WHERE id = ? AND deleted_at IS NULL",
-                                (note_id,),
+                                "SELECT 1 FROM memories WHERE id = ? AND deleted_at IS NULL AND tenant_id = ?",
+                                (note_id, self.server_tenant_id),
                             ).fetchone()
                         finally:
                             _vconn.close()
-                        if not _exists:
-                            logger.warning(
-                                "sync_server: skipping field_crdt for %s — "
-                                "note not found in memories (crdt_sync_all may have rejected it)",
-                                note_id,
-                            )
-                            field_skipped += len(field_entries)
-                            continue
                     except Exception as _vexc:
-                        logger.debug("field_crdt existence check skipped: %s", _vexc)
+                        logger.warning(
+                            "sync_server: field_crdt existence check failed for %s: %s",
+                            note_id,
+                            _vexc,
+                        )
+                        field_skipped += len(field_entries)
+                        continue
+                    if not _exists:
+                        logger.warning(
+                            "sync_server: skipping field_crdt for %s — "
+                            "note not found for tenant",
+                            note_id,
+                        )
+                        field_skipped += len(field_entries)
+                        continue
 
                     for field_entry in field_entries:
                         try:
@@ -839,7 +1427,7 @@ class _SyncHandler(BaseHTTPRequestHandler):
             self._json_response(result)
         except Exception as e:
             logger.error("sync_server: push merge failed: %s", e)
-            self._error(str(e), 500)
+            self._error("Push merge failed", 500)
 
     # ------------------------------------------------------------------
     # S2 (2026-06-23): KG CRDT endpoints
@@ -870,8 +1458,14 @@ class _SyncHandler(BaseHTTPRequestHandler):
             return
         if not self._check_replay():
             return
+        if not self._check_request_tenant(query=query):
+            return
 
-        since = self._parse_since(query.get("since", [None])[0] or "")
+        raw_since = query.get("since", [""])[0] or ""
+        since = self._parse_since(raw_since)
+        if raw_since.strip() and since is None:
+            self._error("Invalid 'since' parameter. Use ISO-8601 or unix epoch integer.")
+            return
         limit = 500
         raw_limit = query.get("limit", [None])[0]
         if raw_limit:
@@ -884,37 +1478,37 @@ class _SyncHandler(BaseHTTPRequestHandler):
             from kg.kg_crdt import ensure_kg_crdt_schema
 
             db_path = self.db_path
-            conn = _open_server_db(db_path)
+            conn = _open_server_db(db_path, tenant_id=self.server_tenant_id)
             try:
                 ensure_kg_crdt_schema(conn)
-                params: tuple = (since,) if since is not None else (0.0,)
-                where_clause = "WHERE timestamp > ?" if since is not None else ""
-                # Tenant filter: always apply for tenant isolation
-                tenant_filter = f"{'AND' if where_clause else 'WHERE'} tenant_id = ?"
-                all_params = params + (self.server_tenant_id,)
-                # Entity ops
+                conditions = ["tenant_id = ?"]
+                query_params: list[object] = [self.server_tenant_id]
+                if since is not None:
+                    conditions.append("timestamp > ?")
+                    query_params.append(since)
+                where_clause = "WHERE " + " AND ".join(conditions)
+                query_params.append(limit)
                 entity_rows = conn.execute(
                     f"""
                     SELECT entity_id, agent_id, op, version_vector, name,
                            entity_type, description, timestamp
                     FROM kg_entity_crdt
-                    {where_clause} {tenant_filter}
+                    {where_clause}
                     ORDER BY timestamp ASC
                     LIMIT ?
                     """,
-                    all_params + (limit,),
+                    tuple(query_params),
                 ).fetchall()
-                # Edge ops
                 edge_rows = conn.execute(
                     f"""
                     SELECT edge_id, source_id, target_id, relation, weight,
                            valid_at, agent_id, version_vector, timestamp
                     FROM kg_edge_crdt
-                    {where_clause} {tenant_filter}
+                    {where_clause}
                     ORDER BY timestamp ASC
                     LIMIT ?
                     """,
-                    all_params + (limit,),
+                    tuple(query_params),
                 ).fetchall()
                 entity_ops = [
                     {
@@ -954,52 +1548,84 @@ class _SyncHandler(BaseHTTPRequestHandler):
                 try:
                     conn.close()
                 except Exception as _wp_exc:
-                    logger.warning("_handle_kg_changes: broad except swallowed: %s", _wp_exc)
-                    pass
+                    logger.warning("_handle_kg_changes close failed: %s", _wp_exc)
         except Exception as e:
             logger.error("sync_server: kg changes failed: %s", e)
-            self._error(str(e), 500)
+            self._error("Failed to fetch KG changes", 500)
 
     def _handle_kg_push(self) -> None:
         """POST /crdt/kg/push — receive KG CRDT ops from a peer.
 
         Body: ``{"entity_ops": [...], "edge_ops": [...]}``
 
-        The ops are inserted into the local CRDT tables using
-        ``INSERT OR REPLACE`` (idempotent). After insertion, the
-        caller can run ``compute_entity_crdt_state`` /
-        ``compute_edge_crdt_state`` to project the merged state
-        into the kg_entities / kg_edges tables.
-
-        Injects self.server_tenant_id into each CRDT row for tenant isolation.
+        Injects self.server_tenant_id into each CRDT row and rejects
+        cross-tenant claims or PK collisions with 403.
         """
         if not self._require_auth():
             return
         if not self._check_replay():
             return
-        body = self._read_body()
-        if not body:
-            self._error("Empty request body")
+        if not self._check_request_tenant():
             return
-        if not self._check_hmac(body):
+        data = self._read_json_object()
+        if data is None:
+            return
+        if not self._check_request_tenant(payload=data):
             return
 
-        try:
-            data = json.loads(body)
-        except json.JSONDecodeError as e:
-            self._error(f"Invalid JSON: {e}")
+        entity_ops = data.get("entity_ops", [])
+        edge_ops = data.get("edge_ops", [])
+        if not isinstance(entity_ops, list) or not isinstance(edge_ops, list):
+            self._error("'entity_ops' and 'edge_ops' must be lists", 400)
             return
+        for op in (*entity_ops, *edge_ops):
+            if not isinstance(op, dict):
+                self._error("KG op entries must be objects", 400)
+                return
+            if "tenant_id" in op and op["tenant_id"] is not None:
+                op_tid = op["tenant_id"]
+                if not isinstance(op_tid, str) or (
+                    op_tid.strip() and op_tid.strip() != self.server_tenant_id
+                ):
+                    self._error("Cross-tenant push forbidden", 403)
+                    return
 
         try:
             from kg.kg_crdt import ensure_kg_crdt_schema
 
             db_path = self.db_path
-            conn = _open_server_db(db_path)
+            conn = _open_server_db(db_path, tenant_id=self.server_tenant_id)
             try:
                 ensure_kg_crdt_schema(conn)
+                # SEC-010: reject PK collisions with another tenant before any write.
+                entity_ids = [
+                    op.get("entity_id") for op in entity_ops if op.get("entity_id") is not None
+                ]
+                if entity_ids:
+                    placeholders = ",".join("?" for _ in entity_ids)
+                    conflict = conn.execute(
+                        f"SELECT 1 FROM kg_entity_crdt WHERE entity_id IN ({placeholders}) AND tenant_id != ? LIMIT 1",
+                        (*entity_ids, self.server_tenant_id),
+                    ).fetchone()
+                    if conflict is not None:
+                        self._error("Cross-tenant push forbidden", 403)
+                        return
+                edge_ids = [
+                    op.get("edge_id") for op in edge_ops if op.get("edge_id") is not None
+                ]
+                if edge_ids:
+                    placeholders = ",".join("?" for _ in edge_ids)
+                    conflict = conn.execute(
+                        f"SELECT 1 FROM kg_edge_crdt WHERE edge_id IN ({placeholders}) AND tenant_id != ? LIMIT 1",
+                        (*edge_ids, self.server_tenant_id),
+                    ).fetchone()
+                    if conflict is not None:
+                        self._error("Cross-tenant push forbidden", 403)
+                        return
+
                 n_entities = 0
                 n_edges = 0
-                for op in data.get("entity_ops", []):
+                for op in entity_ops:
                     conn.execute(
                         """
                         INSERT OR REPLACE INTO kg_entity_crdt
@@ -1020,7 +1646,7 @@ class _SyncHandler(BaseHTTPRequestHandler):
                         ),
                     )
                     n_entities += 1
-                for op in data.get("edge_ops", []):
+                for op in edge_ops:
                     conn.execute(
                         """
                         INSERT OR REPLACE INTO kg_edge_crdt
@@ -1043,10 +1669,6 @@ class _SyncHandler(BaseHTTPRequestHandler):
                     )
                     n_edges += 1
                 conn.commit()
-                # Sprint 2.4 fix: project the merged CRDT ops into the
-                # canonical kg_entities / kg_edges tables so the receiving
-                # peer's graph actually converges (previously ops were
-                # stored but never projected).
                 projected = {}
                 try:
                     from kg.kg_crdt import project_crdt_to_entities
@@ -1067,11 +1689,10 @@ class _SyncHandler(BaseHTTPRequestHandler):
                 try:
                     conn.close()
                 except Exception as _wp_exc:
-                    logger.warning("_handle_kg_push: broad except swallowed: %s", _wp_exc)
-                    pass
+                    logger.warning("_handle_kg_push close failed: %s", _wp_exc)
         except Exception as e:
             logger.error("sync_server: kg push failed: %s", e)
-            self._error(str(e), 500)
+            self._error("KG push failed", 500)
 
     @staticmethod
     def _normalize_notes(raw: dict) -> tuple[dict, dict]:
@@ -1117,7 +1738,7 @@ class _SyncHandler(BaseHTTPRequestHandler):
         """GET /skills/changes — return skills updated since a given timestamp.
 
         Query params:
-          ``since``  — Unix epoch. Only return skills with updated_at > since.
+          ``since``  — Optional ISO-8601 or unix epoch.
           ``agent``  — Agent id for context (unused in filter, reserved for future use).
           ``limit``  — Max skills to return (default 500, capped at 5000).
 
@@ -1127,8 +1748,14 @@ class _SyncHandler(BaseHTTPRequestHandler):
             return
         if not self._check_replay():
             return
+        if not self._check_request_tenant(query=query):
+            return
 
-        since = self._parse_since(query.get("since", [None])[0] or "")
+        raw_since = query.get("since", [""])[0] or ""
+        since = self._parse_since(raw_since)
+        if raw_since.strip() and since is None:
+            self._error("Invalid 'since' parameter. Use ISO-8601 or unix epoch integer.")
+            return
         agent = (query.get("agent", [""])[0] or "").strip()
         limit = 500
         raw_limit = query.get("limit", [None])[0]
@@ -1143,19 +1770,23 @@ class _SyncHandler(BaseHTTPRequestHandler):
             try:
                 from skill_extractor import ensure_skill_schema
                 ensure_skill_schema(conn)
-                params: tuple = (since,) if since is not None else (0.0,)
-                where = "WHERE updated_at > ?" if since is not None else ""
-                tenant_filter = f"{'AND' if where else 'WHERE'} tenant_id = ?"
+                conditions = ["tenant_id = ?"]
+                query_params: list[object] = [self.server_tenant_id]
+                if since is not None:
+                    conditions.append("updated_at > ?")
+                    query_params.append(since)
+                where = "WHERE " + " AND ".join(conditions)
+                query_params.append(limit)
                 rows = conn.execute(
                     f"""SELECT id, name, source_memory_id, topic, description,
                                triggers, steps, content_hash, hit_count,
                                last_used_at, hit_vector, last_used_vector,
                                logical_clock, created_at, updated_at
                         FROM memory_skills
-                        {where} {tenant_filter}
+                        {where}
                         ORDER BY updated_at ASC
                         LIMIT ?""",
-                    params + (self.server_tenant_id, limit),
+                    tuple(query_params),
                 ).fetchall()
                 skill_cols = [
                     "id", "name", "source_memory_id", "topic", "description",
@@ -1190,49 +1821,69 @@ class _SyncHandler(BaseHTTPRequestHandler):
                 try:
                     conn.close()
                 except Exception as _wp_exc:
-                    logger.warning("_handle_skill_changes: broad except swallowed: %s", _wp_exc)
-                    pass
+                    logger.warning("_handle_skill_changes close failed: %s", _wp_exc)
         except Exception as e:
             logger.error("sync_server: skill changes failed: %s", e)
-            self._error(str(e), 500)
+            self._error("Failed to fetch skill changes", 500)
 
     def _handle_skill_push(self) -> None:
         """POST /skills/push — receive skill CRDT updates from a peer.
 
         Body: ``{"skills": [{...skill dict...}, ...]}``
 
-        Each skill is merged into the local database via
-        ``merge_and_save_skill`` (idempotent LWW + G-Counter merge).
-        Returns ``{"applied": N, "skipped": M}``.
-
-        Injects self.server_tenant_id into each skill dict for tenant isolation.
+        Injects self.server_tenant_id into each skill dict and rejects
+        cross-tenant claims or UNIQUE-name collisions with 403.
         """
         if not self._require_auth():
             return
         if not self._check_replay():
             return
-        body = self._read_body()
-        if not body:
-            self._error("Empty request body")
+        if not self._check_request_tenant():
             return
-        if not self._check_hmac(body):
+        data = self._read_json_object()
+        if data is None:
+            return
+        if not self._check_request_tenant(payload=data):
             return
 
-        try:
-            data = json.loads(body)
-        except json.JSONDecodeError as e:
-            self._error(f"Invalid JSON: {e}")
+        raw_skills = data.get("skills", [])
+        if not isinstance(raw_skills, list):
+            self._error("'skills' must be a list", 400)
             return
+        for skill in raw_skills:
+            if not isinstance(skill, dict):
+                self._error("Skill entries must be objects", 400)
+                return
+            if "tenant_id" in skill and skill["tenant_id"] is not None:
+                s_tid = skill["tenant_id"]
+                if not isinstance(s_tid, str) or (
+                    s_tid.strip() and s_tid.strip() != self.server_tenant_id
+                ):
+                    self._error("Cross-tenant push forbidden", 403)
+                    return
 
         try:
             from skill_extractor import ensure_skill_schema, merge_and_save_skill
             db_path = self.db_path
-            conn = _open_server_db(db_path)
+            conn = _open_server_db(db_path, tenant_id=self.server_tenant_id)
             try:
                 ensure_skill_schema(conn)
+                skill_names = [
+                    str(s["name"]) for s in raw_skills if s.get("name")
+                ]
+                if skill_names:
+                    placeholders = ",".join("?" for _ in skill_names)
+                    conflict = conn.execute(
+                        f"SELECT 1 FROM memory_skills WHERE name IN ({placeholders}) AND tenant_id != ? LIMIT 1",
+                        (*skill_names, self.server_tenant_id),
+                    ).fetchone()
+                    if conflict is not None:
+                        self._error("Cross-tenant push forbidden", 403)
+                        return
+
                 applied = 0
                 skipped = 0
-                for skill in data.get("skills", []):
+                for skill in raw_skills:
                     if not skill.get("name"):
                         skipped += 1
                         continue
@@ -1249,18 +1900,17 @@ class _SyncHandler(BaseHTTPRequestHandler):
                 try:
                     conn.close()
                 except Exception as _wp_exc:
-                    logger.warning("_handle_skill_push: broad except swallowed: %s", _wp_exc)
-                    pass
+                    logger.warning("_handle_skill_push close failed: %s", _wp_exc)
         except Exception as e:
             logger.error("sync_server: skill push failed: %s", e)
-            self._error(str(e), 500)
+            self._error("Skill push failed", 500)
 
 
     def _handle_agent_changes(self, query: dict) -> None:
         """GET /agents/changes — return agent registry entries updated since a timestamp.
 
         Query params:
-          ``since``  — Unix epoch. Only return entries with last_seen > since.
+          ``since``  — Optional ISO-8601 or unix epoch.
           ``agent``  — Agent id for context (unused in filter).
           ``limit``  — Max entries to return (default 200, capped at 1000).
 
@@ -1270,8 +1920,14 @@ class _SyncHandler(BaseHTTPRequestHandler):
             return
         if not self._check_replay():
             return
+        if not self._check_request_tenant(query=query):
+            return
 
-        since = self._parse_since(query.get("since", [None])[0] or "")
+        raw_since = query.get("since", [""])[0] or ""
+        since = self._parse_since(raw_since)
+        if raw_since.strip() and since is None:
+            self._error("Invalid 'since' parameter. Use ISO-8601 or unix epoch integer.")
+            return
         limit = 200
         raw_limit = query.get("limit", [None])[0]
         if raw_limit:
@@ -1283,17 +1939,21 @@ class _SyncHandler(BaseHTTPRequestHandler):
         try:
             conn = _open_server_db(self.db_path, tenant_id=self.server_tenant_id)
             try:
-                params: tuple = (since,) if since is not None else (0.0,)
-                where = "WHERE last_seen > ?" if since is not None else ""
+                conditions = ["tenant_id = ?"]
+                query_params: list[object] = [self.server_tenant_id]
+                if since is not None:
+                    conditions.append("last_seen > ?")
+                    query_params.append(since)
+                where = "WHERE " + " AND ".join(conditions)
+                query_params.append(limit)
                 rows = conn.execute(
                     f"""SELECT agent_id, display_name, parent_agent, namespace,
                                logical_clock, version_vector, last_seen, is_deleted
                         FROM agent_registry_crdt
                         {where}
-                          AND tenant_id = ?
                         ORDER BY last_seen ASC
                         LIMIT ?""",
-                    params + (self.server_tenant_id, limit),
+                    tuple(query_params),
                 ).fetchall()
                 agents = []
                 for row in rows:
@@ -1311,11 +1971,11 @@ class _SyncHandler(BaseHTTPRequestHandler):
             finally:
                 try:
                     conn.close()
-                except Exception:
-                    pass
+                except Exception as close_exc:
+                    logger.debug("sync_server: agent changes close failed: %s", close_exc)
         except Exception as e:
             logger.error("sync_server: agent changes failed: %s", e)
-            self._error(str(e), 500)
+            self._error("Failed to fetch agent changes", 500)
 
     def _handle_agent_push(self) -> None:
         """POST /agents/push — receive agent registry entries from a peer.
@@ -1324,24 +1984,34 @@ class _SyncHandler(BaseHTTPRequestHandler):
 
         Each entry is upserted into the local ``agent_registry_crdt``
         table with LWW conflict resolution via version_vector comparison.
-        Returns ``{"applied": N, "skipped": M}``.
         """
         if not self._require_auth():
             return
         if not self._check_replay():
             return
-        body = self._read_body()
-        if not body:
-            self._error("Empty request body")
+        if not self._check_request_tenant():
             return
-        if not self._check_hmac(body):
+        data = self._read_json_object()
+        if data is None:
+            return
+        if not self._check_request_tenant(payload=data):
             return
 
-        try:
-            data = json.loads(body)
-        except json.JSONDecodeError as e:
-            self._error(f"Invalid JSON: {e}")
+        raw_agents = data.get("agents", [])
+        if not isinstance(raw_agents, list):
+            self._error("'agents' must be a list", 400)
             return
+        for entry in raw_agents:
+            if not isinstance(entry, dict):
+                self._error("Agent entries must be objects", 400)
+                return
+            if "tenant_id" in entry and entry["tenant_id"] is not None:
+                a_tid = entry["tenant_id"]
+                if not isinstance(a_tid, str) or (
+                    a_tid.strip() and a_tid.strip() != self.server_tenant_id
+                ):
+                    self._error("Cross-tenant push forbidden", 403)
+                    return
 
         try:
             from crdt.crdt_merge import parse_version_vector, dominates, merge_vectors
@@ -1350,7 +2020,7 @@ class _SyncHandler(BaseHTTPRequestHandler):
             try:
                 applied = 0
                 skipped = 0
-                for entry in data.get("agents", []):
+                for entry in raw_agents:
                     agent_id = entry.get("agent_id", "")
                     if not agent_id:
                         skipped += 1
@@ -1369,20 +2039,19 @@ class _SyncHandler(BaseHTTPRequestHandler):
                         existing_vv = parse_version_vector(existing[0])
                         existing_clock = existing[1]
                         if dominates(remote_vv, existing_vv):
-                            pass  # remote wins
+                            pass
                         elif dominates(existing_vv, remote_vv):
                             skipped += 1
-                            continue  # local is newer
+                            continue
                         else:
-                            # Concurrent: LWW tiebreaker (clock desc, agent_id asc)
                             remote_wins = (remote_clock, remote_agent) > (existing_clock, agent_id)
                             if not remote_wins:
                                 skipped += 1
                                 continue
                     else:
-                        pass  # new entry
+                        existing_vv = {}
 
-                    merged_vv = merge_vectors(self.server_agent_id, existing_vv if existing else {}, remote_vv)
+                    merged_vv = merge_vectors(self.server_agent_id, existing_vv, remote_vv)
                     new_clock = max(remote_clock, existing[1] if existing else 0) + 1
 
                     conn.execute(
@@ -1408,11 +2077,11 @@ class _SyncHandler(BaseHTTPRequestHandler):
             finally:
                 try:
                     conn.close()
-                except Exception:
-                    pass
+                except Exception as close_exc:
+                    logger.debug("sync_server: agent push close failed: %s", close_exc)
         except Exception as e:
             logger.error("sync_server: agent push failed: %s", e)
-            self._error(str(e), 500)
+            self._error("Agent push failed", 500)
 
 
 # ---------------------------------------------------------------------------
@@ -1584,13 +2253,58 @@ class SyncServer:
             )
             return True
 
+        # Gate 3 = Option A: validate TLS and auth requirements BEFORE
+        # binding a socket or starting serve_forever().
         try:
-            # ThreadingHTTPServer is available since Python 3.7.
+            tls_context = _build_tls_context()
+        except (FileNotFoundError, ValueError) as e:
+            logger.error("sync_server: TLS configuration error: %s", e)
+            return False
+
+        if tls_context is None and not _is_loopback(self.host):
+            logger.warning(
+                "sync_server: bound to %s WITHOUT TLS. Bearer tokens "
+                "and HMAC bodies will be sent in clear text.  Set "
+                "MEMORY_SYNC_TLS_CERT and MEMORY_SYNC_TLS_KEY to enable "
+                "HTTPS.",
+                self.host,
+            )
+
+        effective_token = _effective_sync_token()
+        allow_unauth = _effective_allow_unauth_loopback()
+        token_required_env = os.environ.get("MEMORY_SYNC_TOKEN_REQUIRED", "")
+        if token_required_env:
+            token_required = token_required_env.lower() in ("1", "true", "yes", "on")
+        else:
+            token_required = not allow_unauth
+
+        # Non-loopback MUST ALWAYS require token authentication regardless of TOKEN_REQUIRED=0.
+        if not _is_loopback(self.host):
+            token_required = True
+
+        if not effective_token and not _is_loopback(self.host):
+            logger.error(
+                "sync_server: MEMORY_SYNC_TOKEN is required when bound to "
+                "non-loopback %s. Refusing to start without authentication.",
+                self.host,
+            )
+            return False
+
+        # SEC-1 / A9 hardening: token is required by default across all interfaces.
+        if token_required and not effective_token:
+            logger.error(
+                "sync_server: Authentication token is required. Refusing to start "
+                "without authentication. Set MEMORY_SYNC_TOKEN or MEMORY_API_TOKEN, "
+                "or set MEMORY_SYNC_ALLOW_UNAUTHENTICATED_LOOPBACK=1 to explicitly "
+                "allow unauthenticated loopback operation.",
+            )
+            return False
+
+        try:
             from http.server import ThreadingHTTPServer
 
             server_cls: type[HTTPServer] = ThreadingHTTPServer
         except ImportError:
-            # Fallback for older Python (unlikely with 3.14, but safe).
             from socketserver import ThreadingMixIn
 
             class _ThreadingHTTPServer(ThreadingMixIn, HTTPServer):
@@ -1608,22 +2322,6 @@ class SyncServer:
 
         self._server = server_cls((self.host, self.port), _Handler)
         self._server.timeout = 1.0  # allow clean shutdown within 1s
-
-        # Optional TLS wrap (native; no reverse proxy required). Reads
-        # MEMORY_SYNC_TLS_CERT / MEMORY_SYNC_TLS_KEY / MEMORY_SYNC_TLS_CLIENT_CA.
-        # Errors are caught and surfaced so a misconfigured TLS setup
-        # doesn't silently fall back to plaintext.
-        try:
-            tls_context = _build_tls_context()
-        except (FileNotFoundError, ValueError) as e:
-            logger.error("sync_server: TLS configuration error: %s", e)
-            try:
-                self._server.server_close()
-            except Exception as _wp_exc:
-                logger.warning("start: broad except swallowed: %s", _wp_exc)
-                pass
-            self._server = None
-            return False
 
         if tls_context is not None:
             self._server.socket = tls_context.wrap_socket(
@@ -1645,69 +2343,7 @@ class SyncServer:
             self.port,
             self.agent_id,
         )
-        # SEC-4 fix (2026-06-22): when the server is bound to a
-        # non-loopback address and TLS is not configured, the
-        # Bearer token and HMAC body are sent in clear text on
-        # the wire.  Loopback binding is the de-facto mitigation
-        # (the default 127.0.0.1:9877 is), so we only warn on
-        # non-loopback.  We don't refuse to start because the
-        # operator may be on a trusted internal network.
-        if tls_context is None and not _is_loopback(self.host):
-            logger.warning(
-                "sync_server: bound to %s WITHOUT TLS. Bearer tokens "
-                "and HMAC bodies will be sent in clear text.  Set "
-                "MEMORY_SYNC_TLS_CERT and MEMORY_SYNC_TLS_KEY to enable "
-                "HTTPS (see sync_server.py:457 for the full set of "
-                "TLS env vars).",
-                self.host,
-            )
-        effective_token = (
-            os.environ.get("MEMORY_SYNC_TOKEN", "").strip()
-            or os.environ.get("MEMORY_API_TOKEN", "").strip()
-            or SYNC_AUTH_TOKEN
-        )
-        allow_unauth = (
-            os.environ.get("MEMORY_SYNC_ALLOW_UNAUTHENTICATED_LOOPBACK", "").lower() in ("1", "true", "yes", "on")
-            or _ALLOW_UNAUTH_LOOPBACK
-        )
-        token_required_env = os.environ.get("MEMORY_SYNC_TOKEN_REQUIRED", "")
-        if token_required_env:
-            token_required = token_required_env.lower() in ("1", "true", "yes", "on")
-        else:
-            token_required = not allow_unauth
-
-        # Non-loopback MUST ALWAYS require token authentication regardless of TOKEN_REQUIRED=0
-        if not _is_loopback(self.host):
-            token_required = True
-
-        if not effective_token and not _is_loopback(self.host):
-            logger.error(
-                "sync_server: MEMORY_SYNC_TOKEN is required when bound to "
-                "non-loopback %s. Refusing to start without authentication.",
-                self.host,
-            )
-            self._server.server_close()
-            self._server = None
-            return False
-
-        # SEC-1 / A9 hardening: token is required by default across all interfaces.
-        if token_required and not effective_token:
-            logger.error(
-                "sync_server: Authentication token is required. Refusing to start "
-                "without authentication. Set MEMORY_SYNC_TOKEN or MEMORY_API_TOKEN, "
-                "or set MEMORY_SYNC_ALLOW_UNAUTHENTICATED_LOOPBACK=1 to explicitly "
-                "allow unauthenticated loopback operation.",
-            )
-            self._server.server_close()
-            self._server = None
-            return False
-        # SEC-1 fix (2026-06-22): if no CORS origins are configured
-        # and the server is bound to a non-loopback address, log a
-        # warning so operators see it in their startup output.  We
-        # don't refuse to start — same-origin clients (the MCP
-        # server, curl) still work — but cross-origin browser
-        # clients will be blocked.
-        if not SYNC_CORS_ORIGINS and not _is_loopback(self.host):
+        if not _configured_cors_origins() and not _is_loopback(self.host):
             logger.warning(
                 "sync_server: bound to %s with empty CORS allowlist. "
                 "Browser-based cross-origin clients will be blocked. "

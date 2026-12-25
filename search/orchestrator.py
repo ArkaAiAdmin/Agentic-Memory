@@ -99,13 +99,14 @@ _UI_STATE_QUERY_RE = re.compile(
 _UISI_IDF_CACHE: dict[str, dict[str, float]] = {}
 
 
-def _get_uisi_idf(db, db_path) -> dict[str, float]:
-    """Per-process cached IDF over the UI-state inventory for this DB."""
-    key = str(db_path)
+def _get_uisi_idf(db, db_path, tenant_id: str = "default") -> dict[str, float]:
+    """Per-process cached IDF over the UI-state inventory for this DB and tenant."""
+    effective_tenant = tenant_id or "default"
+    key = f"{db_path}::{effective_tenant}"
     if key not in _UISI_IDF_CACHE:
         try:
             from knowledge_graph.ui_state_inventory import compute_inventory_idf
-            _UISI_IDF_CACHE[key] = compute_inventory_idf(db)
+            _UISI_IDF_CACHE[key] = compute_inventory_idf(db, tenant_id=effective_tenant)
         except Exception:
             _UISI_IDF_CACHE[key] = {}
     return _UISI_IDF_CACHE[key]
@@ -656,10 +657,12 @@ def _counting_phase(
                     )
                     new_results: list[tuple] = [synthetic]
                     existing_ids = {synthetic[0]}
+                    effective_tenant = tenant_id or "default"
                     for mem_id in ledger_state.get("source_memories", []):
                         m_row = db.execute(
-                            "SELECT id, content, source_file, tags, created_at, observed_at, metadata FROM memories WHERE id = ?",
-                            (mem_id,)
+                            "SELECT id, content, source_file, tags, created_at, observed_at, metadata "
+                            "FROM memories WHERE id = ? AND tenant_id = ?",
+                            (mem_id, effective_tenant),
                         ).fetchone()
                         if m_row and m_row[0] not in existing_ids:
                             existing_ids.add(m_row[0])
@@ -677,11 +680,9 @@ def _counting_phase(
 
         safe_target = target.replace('"', '""')
         try:
-            clause = ""
-            params_list: list[Any] = [f'"{safe_target}"']
-            if tenant_id:
-                clause += " AND m.tenant_id = ?"
-                params_list.append(tenant_id)
+            effective_tenant = tenant_id or "default"
+            clause = " AND m.tenant_id = ?"
+            params_list: list[Any] = [f'"{safe_target}"', effective_tenant]
             if project:
                 clause += " AND json_extract(m.metadata, '$.project') = ?"
                 params_list.append(project)
@@ -888,11 +889,9 @@ def _temporal_compare(
                     w.lower() for w in _re.findall(r"[a-z0-9_\-\$]{3,}", query.lower())
                     if w.lower() not in {"what", "which", "where", "when", "how", "did", "buy", "bought", "mention", "mentioned", "ago", "days", "weeks", "the", "for"}
                 ]
-                sql_params: list[Any] = [d_start, d_end]
-                tenant_clause = ""
-                if tenant_id:
-                    tenant_clause = "AND m.tenant_id = ? "
-                    sql_params.append(tenant_id)
+                effective_tenant = tenant_id or "default"
+                sql_params: list[Any] = [d_start, d_end, effective_tenant]
+                tenant_clause = "AND m.tenant_id = ? "
                 project_clause = ""
                 if project:
                     project_clause = "AND json_extract(m.metadata, '$.project') = ? "
@@ -1001,11 +1000,9 @@ def _temporal_compare(
                 continue
             safe_cand = cand.replace('"', '""')
             try:
-                clause = ""
-                ord_params: list[Any] = [f'"{safe_cand}"']
-                if tenant_id:
-                    clause += " AND m.tenant_id = ?"
-                    ord_params.append(tenant_id)
+                effective_tenant = tenant_id or "default"
+                clause = " AND m.tenant_id = ?"
+                ord_params: list[Any] = [f'"{safe_cand}"', effective_tenant]
                 if project:
                     clause += " AND json_extract(m.metadata, '$.project') = ?"
                     ord_params.append(project)
@@ -1085,11 +1082,9 @@ def _temporal_compare(
                 from search.temporal_facts import query_latest_fact_from_ledger
                 ledger_fact = query_latest_fact_from_ledger(db, target, tenant_id=tenant_id or "default")
                 if ledger_fact and ledger_fact.get("source_memory"):
-                    m_clause = ""
-                    m_params_list: list[Any] = [ledger_fact["source_memory"]]
-                    if tenant_id:
-                        m_clause += " AND tenant_id = ?"
-                        m_params_list.append(tenant_id)
+                    effective_tenant = tenant_id or "default"
+                    m_clause = " AND tenant_id = ?"
+                    m_params_list: list[Any] = [ledger_fact["source_memory"], effective_tenant]
                     if project:
                         m_clause += " AND json_extract(metadata, '$.project') = ?"
                         m_params_list.append(project)
@@ -1111,11 +1106,9 @@ def _temporal_compare(
 
             safe_target = target.replace('"', '""')
             try:
-                rec_clause = ""
-                rec_params: list[Any] = [f'"{safe_target}"']
-                if tenant_id:
-                    rec_clause += " AND m.tenant_id = ?"
-                    rec_params.append(tenant_id)
+                effective_tenant = tenant_id or "default"
+                rec_clause = " AND m.tenant_id = ?"
+                rec_params: list[Any] = [f'"{safe_target}"', effective_tenant]
                 if project:
                     rec_clause += " AND json_extract(m.metadata, '$.project') = ?"
                     rec_params.append(project)
@@ -1272,11 +1265,9 @@ def _conjoint_entity_phase(
             continue
         safe_conj = clean_conj.replace('"', '""')
         try:
-            where_sql = "memories_fts MATCH ? AND m.deleted_at IS NULL"
-            params: list[Any] = [f'"{safe_conj}"']
-            if tenant_id:
-                where_sql += " AND m.tenant_id = ?"
-                params.append(tenant_id)
+            effective_tenant = tenant_id or "default"
+            where_sql = "memories_fts MATCH ? AND m.deleted_at IS NULL AND m.tenant_id = ?"
+            params: list[Any] = [f'"{safe_conj}"', effective_tenant]
             if project:
                 where_sql += " AND json_extract(m.metadata, '$.project') = ?"
                 params.append(project)
@@ -1294,11 +1285,8 @@ def _conjoint_entity_phase(
             else:
                 kw_terms = [f'"{w}"' for w in clean_conj.split() if w.lower() not in _STOP_WORDS and len(w) >= 3]
                 if kw_terms:
-                    kw_where = "memories_fts MATCH ? AND m.deleted_at IS NULL"
-                    kw_params: list[Any] = [" AND ".join(kw_terms)]
-                    if tenant_id:
-                        kw_where += " AND m.tenant_id = ?"
-                        kw_params.append(tenant_id)
+                    kw_where = "memories_fts MATCH ? AND m.deleted_at IS NULL AND m.tenant_id = ?"
+                    kw_params: list[Any] = [" AND ".join(kw_terms), effective_tenant]
                     if project:
                         kw_where += " AND json_extract(m.metadata, '$.project') = ?"
                         kw_params.append(project)
@@ -1311,9 +1299,7 @@ def _conjoint_entity_phase(
                         tuple(kw_params)
                     ).fetchall()
                     if not rows_kw:
-                        kw_params_or: list[Any] = [" OR ".join(kw_terms)]
-                        if tenant_id:
-                            kw_params_or.append(tenant_id)
+                        kw_params_or: list[Any] = [" OR ".join(kw_terms), effective_tenant]
                         if project:
                             kw_params_or.append(project)
                         rows_kw = db.execute(
@@ -1388,7 +1374,11 @@ def _cache_store_result(cache_key: str, result: dict, db_path: Path | str | None
 
 
 
-def _check_crdt_staleness(db: AnyConnection, result_items: list) -> None:
+def _check_crdt_staleness(
+    db: AnyConnection,
+    result_items: list,
+    tenant_id: str | None = None,
+) -> None:
     """Best-effort check: log when memories.content is stale vs memory_field_crdt.
 
     Samples each result item's note_id and compares the ``content`` column
@@ -1411,12 +1401,13 @@ def _check_crdt_staleness(db: AnyConnection, result_items: list) -> None:
         }
         if "memory_field_crdt" not in tables:
             return
+        effective_tenant = tenant_id or "default"
         rows = db.execute(
             f"SELECT m.id, m.content, c.value "
             f"FROM memories m "
             f"JOIN memory_field_crdt c ON c.memory_id = m.id AND c.field_name = 'content' "
-            f"WHERE m.id IN ({placeholders}) AND c.is_deleted = 0",
-            note_ids,
+            f"WHERE m.id IN ({placeholders}) AND m.tenant_id = ? AND c.is_deleted = 0",
+            [*note_ids, effective_tenant],
         ).fetchall()
         stale_count = sum(1 for r in rows if (r[1] or "") != (r[2] or ""))
         if stale_count:
@@ -1574,201 +1565,205 @@ def search_memories(
         _phase_latencies.clear()
     _phase_reset()
 
+    effective_tenant = tenant_id or "default"
     db = None
+    _entered_pipeline = False
     try:
-        from infra._lazy_imports import connection_pool
-        db = connection_pool.get(str(db_path), timeout=30.0, tenant_id=tenant_id)
-        # Set include_global flag so tenant_memories view returns all tenants
-        # when the caller requests cross-tenant search.
-        from infra.db import set_include_global
-        set_include_global(include_global)
-    except Exception as exc:
-        _phase_inc("search.orchestrator", exc)
-        logger.warning("search_memories failed to obtain DB connection: %s", exc)
-        return {
-            "results": [],
-            "count": 0,
-            "output": _err(ErrorCode.DB_ERROR, f"Search failed to obtain DB connection: {exc}"),
-        }
-
-    # Auto-detect fact-lookup queries (module-level regex, compiled once)
-    if mode == "hybrid" and _FACT_LOOKUP_RE.search(query):
-        mode = "fact_lookup"
-
-    # Dynamic candidate retrieval expansion for sequence/list queries
-    # Skip when light=True (e.g. proactive hooks) so hook caps like limit=3 are respected.
-    if not light and _LIST_ENUMERATION_RE.search(query):
-        limit = max(limit, 30)
-
-    # Automatic Adaptive Tiered Retrieval: escalate to deep cross-encoder for complex reasoning/audit queries
-    if mode == "hybrid" and not light and _COMPLEX_REASONING_RE.search(query):
-        deep_rerank = True
-        rerank = True
-
-    # Phase 1: Parse query
-    _t0 = time.time()
-    from search.budget_aware import get_search_budget
-    # Defer budget creation to after parse — parse_query (semantic expansion)
-    # takes ~8s and would exhaust the budget before rerankers run.
-    _search_budget = None  # initialized after Phase 1
-
-    if mode in ("fact_lookup", "fts"):
-        # Lightweight parse: skip semantic expansion (~10s), graph RAG (~1s),
-        # reasoning expansion (~1s), and drift enforcement.
-        from search.query_parser import normalize_unicode, _STOP_WORDS, _QUERY_EXPANSIONS
-        import re as _re
-        normalized_query = normalize_unicode(query)
-        _fact_stop = _STOP_WORDS | {
-            "current", "now", "what", "is", "the", "latest", "present",
-            "presently", "currently", "changed", "since", "beginning", "if", "so",
-            "last", "updated", "modified", "and", "or", "stand", "stands", "prefer",
-            "prefers", "get", "gets", "going", "trip", "scheduled", "used", "days",
-            "at", "in", "for", "to", "of", "with", "by", "from", "on", "about",
-            "tell", "me", "there", "where", "does", "moment", "are", "were", "was",
-            "how", "when", "which", "who", "whom", "this", "that", "these", "those",
-        }
-        _bare_tokens = [w for w in _re.findall("[\\w@\\#\\.\\+\\-]+", normalized_query, flags=_re.UNICODE)
-                        if w.lower() not in _fact_stop and len(w) > 1]
-
-        # Check query expansions (synonyms like framework -> tech stack, exercise -> workout plan)
-        _expanded_terms = []
-        q_lower = query.lower()
-        for trigger, exps in _QUERY_EXPANSIONS.items():
-            if _re.search(rf"\b{_re.escape(trigger)}\b", q_lower):
-                _expanded_terms.extend(exps)
-
-        if _bare_tokens or _expanded_terms:
-            _bigrams = []
-            if len(_bare_tokens) >= 2:
-                for _idx in range(len(_bare_tokens) - 1):
-                    _bigrams.append(f"{_bare_tokens[_idx]} {_bare_tokens[_idx+1]}")
-
-            phrase_parts = [f'"{b}"' for b in _bigrams] + [f'"{e}"' for e in _expanded_terms]
-            token_parts = [f'"{t}"' for t in _bare_tokens if len(t) > 1]
-            if phrase_parts:
-                fts_query = " OR ".join(phrase_parts + token_parts)
-            else:
-                fts_query = " OR ".join(token_parts)
-        else:
-            fts_query = ""
-        bare_text = " ".join(_bare_tokens)
-        graph_rag_terms: list[str] = []
-    else:
-        mode_effective = "light" if light else mode
-        _search_qtype = _detect_query_type(query)
-        normalized_query, fts_query, bare_text, graph_rag_terms = _parse_search_query(
-            query, db_path, conn=db, mode=mode_effective, q_type=_search_qtype
-        )
-        _reasoning_t0 = time.time()
-        expansion_terms = _reasoning_expand(db_path, query, conn=db, tenant_id=tenant_id)
-        if expansion_terms:
-            fts_query = f"{fts_query} OR {' OR '.join(_sanitize_fts_term(t) for t in expansion_terms[:5])}"
-        _record_phase_latency("reasoning_expand", _reasoning_t0)
         try:
-            from infra.config_drift import build_drift_report
-            from infra.config_drift_policy import enforce, DriftEnforcementError
-            _drift_report = build_drift_report()
-            enforce(_drift_report, verb="search")
-        except DriftEnforcementError:
-            raise
-        except Exception:
-            logger.debug("drift enforcement skipped in search_memories: non-critical error")
-    _record_phase_latency("parse_query", _t0)
-    terms = re.findall("[\\w@\\#\\.\\+\\-]+", fts_query, flags=re.UNICODE)
-    if not terms:
-        return {
-            "results": [],
-            "count": 0,
-            "output": f"No memories matched the query: '{query}'",
-            "suggestions": _build_zero_result_suggestions(db_path, query),
-            "agent_scope": _get_agent_scope(),
-            "query_id": uuid.uuid4().hex,
-        }
+            from infra._lazy_imports import connection_pool
+            from infra.db import set_include_global
+            db = connection_pool.get(str(db_path), timeout=30.0, tenant_id=effective_tenant)
+            # Set thread-local include_global flag so tenant_memories view returns
+            # the active tenant's rows plus global ('default') rows when requested.
+            set_include_global(include_global)
+        except Exception as exc:
+            _phase_inc("search.orchestrator", exc)
+            logger.warning("search_memories failed to obtain DB connection: %s", exc)
+            return {
+                "results": [],
+                "count": 0,
+                "output": _err(ErrorCode.DB_ERROR, f"Search failed to obtain DB connection: {exc}"),
+            }
 
-    # Initialize budget AFTER parse_query — parse takes ~8s for semantic
-    # expansion, and the budget timer starts at creation. Starting it here
-    # gives rerankers their full budget allocation.
-    _search_budget = get_search_budget()
+        # Auto-detect fact-lookup queries (module-level regex, compiled once)
+        if mode == "hybrid" and _FACT_LOOKUP_RE.search(query):
+            mode = "fact_lookup"
 
-    # Phase 2: Skill-first lookup (conditional early return)
-    if skill_first:
-        _raw_terms = re.findall(r"\b[a-zA-Z0-9_\-]{3,}\b", query.lower())
-        skill_result = _skill_first_lookup(db_path, _raw_terms, limit, tenant_id=tenant_id)
-        if skill_result is not None:
-            return skill_result
+        # Dynamic candidate retrieval expansion for sequence/list queries
+        # Skip when light=True (e.g. proactive hooks) so hook caps like limit=3 are respected.
+        if not light and _LIST_ENUMERATION_RE.search(query):
+            limit = max(limit, 30)
 
-    # Phase 3: Cache check
-    # Resolve agent context BEFORE the cache key so namespace scoping is
-    # included — without this, two agents with different namespaces but
-    # the same tenant would share cached results (P0-6 cache poisoning).
-    _ns = ""
-    _agent_id = ""
-    try:
-        from agent_context import get_agent as _get_agent_for_cache
+        # Automatic Adaptive Tiered Retrieval: escalate to deep cross-encoder for complex reasoning/audit queries
+        if mode == "hybrid" and not light and _COMPLEX_REASONING_RE.search(query):
+            deep_rerank = True
+            rerank = True
 
-        _ctx_cache = _get_agent_for_cache()
-        if _ctx_cache.namespace and _ctx_cache.namespace != "default":
-            _ns = _ctx_cache.namespace
-        if _ctx_cache.agent_id:
-            _agent_id = _ctx_cache.agent_id
-    except (ImportError, AttributeError):
-        pass
-    cache_key = (
-        make_cache_key(
-            db_path,
-            fts_query,
-            limit,
-            rerank,
-            boost_pinned,
-            recency_weight,
-            include_invalid,
-            include_global,
-        )
-        + f":mode={mode}"
-        + f":cat={category}"
-        + f":proj={project}"
-        + f":hybrid={int(hybrid)}"
-        + f":light={int(light)}"
-        + f":sw={int(safety_wiring)}:dr={int(deep_rerank)}:sf={int(skill_first)}"
-        + f":if={int(include_facts)}:fl={int(fact_limit)}"
-        + f":as_of={as_of}"
-        + f":bs={belief_status or ''}:es={epistemic_source or ''}:ft={fact_type or ''}:ms={memory_source or ''}"
-        + (f":tags={','.join(sorted(tags))}" if tags else "")
-        + f":swm={int(shared_with_me)}"
-        + f":uh={int(use_history)}"
-        + f":tid={tenant_id}"
-        + f":ns={_ns}:aid={_agent_id}"
-    )
-    from infra.cache import cache_touch
+        # Phase 1: Parse query
+        _t0 = time.time()
+        from search.budget_aware import get_search_budget
+        # Defer budget creation to after parse — parse_query (semantic expansion)
+        # takes ~8s and would exhaust the budget before rerankers run.
+        _search_budget = None  # initialized after Phase 1
 
-    now = time.time()
-    # Validate cache entries against DB inode to prevent stale hits on temp DBs.
-    # Temp DBs get new inodes on each creation, so a cached result from a
-    # previous temp DB would return empty/wrong results.
-    try:
-        _current_inode = os.stat(str(db_path)).st_ino
-    except OSError:
-        _current_inode = None
-    with _search_cache_lock:
-        if cache_key in _search_cache:
-            ts, cached_result = _search_cache[cache_key]
-            # Check inode if stored (cache entries from before this fix have
-            # only 2 elements — treat as valid to avoid mass invalidation)
-            _cached_inode = cached_result.get("_inode") if isinstance(cached_result, dict) else None
-            if _cached_inode is not None and _current_inode is not None and _cached_inode != _current_inode:
-                _search_cache.pop(cache_key)
-            elif not SEARCH_CACHE_TTL_ENABLED or now - ts <= SEARCH_CACHE_TTL:
-                cache_touch(cache_key)
-                cached_result = dict(cached_result)
-                cached_result["query_id"] = uuid.uuid4().hex
-                if db is not None:
-                    try:
-                        safe_close_db(db)
-                    except Exception as exc:
-                        logger.debug("safe_close_db failed on cache hit path (non-fatal): %s", exc)
-                return cached_result
+        if mode in ("fact_lookup", "fts"):
+            # Lightweight parse: skip semantic expansion (~10s), graph RAG (~1s),
+            # reasoning expansion (~1s), and drift enforcement.
+            from search.query_parser import normalize_unicode, _STOP_WORDS, _QUERY_EXPANSIONS
+            import re as _re
+            normalized_query = normalize_unicode(query)
+            _fact_stop = _STOP_WORDS | {
+                "current", "now", "what", "is", "the", "latest", "present",
+                "presently", "currently", "changed", "since", "beginning", "if", "so",
+                "last", "updated", "modified", "and", "or", "stand", "stands", "prefer",
+                "prefers", "get", "gets", "going", "trip", "scheduled", "used", "days",
+                "at", "in", "for", "to", "of", "with", "by", "from", "on", "about",
+                "tell", "me", "there", "where", "does", "moment", "are", "were", "was",
+                "how", "when", "which", "who", "whom", "this", "that", "these", "those",
+            }
+            _bare_tokens = [w for w in _re.findall("[\\w@\\#\\.\\+\\-]+", normalized_query, flags=_re.UNICODE)
+                            if w.lower() not in _fact_stop and len(w) > 1]
+
+            # Check query expansions (synonyms like framework -> tech stack, exercise -> workout plan)
+            _expanded_terms = []
+            q_lower = query.lower()
+            for trigger, exps in _QUERY_EXPANSIONS.items():
+                if _re.search(rf"\b{_re.escape(trigger)}\b", q_lower):
+                    _expanded_terms.extend(exps)
+
+            if _bare_tokens or _expanded_terms:
+                _bigrams = []
+                if len(_bare_tokens) >= 2:
+                    for _idx in range(len(_bare_tokens) - 1):
+                        _bigrams.append(f"{_bare_tokens[_idx]} {_bare_tokens[_idx+1]}")
+
+                phrase_parts = [f'"{b}"' for b in _bigrams] + [f'"{e}"' for e in _expanded_terms]
+                token_parts = [f'"{t}"' for t in _bare_tokens if len(t) > 1]
+                if phrase_parts:
+                    fts_query = " OR ".join(phrase_parts + token_parts)
+                else:
+                    fts_query = " OR ".join(token_parts)
             else:
-                _search_cache.pop(cache_key)
+                fts_query = ""
+            bare_text = " ".join(_bare_tokens)
+            graph_rag_terms: list[str] = []
+        else:
+            mode_effective = "light" if light else mode
+            _search_qtype = _detect_query_type(query)
+            normalized_query, fts_query, bare_text, graph_rag_terms = _parse_search_query(
+                query, db_path, conn=db, mode=mode_effective, q_type=_search_qtype
+            )
+            _reasoning_t0 = time.time()
+            expansion_terms = _reasoning_expand(db_path, query, conn=db, tenant_id=effective_tenant)
+            if expansion_terms:
+                fts_query = f"{fts_query} OR {' OR '.join(_sanitize_fts_term(t) for t in expansion_terms[:5])}"
+            _record_phase_latency("reasoning_expand", _reasoning_t0)
+            try:
+                from infra.config_drift import build_drift_report
+                from infra.config_drift_policy import enforce, DriftEnforcementError
+                _drift_report = build_drift_report()
+                enforce(_drift_report, verb="search")
+            except DriftEnforcementError:
+                raise
+            except Exception:
+                logger.debug("drift enforcement skipped in search_memories: non-critical error")
+        _record_phase_latency("parse_query", _t0)
+        terms = re.findall("[\\w@\\#\\.\\+\\-]+", fts_query, flags=re.UNICODE)
+        if not terms:
+            return {
+                "results": [],
+                "count": 0,
+                "output": f"No memories matched the query: '{query}'",
+                "suggestions": _build_zero_result_suggestions(db_path, query),
+                "agent_scope": _get_agent_scope(),
+                "query_id": uuid.uuid4().hex,
+            }
+
+        # Initialize budget AFTER parse_query — parse takes ~8s for semantic
+        # expansion, and the budget timer starts at creation. Starting it here
+        # gives rerankers their full budget allocation.
+        _search_budget = get_search_budget()
+
+        # Phase 2: Skill-first lookup (conditional early return)
+        if skill_first:
+            _raw_terms = re.findall(r"\b[a-zA-Z0-9_\-]{3,}\b", query.lower())
+            skill_result = _skill_first_lookup(db_path, _raw_terms, limit, tenant_id=effective_tenant)
+            if skill_result is not None:
+                return skill_result
+
+        # Phase 3: Cache check
+        # Resolve agent context BEFORE the cache key so namespace scoping is
+        # included — without this, two agents with different namespaces but
+        # the same tenant would share cached results (P0-6 cache poisoning).
+        _ns = ""
+        _agent_id = ""
+        try:
+            from agent_context import get_agent as _get_agent_for_cache
+
+            _ctx_cache = _get_agent_for_cache()
+            if _ctx_cache.namespace and _ctx_cache.namespace != "default":
+                _ns = _ctx_cache.namespace
+            if _ctx_cache.agent_id:
+                _agent_id = _ctx_cache.agent_id
+        except (ImportError, AttributeError):
+            pass
+        cache_key = (
+            make_cache_key(
+                db_path,
+                fts_query,
+                limit,
+                rerank,
+                boost_pinned,
+                recency_weight,
+                include_invalid,
+                include_global,
+            )
+            + f":mode={mode}"
+            + f":cat={category}"
+            + f":proj={project}"
+            + f":hybrid={int(hybrid)}"
+            + f":light={int(light)}"
+            + f":sw={int(safety_wiring)}:dr={int(deep_rerank)}:sf={int(skill_first)}"
+            + f":if={int(include_facts)}:fl={int(fact_limit)}"
+            + f":as_of={as_of}"
+            + f":bs={belief_status or ''}:es={epistemic_source or ''}:ft={fact_type or ''}:ms={memory_source or ''}"
+            + (f":tags={','.join(sorted(tags))}" if tags else "")
+            + f":swm={int(shared_with_me)}"
+            + f":uh={int(use_history)}"
+            + f":tid={effective_tenant}"
+            + f":ns={_ns}:aid={_agent_id}"
+        )
+        from infra.cache import cache_touch
+
+        now = time.time()
+        # Validate cache entries against DB inode to prevent stale hits on temp DBs.
+        try:
+            _current_inode = os.stat(str(db_path)).st_ino
+        except OSError:
+            _current_inode = None
+        with _search_cache_lock:
+            if cache_key in _search_cache:
+                ts, cached_result = _search_cache[cache_key]
+                _cached_inode = cached_result.get("_inode") if isinstance(cached_result, dict) else None
+                if _cached_inode is not None and _current_inode is not None and _cached_inode != _current_inode:
+                    _search_cache.pop(cache_key)
+                elif not SEARCH_CACHE_TTL_ENABLED or now - ts <= SEARCH_CACHE_TTL:
+                    cache_touch(cache_key)
+                    cached_result = dict(cached_result)
+                    cached_result["query_id"] = uuid.uuid4().hex
+                    return cached_result
+                else:
+                    _search_cache.pop(cache_key)
+        _entered_pipeline = True
+    finally:
+        if not _entered_pipeline:
+            from infra.db import set_include_global as _reset_include_global
+            _reset_include_global(False)
+            if db is not None:
+                try:
+                    safe_close_db(db)
+                except Exception as _early_close_exc:
+                    logger.warning("safe_close_db failed on early exit: %s", _early_close_exc)
 
     try:
         _effective_rerank = rerank and not light
@@ -1883,6 +1878,7 @@ def search_memories(
                         belief_status=belief_status,
                         epistemic_source=epistemic_source,
                         fact_type=fact_type,
+                        tenant_id=effective_tenant,
                     )
                     _record_phase_latency("search.kg_facts", _t0_kg)
                 except Exception as _kg_exc:
@@ -1907,7 +1903,7 @@ def search_memories(
                 tag_filter_sql=_tag_filter_sql,
                 tag_filter_params=tuple(_tag_filter_params),
                 category=category or None,
-                tenant_id=tenant_id,
+                tenant_id=effective_tenant,
                 include_global=include_global,
                 project=_project_filter,
             )
@@ -1929,7 +1925,7 @@ def search_memories(
                 tag_filter_params=tuple(_tag_filter_params),
                 category=category or None,
                 recency_order=True,
-                tenant_id=tenant_id,
+                tenant_id=effective_tenant,
                 include_global=include_global,
                 project=_project_filter,
             )
@@ -1943,6 +1939,7 @@ def search_memories(
                     belief_status=belief_status,
                     epistemic_source=epistemic_source,
                     fact_type=fact_type,
+                    tenant_id=effective_tenant,
                 )
                 _record_phase_latency("search.kg_facts", _t0_kg)
             hybrid = False
@@ -1962,6 +1959,7 @@ def search_memories(
                     belief_status=belief_status,
                     epistemic_source=epistemic_source,
                     fact_type=fact_type,
+                    tenant_id=effective_tenant,
                 )
                 _record_phase_latency("search.kg_facts", _t0_kg)
             hybrid = False
@@ -1976,6 +1974,7 @@ def search_memories(
                     belief_status=belief_status,
                     epistemic_source=epistemic_source,
                     fact_type=fact_type,
+                    tenant_id=effective_tenant,
                 )
                 _record_phase_latency("search.kg_facts", _t0_kg)
             hybrid = False
@@ -1995,7 +1994,7 @@ def search_memories(
                 def _fts_worker() -> list:
                     from infra.db import set_include_global
                     set_include_global(include_global)
-                    conn = connection_pool.get(str(db_path), timeout=10.0, tenant_id=tenant_id)
+                    conn = connection_pool.get(str(db_path), timeout=10.0, tenant_id=effective_tenant)
                     try:
                         return _fts_search(
                             conn, fts_query,
@@ -2004,7 +2003,7 @@ def search_memories(
                             tag_filter_sql=_tag_filter_sql,
                             tag_filter_params=tuple(_tag_filter_params),
                             category=category or None,
-                            tenant_id=tenant_id,
+                            tenant_id=effective_tenant,
                             include_global=include_global,
                             project=_project_filter,
                         )
@@ -2013,12 +2012,13 @@ def search_memories(
                         logger.warning("fts_worker failed: %s", _fts_exc)
                         return []
                     finally:
+                        set_include_global(False)
                         connection_pool.put(conn)
 
                 def _kg_worker() -> list:
                     from infra.db import set_include_global
                     set_include_global(include_global)
-                    conn = connection_pool.get(str(db_path), timeout=10.0, tenant_id=tenant_id)
+                    conn = connection_pool.get(str(db_path), timeout=10.0, tenant_id=effective_tenant)
                     try:
                         return _search_kg_facts(
                             conn, fts_query, fact_limit, include_invalid,
@@ -2026,12 +2026,14 @@ def search_memories(
                             belief_status=belief_status,
                             epistemic_source=epistemic_source,
                             fact_type=fact_type,
+                            tenant_id=effective_tenant,
                         )
                     except Exception as _kg_exc:
                         _phase_inc("search.kg_facts", _kg_exc)
                         logger.warning("kg_worker failed: %s", _kg_exc)
                         return []
                     finally:
+                        set_include_global(False)
                         connection_pool.put(conn)
 
                 fts_future = _EXECUTOR.submit(_fts_worker)
@@ -2047,7 +2049,7 @@ def search_memories(
                     tag_filter_sql=_tag_filter_sql,
                     tag_filter_params=tuple(_tag_filter_params),
                     category=category or None,
-                    tenant_id=tenant_id,
+                    tenant_id=effective_tenant,
                     include_global=include_global,
                     project=_project_filter,
                 )
@@ -2061,6 +2063,7 @@ def search_memories(
                         belief_status=belief_status,
                         epistemic_source=epistemic_source,
                         fact_type=fact_type,
+                        tenant_id=effective_tenant,
                     )
                     _record_phase_latency("search.kg_facts", _t0_kg)
 
@@ -2081,7 +2084,16 @@ def search_memories(
                 _record_phase_latency("search.embedding_fallback", _t0)
             if not results:
                 try:
-                    total = db.execute("SELECT COUNT(*) FROM tenant_memories").fetchone()[0]
+                    if include_global and effective_tenant != "default":
+                        total = db.execute(
+                            "SELECT COUNT(*) FROM memories WHERE tenant_id = ? OR tenant_id = 'default'",
+                            (effective_tenant,),
+                        ).fetchone()[0]
+                    else:
+                        total = db.execute(
+                            "SELECT COUNT(*) FROM memories WHERE tenant_id = ?",
+                            (effective_tenant,),
+                        ).fetchone()[0]
                 except sqlite3.Error:
                     total = 0
                 if total == 0:
@@ -2134,6 +2146,10 @@ def search_memories(
                 _cand_ids = [r[0] for r in results]
                 if _cand_ids:
                     _ph = ",".join("?" for _ in _cand_ids)
+                    if include_global and effective_tenant != "default":
+                        _t_clause = " AND (tenant_id = ? OR tenant_id = 'default')"
+                    else:
+                        _t_clause = " AND tenant_id = ?"
                     if as_of is not None:
                         if isinstance(as_of, str):
                             as_of_iso = as_of[:19].replace("Z", "")
@@ -2149,22 +2165,22 @@ def search_memories(
 
                         if "valid_from" in cols:
                             valid_rows = db.execute(
-                                f"SELECT id FROM memories WHERE id IN ({_ph}) AND deleted_at IS NULL "
+                                f"SELECT id FROM memories WHERE id IN ({_ph}) AND deleted_at IS NULL{_t_clause} "
                                 "AND (valid_from IS NULL OR valid_from = '' OR valid_from <= ?) "
                                 "AND (valid_to IS NULL OR valid_to = '' OR valid_to > ?)",
-                                tuple(_cand_ids) + (as_of_iso, as_of_iso),
+                                tuple(_cand_ids) + (effective_tenant, as_of_iso, as_of_iso),
                             ).fetchall()
                         else:
                             valid_rows = db.execute(
-                                f"SELECT id FROM memories WHERE id IN ({_ph}) AND deleted_at IS NULL "
+                                f"SELECT id FROM memories WHERE id IN ({_ph}) AND deleted_at IS NULL{_t_clause} "
                                 "AND (valid_to IS NULL OR valid_to = '' OR valid_to > ?)",
-                                tuple(_cand_ids) + (as_of_iso,),
+                                tuple(_cand_ids) + (effective_tenant, as_of_iso),
                             ).fetchall()
                     else:
                         valid_rows = db.execute(
-                            f"SELECT id FROM memories WHERE id IN ({_ph}) AND deleted_at IS NULL "
+                            f"SELECT id FROM memories WHERE id IN ({_ph}) AND deleted_at IS NULL{_t_clause} "
                             "AND (valid_to IS NULL OR valid_to = '')",
-                            tuple(_cand_ids),
+                            tuple(_cand_ids) + (effective_tenant,),
                         ).fetchall()
                     valid_ids = {row[0] for row in valid_rows}
                     results = [r for r in results if r[0] in valid_ids]
@@ -2199,10 +2215,12 @@ def search_memories(
                         lookup_ui_state,
                     )
 
-                    _idf = _get_uisi_idf(db, db_path)
+                    _idf = _get_uisi_idf(db, db_path, tenant_id=effective_tenant)
                     _qtoks = [t.lower() for t in re.findall(r"[A-Za-z]{4,}", normalized_query)]
                     if _UI_STATE_QUERY_RE.search(normalized_query.lower()) and _qtoks:
-                        _uisi_hits = lookup_ui_state(db, _qtoks, limit=3, idf=_idf)
+                        _uisi_hits = lookup_ui_state(
+                            db, _qtoks, limit=3, idf=_idf, tenant_id=effective_tenant
+                        )
                         for _h in reversed(_uisi_hits):
                             _uid = f"uistate_{_h['traj_id']}_{_h['step']}"
                             _ucontent = (
@@ -2550,12 +2568,16 @@ def search_memories(
                     _swm_source_ids = {r[0] for r in _swm_rows}
                     _new_ids = _swm_source_ids - _seen_ids
                     if _new_ids:
+                        if include_global and effective_tenant != "default":
+                            _swm_t_clause = " AND (tenant_id = ? OR tenant_id = 'default')"
+                        else:
+                            _swm_t_clause = " AND tenant_id = ?"
                         _swm_extra = db.execute(
                             f"SELECT id, content, source_file, tags, created_at, "
                             f"importance, category, fitness_score, last_accessed, "
                             f"metadata, 0.0, 0.0, 0, 1 "
-                            f"FROM tenant_memories WHERE id IN ({','.join('?'*len(_new_ids))})",
-                            tuple(_new_ids),
+                            f"FROM memories WHERE id IN ({','.join('?'*len(_new_ids))}){_swm_t_clause}",
+                            (*tuple(_new_ids), effective_tenant),
                         ).fetchall()
                         if _swm_extra:
                             # Shape each shared memory row to the canonical
@@ -2646,7 +2668,7 @@ def search_memories(
         try:
             from infra._lazy_imports import get_config as _crdt_chk_cfg
             if getattr(_crdt_chk_cfg(), "crdt_enabled", False) and result_items:
-                _check_crdt_staleness(db, result_items[:5])
+                _check_crdt_staleness(db, result_items[:5], tenant_id=effective_tenant)
         except Exception as _crdt_chk_exc:
             logger.debug("CRDT staleness check skipped: %s", _crdt_chk_exc)
 

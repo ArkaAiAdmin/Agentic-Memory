@@ -1131,9 +1131,8 @@ def _enforce_compaction_pin_limit():
             ).fetchall()
             to_unpin = [r[0] for r in rows[COMPACTION_PIN_LIMIT:]]
             if to_unpin:
-                conn.executemany(
-                    "UPDATE memories SET pinned=0 WHERE id=?", [(i,) for i in to_unpin]
-                )
+                from save.pipeline import update_memory_columns_batch
+                update_memory_columns_batch(conn, to_unpin, {"pinned": 0})
                 logger.info(
                     "compaction pin limit: unpinned %d old compaction saves, kept %d",
                     len(to_unpin),
@@ -1151,11 +1150,12 @@ def _enforce_compaction_pin_limit():
                     to_delete.append(note_id)
 
             if to_delete:
+                from save.cleanup import delete_memory_row
                 for note_id in to_delete:
                     md = sessions_dir / f"{note_id}.md"
                     if md.exists():
                         md.unlink()
-                    conn.execute("DELETE FROM memories WHERE id=?", (note_id,))
+                    delete_memory_row(conn, note_id)
                 logger.info(
                     "compaction retention: deleted %d notes older than %d days",
                     len(to_delete),

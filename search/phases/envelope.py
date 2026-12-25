@@ -228,16 +228,11 @@ def _record_last_accessed(db: AnyConnection | None, result_items: list) -> None:
     try:
         import datetime as _dt
 
+        from save.pipeline import bump_memory_access_batch
+
         now_iso = _dt.datetime.now().isoformat(timespec="seconds")
         ids = [r["id"] for r in result_items]
-        _CHUNK_SIZE = 998  # 1 slot reserved for the timestamp param
-        for i in range(0, len(ids), _CHUNK_SIZE):
-            chunk = ids[i : i + _CHUNK_SIZE]
-            placeholders = ",".join("?" for _ in chunk)
-            db.execute(
-                f"UPDATE memories SET last_accessed = ? WHERE id IN ({placeholders}) AND tenant_id = tenant_id()",
-                [now_iso] + chunk,
-            )
+        bump_memory_access_batch(db, ids, last_accessed=now_iso, tenant_scoped=True)
         db.commit()
     except Exception as e:
         _phase_inc("search.record_last_accessed", e)

@@ -93,14 +93,38 @@ def clear_graph_cache() -> None:
         _graph_cache.clear()
 
 
+def _resolve_tenant_id(conn: Any, tenant_id: str | None) -> str:
+    """Resolve effective tenant ID for KG reads, failing closed to 'default'."""
+    if tenant_id:
+        return str(tenant_id)
+    try:
+        from agent_context import get_agent
+
+        ctx = get_agent()
+        ctx_tenant = getattr(ctx, "tenant_id", None) or getattr(ctx, "agent_id", None)
+        if ctx_tenant and ctx_tenant != "default":
+            return str(ctx_tenant)
+    except Exception:
+        pass
+    if conn is not None:
+        try:
+            row = conn.execute("SELECT tenant_id()").fetchone()
+            if row and row[0]:
+                return str(row[0])
+        except Exception:
+            pass
+    return "default"
+
+
 def _match_query_entities(conn, query_lower: str, limit: int, tenant_id: str | None = None) -> list:
-    """Find matching entities in the knowledge graph.
+    """Find matching entities in the knowledge graph scoped to one tenant.
 
     Tries FTS5 first (with OR-based matching for multi-word queries);
     falls back through exact, prefix, then substring LIKE matches if
     FTS5 returns nothing. Returns up to ``limit * 3`` raw rows of
-    (id, name, entity_type, mentions). Extracted 2026-06-22.
+    (id, name, entity_type, mentions). Fails closed to ``'default'``.
     """
+    resolved_tenant = _resolve_tenant_id(conn, tenant_id)
     entities: list = []
     try:
         import re as _re
@@ -111,66 +135,35 @@ def _match_query_entities(conn, query_lower: str, limit: int, tenant_id: str | N
                 fts_query = f'"{clean_tokens[0]}"'
             else:
                 fts_query = " OR ".join(f'"{t}"' for t in clean_tokens)
-            if tenant_id:
-                entities = conn.execute(
-                    "SELECT ge.id, ge.name, ge.entity_type, ge.mentions "
-                    "FROM kg_entities_fts "
-                    "JOIN kg_entities ge ON ge.rowid = kg_entities_fts.rowid "
-                    "WHERE kg_entities_fts MATCH ? AND ge.tenant_id = ? "
-                    "LIMIT ?",
-                    (fts_query, tenant_id, limit * 3),
-                ).fetchall()
-            else:
-                entities = conn.execute(
-                    "SELECT ge.id, ge.name, ge.entity_type, ge.mentions "
-                    "FROM kg_entities_fts "
-                    "JOIN kg_entities ge ON ge.rowid = kg_entities_fts.rowid "
-                    "WHERE kg_entities_fts MATCH ? "
-                    "LIMIT ?",
-                    (fts_query, limit * 3),
-                ).fetchall()
+            entities = conn.execute(
+                "SELECT ge.id, ge.name, ge.entity_type, ge.mentions "
+                "FROM kg_entities_fts "
+                "JOIN kg_entities ge ON ge.rowid = kg_entities_fts.rowid "
+                "WHERE kg_entities_fts MATCH ? AND ge.tenant_id = ? "
+                "LIMIT ?",
+                (fts_query, resolved_tenant, limit * 3),
+            ).fetchall()
     except Exception:
         logger.warning("FTS5 query failed for entity search, falling back to LIKE scan")
 
     if not entities:
-        if tenant_id:
-            entities = conn.execute(
-                "SELECT id, name, entity_type, mentions FROM kg_entities "
-                "WHERE name = ? AND tenant_id = ? LIMIT ?",
-                (query_lower, tenant_id, limit * 3),
-            ).fetchall()
-        else:
-            entities = conn.execute(
-                "SELECT id, name, entity_type, mentions FROM kg_entities "
-                "WHERE name = ? LIMIT ?",
-                (query_lower, limit * 3),
-            ).fetchall()
+        entities = conn.execute(
+            "SELECT id, name, entity_type, mentions FROM kg_entities "
+            "WHERE name = ? AND tenant_id = ? LIMIT ?",
+            (query_lower, resolved_tenant, limit * 3),
+        ).fetchall()
     if not entities:
-        if tenant_id:
-            entities = conn.execute(
-                "SELECT id, name, entity_type, mentions FROM kg_entities "
-                "WHERE name LIKE ? AND tenant_id = ? LIMIT ?",
-                (f"{query_lower}%", tenant_id, limit * 3),
-            ).fetchall()
-        else:
-            entities = conn.execute(
-                "SELECT id, name, entity_type, mentions FROM kg_entities "
-                "WHERE name LIKE ? LIMIT ?",
-                (f"{query_lower}%", limit * 3),
-            ).fetchall()
+        entities = conn.execute(
+            "SELECT id, name, entity_type, mentions FROM kg_entities "
+            "WHERE name LIKE ? AND tenant_id = ? LIMIT ?",
+            (f"{query_lower}%", resolved_tenant, limit * 3),
+        ).fetchall()
     if not entities:
-        if tenant_id:
-            entities = conn.execute(
-                "SELECT id, name, entity_type, mentions FROM kg_entities "
-                "WHERE name LIKE ? AND tenant_id = ? LIMIT ?",
-                (f"%{query_lower}%", tenant_id, limit * 3),
-            ).fetchall()
-        else:
-            entities = conn.execute(
-                "SELECT id, name, entity_type, mentions FROM kg_entities "
-                "WHERE name LIKE ? LIMIT ?",
-                (f"%{query_lower}%", limit * 3),
-            ).fetchall()
+        entities = conn.execute(
+            "SELECT id, name, entity_type, mentions FROM kg_entities "
+            "WHERE name LIKE ? AND tenant_id = ? LIMIT ?",
+            (f"%{query_lower}%", resolved_tenant, limit * 3),
+        ).fetchall()
     return entities
 
 
@@ -243,22 +236,26 @@ def _assemble_1hop(
     if not entity_ids:
         return edge_list, endpoint_entities, hop1_ids, name_to_id
 
+    resolved_tenant = _resolve_tenant_id(conn, tenant_id)
     placeholders = ",".join("?" * len(entity_ids))
     temporal_clause, temporal_params = _temporal_edge_clause(as_of)
-    tenant_clause = " AND e.tenant_id = ?" if tenant_id else ""
-    tenant_params = [tenant_id] if tenant_id else []
     edges = conn.execute(
         f"""SELECT e.id, s.name, s.entity_type, e.relation,
                    t.name, t.entity_type, e.weight
            FROM kg_edges e
-           JOIN kg_entities s ON e.source_id = s.id
-           JOIN kg_entities t ON e.target_id = t.id
+           JOIN kg_entities s ON e.source_id = s.id AND s.tenant_id = ?
+           JOIN kg_entities t ON e.target_id = t.id AND t.tenant_id = ?
            WHERE (e.source_id IN ({placeholders}) OR e.target_id IN ({placeholders}))
-           {tenant_clause}
+           AND e.tenant_id = ?
            {temporal_clause}
            ORDER BY e.weight DESC
            LIMIT ?""",
-        entity_ids + entity_ids + tenant_params + temporal_params + [limit * 3],
+        [resolved_tenant, resolved_tenant]
+        + entity_ids
+        + entity_ids
+        + [resolved_tenant]
+        + temporal_params
+        + [limit * 3],
     ).fetchall()
 
     # H5 fix: collect all endpoint names first, then batch lookup
@@ -274,16 +271,11 @@ def _assemble_1hop(
     # Batch lookup for endpoint entities (H5 fix: single query instead of N+1)
     if endpoint_names:
         ep_placeholders = ",".join("?" * len(endpoint_names))
-        if tenant_id:
-            ep_rows = conn.execute(
-                f"SELECT id, name, entity_type, mentions FROM kg_entities WHERE name IN ({ep_placeholders}) AND tenant_id = ?",
-                list(endpoint_names) + [tenant_id],
-            ).fetchall()
-        else:
-            ep_rows = conn.execute(
-                f"SELECT id, name, entity_type, mentions FROM kg_entities WHERE name IN ({ep_placeholders})",
-                list(endpoint_names),
-            ).fetchall()
+        ep_rows = conn.execute(
+            f"SELECT id, name, entity_type, mentions FROM kg_entities "
+            f"WHERE name IN ({ep_placeholders}) AND tenant_id = ?",
+            list(endpoint_names) + [resolved_tenant],
+        ).fetchall()
         for ep_row in ep_rows:
             name_to_id[ep_row[1]] = ep_row[0]
             endpoint_entities.append(ep_row)
@@ -307,39 +299,30 @@ def _assemble_2hop(
     """
     if not hop1_ids:
         return []
+    resolved_tenant = _resolve_tenant_id(conn, tenant_id)
     already_ids = set(entity_map.keys())
     hop1_list = list(hop1_ids)
     placeholders = ",".join("?" * len(hop1_list))
     temporal_clause, temporal_params = _temporal_edge_clause(as_of)
-    tenant_clause = " AND e.tenant_id = ?" if tenant_id else ""
-    tenant_params = [tenant_id] if tenant_id else []
     hop2_raw = conn.execute(
         f"""SELECT DISTINCT
                 CASE WHEN e.source_id IN ({placeholders}) THEN e.target_id ELSE e.source_id END
             FROM kg_edges e
             WHERE (e.source_id IN ({placeholders}) OR e.target_id IN ({placeholders}))
-            {tenant_clause}
+            AND e.tenant_id = ?
             {temporal_clause}""",
-        hop1_list * 3 + tenant_params + temporal_params,
+        hop1_list * 3 + [resolved_tenant] + temporal_params,
     ).fetchall()
     hop2_ids = [r[0] for r in hop2_raw if r[0] not in already_ids][:10]
     if not hop2_ids:
         return []
     placeholders2 = ",".join("?" * len(hop2_ids))
-    if tenant_id:
-        hop2_entities = conn.execute(
-            f"""SELECT id, name, entity_type, mentions
-                FROM kg_entities
-                WHERE id IN ({placeholders2}) AND tenant_id = ?""",
-            hop2_ids + [tenant_id],
-        ).fetchall()
-    else:
-        hop2_entities = conn.execute(
-            f"""SELECT id, name, entity_type, mentions
-                FROM kg_entities
-                WHERE id IN ({placeholders2})""",
-            hop2_ids,
-        ).fetchall()
+    hop2_entities = conn.execute(
+        f"""SELECT id, name, entity_type, mentions
+            FROM kg_entities
+            WHERE id IN ({placeholders2}) AND tenant_id = ?""",
+        hop2_ids + [resolved_tenant],
+    ).fetchall()
     for e in hop2_entities:
         if e[0] not in entity_map:
             entity_map[e[0]] = _row_to_entity_dict(e)
@@ -347,14 +330,19 @@ def _assemble_2hop(
         f"""SELECT e.id, s.name, s.entity_type, e.relation,
                    t.name, t.entity_type, e.weight
             FROM kg_edges e
-            JOIN kg_entities s ON e.source_id = s.id
-            JOIN kg_entities t ON e.target_id = t.id
+            JOIN kg_entities s ON e.source_id = s.id AND s.tenant_id = ?
+            JOIN kg_entities t ON e.target_id = t.id AND t.tenant_id = ?
             WHERE (e.source_id IN ({placeholders2}) OR e.target_id IN ({placeholders2}))
-            {tenant_clause}
+            AND e.tenant_id = ?
             {temporal_clause}
             ORDER BY e.weight DESC
             LIMIT ?""",
-        hop2_ids + hop2_ids + tenant_params + temporal_params + [limit],
+        [resolved_tenant, resolved_tenant]
+        + hop2_ids
+        + hop2_ids
+        + [resolved_tenant]
+        + temporal_params
+        + [limit],
     ).fetchall()
     return [_row_to_edge_dict(edge) for edge in hop2_edges]
 
@@ -385,23 +373,7 @@ def graph_search(
     if not sys.modules["knowledge_graph"].KG_ENABLED:
         return {"entities": [], "edges": []}
 
-    resolved_tenant = tenant_id
-    if not resolved_tenant:
-        try:
-            from agent_context import get_agent
-            _ctx = get_agent()
-            resolved_tenant = getattr(_ctx, "tenant_id", None)
-        except Exception:
-            pass
-    if not resolved_tenant and conn is not None:
-        try:
-            _trow = conn.execute("SELECT tenant_id()").fetchone()
-            val = _trow[0] if _trow is not None else None
-            if val:
-                resolved_tenant = str(val)
-        except Exception:
-            pass
-    resolved_tenant = resolved_tenant or "default"
+    resolved_tenant = _resolve_tenant_id(conn, tenant_id)
 
     query_lower = query.lower().strip()
     db_key = _conn_db_key(conn)
@@ -453,96 +425,56 @@ def graph_stats(conn: AnyConnection, tenant_id: str | None = None) -> dict:
     if not sys.modules["knowledge_graph"].KG_ENABLED:
         return {"enabled": False}
 
-    resolved_tenant = tenant_id
-    if not resolved_tenant:
-        try:
-            from agent_context import get_agent
-            _ctx = get_agent()
-            resolved_tenant = getattr(_ctx, "tenant_id", None)
-        except Exception:
-            pass
-    if not resolved_tenant and conn is not None:
-        try:
-            _trow = conn.execute("SELECT tenant_id()").fetchone()
-            val = _trow[0] if _trow is not None else None
-            if val:
-                resolved_tenant = str(val)
-        except Exception:
-            pass
+    resolved_tenant = _resolve_tenant_id(conn, tenant_id)
 
     try:
-        if resolved_tenant:
-            entity_count_row = conn.execute("SELECT COUNT(*) FROM kg_entities WHERE tenant_id = ?", (resolved_tenant,)).fetchone()
-            edge_count_row = conn.execute("SELECT COUNT(*) FROM kg_edges WHERE tenant_id = ?", (resolved_tenant,)).fetchone()
-        else:
-            entity_count_row = conn.execute("SELECT COUNT(*) FROM kg_entities").fetchone()
-            edge_count_row = conn.execute("SELECT COUNT(*) FROM kg_edges").fetchone()
+        entity_count_row = conn.execute(
+            "SELECT COUNT(*) FROM kg_entities WHERE tenant_id = ?",
+            (resolved_tenant,),
+        ).fetchone()
+        edge_count_row = conn.execute(
+            "SELECT COUNT(*) FROM kg_edges WHERE tenant_id = ?",
+            (resolved_tenant,),
+        ).fetchone()
         entity_count = int(entity_count_row[0]) if entity_count_row is not None else 0
         edge_count = int(edge_count_row[0]) if edge_count_row is not None else 0
 
         # Type distribution
         type_dist = {}
-        if resolved_tenant:
-            t_rows = conn.execute(
-                "SELECT entity_type, COUNT(*) FROM kg_entities WHERE tenant_id = ? GROUP BY entity_type",
-                (resolved_tenant,),
-            ).fetchall()
-        else:
-            t_rows = conn.execute(
-                "SELECT entity_type, COUNT(*) FROM kg_entities GROUP BY entity_type"
-            ).fetchall()
+        t_rows = conn.execute(
+            "SELECT entity_type, COUNT(*) FROM kg_entities WHERE tenant_id = ? GROUP BY entity_type",
+            (resolved_tenant,),
+        ).fetchall()
         for row in t_rows:
             type_dist[row[0]] = row[1]
 
         # Relation distribution
         rel_dist = {}
-        if resolved_tenant:
-            r_rows = conn.execute(
-                "SELECT relation, COUNT(*) FROM kg_edges WHERE tenant_id = ? GROUP BY relation",
-                (resolved_tenant,),
-            ).fetchall()
-        else:
-            r_rows = conn.execute(
-                "SELECT relation, COUNT(*) FROM kg_edges GROUP BY relation"
-            ).fetchall()
+        r_rows = conn.execute(
+            "SELECT relation, COUNT(*) FROM kg_edges WHERE tenant_id = ? GROUP BY relation",
+            (resolved_tenant,),
+        ).fetchall()
         for row in r_rows:
             rel_dist[row[0]] = row[1]
 
         # Most connected entities
-        if resolved_tenant:
-            top_entities = conn.execute(
-                """SELECT e.name, e.entity_type,
-                          COALESCE(src.cnt, 0) + COALESCE(tgt.cnt, 0) as connections
-                   FROM kg_entities e
-                   LEFT JOIN (
-                       SELECT source_id, COUNT(*) AS cnt
-                       FROM kg_edges WHERE tenant_id = ? GROUP BY source_id
-                   ) src ON e.id = src.source_id
-                   LEFT JOIN (
-                       SELECT target_id, COUNT(*) AS cnt
-                       FROM kg_edges WHERE tenant_id = ? GROUP BY target_id
-                   ) tgt ON e.id = tgt.target_id
-                   WHERE e.tenant_id = ?
-                   ORDER BY connections DESC
-                   LIMIT 5""",
-                (resolved_tenant, resolved_tenant, resolved_tenant),
-            ).fetchall()
-        else:
-            top_entities = conn.execute(
-                """SELECT e.name, e.entity_type,
-                          COALESCE(src.cnt, 0) + COALESCE(tgt.cnt, 0) as connections
-                   FROM kg_entities e
-                   LEFT JOIN (
-                       SELECT source_id, COUNT(*) AS cnt
-                       FROM kg_edges GROUP BY source_id
-                   ) src ON e.id = src.source_id
-                   LEFT JOIN (
-                       SELECT target_id, COUNT(*) AS cnt
-                       FROM kg_edges GROUP BY target_id
-                   ) tgt ON e.id = tgt.target_id
-                   ORDER BY connections DESC
-                   LIMIT 5""",
-            ).fetchall()
+        top_entities = conn.execute(
+            """SELECT e.name, e.entity_type,
+                      COALESCE(src.cnt, 0) + COALESCE(tgt.cnt, 0) as connections
+               FROM kg_entities e
+               LEFT JOIN (
+                   SELECT source_id, COUNT(*) AS cnt
+                   FROM kg_edges WHERE tenant_id = ? GROUP BY source_id
+               ) src ON e.id = src.source_id
+               LEFT JOIN (
+                   SELECT target_id, COUNT(*) AS cnt
+                   FROM kg_edges WHERE tenant_id = ? GROUP BY target_id
+               ) tgt ON e.id = tgt.target_id
+               WHERE e.tenant_id = ?
+               ORDER BY connections DESC
+               LIMIT 5""",
+            (resolved_tenant, resolved_tenant, resolved_tenant),
+        ).fetchall()
 
         return {
             "enabled": True,
@@ -573,11 +505,14 @@ def graph_search_db(
     """graph_search with connection lifecycle managed."""
     from infra.memory_common import connection_pool, safe_close_db
 
-    conn = connection_pool.get(str(db_path), timeout=30.0, tenant_id=tenant_id)
-    conn.execute("PRAGMA busy_timeout = 30000;")
-    ensure_kg_schema(conn)
+    effective_tenant = _resolve_tenant_id(None, tenant_id)
+    conn = connection_pool.get(str(db_path), timeout=30.0, tenant_id=effective_tenant)
     try:
-        return graph_search(conn, query, limit=limit, max_hops=max_hops, tenant_id=tenant_id)
+        conn.execute("PRAGMA busy_timeout = 30000;")
+        ensure_kg_schema(conn)
+        return graph_search(
+            conn, query, limit=limit, max_hops=max_hops, tenant_id=effective_tenant
+        )
     finally:
         safe_close_db(conn)
 
@@ -586,24 +521,33 @@ def graph_stats_db(db_path: str | Path, tenant_id: str | None = None) -> dict:
     """graph_stats with connection lifecycle managed."""
     from infra.memory_common import connection_pool, safe_close_db
 
-    conn = connection_pool.get(str(db_path), timeout=30.0, tenant_id=tenant_id)
-    conn.execute("PRAGMA busy_timeout = 30000;")
-    ensure_kg_schema(conn)
+    effective_tenant = _resolve_tenant_id(None, tenant_id)
+    conn = connection_pool.get(str(db_path), timeout=30.0, tenant_id=effective_tenant)
     try:
-        return graph_stats(conn, tenant_id=tenant_id)
+        conn.execute("PRAGMA busy_timeout = 30000;")
+        ensure_kg_schema(conn)
+        return graph_stats(conn, tenant_id=effective_tenant)
     finally:
         safe_close_db(conn)
 
 
-def index_kg_for_memory_db(db_path: str | Path, memory_id: str, content: str) -> dict:
+def index_kg_for_memory_db(
+    db_path: str | Path,
+    memory_id: str,
+    content: str,
+    tenant_id: str | None = None,
+) -> dict:
     """index_kg_for_memory + index_facts_for_memory with connection lifecycle managed."""
     from infra.memory_common import connection_pool, safe_close_db
 
-    conn = connection_pool.get(str(db_path), timeout=30.0)
-    conn.execute("PRAGMA busy_timeout = 30000;")
-    ensure_kg_schema(conn)
+    effective_tenant = _resolve_tenant_id(None, tenant_id)
+    conn = connection_pool.get(str(db_path), timeout=30.0, tenant_id=effective_tenant)
     try:
-        result = index_kg_for_memory(conn, memory_id, content)
+        conn.execute("PRAGMA busy_timeout = 30000;")
+        ensure_kg_schema(conn)
+        result = index_kg_for_memory(
+            conn, memory_id, content, tenant_id=effective_tenant
+        )
         from fact import ensure_facts_schema, index_facts_for_memory
 
         ensure_facts_schema(conn)

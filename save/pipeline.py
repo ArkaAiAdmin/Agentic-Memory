@@ -2028,7 +2028,12 @@ def materialize_journal_entry(
     )
 
 
-def _check_already_materialized(db_path: Path, note_id: str, journal_path: Optional[Path] = None) -> bool:
+def _check_already_materialized(
+    db_path: Path,
+    note_id: str,
+    journal_path: Optional[Path] = None,
+    tenant_id: Optional[str] = None,
+) -> bool:
     """Return True if ``note_id`` already has a row in memories AND hooks were completed.
 
     Used as an idempotent guard so two concurrent reconcilers
@@ -2037,15 +2042,21 @@ def _check_already_materialized(db_path: Path, note_id: str, journal_path: Optio
     W7 (hooks_completed): returns False when the row exists but hooks
     were not yet run (daemon crashed between saga success and
     mark_applied), so the reconciler re-runs the full path including
-    hooks.
+    hooks. Fails closed (returns False) if ``hooks_completed`` lookup errors.
     """
     from infra.db import open_db
 
     try:
-        with open_db(db_path, timeout=5.0) as conn:
-            row = conn.execute(
-                "SELECT 1 FROM tenant_memories WHERE id=? LIMIT 1", (note_id,)
-            ).fetchone()
+        with open_db(db_path, timeout=5.0, tenant_id=tenant_id) as conn:
+            if tenant_id:
+                row = conn.execute(
+                    "SELECT 1 FROM memories WHERE id=? AND tenant_id=? LIMIT 1",
+                    (note_id, tenant_id),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT 1 FROM tenant_memories WHERE id=? LIMIT 1", (note_id,)
+                ).fetchone()
             if row is None:
                 return False
             # Check hooks_completed in journal.db (not memory.db)
@@ -2061,7 +2072,8 @@ def _check_already_materialized(db_path: Path, note_id: str, journal_path: Optio
                     if jrow is not None and not jrow[0]:
                         return False
                 except Exception as _hc_exc:
-                    logger.debug("_check_already_materialized hooks_completed check failed: %s", _hc_exc)
+                    logger.warning("_check_already_materialized hooks_completed check failed (failing closed): %s", _hc_exc)
+                    return False
             return True
     except Exception as exc:
         logger.debug("_check_already_materialized: %s", exc)
@@ -2081,6 +2093,14 @@ def _materialize_journal_once(
     outer finally block regardless of success or failure.
     """
     from infra.write_journal import mark_applied, materialize_security_scan
+    from infra.memory_common import get_memory_paths, GLOBAL_MEM_DIR
+
+    # Resolve target_mem BEFORE agent_context.init_agent so persistence
+    # stays strictly scoped to target_base (never leaking into live DB).
+    _entry_is_global = bool(entry.get("is_global", 0))
+    _, _, global_mem = get_memory_paths()
+    target_mem = global_mem if _entry_is_global else target_base
+    _target_db_for_agent = target_mem / "memory.db"
 
     # Restore agent context from the journal entry so RBAC resolves the
     # correct principal during materialization.  Without this, the
@@ -2089,9 +2109,13 @@ def _materialize_journal_once(
     if _entry_agent_id:
         try:
             from agent_context import init_agent
-            init_agent(_entry_agent_id)
-        except Exception:
-            pass
+            init_agent(
+                _entry_agent_id,
+                tenant_id=entry.get("tenant_id") or None,
+                db_path=_target_db_for_agent,
+            )
+        except Exception as _ia_exc:
+            logger.debug("materialize_journal_entry: init_agent skipped: %s", _ia_exc)
 
     # Re-run the prompt-injection scan at materialization time. The enqueue
     # path already scanned, but the rule set can change while the entry sits
@@ -2109,7 +2133,7 @@ def _materialize_journal_once(
         title_slug=entry.get("title_slug", ""),
         tags=json.loads(entry.get("tags", "[]")) if entry.get("tags") else None,
         pinned=bool(entry.get("pinned", 0)),
-        is_global=bool(entry.get("is_global", 0)),
+        is_global=_entry_is_global,
         importance=int(entry.get("importance", 3)),
         context=entry.get("context", "generic"),
         defer_expensive=bool(entry.get("defer_expensive", 1)),
@@ -2123,9 +2147,6 @@ def _materialize_journal_once(
     )
     note_id = entry.get("note_id", "")
 
-    from infra.memory_common import get_memory_paths, GLOBAL_MEM_DIR
-    _, _, global_mem = get_memory_paths()
-    target_mem = global_mem if req.is_global else target_base
     target_mem_resolved = target_mem.resolve()
     global_mem_resolved = GLOBAL_MEM_DIR.resolve()
     category_dir = (target_mem / req.category).resolve()
@@ -2174,7 +2195,7 @@ def _materialize_journal_once(
     # serialization for the single-reconciler case.
     # Idempotent guard: if a peer reconciler already materialized this
     # note_id, skip the full saga and just mark the journal entry applied.
-    if _check_already_materialized(_db_path_parsed, note_id, journal_path):
+    if _check_already_materialized(_db_path_parsed, note_id, journal_path, tenant_id=req.tenant_id):
         mark_applied(journal_path, entry["id"])
         logger.info("materialize_journal_entry: %s already materialized, skipping", note_id)
         return note_id
@@ -2588,6 +2609,15 @@ def _save_memory_core(
             except Exception as _close_exc:
                 logger.warning("conn.close() failed before post-save hooks: %s", _close_exc)
 
+            _pre_hook_disk: dict[Path, str] = {}
+            _part_match = re.match(r"^(.+)-part-(\d+)(?:-of-(\d+))?$", title_slug)
+            if _part_match:
+                _part_base = _part_match.group(1)
+                for _sib in _category_dir.glob(f"{_part_base}-part-*.md"):
+                    try:
+                        _pre_hook_disk[_sib.resolve()] = _sib.read_text(encoding="utf-8")
+                    except OSError:
+                        pass
             deferred_writes = _run_post_save_hooks(
                 target_base,
                 db_path_obj,
@@ -2633,22 +2663,25 @@ def _save_memory_core(
                             except Exception as _rb_err:
                                 logger.warning("save_memory: rollback failed: %s", _rb_err)
                         conn.close()
-                    if not _save_errored and deferred_writes:
-                        from infra.memory_common import safe_atomic_write
-                        for filepath, filecontent in deferred_writes:
-                            try:
-                                safe_atomic_write(Path(filepath), filecontent, encoding="utf-8")
-                            except Exception as _we:
-                                logger.warning("Failed to run deferred file write for %s: %s", filepath, _we)
                 except Exception as _close_err:
                     logger.warning(
                         "save_memory: safe_close_db in finally failed: %s", _close_err
                     )
-            elif not _save_errored and deferred_writes:
+            if not _save_errored and deferred_writes:
                 from infra.memory_common import safe_atomic_write
-                for filepath, filecontent in deferred_writes:
+                for _dw in deferred_writes:
+                    if len(_dw) == 3:
+                        filepath, filecontent, expected = _dw
+                    else:
+                        filepath, filecontent = _dw
+                        expected = _pre_hook_disk.get(Path(filepath).resolve())
                     try:
-                        safe_atomic_write(Path(filepath), filecontent, encoding="utf-8")
+                        safe_atomic_write(
+                            Path(filepath),
+                            filecontent,
+                            encoding="utf-8",
+                            expected_existing=expected,
+                        )
                     except Exception as _we:
                         logger.warning("Failed to run deferred file write for %s: %s", filepath, _we)
     finally:
@@ -2930,11 +2963,19 @@ def patch_memory(
         from infra.db import open_db
         from infra.memory_common import safe_atomic_write
 
-        with open_db(db_path, timeout=30.0) as db:
-            row = db.execute(
-                "SELECT content, metadata, source_file FROM memories WHERE id = ? AND deleted_at IS NULL",
-                (note_id,),
-            ).fetchone()
+        with open_db(db_path, timeout=30.0, tenant_id=tenant_id) as db:
+            if tenant_id is not None:
+                row = db.execute(
+                    "SELECT content, metadata, source_file FROM memories "
+                    "WHERE id = ? AND tenant_id = ? AND deleted_at IS NULL",
+                    (note_id, tenant_id),
+                ).fetchone()
+            else:
+                row = db.execute(
+                    "SELECT content, metadata, source_file FROM memories "
+                    "WHERE id = ? AND deleted_at IS NULL",
+                    (note_id,),
+                ).fetchone()
             if row is None:
                 return _err(ErrorCode.NOT_FOUND, f"note '{note_id}' not found or deleted")
             content, metadata_json, source_file = row
@@ -2993,10 +3034,18 @@ def patch_memory(
 
             # M4: Update content and metadata in ONE statement to avoid double FTS trigger re-index
             now_iso = datetime.now(timezone.utc).isoformat()
-            cur = db.execute(
-                "UPDATE memories SET content = ?, metadata = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL",
-                (new_content, json.dumps(meta), now_iso, note_id),
-            )
+            if tenant_id is not None:
+                cur = db.execute(
+                    "UPDATE memories SET content = ?, metadata = ?, updated_at = ? "
+                    "WHERE id = ? AND tenant_id = ? AND deleted_at IS NULL",
+                    (new_content, json.dumps(meta), now_iso, note_id, tenant_id),
+                )
+            else:
+                cur = db.execute(
+                    "UPDATE memories SET content = ?, metadata = ?, updated_at = ? "
+                    "WHERE id = ? AND deleted_at IS NULL",
+                    (new_content, json.dumps(meta), now_iso, note_id),
+                )
             if cur.rowcount == 0:
                 return _err(ErrorCode.NOT_FOUND, f"note '{note_id}' vanished during patch")
 
@@ -3010,7 +3059,12 @@ def patch_memory(
         # DB is the source of truth; on file failure, DB stays consistent.
         if source_path and source_path.exists() and new_content is not None:
             try:
-                safe_atomic_write(source_path, new_content, encoding="utf-8")
+                safe_atomic_write(
+                    source_path,
+                    new_content,
+                    encoding="utf-8",
+                    expected_existing=content,
+                )
             except Exception as file_exc:
                 logger.warning(
                     "patch_memory: DB committed but file write failed for %s: %s",
@@ -3076,3 +3130,204 @@ def revert_supersede(
         return _err(ErrorCode.DB_ERROR, f"revert_supersede: {e}")
 
     return note_id
+
+
+# ── Centralized Rule-1 Column / Telemetry Mutation Helpers ──────────────────
+
+_UPDATABLE_MEMORY_COLUMNS = frozenset({
+    "content",
+    "category",
+    "metadata",
+    "tags",
+    "pinned",
+    "importance",
+    "importance_score",
+    "tier",
+    "score",
+    "fitness_score",
+    "deleted_at",
+    "deleted_by",
+    "superseded_by",
+    "valid_to",
+    "updated_at",
+    "version_vector",
+    "logical_clock",
+    "access_count",
+    "last_accessed",
+})
+
+
+def update_memory_columns(
+    conn: Any,
+    note_id: str,
+    fields: dict[str, Any],
+    *,
+    tenant_id: str | None = None,
+    require_not_deleted: bool = False,
+    require_null_columns: tuple[str, ...] = (),
+) -> int:
+    """Update an allowlisted subset of metadata/lifecycle columns on one memory.
+
+    Centralizes Rule-1 non-content metadata updates inside ``save/`` so callers
+    outside saga internals never emit raw ``UPDATE memories`` SQL.
+    """
+    if not fields:
+        return 0
+    invalid = set(fields.keys()) - _UPDATABLE_MEMORY_COLUMNS
+    if invalid:
+        raise ValueError(f"Disallowed memory columns for update: {sorted(invalid)}")
+    for col in require_null_columns:
+        if col not in _UPDATABLE_MEMORY_COLUMNS:
+            raise ValueError(f"Disallowed null-guard column: {col}")
+    cols = list(fields.keys())
+    set_sql = ", ".join(f"{col} = ?" for col in cols)
+    params: list[Any] = [fields[col] for col in cols]
+    where_parts = ["id = ?"]
+    params.append(note_id)
+    if tenant_id is not None:
+        where_parts.append("tenant_id = ?")
+        params.append(tenant_id)
+    if require_not_deleted:
+        where_parts.append("deleted_at IS NULL")
+    for col in require_null_columns:
+        where_parts.append(f"{col} IS NULL")
+    cur = conn.execute(
+        f"UPDATE memories SET {set_sql} WHERE {' AND '.join(where_parts)}",
+        params,
+    )
+    return int(cur.rowcount or 0)
+
+
+def update_memory_columns_batch(
+    conn: Any,
+    note_ids: list[str],
+    fields: dict[str, Any],
+    *,
+    tenant_id: str | None = None,
+    require_not_deleted: bool = False,
+) -> int:
+    """Apply an allowlisted column update to a batch of memory IDs."""
+    if not note_ids or not fields:
+        return 0
+    invalid = set(fields.keys()) - _UPDATABLE_MEMORY_COLUMNS
+    if invalid:
+        raise ValueError(f"Disallowed memory columns for batch update: {sorted(invalid)}")
+    cols = list(fields.keys())
+    set_sql = ", ".join(f"{col} = ?" for col in cols)
+    base_params: list[Any] = [fields[col] for col in cols]
+    extra_where = ""
+    extra_params: list[Any] = []
+    if tenant_id is not None:
+        extra_where += " AND tenant_id = ?"
+        extra_params.append(tenant_id)
+    if require_not_deleted:
+        extra_where += " AND deleted_at IS NULL"
+    total = 0
+    chunk_size = max(1, 998 - len(base_params) - len(extra_params))
+    for i in range(0, len(note_ids), chunk_size):
+        chunk = note_ids[i : i + chunk_size]
+        ph = ",".join("?" for _ in chunk)
+        cur = conn.execute(
+            f"UPDATE memories SET {set_sql} WHERE id IN ({ph}){extra_where}",
+            base_params + list(chunk) + extra_params,
+        )
+        total += int(cur.rowcount or 0)
+    return total
+
+
+def bump_memory_access_batch(
+    conn: Any,
+    note_ids: list[str],
+    *,
+    increment_count: bool = False,
+    last_accessed: str | None = None,
+    tenant_scoped: bool = False,
+) -> int:
+    """Record search-hit access metadata for a batch of memories."""
+    if not note_ids or (not increment_count and last_accessed is None):
+        return 0
+    set_parts: list[str] = []
+    prefix_params: list[Any] = []
+    if increment_count:
+        set_parts.append("access_count = access_count + 1")
+    if last_accessed is not None:
+        set_parts.append("last_accessed = ?")
+        prefix_params.append(last_accessed)
+    tenant_sql = " AND tenant_id = tenant_id()" if tenant_scoped else ""
+    total = 0
+    chunk_size = max(1, 998 - len(prefix_params))
+    for i in range(0, len(note_ids), chunk_size):
+        chunk = note_ids[i : i + chunk_size]
+        ph = ",".join("?" for _ in chunk)
+        cur = conn.execute(
+            f"UPDATE memories SET {', '.join(set_parts)} WHERE id IN ({ph}){tenant_sql}",
+            prefix_params + list(chunk),
+        )
+        total += int(cur.rowcount or 0)
+    return total
+
+
+def add_memory_fitness_delta(
+    conn: Any, note_id: str, delta: float, *, tenant_id: str
+) -> int:
+    """Adjust fitness_score for a memory within [0.0, 1.0]."""
+    cur = conn.execute(
+        "UPDATE memories SET fitness_score = MAX(0.0, MIN(COALESCE(fitness_score, 0.5) + ?, 1.0)) "
+        "WHERE id = ? AND tenant_id = ?",
+        (float(delta), note_id, tenant_id),
+    )
+    return int(cur.rowcount or 0)
+
+
+def promote_session_draft_row(conn: Any, note_id: str, now_iso: str) -> int:
+    """Mark a session draft memory as promoted with updated tags and metadata."""
+    cur = conn.execute(
+        "UPDATE memories SET importance=4, "
+        "tags = json_insert(COALESCE(tags,'[]'), '$[#]', 'promoted'), "
+        "metadata = json_set(COALESCE(metadata,'{}'), '$.promoted_at', ?), "
+        "updated_at=? WHERE id=?",
+        (now_iso, now_iso, note_id),
+    )
+    return int(cur.rowcount or 0)
+
+
+def backfill_null_tiers_for_ids(conn: Any, note_ids: list[str]) -> int:
+    """Assign default tier based on importance_score where tier IS NULL."""
+    count = 0
+    for nid in note_ids:
+        cur = conn.execute(
+            "UPDATE memories SET tier = CASE "
+            "WHEN importance_score >= 4 THEN 'hot' "
+            "WHEN importance_score >= 2 THEN 'warm' "
+            "ELSE 'cold' END "
+            "WHERE id = ? AND tier IS NULL",
+            (nid,),
+        )
+        count += int(cur.rowcount or 0)
+    return count
+
+
+def insert_synthesized_memories(
+    conn: Any,
+    docs: list[tuple[str, str, str]],
+    *,
+    source_file: str = "ui_state/inventory",
+    tags: str = "[]",
+    importance: int = 3,
+    category: str = "sessions",
+) -> int:
+    """Insert synthesized derived memory rows via the centralized save path."""
+    if not docs:
+        return 0
+    rows = [
+        (doc_id, content, source_file, tags, importance, category, doc_tenant)
+        for doc_id, content, doc_tenant in docs
+    ]
+    conn.executemany(
+        "INSERT INTO memories (id, content, source_file, tags, created_at, updated_at, "
+        "observed_at, pinned, importance, category, tenant_id) "
+        "VALUES (?, ?, ?, ?, datetime('now'), datetime('now'), "
+        "        datetime('now'), 0, ?, ?, ?)",
+        rows,
+    )
+    return len(rows)

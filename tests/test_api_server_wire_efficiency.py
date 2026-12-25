@@ -908,13 +908,49 @@ class TestWireEfficiency(unittest.TestCase):
         self.assertEqual(st_h, 200)
         self.assertEqual(json.loads(raw_h)["belief_count"], 0)
 
+        # Authenticate as a resolved global-admin JWT principal for tenant_a switch, then send plain static token
+        from infra.authlib_sso import sign_token
+
+        conn = sqlite3.connect(str(self.db_path))
+        try:
+            conn.execute(
+                "INSERT OR REPLACE INTO principals (id, kind, display_name, tenant_id, created_at, updated_at) "
+                "VALUES ('kern1-admin', 'user', 'kern1-admin', 'default', datetime('now'), datetime('now'))"
+            )
+            conn.execute(
+                "INSERT OR REPLACE INTO principal_identities (principal_id, provider, external_sub, tenant_id, created_at) "
+                "VALUES ('kern1-admin', 'oidc', 'sub-kern1-admin', 'default', datetime('now'))"
+            )
+            conn.execute(
+                "INSERT OR IGNORE INTO roles (id, name, tenant_id, description) "
+                "VALUES ('role-kern1-admin', 'memory:admin', 'default', '')"
+            )
+            conn.execute(
+                "INSERT INTO policies (role_id, resource, action) VALUES ('role-kern1-admin', 'memory', 'read')"
+            )
+            conn.execute(
+                "INSERT INTO policies (role_id, resource, action) VALUES ('role-kern1-admin', 'memory', 'write')"
+            )
+            conn.execute(
+                "INSERT OR IGNORE INTO role_bindings (principal_id, role_id, granted_at, granted_by) "
+                "VALUES ('kern1-admin', 'role-kern1-admin', datetime('now'), 'test')"
+            )
+            conn.commit()
+            admin_jwt, _kid = sign_token(
+                conn,
+                {"sub": "sub-kern1-admin", "provider": "oidc", "tenant_id": "default"},
+                expires_in=3600,
+            )
+        finally:
+            conn.close()
+
         # Sequential requests on one HTTP/1.1 keep-alive connection must not leak _tenant_id
         hc = http.client.HTTPConnection("127.0.0.1", self.server.port, timeout=5)
         try:
             hc.request(
                 "GET",
                 "/api/v1/memories",
-                headers={"Authorization": f"Bearer {self.token}", "X-Tenant-ID": "tenant_a"},
+                headers={"Authorization": f"Bearer {admin_jwt}", "X-Tenant-ID": "tenant_a"},
             )
             r1 = hc.getresponse()
             r1.read()

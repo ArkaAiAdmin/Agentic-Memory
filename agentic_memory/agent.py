@@ -190,10 +190,8 @@ class AgentMemory:
             conn = sqlite_write_queue.start_session(Path(self._db_path))
             try:
                 conn.execute("PRAGMA foreign_keys=ON")
-                n = conn.execute(
-                    "DELETE FROM memories WHERE source_file LIKE ?",
-                    (f"{prefix}%",),
-                ).rowcount
+                from save.cleanup import delete_memories_by_source_prefix
+                n = delete_memories_by_source_prefix(conn, (f"{prefix}%",))
                 conn.commit()
                 return int(n) if n is not None else 0
             finally:

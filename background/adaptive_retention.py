@@ -319,9 +319,10 @@ def batch_update_retention(
                         meta = {}
                     meta["adaptive_halflife_days"] = round(halflife, 1)
                     meta["base_halflife_days"] = base_halflife
-                    conn_to_use.execute(
-                        "UPDATE memories SET metadata = ? WHERE id = ?",
-                        (json.dumps(meta), note_id),
+                    from save.pipeline import update_memory_columns
+
+                    update_memory_columns(
+                        conn_to_use, note_id, {"metadata": json.dumps(meta)}
                     )
                     updated += 1
 

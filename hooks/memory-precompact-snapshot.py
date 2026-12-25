@@ -17,6 +17,7 @@ import logging
 logger = logging.getLogger(__name__)
 
 import json
+import re
 import shutil
 import sys
 import uuid
@@ -27,10 +28,22 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _log_error import log_error
 
+_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
 
 def _find_events_source(session_id: str, root: Path) -> Path | None:
     """Resolve .opencode/sessions/<session_id>/events.jsonl relative to root."""
-    candidate = root / ".opencode" / "sessions" / session_id / "events.jsonl"
+    if (
+        not isinstance(session_id, str)
+        or not session_id
+        or ".." in session_id
+        or not _SESSION_ID_RE.fullmatch(session_id)
+    ):
+        return None
+    sessions_root = (root / ".opencode" / "sessions").resolve()
+    candidate = (sessions_root / session_id / "events.jsonl").resolve()
+    if not candidate.is_relative_to(sessions_root):
+        return None
     return candidate if candidate.exists() else None
 
 
@@ -115,7 +128,8 @@ def main():
         hook_data = {}
         if raw.strip():
             try:
-                hook_data = json.loads(raw)
+                parsed = json.loads(raw)
+                hook_data = parsed if isinstance(parsed, dict) else {}
             except json.JSONDecodeError:
                 pass
     except OSError:

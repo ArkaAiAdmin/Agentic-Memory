@@ -126,9 +126,13 @@ def cleanup_auto_logs(
         for path in to_move:
             note_id = f"sessions/{path.name}"
             try:
-                db.execute(
-                    "UPDATE memories SET deleted_at = ? WHERE id = ? AND deleted_at IS NULL",
-                    (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), note_id),
+                from save.pipeline import update_memory_columns
+
+                update_memory_columns(
+                    db,
+                    note_id,
+                    {"deleted_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())},
+                    require_not_deleted=True,
                 )
                 dest = archive_dir / path.name
                 if dest.exists():

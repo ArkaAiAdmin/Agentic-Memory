@@ -47,9 +47,9 @@ _QUERY_EXPANSION_REVERSE = search_pipeline._QUERY_EXPANSION_REVERSE
 configure_logging()
 logger = logging.getLogger(__name__)
 
-# Default to open auth mode for local-first usage.  Power users who
-# deploy with a token / SSO can set MEMORY_AUTH_MODE=closed explicitly.
-os.environ.setdefault("MEMORY_AUTH_MODE", "open")
+# Default auth mode for network listeners is fail-closed ("closed").
+# Local stdio MCP sets MEMORY_AUTH_MODE="open" solely in the __main__ entrypoint
+# below so importing memory_mcp never poisons in-process network listeners.
 
 # Phase 4: configure per-tool rate limits from memory.toml [rate_limits].
 try:
@@ -266,6 +266,8 @@ for _admin_name in list(tool_registry.DEPRECATED) + list(tool_registry.ADMIN_TOO
 
 
 if __name__ == "__main__":
+    # Gate 3=A: keep explicit "open" default solely for local stdio MCP execution.
+    os.environ.setdefault("MEMORY_AUTH_MODE", "open")
     # Parse --agent-id before singleton guard so the lock file is scoped
     # correctly even if the MCP client does not pass env vars.
     import argparse

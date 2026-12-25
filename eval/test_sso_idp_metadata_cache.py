@@ -383,7 +383,7 @@ class TestSsoSessionSAML(unittest.TestCase):
             name="test-saml",
             kind="saml",
             sso_url="https://idp.example.com/sso",
-            entity_id="https://sp.example.com/saml",
+            entity_id="https://sp.example.com",
         )
 
     def test_authorization_url_returns_sso_endpoint(self):

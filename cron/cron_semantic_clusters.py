@@ -109,10 +109,9 @@ def _write_cluster_labels(conn, assignments: dict[str, str]) -> int:
             continue
         meta = json.loads(row[0]) if row[0] else {}
         meta[CLUSTER_KEY] = cluster_label
-        conn.execute(
-            "UPDATE memories SET metadata = ? WHERE id = ?",
-            (json.dumps(meta), memory_id),
-        )
+        from save.pipeline import update_memory_columns
+
+        update_memory_columns(conn, memory_id, {"metadata": json.dumps(meta)})
         updated += 1
     conn.commit()
     return updated
@@ -136,7 +135,9 @@ def _drop_stale_labels(conn, active_memory_ids: set[str], dry_run: bool) -> int:
         if CLUSTER_KEY in meta:
             if not dry_run:
                 del meta[CLUSTER_KEY]
-                conn.execute("UPDATE memories SET metadata = ? WHERE id = ?", (json.dumps(meta), mid))
+                from save.pipeline import update_memory_columns
+
+                update_memory_columns(conn, mid, {"metadata": json.dumps(meta)})
             dropped += 1
     if not dry_run:
         conn.commit()

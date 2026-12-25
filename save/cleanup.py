@@ -65,7 +65,18 @@ def _table_exists(conn: AnyConnection, table_name: str) -> bool:
     )
 
 
-def remove_backlinks_for_note(conn: AnyConnection, note_id: str) -> int:
+def _has_column(conn: AnyConnection, table_name: str, column_name: str) -> bool:
+    """Return True if *table_name* has *column_name*."""
+    try:
+        cols = conn.execute(f"PRAGMA table_info({table_name})").fetchall()
+        return any(r[1] == column_name for r in cols)
+    except sqlite3.OperationalError:
+        return False
+
+
+def remove_backlinks_for_note(
+    conn: AnyConnection, note_id: str, tenant_id: str | None = None
+) -> int:
     """Delete backlinks rows where source_id (or its slug) equals *note_id*.
 
     By design, target_id may refer to non-existent notes (wiki-style
@@ -81,10 +92,16 @@ def remove_backlinks_for_note(conn: AnyConnection, note_id: str) -> int:
         return 0
     slug = note_id.split("/", 1)[1] if "/" in note_id else note_id
     try:
-        cur = conn.execute(
-            "DELETE FROM backlinks WHERE source_id IN (?, ?)",
-            (note_id, slug),
-        )
+        if tenant_id is not None and _has_column(conn, "backlinks", "tenant_id"):
+            cur = conn.execute(
+                "DELETE FROM backlinks WHERE source_id IN (?, ?) AND tenant_id = ?",
+                (note_id, slug, tenant_id),
+            )
+        else:
+            cur = conn.execute(
+                "DELETE FROM backlinks WHERE source_id IN (?, ?)",
+                (note_id, slug),
+            )
     except sqlite3.OperationalError as exc:
         logger.warning("remove_backlinks_for_note(%s): %r", note_id, exc)
         return 0
@@ -92,126 +109,247 @@ def remove_backlinks_for_note(conn: AnyConnection, note_id: str) -> int:
     return int(deleted)
 
 
+def _delete_crdt_append_rows(
+    conn: AnyConnection,
+    entity_ids: set[int],
+    edge_ids: set[int],
+    tenant_id: str | None,
+) -> tuple[int, int]:
+    """Delete CRDT append log entries BEFORE parent entity/edge rows are dropped."""
+    ent_deleted = 0
+    edge_deleted = 0
+    if entity_ids and _table_exists(conn, "kg_entity_crdt_append"):
+        placeholders = ",".join("?" for _ in entity_ids)
+        ent_params: list[object] = list(entity_ids)
+        sql = f"DELETE FROM kg_entity_crdt_append WHERE entity_id IN ({placeholders})"
+        if tenant_id is not None and _has_column(conn, "kg_entity_crdt_append", "tenant_id"):
+            sql += " AND tenant_id = ?"
+            ent_params.append(tenant_id)
+        try:
+            cur = conn.execute(sql, ent_params)
+            ent_deleted = int(cur.rowcount or 0)
+        except sqlite3.OperationalError as exc:
+            logger.warning("remove_kg_relations_for_note kg_entity_crdt_append: %r", exc)
+    if edge_ids and _table_exists(conn, "kg_edge_crdt_append"):
+        placeholders = ",".join("?" for _ in edge_ids)
+        edge_params: list[object] = list(edge_ids)
+        sql = f"DELETE FROM kg_edge_crdt_append WHERE edge_id IN ({placeholders})"
+        if tenant_id is not None and _has_column(conn, "kg_edge_crdt_append", "tenant_id"):
+            sql += " AND tenant_id = ?"
+            edge_params.append(tenant_id)
+        try:
+            cur = conn.execute(sql, edge_params)
+            edge_deleted = int(cur.rowcount or 0)
+        except sqlite3.OperationalError as exc:
+            logger.warning("remove_kg_relations_for_note kg_edge_crdt_append: %r", exc)
+    return ent_deleted, edge_deleted
+
+
+def _find_orphaned_edges_for_entities(
+    conn: AnyConnection,
+    affected_entity_ids: set[int],
+    memory_entity_ids: set[int],
+    tenant_id: str | None,
+) -> set[int]:
+    """Return edge IDs tied to *note_id* without touching unrelated factless edges.
+
+    Only considers:
+    - edges touching a ``memory``-typed entity for this exact note, OR
+    - edges touching an entity referenced by this note's deleted ``kg_facts``
+      when that entity has zero remaining ``kg_facts`` (in the same tenant).
+    """
+    if not (_table_exists(conn, "kg_edges") and _table_exists(conn, "kg_entities")):
+        return set()
+    edge_has_tenant = tenant_id is not None and _has_column(conn, "kg_edges", "tenant_id")
+    fact_has_tenant = tenant_id is not None and _has_column(conn, "kg_facts", "tenant_id")
+    edge_ids: set[int] = set()
+
+    if memory_entity_ids:
+        ph = ",".join("?" for _ in memory_entity_ids)
+        mem_edge_params: list[object] = [*memory_entity_ids, *memory_entity_ids]
+        sql = f"SELECT id FROM kg_edges WHERE (source_id IN ({ph}) OR target_id IN ({ph}))"
+        if edge_has_tenant:
+            sql += " AND tenant_id = ?"
+            mem_edge_params.append(tenant_id)
+        try:
+            for r in conn.execute(sql, mem_edge_params).fetchall():
+                edge_ids.add(int(r[0]))
+        except sqlite3.OperationalError as exc:
+            logger.warning("_find_orphaned_edges_for_entities memory edges: %r", exc)
+
+    if affected_entity_ids:
+        orphaned_ids: set[int] = set()
+        for eid in affected_entity_ids:
+            fact_sql = (
+                "SELECT 1 FROM kg_facts f JOIN kg_entities e ON e.id = ? "
+                "WHERE (f.subject_entity_id = e.id OR f.object_entity_id = e.id "
+                "OR (f.subject_entity_id IS NULL AND f.object_entity_id IS NULL "
+                "AND (f.subject = e.name OR f.object = e.name)))"
+            )
+            f_params: list[object] = [eid]
+            if fact_has_tenant:
+                fact_sql += " AND f.tenant_id = ?"
+                f_params.append(tenant_id)
+            fact_sql += " LIMIT 1"
+            try:
+                if conn.execute(fact_sql, f_params).fetchone() is None:
+                    orphaned_ids.add(eid)
+            except sqlite3.OperationalError as exc:
+                logger.warning("_find_orphaned_edges_for_entities check(%s): %r", eid, exc)
+        if orphaned_ids:
+            ph = ",".join("?" for _ in orphaned_ids)
+            e_params: list[object] = [*orphaned_ids, *orphaned_ids]
+            sql = f"SELECT id FROM kg_edges WHERE (source_id IN ({ph}) OR target_id IN ({ph}))"
+            if edge_has_tenant:
+                sql += " AND tenant_id = ?"
+                e_params.append(tenant_id)
+            try:
+                for r in conn.execute(sql, e_params).fetchall():
+                    edge_ids.add(int(r[0]))
+            except sqlite3.OperationalError as exc:
+                logger.warning("_find_orphaned_edges_for_entities fact edges: %r", exc)
+    return edge_ids
+
+
 def remove_kg_relations_for_note(
-    conn: AnyConnection, note_id: str
+    conn: AnyConnection, note_id: str, tenant_id: str | None = None
 ) -> dict[str, int]:
     """Remove kg_edges / kg_entities / kg_facts rows tied to *note_id*.
 
-    A note's contribution to the KG comes in two shapes:
-
-    1. ``kg_facts`` rows where ``source_memory = note_id`` — these are
-       facts *extracted from* this note.  Deleting them is unambiguous.
-
-    2. ``kg_edges`` rows don't reference notes directly — they connect
-       entities.  So we can't delete a specific edge on behalf of a
-       note; instead we delete edges that reference entities whose
-       only remaining fact is from this note.  This is the "orphaned
-       entity" cleanup.
-
-    ``kg_entities`` rows are *not* deleted here even if they become
-    unreferenced — they may be referenced by other notes' facts.  The
-    caller should run ``memory_integrity.repair_kg_orphans`` separately
-    to clean up entities that are no longer referenced by any note.
-
-    Returns a dict with per-table counts.
+    Scoped strictly by *tenant_id* when provided. Deletes CRDT append rows
+    BEFORE dropping parent ``kg_entities``/``kg_edges`` rows, and preserves
+    unrelated factless edges created manually or via CRDT sync.
     """
-    counts = {"kg_facts": 0, "kg_edges": 0}
+    counts = {
+        "kg_facts": 0,
+        "kg_edges": 0,
+        "kg_entities": 0,
+        "kg_entity_crdt_append": 0,
+        "kg_edge_crdt_append": 0,
+    }
     if not _table_exists(conn, "kg_facts"):
         return counts
+
+    fact_has_tenant = tenant_id is not None and _has_column(conn, "kg_facts", "tenant_id")
+    ent_exists = _table_exists(conn, "kg_entities")
+    ent_has_tenant = ent_exists and tenant_id is not None and _has_column(conn, "kg_entities", "tenant_id")
+    edge_has_tenant = _table_exists(conn, "kg_edges") and tenant_id is not None and _has_column(conn, "kg_edges", "tenant_id")
+
+    # 1. Collect entities referenced by THIS note's facts BEFORE deleting facts.
+    affected_entity_ids: set[int] = set()
+    affected_names: set[str] = set()
     try:
-        cur = conn.execute("DELETE FROM kg_facts WHERE source_memory = ?", (note_id,))
+        sel_sql = "SELECT subject_entity_id, object_entity_id, subject, object FROM kg_facts WHERE source_memory = ?"
+        sel_params: list[object] = [note_id]
+        if fact_has_tenant:
+            sel_sql += " AND tenant_id = ?"
+            sel_params.append(tenant_id)
+        for s_id, o_id, s_name, o_name in conn.execute(sel_sql, sel_params).fetchall():
+            if s_id is not None:
+                affected_entity_ids.add(int(s_id))
+            elif s_name:
+                affected_names.add(str(s_name))
+            if o_id is not None:
+                affected_entity_ids.add(int(o_id))
+            elif o_name:
+                affected_names.add(str(o_name))
+    except sqlite3.OperationalError as exc:
+        logger.warning("remove_kg_relations_for_note(%s) collect facts: %r", note_id, exc)
+
+    if ent_exists and affected_names:
+        ph = ",".join("?" for _ in affected_names)
+        n_params: list[object] = list(affected_names)
+        n_sql = f"SELECT id FROM kg_entities WHERE name IN ({ph})"
+        if ent_has_tenant:
+            n_sql += " AND tenant_id = ?"
+            n_params.append(tenant_id)
+        try:
+            for (eid,) in conn.execute(n_sql, n_params).fetchall():
+                affected_entity_ids.add(int(eid))
+        except sqlite3.OperationalError as exc:
+            logger.warning("remove_kg_relations_for_note(%s) resolve names: %r", note_id, exc)
+
+    # 2. Delete kg_facts for this note (and tenant).
+    try:
+        del_sql = "DELETE FROM kg_facts WHERE source_memory = ?"
+        del_params: list[object] = [note_id]
+        if fact_has_tenant:
+            del_sql += " AND tenant_id = ?"
+            del_params.append(tenant_id)
+        cur = conn.execute(del_sql, del_params)
         counts["kg_facts"] = int(cur.rowcount or 0)
     except sqlite3.OperationalError as exc:
         logger.warning("remove_kg_relations_for_note(%s) kg_facts: %r", note_id, exc)
 
-    if not (_table_exists(conn, "kg_edges") and _table_exists(conn, "kg_entities")):
+    if not ent_exists:
         return counts
-    # Orphan edges: those whose source_id or target_id is an entity
-    # that is no longer referenced by any kg_facts.
+
+    # 3. Collect memory-type kg_entities IDs BEFORE deleting CRDT append rows or entities.
+    memory_entity_ids: set[int] = set()
     try:
-        cur = conn.execute(
-            """
-            DELETE FROM kg_edges WHERE source_id IN (
-                SELECT e.id FROM kg_entities e
-                WHERE NOT EXISTS (
-                    SELECT 1 FROM kg_facts f
-                    WHERE f.subject_entity_id = e.id OR f.object_entity_id = e.id
-                       OR (f.subject_entity_id IS NULL AND f.object_entity_id IS NULL AND (f.subject = e.name OR f.object = e.name))
-                )
-            ) OR target_id IN (
-                SELECT e.id FROM kg_entities e
-                WHERE NOT EXISTS (
-                    SELECT 1 FROM kg_facts f
-                    WHERE f.subject_entity_id = e.id OR f.object_entity_id = e.id
-                       OR (f.subject_entity_id IS NULL AND f.object_entity_id IS NULL AND (f.subject = e.name OR f.object = e.name))
-                )
-            )
-            """
-        )
-        counts["kg_edges"] = int(cur.rowcount or 0)
+        me_sql = "SELECT id FROM kg_entities WHERE name = ? AND entity_type = 'memory'"
+        me_params: list[object] = [note_id]
+        if ent_has_tenant:
+            me_sql += " AND tenant_id = ?"
+            me_params.append(tenant_id)
+        for (eid,) in conn.execute(me_sql, me_params).fetchall():
+            memory_entity_ids.add(int(eid))
     except sqlite3.OperationalError as exc:
-        logger.warning("remove_kg_relations_for_note(%s) kg_edges: %r", note_id, exc)
-    try:
-        cur = conn.execute(
-            "DELETE FROM kg_entities WHERE name = ? AND entity_type = 'memory'",
-            (note_id,),
-        )
-        counts["kg_entities"] = int(cur.rowcount or 0)
-    except sqlite3.OperationalError as exc:
-        logger.warning("remove_kg_relations_for_note(%s) kg_entities: %r", note_id, exc)
-    # Clean CRDT append entries for entities and edges tied to this note
-    try:
-        cur = conn.execute(
-            "DELETE FROM kg_entity_crdt_append WHERE entity_id IN (SELECT id FROM kg_entities WHERE name = ? AND entity_type = 'memory')",
-            (note_id,),
-        )
-        counts["kg_entity_crdt_append"] = int(cur.rowcount or 0)
-    except Exception as exc:
-        logger.warning("remove_kg_relations_for_note(%s) kg_entity_crdt_append: %r", note_id, exc)
-    try:
-        cur = conn.execute(
-            "DELETE FROM kg_edge_crdt_append WHERE edge_id IN (SELECT id FROM kg_edges WHERE source_id IN (SELECT id FROM kg_entities WHERE name = ? AND entity_type = 'memory') OR target_id IN (SELECT id FROM kg_entities WHERE name = ? AND entity_type = 'memory'))",
-            (note_id, note_id),
-        )
-        counts["kg_edge_crdt_append"] = int(cur.rowcount or 0)
-    except Exception as exc:
-        logger.warning("remove_kg_relations_for_note(%s) kg_edge_crdt_append: %r", note_id, exc)
+        logger.warning("remove_kg_relations_for_note(%s) collect kg_entities: %r", note_id, exc)
+
+    # 4. Compute only edges truly orphaned by THIS note (preserve unrelated factless edges).
+    orphan_edge_ids = _find_orphaned_edges_for_entities(
+        conn, affected_entity_ids, memory_entity_ids, tenant_id
+    )
+
+    # 5. Delete CRDT append entries BEFORE dropping parent edges/entities (F-020).
+    ent_crdt_del, edge_crdt_del = _delete_crdt_append_rows(
+        conn, memory_entity_ids, orphan_edge_ids, tenant_id
+    )
+    counts["kg_entity_crdt_append"] = ent_crdt_del
+    counts["kg_edge_crdt_append"] = edge_crdt_del
+
+    # 6. Delete orphan edges tied to this note.
+    if orphan_edge_ids and _table_exists(conn, "kg_edges"):
+        ph = ",".join("?" for _ in orphan_edge_ids)
+        e_params: list[object] = list(orphan_edge_ids)
+        e_sql = f"DELETE FROM kg_edges WHERE id IN ({ph})"
+        if edge_has_tenant:
+            e_sql += " AND tenant_id = ?"
+            e_params.append(tenant_id)
+        try:
+            cur = conn.execute(e_sql, e_params)
+            counts["kg_edges"] = int(cur.rowcount or 0)
+        except sqlite3.OperationalError as exc:
+            logger.warning("remove_kg_relations_for_note(%s) kg_edges: %r", note_id, exc)
+
+    # 7. Delete memory-typed entity row for this note (shared entities survive).
+    if memory_entity_ids:
+        ph = ",".join("?" for _ in memory_entity_ids)
+        m_params: list[object] = list(memory_entity_ids)
+        m_sql = f"DELETE FROM kg_entities WHERE id IN ({ph})"
+        if ent_has_tenant:
+            m_sql += " AND tenant_id = ?"
+            m_params.append(tenant_id)
+        try:
+            cur = conn.execute(m_sql, m_params)
+            counts["kg_entities"] = int(cur.rowcount or 0)
+        except sqlite3.OperationalError as exc:
+            logger.warning("remove_kg_relations_for_note(%s) kg_entities: %r", note_id, exc)
     return counts
 
 
-def cleanup_memory_relations(conn: AnyConnection, note_id: str) -> dict[str, int]:
+def cleanup_memory_relations(
+    conn: AnyConnection, note_id: str, tenant_id: str | None = None
+) -> dict[str, int]:
     """Remove all dependent rows for *note_id* in one call.
 
-    Convenience wrapper used by:
-
-    * ``memory_delete.hard_delete_note`` (replaces the
-      ``_cascading_delete_relations`` + ``_remove_from_indices`` +
-      ``_purge_orphaned_kg`` three-step sequence).
-    * ``save.saga.undo_upsert`` (new in 2026-06-22 follow-up — the
-      audit gap).
-
-    The order is:
-
-    1. ``kg_facts`` rows where ``source_memory = note_id``.
-    2. Orphan ``kg_edges`` (edges that referenced entities whose only
-       remaining fact was from this note).
-    3. ``backlinks`` rows where ``source_id`` matches.
-
-    We do NOT delete ``kg_entities`` here — entities are shared across
-    notes, and deleting them based on a single note's relationship is
-    too aggressive.  Use ``memory_integrity.repair_kg_orphans`` to
-    remove entities that are truly unreferenced by any note.
-
-    We do NOT delete ``memory_chunks``, ``memory_embeddings``,
-    ``memory_vec_keys`` here — they are only orphaned during an
-    UPDATE-style saga rollback (where the row is restored, not deleted),
-    so the caller (``saga._undo_upsert``) handles them separately via
-    :func:`remove_chunks_and_embeddings_for_note`.
-
-    Returns a dict with per-table counts for observability.
+    Scoped strictly by *tenant_id* when provided. Deletes CRDT append rows
+    before parent ``kg_entities``/``kg_edges`` and preserves unrelated
+    factless edges.
     """
-    kg = remove_kg_relations_for_note(conn, note_id)
-    backlinks = remove_backlinks_for_note(conn, note_id)
+    kg = remove_kg_relations_for_note(conn, note_id, tenant_id=tenant_id)
+    backlinks = remove_backlinks_for_note(conn, note_id, tenant_id=tenant_id)
     return {
         "kg_facts": kg["kg_facts"],
         "kg_edges": kg["kg_edges"],
@@ -223,7 +361,7 @@ def cleanup_memory_relations(conn: AnyConnection, note_id: str) -> dict[str, int
 
 
 def remove_chunks_and_embeddings_for_note(
-    conn: AnyConnection, note_id: str
+    conn: AnyConnection, note_id: str, tenant_id: str | None = None
 ) -> dict[str, int]:
     """Remove ``memory_chunks`` and ``memory_embeddings`` for *note_id*.
 
@@ -236,83 +374,144 @@ def remove_chunks_and_embeddings_for_note(
     mismatch on a legacy DB logs and continues.
     """
     counts: dict[str, int] = {}
-    try:
-        cur = conn.execute("DELETE FROM memory_chunks WHERE parent_id = ?", (note_id,))
-        counts["memory_chunks"] = int(cur.rowcount or 0)
-    except Exception as exc:
-        logger.warning("remove_chunks(%s): %r", note_id, exc)
-    try:
-        cur = conn.execute(
-            "DELETE FROM memory_embeddings WHERE memory_id = ?", (note_id,)
-        )
-        counts["memory_embeddings"] = int(cur.rowcount or 0)
-    except Exception as exc:
-        logger.warning("remove_embeddings(%s): %r", note_id, exc)
-    try:
-        cur = conn.execute(
-            "DELETE FROM memory_vec_keys WHERE memory_id = ?", (note_id,)
-        )
-        counts["memory_vec_keys"] = int(cur.rowcount or 0)
-    except Exception as exc:
-        logger.warning("remove_vec_keys(%s): %r", note_id, exc)
+    for table, col in (
+        ("memory_chunks", "parent_id"),
+        ("memory_embeddings", "memory_id"),
+        ("memory_vec_keys", "memory_id"),
+    ):
+        try:
+            sql = f"DELETE FROM {table} WHERE {col} = ?"
+            params: list[object] = [note_id]
+            if tenant_id is not None and _has_column(conn, table, "tenant_id"):
+                sql += " AND tenant_id = ?"
+                params.append(tenant_id)
+            cur = conn.execute(sql, params)
+            counts[table] = int(cur.rowcount or 0)
+        except Exception as exc:
+            logger.warning("remove %s(%s): %r", table, note_id, exc)
     return counts
 
 
 def remove_kg_facts_selective(
-    conn: AnyConnection, note_id: str, preserve_ids: set
+    conn: AnyConnection,
+    note_id: str,
+    preserve_ids: set,
+    tenant_id: str | None = None,
 ) -> dict[str, int]:
     """Remove kg_facts for note_id, preserving rows whose IDs are in preserve_ids.
 
     Sprint 1.1: Used during UPDATE-style saga rollback to preserve
-    pre-existing kg_facts from before the update.
+    pre-existing kg_facts from before the update. Scoped by *tenant_id*
+    when provided and preserves unrelated factless edges.
     """
     counts: dict[str, int] = {}
+    fact_has_tenant = tenant_id is not None and _has_column(conn, "kg_facts", "tenant_id")
+    ent_exists = _table_exists(conn, "kg_entities")
+    ent_has_tenant = ent_exists and tenant_id is not None and _has_column(conn, "kg_entities", "tenant_id")
+    edge_has_tenant = _table_exists(conn, "kg_edges") and tenant_id is not None and _has_column(conn, "kg_edges", "tenant_id")
+
+    affected_entity_ids: set[int] = set()
+    affected_names: set[str] = set()
+    if _table_exists(conn, "kg_facts"):
+        try:
+            sel_sql = "SELECT subject_entity_id, object_entity_id, subject, object FROM kg_facts WHERE source_memory = ?"
+            sel_params: list[object] = [note_id]
+            if preserve_ids:
+                ph = ",".join("?" for _ in preserve_ids)
+                sel_sql += f" AND id NOT IN ({ph})"
+                sel_params.extend(preserve_ids)
+            if fact_has_tenant:
+                sel_sql += " AND tenant_id = ?"
+                sel_params.append(tenant_id)
+            for s_id, o_id, s_name, o_name in conn.execute(sel_sql, sel_params).fetchall():
+                if s_id is not None:
+                    affected_entity_ids.add(int(s_id))
+                elif s_name:
+                    affected_names.add(str(s_name))
+                if o_id is not None:
+                    affected_entity_ids.add(int(o_id))
+                elif o_name:
+                    affected_names.add(str(o_name))
+        except Exception as exc:
+            logger.warning("remove_kg_facts_selective(%s) collect: %r", note_id, exc)
+    if ent_exists and affected_names:
+        ph = ",".join("?" for _ in affected_names)
+        n_params: list[object] = list(affected_names)
+        n_sql = f"SELECT id FROM kg_entities WHERE name IN ({ph})"
+        if ent_has_tenant:
+            n_sql += " AND tenant_id = ?"
+            n_params.append(tenant_id)
+        try:
+            for (eid,) in conn.execute(n_sql, n_params).fetchall():
+                affected_entity_ids.add(int(eid))
+        except Exception as exc:
+            logger.warning("remove_kg_facts_selective(%s) resolve names: %r", note_id, exc)
+
     try:
+        sql = "DELETE FROM kg_facts WHERE source_memory = ?"
+        params: list[object] = [note_id]
         if preserve_ids:
             placeholders = ",".join("?" * len(preserve_ids))
-            cur = conn.execute(
-                f"DELETE FROM kg_facts WHERE source_memory = ? AND id NOT IN ({placeholders})",
-                [note_id] + list(preserve_ids),
-            )
-        else:
-            cur = conn.execute(
-                "DELETE FROM kg_facts WHERE source_memory = ?", (note_id,)
-            )
+            sql += f" AND id NOT IN ({placeholders})"
+            params.extend(preserve_ids)
+        if fact_has_tenant:
+            sql += " AND tenant_id = ?"
+            params.append(tenant_id)
+        cur = conn.execute(sql, params)
         counts["kg_facts"] = int(cur.rowcount or 0)
     except Exception as exc:
         logger.warning("remove_kg_facts_selective(%s): %r", note_id, exc)
 
-    # Also clean up orphaned edges (same as cleanup_memory_relations)
-    try:
-        cur = conn.execute("""
-            DELETE FROM kg_edges WHERE id IN (
-                SELECT e.id FROM kg_edges e
-                LEFT JOIN kg_facts f ON e.fact_id = f.id
-                WHERE f.id IS NULL
-            )
-        """)
-        counts["kg_edges"] = int(cur.rowcount or 0)
-    except Exception as exc:
-        logger.warning("remove_kg_facts_selective(%s) kg_edges: %r", note_id, exc)
+    # Collect memory-typed entities before deleting CRDT append rows or entities.
+    memory_entity_ids: set[int] = set()
+    if ent_exists:
+        try:
+            me_sql = "SELECT id FROM kg_entities WHERE name = ? AND entity_type = 'memory'"
+            me_params: list[object] = [note_id]
+            if ent_has_tenant:
+                me_sql += " AND tenant_id = ?"
+                me_params.append(tenant_id)
+            for (eid,) in conn.execute(me_sql, me_params).fetchall():
+                memory_entity_ids.add(int(eid))
+        except Exception as exc:
+            logger.warning("remove_kg_facts_selective(%s) collect entities: %r", note_id, exc)
 
-    # Clean orphaned entities
-    try:
-        cur = conn.execute(
-            "DELETE FROM kg_entities WHERE name = ? AND entity_type = 'memory'",
-            (note_id,),
-        )
-        counts["kg_entities"] = int(cur.rowcount or 0)
-    except Exception as exc:
-        logger.warning("remove_kg_facts_selective(%s) kg_entities: %r", note_id, exc)
+    orphan_edge_ids = _find_orphaned_edges_for_entities(
+        conn, affected_entity_ids, memory_entity_ids, tenant_id
+    )
+    ent_crdt_del, edge_crdt_del = _delete_crdt_append_rows(
+        conn, memory_entity_ids, orphan_edge_ids, tenant_id
+    )
+    counts["kg_entity_crdt_append"] = ent_crdt_del
+    counts["kg_edge_crdt_append"] = edge_crdt_del
 
-    # Clean backlinks
-    try:
-        slug = note_id.split("/", 1)[1] if "/" in note_id else note_id
-        cur = conn.execute("DELETE FROM backlinks WHERE source_id IN (?, ?)", (note_id, slug))
-        counts["backlinks"] = int(cur.rowcount or 0)
-    except Exception as exc:
-        logger.warning("remove_kg_facts_selective(%s) backlinks: %r", note_id, exc)
+    if orphan_edge_ids and _table_exists(conn, "kg_edges"):
+        try:
+            ph = ",".join("?" for _ in orphan_edge_ids)
+            e_params: list[object] = list(orphan_edge_ids)
+            e_sql = f"DELETE FROM kg_edges WHERE id IN ({ph})"
+            if edge_has_tenant:
+                e_sql += " AND tenant_id = ?"
+                e_params.append(tenant_id)
+            cur = conn.execute(e_sql, e_params)
+            counts["kg_edges"] = int(cur.rowcount or 0)
+        except Exception as exc:
+            logger.warning("remove_kg_facts_selective(%s) kg_edges: %r", note_id, exc)
 
+    if memory_entity_ids:
+        try:
+            ph = ",".join("?" for _ in memory_entity_ids)
+            m_params: list[object] = list(memory_entity_ids)
+            m_sql = f"DELETE FROM kg_entities WHERE id IN ({ph})"
+            if ent_has_tenant:
+                m_sql += " AND tenant_id = ?"
+                m_params.append(tenant_id)
+            cur = conn.execute(m_sql, m_params)
+            counts["kg_entities"] = int(cur.rowcount or 0)
+        except Exception as exc:
+            logger.warning("remove_kg_facts_selective(%s) kg_entities: %r", note_id, exc)
+
+    counts["backlinks"] = remove_backlinks_for_note(conn, note_id, tenant_id=tenant_id)
     return counts
 
 
@@ -364,3 +563,110 @@ def remove_embeddings_selective(
     except Exception as exc:
         logger.warning("remove_embeddings_selective(%s): %r", note_id, exc)
     return counts
+
+
+def delete_memory_row(
+    conn: AnyConnection, note_id: str, *, tenant_id: str | None = None
+) -> int:
+    """Delete a single row from ``memories`` through the centralized cleanup path."""
+    if tenant_id is not None:
+        cur = conn.execute(
+            "DELETE FROM memories WHERE id = ? AND tenant_id = ?",
+            (note_id, tenant_id),
+        )
+    else:
+        cur = conn.execute("DELETE FROM memories WHERE id = ?", (note_id,))
+    return int(cur.rowcount or 0)
+
+
+def delete_memories_by_id_prefix(
+    conn: AnyConnection, prefix: str, *, tenant_id: str | None = None
+) -> int:
+    """Delete memories whose ``id`` starts with ``prefix`` (scoped to tenant if given)."""
+    if tenant_id is not None:
+        cur = conn.execute(
+            "DELETE FROM memories WHERE id LIKE ? AND tenant_id = ?",
+            (prefix, tenant_id),
+        )
+    else:
+        cur = conn.execute("DELETE FROM memories WHERE id LIKE ?", (prefix,))
+    return int(cur.rowcount or 0)
+
+
+def delete_memories_by_source_prefix(
+    conn: AnyConnection,
+    prefixes: tuple[str, ...],
+    *,
+    tenant_id: str | None = None,
+    tenant_scoped: bool = False,
+) -> int:
+    """Delete memories whose ``source_file`` matches any LIKE prefix."""
+    if not prefixes:
+        return 0
+    like_sql = " OR ".join("source_file LIKE ?" for _ in prefixes)
+    params: list[object] = list(prefixes)
+    where = f"({like_sql})"
+    if tenant_id is not None:
+        where += " AND tenant_id = ?"
+        params.append(tenant_id)
+    elif tenant_scoped:
+        where += " AND tenant_id = tenant_id()"
+    cur = conn.execute(f"DELETE FROM memories WHERE {where}", params)
+    return int(cur.rowcount or 0)
+
+
+def cleanup_orphaned_kg_rows(
+    conn: AnyConnection, *, dry_run: bool = False
+) -> dict[str, int | str]:
+    """Remove KG facts, edges, and entities orphaned from live memories."""
+    stats: dict[str, int | str] = {}
+    try:
+        row = conn.execute(
+            "SELECT COUNT(*) FROM kg_facts f "
+            "WHERE NOT EXISTS (SELECT 1 FROM memories m WHERE m.id = f.source_memory)"
+        ).fetchone()
+        orphaned_facts = int(row[0]) if row else 0
+        if orphaned_facts > 0 and not dry_run:
+            conn.execute(
+                "DELETE FROM kg_facts WHERE source_memory NOT IN (SELECT id FROM memories)"
+            )
+        stats["orphaned_kg_facts"] = orphaned_facts
+    except sqlite3.OperationalError:
+        stats["orphaned_kg_facts"] = "no table"
+
+    try:
+        row = conn.execute(
+            "SELECT COUNT(*) FROM kg_edges e "
+            "WHERE NOT EXISTS (SELECT 1 FROM kg_entities ent WHERE ent.id = e.source_id) "
+            "   OR NOT EXISTS (SELECT 1 FROM kg_entities ent WHERE ent.id = e.target_id)"
+        ).fetchone()
+        orphaned_edges = int(row[0]) if row else 0
+        if orphaned_edges > 0 and not dry_run:
+            conn.execute(
+                "DELETE FROM kg_edges WHERE source_id NOT IN (SELECT id FROM kg_entities) "
+                "   OR target_id NOT IN (SELECT id FROM kg_entities)"
+            )
+        stats["orphaned_kg_edges"] = orphaned_edges
+    except sqlite3.OperationalError:
+        stats["orphaned_kg_edges"] = "no table"
+
+    try:
+        row = conn.execute(
+            "SELECT COUNT(*) FROM kg_entities e "
+            "WHERE NOT EXISTS (SELECT 1 FROM kg_edges e2 WHERE e2.source_id = e.id OR e2.target_id = e.id) "
+            "  AND NOT EXISTS (SELECT 1 FROM kg_facts f WHERE f.subject = e.name)"
+        ).fetchone()
+        orphaned_entities = int(row[0]) if row else 0
+        if orphaned_entities > 0 and not dry_run:
+            conn.execute(
+                "DELETE FROM kg_entities WHERE id IN ("
+                "    SELECT e.id FROM kg_entities e "
+                "    WHERE NOT EXISTS (SELECT 1 FROM kg_edges e2 WHERE e2.source_id = e.id OR e2.target_id = e.id) "
+                "      AND NOT EXISTS (SELECT 1 FROM kg_facts f WHERE f.subject = e.name)"
+                ")"
+            )
+        stats["orphaned_kg_entities"] = orphaned_entities
+    except sqlite3.OperationalError:
+        stats["orphaned_kg_entities"] = "no table"
+
+    return stats

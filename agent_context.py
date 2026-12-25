@@ -95,6 +95,7 @@ def init_agent(
     namespace: str = "",
     principal_id: Optional[str] = None,
     tenant_id: Optional[str] = None,
+    db_path: Optional[str | object] = None,
 ) -> AgentContext:
     """Register and activate an agent context.
 
@@ -113,6 +114,7 @@ def init_agent(
         parent_agent: ID of the agent that spawned this one (optional).
         namespace: Override the default namespace derived from agent_id.
         tenant_id: Tenant identity for multi-tenant isolation (optional).
+        db_path: Optional target DB path for persistence (defaults to config DB).
     """
     ctx = AgentContext(
         agent_id=agent_id,
@@ -133,10 +135,22 @@ def init_agent(
     _AGENT_CONTEXT.from_env = False
 
     # Best-effort persistent write for cross-agent discovery via sync.
-    _persist_agent_registration(agent_id, ctx.display_name, parent_agent, ctx.namespace)
+    _persist_agent_registration(
+        agent_id,
+        ctx.display_name,
+        parent_agent,
+        ctx.namespace,
+        db_path=db_path,
+        tenant_id=tenant_id,
+    )
 
     # Auto-register as RBAC principal so the agent can read/write memories.
-    _auto_register_rbac_principal(agent_id, ctx.display_name)
+    _auto_register_rbac_principal(
+        agent_id,
+        ctx.display_name,
+        db_path=db_path,
+        tenant_id=tenant_id,
+    )
 
     logger.info("agent_context: activated %s (namespace=%s)", agent_id, ctx.namespace)
     return ctx
@@ -147,6 +161,8 @@ def _persist_agent_registration(
     display_name: str,
     parent_agent: Optional[str],
     namespace: str,
+    db_path: Optional[str | object] = None,
+    tenant_id: Optional[str] = None,
 ) -> None:
     """Write an agent identity row to ``agent_registry_crdt``.
 
@@ -154,14 +170,18 @@ def _persist_agent_registration(
     (pre-migration bootstrap) or the DB path isn't available.
     """
     _now = __import__("time").time()
+    effective_tenant = tenant_id or "default"
     try:
         from pathlib import Path as _Path
         import sqlite3
 
-        from infra._lazy_imports import get_config as _get_config
+        if db_path is not None:
+            db = _Path(str(db_path))
+        else:
+            from infra._lazy_imports import get_config as _get_config
 
-        cfg = _get_config()
-        db = _Path(str(cfg.db_path))
+            cfg = _get_config()
+            db = _Path(str(cfg.db_path))
         if not db.exists():
             return
         conn = sqlite3.connect(str(db), timeout=5)
@@ -170,8 +190,8 @@ def _persist_agent_registration(
                 """INSERT OR REPLACE INTO agent_registry_crdt
                    (agent_id, display_name, parent_agent, namespace,
                     logical_clock, version_vector, last_seen, is_deleted, tenant_id)
-                   VALUES (?, ?, ?, ?, 1, '{}', ?, 0, 'default')""",
-                (agent_id, display_name, parent_agent or "", namespace, _now),
+                   VALUES (?, ?, ?, ?, 1, '{}', ?, 0, ?)""",
+                (agent_id, display_name, parent_agent or "", namespace, _now, effective_tenant),
             )
             conn.commit()
         except sqlite3.OperationalError:
@@ -185,7 +205,12 @@ def _persist_agent_registration(
         logger.warning("agent_context: failed to persist agent registration for %s: %s", agent_id, exc)
 
 
-def _auto_register_rbac_principal(agent_id: str, display_name: str) -> None:
+def _auto_register_rbac_principal(
+    agent_id: str,
+    display_name: str,
+    db_path: Optional[str | object] = None,
+    tenant_id: Optional[str] = None,
+) -> None:
     """Auto-register agent as an RBAC principal with read+write permissions.
 
     Best-effort: silently skips if RBAC tables don't exist yet or the
@@ -193,13 +218,18 @@ def _auto_register_rbac_principal(agent_id: str, display_name: str) -> None:
     that connects gets appropriate permissions without manual DB edits.
     """
     principal_id = agent_id.lower()
+    effective_tenant = tenant_id or "default"
     try:
         from pathlib import Path as _Path
         import sqlite3
-        from infra._lazy_imports import get_config as _get_config
 
-        cfg = _get_config()
-        db = _Path(str(cfg.db_path))
+        if db_path is not None:
+            db = _Path(str(db_path))
+        else:
+            from infra._lazy_imports import get_config as _get_config
+
+            cfg = _get_config()
+            db = _Path(str(cfg.db_path))
         if not db.exists():
             return
         conn = sqlite3.connect(str(db), timeout=5)
@@ -214,8 +244,8 @@ def _auto_register_rbac_principal(agent_id: str, display_name: str) -> None:
             # Create principal
             conn.execute(
                 "INSERT OR IGNORE INTO principals (id, kind, display_name, tenant_id, created_at, updated_at) "
-                "VALUES (?, 'agent', ?, 'default', datetime('now'), datetime('now'))",
-                (principal_id, display_name),
+                "VALUES (?, 'agent', ?, ?, datetime('now'), datetime('now'))",
+                (principal_id, display_name, effective_tenant),
             )
 
             # Bind to memory read+write+delete roles (full agent permissions)

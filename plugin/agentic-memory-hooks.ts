@@ -359,7 +359,7 @@ export async function startSession(ctx: HookContext): Promise<void> {
       ctx.adapter.log("[agentic-memory] First run detected — auto-initializing memory directory...")
       const initScript = path.join(AGENTIC_MEMORY_DIR, "cli.py")
       const result = await captureOutput(
-        [VENV, initScript, "init", "--no-install"],
+        [initScript, "init", "--no-install"],
         undefined,
         "auto-init",
         ctx.adapter
@@ -381,6 +381,7 @@ export async function startSession(ctx: HookContext): Promise<void> {
 
 async function runSessionStart(ctx: HookContext): Promise<void> {
   const s = ctx.adapter.getState()
+  const sessionId = ctx.sessionId ?? "unknown"
   // Session context is a one-time bootstrap: recall + pinned/high-
   // importance notes. It's injected once at session creation and then
   // cleared. Proactive context (per-tool) is a separate mechanism
@@ -611,8 +612,8 @@ export async function onCompacting(ctx: HookContext): Promise<void> {
     let snapshotOk = true
     try {
       const snapshotRaw = await captureOutput(
-        [MEMORY_PRECOMPACT_SNAPSHOT, JSON.stringify({ session_id: sessionId })],
-        undefined,
+        [MEMORY_PRECOMPACT_SNAPSHOT],
+        JSON.stringify({ session_id: sessionId }),
         "precompact-snapshot",
         ctx.adapter
       )

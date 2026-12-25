@@ -892,6 +892,58 @@ class TestAPIServer(unittest.TestCase):
                 finally:
                     server.server_close()
 
+    def _mint_principal_headers(
+        self,
+        principal_id: str,
+        tenant_id: str,
+        *,
+        roles: tuple[tuple[str, str, str, list[tuple[str, str]]], ...] = (),
+        x_tenant_id: str | None = None,
+    ) -> dict[str, str]:
+        """Seed a principal (+ optional roles/policies) and return JWT bearer headers."""
+        from infra.authlib_sso import sign_token
+
+        sub = f"sub-{principal_id}"
+        conn = sqlite3.connect(str(self.db_path))
+        try:
+            conn.execute(
+                "INSERT OR REPLACE INTO principals (id, kind, display_name, tenant_id, created_at, updated_at) "
+                "VALUES (?, 'user', ?, ?, datetime('now'), datetime('now'))",
+                (principal_id, principal_id, tenant_id),
+            )
+            conn.execute(
+                "INSERT OR REPLACE INTO principal_identities (principal_id, provider, external_sub, tenant_id, created_at) "
+                "VALUES (?, 'oidc', ?, ?, datetime('now'))",
+                (principal_id, sub, tenant_id),
+            )
+            for role_id, role_name, role_tenant, policies in roles:
+                conn.execute(
+                    "INSERT OR IGNORE INTO roles (id, name, tenant_id, description) VALUES (?, ?, ?, '')",
+                    (role_id, role_name, role_tenant),
+                )
+                for resource, action in policies:
+                    conn.execute(
+                        "INSERT INTO policies (role_id, resource, action) VALUES (?, ?, ?)",
+                        (role_id, resource, action),
+                    )
+                conn.execute(
+                    "INSERT OR IGNORE INTO role_bindings (principal_id, role_id, granted_at, granted_by) "
+                    "VALUES (?, ?, datetime('now'), 'test')",
+                    (principal_id, role_id),
+                )
+            conn.commit()
+            token, _kid = sign_token(
+                conn,
+                {"sub": sub, "provider": "oidc", "tenant_id": tenant_id},
+                expires_in=3600,
+            )
+        finally:
+            conn.close()
+        hdrs = {"Authorization": f"Bearer {token}"}
+        if x_tenant_id is not None:
+            hdrs["X-Tenant-ID"] = x_tenant_id
+        return hdrs
+
     def test_categories_tenant_isolation(self):
         conn = sqlite3.connect(str(self.db_path))
         try:
@@ -912,40 +964,56 @@ class TestAPIServer(unittest.TestCase):
         finally:
             conn.close()
 
-        status, data_alpha = self._http_request("/api/v1/memories/categories", headers={"X-Tenant-ID": "tenant_alpha"})
+        alpha_hdrs = self._mint_principal_headers(
+            "cat-alpha-reader",
+            "tenant_alpha",
+            roles=(("r-cat-alpha", "memory:reader", "tenant_alpha", [("memory", "read")]),),
+        )
+        beta_hdrs = self._mint_principal_headers(
+            "cat-beta-reader",
+            "tenant_beta",
+            roles=(("r-cat-beta", "memory:reader", "tenant_beta", [("memory", "read")]),),
+        )
+        empty_hdrs = self._mint_principal_headers(
+            "cat-empty-reader",
+            "tenant_empty",
+            roles=(("r-cat-empty", "memory:reader", "tenant_empty", [("memory", "read")]),),
+        )
+
+        status, data_alpha = self._http_request("/api/v1/memories/categories", headers=alpha_hdrs)
         self.assertEqual(status, 200)
         categories_alpha = data_alpha.get("categories", [])
         self.assertIn("cat_alpha", categories_alpha)
         self.assertNotIn("cat_beta", categories_alpha)
         self.assertNotIn("cat_deleted", categories_alpha)
 
-        status, data_beta = self._http_request("/api/v1/memories/categories", headers={"X-Tenant-ID": "tenant_beta"})
+        status, data_beta = self._http_request("/api/v1/memories/categories", headers=beta_hdrs)
         self.assertEqual(status, 200)
         categories_beta = data_beta.get("categories", [])
         self.assertIn("cat_beta", categories_beta)
         self.assertNotIn("cat_alpha", categories_beta)
 
         # Cross-tenant direct memory access returns 404 (isolation beyond aggregate categories listing)
-        status, data = self._http_request("/api/v1/memories/mem-cat-1", headers={"X-Tenant-ID": "tenant_beta"})
+        status, data = self._http_request("/api/v1/memories/mem-cat-1", headers=beta_hdrs)
         self.assertEqual(status, 404)
         self.assertIn("not found", data.get("error", "").lower())
 
-        status, data = self._http_request("/api/v1/memories/mem-cat-2", headers={"X-Tenant-ID": "tenant_alpha"})
+        status, data = self._http_request("/api/v1/memories/mem-cat-2", headers=alpha_hdrs)
         self.assertEqual(status, 404)
         self.assertIn("not found", data.get("error", "").lower())
 
         # Non-existent memory returns 404
-        status, data = self._http_request("/api/v1/memories/nonexistent-cat-mem", headers={"X-Tenant-ID": "tenant_alpha"})
+        status, data = self._http_request("/api/v1/memories/nonexistent-cat-mem", headers=alpha_hdrs)
         self.assertEqual(status, 404)
         self.assertIn("not found", data.get("error", "").lower())
 
         # Soft-deleted memory returns 410 Gone
-        status, data = self._http_request("/api/v1/memories/mem-cat-3", headers={"X-Tenant-ID": "tenant_alpha"})
+        status, data = self._http_request("/api/v1/memories/mem-cat-3", headers=alpha_hdrs)
         self.assertEqual(status, 410)
         self.assertIn("soft-deleted", data.get("error", "").lower())
 
         # Empty categories for tenant without memories returns 200 with empty list
-        status, data_empty = self._http_request("/api/v1/memories/categories", headers={"X-Tenant-ID": "tenant_empty"})
+        status, data_empty = self._http_request("/api/v1/memories/categories", headers=empty_hdrs)
         self.assertEqual(status, 200)
         self.assertEqual(data_empty.get("categories"), [])
 
@@ -954,14 +1022,15 @@ class TestAPIServer(unittest.TestCase):
         import mcp_surface.mcp_tools as tools
         import agent_context
 
-        # Seed cross-tenant admin role for test-agent so it can operate across tenants
-        conn = sqlite3.connect(str(self.db_path))
-        try:
-            conn.execute("INSERT OR IGNORE INTO roles (id, name, tenant_id) VALUES (999, 'memory:admin', 'default')")
-            conn.execute("INSERT OR REPLACE INTO role_bindings (principal_id, role_id) VALUES ('test-agent', 999)")
-            conn.commit()
-        finally:
-            conn.close()
+        # Authenticate as a resolved global-admin JWT principal so X-Tenant-ID switching is authorized
+        admin_hdrs_42 = self._mint_principal_headers(
+            "tools-global-admin",
+            "default",
+            roles=(("999", "memory:admin", "default", [("memory", "read"), ("memory", "write"), ("memory", "admin")]),),
+            x_tenant_id="authenticated-tenant-42",
+        )
+        admin_hdrs_blank = dict(admin_hdrs_42)
+        admin_hdrs_blank["X-Tenant-ID"] = ""
 
         received_kwargs = {}
         captured_agent = []
@@ -983,7 +1052,7 @@ class TestAPIServer(unittest.TestCase):
                         "tenant_id": "malicious-spoofed-tenant",
                     },
                 },
-                headers={"X-Tenant-ID": "authenticated-tenant-42"},
+                headers=admin_hdrs_42,
             )
             self.assertEqual(status, 200)
             self.assertEqual(received_kwargs.get("tenant_id"), "authenticated-tenant-42")
@@ -1000,35 +1069,31 @@ class TestAPIServer(unittest.TestCase):
                         "query": "test query",
                     },
                 },
-                headers={"X-Tenant-ID": ""},
+                headers=admin_hdrs_blank,
             )
             self.assertEqual(status, 200)
             self.assertEqual(received_kwargs.get("tenant_id"), "default")
 
     def test_non_admin_spoofed_header_write_denied(self):
         """Verify that a non-admin principal sending a spoofed X-Tenant-ID header
-        for a write or delete operation is denied with HTTP 403 by mcp_authorize containment."""
+        for a write or delete operation is denied with HTTP 403 at authz boundary."""
         from unittest.mock import patch
         import mcp_surface.mcp_tools as tools
 
-        conn = sqlite3.connect(str(self.db_path))
-        try:
-            # Bind test-agent to tenant_alpha without any cross-tenant admin role
-            conn.execute("INSERT OR REPLACE INTO principals (id, kind, tenant_id, display_name) VALUES ('test-agent', 'agent', 'tenant_alpha', 'Test Agent')")
-            conn.execute("DELETE FROM role_bindings WHERE principal_id = 'test-agent'")
-            conn.execute("INSERT OR IGNORE INTO roles (id, name, tenant_id) VALUES (888, 'memory:writer', 'tenant_alpha')")
-            conn.execute("INSERT OR IGNORE INTO policies (role_id, resource, action) VALUES (888, 'memory', 'write')")
-            conn.execute("INSERT OR REPLACE INTO role_bindings (principal_id, role_id) VALUES ('test-agent', 888)")
-            conn.commit()
-        finally:
-            conn.close()
+        alpha_writer_hdrs = self._mint_principal_headers(
+            "non-admin-alpha-writer",
+            "tenant_alpha",
+            roles=(("888", "memory:writer", "tenant_alpha", [("memory", "write"), ("memory", "read")]),),
+        )
+        spoofed_hdrs = dict(alpha_writer_hdrs)
+        spoofed_hdrs["X-Tenant-ID"] = "victim_tenant"
 
         def dummy_save(*args, **kwargs):
             return json.dumps({"id": "mem-dummy-1", "status": "saved"})
 
         try:
             with patch.object(tools, "memory_save", dummy_save):
-                # 1. Non-admin principal sends spoofed X-Tenant-ID header -> denied with 403 by mcp_authorize
+                # 1. Non-admin principal sends spoofed X-Tenant-ID header -> denied with 403
                 status, data = self._http_request(
                     "/api/v1/tools/call",
                     method="POST",
@@ -1038,10 +1103,10 @@ class TestAPIServer(unittest.TestCase):
                             "content": "Malicious cross-tenant save attempt",
                         },
                     },
-                    headers={"X-Tenant-ID": "victim_tenant"},
+                    headers=spoofed_hdrs,
                 )
                 self.assertEqual(status, 403)
-                self.assertIn("not authorized for 'write' on 'memory'", data.get("error", ""))
+                self.assertIn("tenant", data.get("error", "").lower())
 
                 # 2. Legitimate write within principal's own tenant (tenant_alpha) is allowed
                 status, data = self._http_request(
@@ -1053,16 +1118,16 @@ class TestAPIServer(unittest.TestCase):
                             "content": "Legitimate save in own tenant",
                         },
                     },
-                    headers={"X-Tenant-ID": "tenant_alpha"},
+                    headers=alpha_writer_hdrs,
                 )
                 self.assertEqual(status, 200)
 
-                # 3. Create a memory in tenant_alpha and verify cross-tenant write via PATCH with victim_tenant is denied with 404
+                # 3. Create a memory in tenant_alpha and verify cross-tenant write via PATCH with victim_tenant is denied with 403
                 status_create, data_create = self._http_request(
                     "/api/v1/memories",
                     method="POST",
                     body={"content": "Alpha memory for scoping test"},
-                    headers={"X-Tenant-ID": "tenant_alpha"},
+                    headers=alpha_writer_hdrs,
                 )
                 self.assertEqual(status_create, 201)
                 created_id = data_create["id"]
@@ -1071,17 +1136,31 @@ class TestAPIServer(unittest.TestCase):
                     f"/api/v1/memories/{created_id}",
                     method="PATCH",
                     body={"content": "Attempted cross-tenant overwrite"},
-                    headers={"X-Tenant-ID": "victim_tenant"},
+                    headers=spoofed_hdrs,
                 )
-                self.assertEqual(status_patch, 404)
-                self.assertIn("not found", data_patch.get("error", "").lower())
+                self.assertEqual(status_patch, 403)
+                # And verify a separate victim_tenant principal gets 404 (not found in their tenant)
+                victim_hdrs = self._mint_principal_headers(
+                    "victim-writer",
+                    "victim_tenant",
+                    roles=(("889", "memory:writer", "victim_tenant", [("memory", "write"), ("memory", "read")]),),
+                )
+                status_victim, data_victim = self._http_request(
+                    f"/api/v1/memories/{created_id}",
+                    method="PATCH",
+                    body={"content": "Attempted cross-tenant overwrite"},
+                    headers=victim_hdrs,
+                )
+                self.assertEqual(status_victim, 404)
+                self.assertIn("not found", data_victim.get("error", "").lower())
         finally:
             conn = sqlite3.connect(str(self.db_path))
             try:
-                conn.execute("DELETE FROM role_bindings WHERE principal_id = 'test-agent'")
-                conn.execute("DELETE FROM roles WHERE id = 888")
-                conn.execute("DELETE FROM policies WHERE role_id = 888")
-                conn.execute("DELETE FROM principals WHERE id = 'test-agent'")
+                conn.execute("DELETE FROM role_bindings WHERE principal_id IN ('non-admin-alpha-writer', 'victim-writer')")
+                conn.execute("DELETE FROM roles WHERE id IN (888, 889)")
+                conn.execute("DELETE FROM policies WHERE role_id IN (888, 889)")
+                conn.execute("DELETE FROM principal_identities WHERE principal_id IN ('non-admin-alpha-writer', 'victim-writer')")
+                conn.execute("DELETE FROM principals WHERE id IN ('non-admin-alpha-writer', 'victim-writer')")
                 conn.commit()
             finally:
                 conn.close()

@@ -390,52 +390,97 @@ def _local(tag: str) -> str:
     return tag
 
 
+def _reject_dtd_or_entity(xml_bytes: bytes) -> None:
+    """Reject DOCTYPE/ENTITY declarations across UTF-8, UTF-16, and UTF-32 inputs."""
+    candidates = [xml_bytes]
+    try:
+        if xml_bytes.startswith((b"\xff\xfe", b"\xfe\xff")):
+            candidates.append(xml_bytes.decode("utf-16", "ignore").encode("utf-8"))
+        elif b"\x00" in xml_bytes:
+            candidates.append(xml_bytes.replace(b"\x00", b""))
+    except Exception as exc:
+        raise SsoAuthError(f"Refusing to parse malformed XML encoding: {exc}") from exc
+    for sample in candidates:
+        lowered = sample.lower()
+        if b"<!doctype" in lowered or b"<!entity" in lowered:
+            raise SsoAuthError("Refusing to parse XML with DOCTYPE/ENTITY declarations")
+
+
 def _safe_parse(xml_bytes: bytes) -> ET.Element:
     """Parse XML with entity expansion disabled (XXE-safe)."""
+    _reject_dtd_or_entity(xml_bytes)
     try:
-        from defusedxml.ElementTree import fromstring as _fromstring  # type: ignore[import-untyped]
-        from defusedxml.common import DefusedXmlException  # type: ignore[import-untyped]
+        from defusedxml.ElementTree import fromstring as _fromstring
+        from defusedxml.common import DefusedXmlException
     except ImportError:
-        text = xml_bytes.decode("utf-8", "replace")
-        # Strip DOCTYPE / entity declarations — the main XXE attack surface.
-        if "<!DOCTYPE" in text or "<!ENTITY" in text:
-            raise SsoAuthError("Refusing to parse XML with DOCTYPE/ENTITY declarations")
         return ET.fromstring(xml_bytes)
     try:
         element: ET.Element = _fromstring(xml_bytes)
         return element
     except DefusedXmlException as exc:
-        # defusedxml raises DefusedXmlException (e.g. EntitiesForbidden) on
-        # XXE attempts. Normalize to SsoAuthError so callers see a uniform
-        # failure surface regardless of whether defusedxml is installed.
         raise SsoAuthError(f"Refusing to parse unsafe XML: {exc}") from exc
 
 
-def parse_saml_response(saml_response_b64: str) -> SsoIdentity:
+def _extract_audiences(assertion: Any) -> list[str]:
+    """Collect all non-empty Audience values under an Assertion's Conditions."""
+    conditions = _find_first(assertion, "Conditions")
+    if conditions is None:
+        return []
+    audiences: list[str] = []
+    for restriction in _iter_local(conditions, "AudienceRestriction"):
+        for audience in _iter_local(restriction, "Audience"):
+            text = (audience.text or "").strip()
+            if text:
+                audiences.append(text)
+    return audiences
+
+
+def _validate_audience(assertion: Any, expected_audience: Optional[str]) -> None:
+    if not expected_audience:
+        return
+    audiences = _extract_audiences(assertion)
+    if not audiences or expected_audience not in audiences:
+        raise SsoAuthError(
+            f"SAML assertion audience mismatch: expected {expected_audience!r}"
+        )
+
+
+def parse_saml_response(
+    saml_response_b64: str,
+    *,
+    expected_audience: Optional[str] = None,
+) -> SsoIdentity:
     """Decode and extract identity from a base64 SAML 2.0 ``SAMLResponse``.
 
     Performs structural validation (subject NameID, issuer, audience,
-    time windows). Raising on missing/expired assertions. Signature
-    verification is separate (see :func:`verify_saml_signature`).
+    time windows). Raising on missing/expired assertions or mismatched
+    audience. Signature verification is separate (see
+    :func:`verify_saml_signature`).
     """
     try:
         raw = base64.b64decode(saml_response_b64, validate=True)
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         raise SsoAuthError(f"Invalid base64 SAMLResponse: {exc}") from exc
-    return _parse_saml_assertion(raw)
+    return _parse_saml_assertion(raw, expected_audience=expected_audience)
 
 
-def _parse_saml_assertion(raw: bytes) -> SsoIdentity:
+def _parse_saml_assertion(
+    raw: bytes,
+    *,
+    expected_audience: Optional[str] = None,
+) -> SsoIdentity:
     try:
         root = _safe_parse(raw)
     except ET.ParseError as exc:
         raise SsoAuthError(f"Malformed SAML XML: {exc}") from exc
-    # Find the Assertion element anywhere in the tree.
-    assertion = _find_first(root, "Assertion")
-    if assertion is None:
+    assertions = [el for el in root.iter() if _local(el.tag) == "Assertion"]
+    if not assertions:
         raise SsoAuthError("No SAML Assertion found")
+    if len(assertions) > 1:
+        raise SsoAuthError("Multiple SAML Assertions rejected (possible signature wrapping)")
+    assertion = assertions[0]
     now = time.time()
-    # Conditions: NotBefore / NotOnOrAfter
+    # Conditions: NotBefore / NotOnOrAfter / AudienceRestriction
     conditions = _find_first(assertion, "Conditions")
     if conditions is not None:
         nb = conditions.get("NotBefore")
@@ -444,10 +489,7 @@ def _parse_saml_assertion(raw: bytes) -> SsoIdentity:
             raise SsoAuthError("SAML assertion not yet valid")
         if noa and _parse_saml_time(noa) < now - 60:
             raise SsoAuthError("SAML assertion expired")
-        # Audience restriction
-        audience = _find_first(assertion, "Audience")
-        if audience is not None and audience.text:
-            pass  # audience captured; callers may enforce per-SP
+    _validate_audience(assertion, expected_audience)
     # Subject / NameID
     subject = _find_first(assertion, "Subject")
     name_id = None
@@ -491,31 +533,69 @@ def _parse_saml_assertion(raw: bytes) -> SsoIdentity:
     )
 
 
-def verify_saml_signature(saml_response_b64: str, cert_pem: Optional[str] = None) -> None:
-    """Verify the XML signature of a SAMLResponse.
+def verify_saml_signature(
+    saml_response_b64: str,
+    cert_pem: Optional[str] = None,
+    *,
+    expected_audience: Optional[str] = None,
+) -> None:
+    """Verify the XML signature of a SAMLResponse with XXE/XSW/audience checks.
 
     Uses ``pyxmlsec`` when available. When it is not installed we fail
-    closed: unsigned/!unverifiable assertions are never accepted.
+    closed: unsigned/unverifiable assertions are never accepted.
     """
     try:
-        import xmlsec  # type: ignore[import-untyped]
-    except ImportError as exc:  # pragma: no cover - optional dep
+        import xmlsec
+    except ImportError as exc:
         raise SsoSignatureUnverified(
             "SAML signature verification requires 'pyxmlsec' (xmlsec1). "
             "Install it to enable SAML login; refusing to accept unsigned "
             "assertions."
         ) from exc
-    # pyxmlsec path (kept optional so import stays dependency-light).
     try:
-        from lxml import etree  # type: ignore[import-untyped]
-    except ImportError as exc:  # pragma: no cover
+        from lxml import etree
+    except ImportError as exc:
         raise SsoSignatureUnverified(
             "SAML signature verification requires 'lxml' for canonicalization."
         ) from exc
     if cert_pem is None:
         raise SsoSignatureUnverified("No IdP signing certificate available")
-    raw = base64.b64decode(saml_response_b64, validate=True)
-    doc = etree.fromstring(raw)
+    try:
+        raw = base64.b64decode(saml_response_b64, validate=True)
+    except Exception as exc:
+        raise SsoAuthError(f"Invalid base64 SAMLResponse: {exc}") from exc
+    _reject_dtd_or_entity(raw)
+    parser = etree.XMLParser(
+        resolve_entities=False,
+        no_network=True,
+        dtd_validation=False,
+        load_dtd=False,
+        huge_tree=False,
+    )
+    try:
+        doc = etree.fromstring(raw, parser=parser)
+    except Exception as exc:
+        raise SsoAuthError(f"Malformed SAML XML: {exc}") from exc
+
+    assertions = [el for el in doc.iter() if _local(el.tag) == "Assertion"]
+    if len(assertions) != 1:
+        raise SsoSignatureUnverified(
+            f"Expected exactly 1 SAML Assertion, found {len(assertions)}"
+        )
+    assertion = assertions[0]
+    signatures = [el for el in doc.iter() if _local(el.tag) == "Signature"]
+    if len(signatures) != 1:
+        raise SsoSignatureUnverified(
+            f"Expected exactly 1 XML Signature, found {len(signatures)}"
+        )
+    seen_ids: set[str] = set()
+    for el in doc.iter():
+        el_id = el.get("ID")
+        if el_id:
+            if el_id in seen_ids:
+                raise SsoSignatureUnverified("Duplicate XML ID detected (possible XSW)")
+            seen_ids.add(el_id)
+
     xmlsec.tree.add_ids(doc, ["ID"])
     manager = xmlsec.KeysManager()
     key = xmlsec.Key.from_memory(cert_pem, xmlsec.KeyFormat.CERT_PEM, None)
@@ -524,7 +604,29 @@ def verify_saml_signature(saml_response_b64: str, cert_pem: Optional[str] = None
     sig = xmlsec.tree.find_node(doc, xmlsec.Node.SIGNATURE)
     if sig is None:
         raise SsoSignatureUnverified("No Signature element in SAMLResponse")
+
+    # Bind signature to the exact single Assertion (or root Response wrapping only it).
+    refs = [el for el in sig.iter() if _local(el.tag) == "Reference"]
+    if len(refs) != 1:
+        raise SsoSignatureUnverified("SAML Signature must contain exactly 1 Reference")
+    ref_uri = (refs[0].get("URI") or "").strip()
+    if not ref_uri.startswith("#") or len(ref_uri) < 2:
+        raise SsoSignatureUnverified("SAML Signature Reference URI must target an element ID")
+    target_id = ref_uri[1:]
+    sig_parent = sig.getparent()
+    assertion_id = assertion.get("ID")
+    root_id = doc.get("ID")
+    if target_id == assertion_id and sig_parent is assertion:
+        pass
+    elif target_id == root_id and sig_parent is doc and assertion.getparent() is doc:
+        pass
+    else:
+        raise SsoSignatureUnverified(
+            "SAML Signature does not cover the parsed Assertion (possible XSW)"
+        )
+
     ctx.verify(sig)
+    _validate_audience(assertion, expected_audience)
 
 
 def _find_first(element: ET.Element, local: str) -> Optional[ET.Element]:
@@ -710,7 +812,10 @@ class SsoSession:
         if cfg.kind == "saml":
             if saml_response is None:
                 raise SsoAuthError("SAML callback requires 'saml_response'")
-            identity = parse_saml_response(saml_response)
+            identity = parse_saml_response(
+                saml_response,
+                expected_audience=cfg.entity_id or None,
+            )
             identity.provider = cfg.name
             return identity
         raise SsoConfigError(f"Unknown provider kind: {cfg.kind}")

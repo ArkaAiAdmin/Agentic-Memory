@@ -212,10 +212,9 @@ def _backfill_backlinks(conn):
             )
             if target in all_ids and target != mid:
                 try:
-                    conn.execute(
-                        "INSERT OR IGNORE INTO backlinks (source_id, target_id) VALUES (?, ?)",
-                        (mid, target),
-                    )
+                    from save.backlinks import insert_backlink
+
+                    insert_backlink(conn, mid, target)
                     count += 1
                 except Exception as e:
                     logger.warning("_backfill_backlinks failed: %s", e)
@@ -258,11 +257,12 @@ def _backfill_crdt_vectors(conn: AnyConnection) -> dict:
         "SELECT id, created_at FROM memories WHERE version_vector = '{}' AND logical_clock = 0"
     ).fetchall()
 
+    from save.pipeline import update_memory_columns
+
     for note_id, created_at in rows:
         vv = json.dumps({agent_id: 1})
-        conn.execute(
-            "UPDATE memories SET version_vector = ?, logical_clock = 1 WHERE id = ?",
-            (vv, note_id),
+        update_memory_columns(
+            conn, note_id, {"version_vector": vv, "logical_clock": 1}
         )
         count += 1
 
@@ -290,9 +290,10 @@ def _backfill_tiers(conn: AnyConnection) -> dict:
         importance = compute_importance(conn, note_id)
         tier = _assign_tier(importance)
         try:
-            conn.execute(
-                "UPDATE memories SET tier = ?, importance_score = ? WHERE id = ?",
-                (tier, importance, note_id),
+            from save.pipeline import update_memory_columns
+
+            update_memory_columns(
+                conn, note_id, {"tier": tier, "importance_score": importance}
             )
             count += 1
             if tier == "hot":

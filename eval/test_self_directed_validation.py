@@ -236,42 +236,47 @@ def _create_test_db(tmpdir: str) -> Path:
                 "CREATE INDEX IF NOT EXISTS idx_audit_log_ts ON memory_audit_log(ts)"
             )
             # --- FTS5 ---
-            try:
-                conn.execute("""
-                    CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
-                        content, tags,
-                        tokenize='porter unicode61'
-                    )
-                """)
-            except sqlite3.OperationalError:
-                pass  # FTS5 may not be available
-            # --- FTS sync triggers (SQLite 3.53+ uses DELETE FROM) ---
-            # Drop old triggers that use the deprecated 'delete' INSERT syntax
-            for trig in ("memories_ai", "memories_ad", "memories_au"):
-                conn.execute(f"DROP TRIGGER IF EXISTS {trig}")
-            try:
-                conn.execute("""
-                    CREATE TRIGGER memories_ai AFTER INSERT ON memories
-                    WHEN new.deleted_at IS NULL
-                    BEGIN
-                        INSERT INTO memories_fts(rowid, content, tags)
-                        VALUES (new.rowid, new.content, new.tags);
-                    END
-                """)
-                conn.execute("""
-                    CREATE TRIGGER memories_ad AFTER DELETE ON memories BEGIN
-                        DELETE FROM memories_fts WHERE rowid = old.rowid;
-                    END
-                """)
-                conn.execute("""
-                    CREATE TRIGGER memories_au AFTER UPDATE ON memories BEGIN
-                        DELETE FROM memories_fts WHERE rowid = old.rowid;
-                        INSERT INTO memories_fts(rowid, content, tags)
-                        VALUES (new.rowid, new.content, new.tags);
-                    END
-                """)
-            except sqlite3.OperationalError:
-                pass
+            _fts_existed = (
+                conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='memories_fts'"
+                ).fetchone()
+                is not None
+            )
+            if not _fts_existed:
+                try:
+                    conn.execute("""
+                        CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
+                            content, tags,
+                            tokenize='porter unicode61'
+                        )
+                    """)
+                except sqlite3.OperationalError:
+                    pass  # FTS5 may not be available
+                for trig in ("memories_ai", "memories_ad", "memories_au"):
+                    conn.execute(f"DROP TRIGGER IF EXISTS {trig}")
+                try:
+                    conn.execute("""
+                        CREATE TRIGGER memories_ai AFTER INSERT ON memories
+                        WHEN new.deleted_at IS NULL
+                        BEGIN
+                            INSERT INTO memories_fts(rowid, content, tags)
+                            VALUES (new.rowid, new.content, new.tags);
+                        END
+                    """)
+                    conn.execute("""
+                        CREATE TRIGGER memories_ad AFTER DELETE ON memories BEGIN
+                            DELETE FROM memories_fts WHERE rowid = old.rowid;
+                        END
+                    """)
+                    conn.execute("""
+                        CREATE TRIGGER memories_au AFTER UPDATE ON memories BEGIN
+                            DELETE FROM memories_fts WHERE rowid = old.rowid;
+                            INSERT INTO memories_fts(rowid, content, tags)
+                            VALUES (new.rowid, new.content, new.tags);
+                        END
+                    """)
+                except sqlite3.OperationalError:
+                    pass
             conn.commit()
     finally:
         conn.close()
@@ -1154,10 +1159,14 @@ class TestSyncInvariant(unittest.TestCase):
         """Detects FTS rows referencing deleted memories."""
         from infra.sync_invariant import check_sync_invariant
 
-        # Drop triggers to have full control over FTS state
+        # Drop triggers and use standalone FTS5 table to simulate ghost FTS rows directly
         self.conn.execute("DROP TRIGGER IF EXISTS memories_ai")
         self.conn.execute("DROP TRIGGER IF EXISTS memories_au")
         self.conn.execute("DROP TRIGGER IF EXISTS memories_ad")
+        self.conn.execute("DROP TABLE IF EXISTS memories_fts")
+        self.conn.execute(
+            "CREATE VIRTUAL TABLE memories_fts USING fts5(content, tags, tokenize='porter unicode61')"
+        )
         self.conn.commit()
 
         # Insert a note (no trigger, so no auto FTS insert)

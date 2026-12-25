@@ -12,7 +12,7 @@ from __future__ import annotations
 import json
 import logging
 import os
-import sqlite3
+import re
 import sys
 import time
 from pathlib import Path
@@ -30,21 +30,31 @@ def _get_db_path() -> Path:
     return resolve_active_memory_dir() / "memory.db"
 
 
+_AGENT_ID_RE = re.compile(r"^[a-zA-Z0-9_\-]+$")
+
+
+def _validate_agent_id(raw: object) -> str | None:
+    """Return validated agent_id or None if malformed."""
+    if not isinstance(raw, str):
+        return None
+    if not raw or len(raw) > 128 or not _AGENT_ID_RE.fullmatch(raw):
+        return None
+    return raw
+
+
 def _get_agent_id() -> str:
     """Get the current agent's ID."""
-    agent_id = os.environ.get("MEMORY_AGENT_ID", "default")
-    # Validate: max 128 chars, alphanumeric + hyphens + underscores only
-    import re
-    if not agent_id or len(agent_id) > 128 or not re.match(r'^[a-zA-Z0-9_\-]+$', agent_id):
-        return "default"
-    return agent_id
+    return _validate_agent_id(os.environ.get("MEMORY_AGENT_ID", "default")) or "default"
 
 
 def _get_conn():
-    """Get a database connection."""
+    """Get a pooled, tenant-scoped database connection (Rules 2 & 9)."""
+    from infra.db import connection_pool
+    from infra.tenant_query import install_tenant_context
+
     db_path = _get_db_path()
-    conn = sqlite3.connect(str(db_path), timeout=10)
-    conn.execute("PRAGMA journal_mode=WAL")
+    conn = connection_pool.get(str(db_path), timeout=10.0)
+    install_tenant_context(conn)
     return conn
 
 
@@ -102,8 +112,8 @@ def _on_session_start(agent_id: str, project_id: str = "default") -> str:
         # 0. Register agent capabilities (what task types this agent handles)
         try:
             _register_agent_capabilities(conn, agent_id, project_id)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("capability registration failed for %s: %s", agent_id, exc)
 
         # 1. Claim pending tasks (the core coordination integration)
         try:
@@ -113,8 +123,8 @@ def _on_session_start(agent_id: str, project_id: str = "default") -> str:
                 output.append(f"\n\n**Claimed {len(claimed)} task(s):**")
                 for t in claimed:
                     output.append(f"- [{t['task_type']}] {t['description'][:80]}")
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("claim_pending_tasks failed for %s: %s", agent_id, exc)
 
         # 1. Check pending messages
         messages = conn.execute(
@@ -266,12 +276,13 @@ def _check_file_lock(file_path: str, agent_id: str) -> bool:
 
 
 def _acquire_file_lock(file_path: str, agent_id: str, ttl: int = 300) -> bool:
-    """Acquire file lock. Returns True if acquired."""
+    """Acquire file lock atomically using BEGIN IMMEDIATE. Returns True if acquired."""
+    conn = None
     try:
         conn = _get_conn()
         now = time.time()
+        conn.execute("BEGIN IMMEDIATE")
 
-        # Check existing
         existing = conn.execute(
             "SELECT locked_by, expires_at FROM file_locks WHERE file_path=?",
             (file_path,),
@@ -284,12 +295,11 @@ def _acquire_file_lock(file_path: str, agent_id: str, ttl: int = 300) -> bool:
                     (now, now + ttl, file_path),
                 )
                 conn.commit()
-                conn.close()
                 return True
             if existing[1] and existing[1] < now:
                 conn.execute("DELETE FROM file_locks WHERE file_path=?", (file_path,))
             else:
-                conn.close()
+                conn.rollback()
                 return False
 
         conn.execute(
@@ -297,12 +307,22 @@ def _acquire_file_lock(file_path: str, agent_id: str, ttl: int = 300) -> bool:
             (file_path, agent_id, now, now + ttl),
         )
         conn.commit()
-        conn.close()
         return True
 
     except Exception as e:
+        if conn is not None:
+            try:
+                conn.rollback()
+            except Exception as rb_exc:
+                logger.debug("acquire_file_lock rollback failed: %s", rb_exc)
         log_error(e, context="memory-coordination.acquire_lock")
         return False  # Fail closed — don't allow lock acquisition if coordination is broken
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception as cl_exc:
+                logger.debug("acquire_file_lock close failed: %s", cl_exc)
 
 
 # ── Main entry point ─────────────────────────────────────────────────────
@@ -318,8 +338,19 @@ def main():
             except json.JSONDecodeError:
                 pass
 
+        if not isinstance(data, dict):
+            print(json.dumps({"error": "invalid JSON payload"}))
+            return
+
         action = data.get("action", "session_start")
-        agent_id = data.get("agent_id", _get_agent_id())
+        if "agent_id" in data:
+            validated = _validate_agent_id(data.get("agent_id"))
+            if validated is None:
+                print(json.dumps({"error": "invalid agent_id"}))
+                return
+            agent_id = validated
+        else:
+            agent_id = _get_agent_id()
         project_id = data.get("project_id", "default")
 
         if action == "session_start":

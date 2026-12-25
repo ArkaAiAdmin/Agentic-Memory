@@ -89,6 +89,11 @@ def memory_save(
     RETURNS:
     A status string indicating whether the write succeeded and the path of the saved memory file.
     """
+    if kwargs.get("safety_wiring") is False:
+        return _err(
+            ErrorCode.AUTHORIZATION_DENIED,
+            "safety_wiring cannot be disabled via memory_save",
+        )
     if len(content) > 100_000:
         return _err(ErrorCode.INVALID_PARAMS, f"content exceeds 100,000 character limit ({len(content)} chars)")
 
@@ -148,6 +153,17 @@ def memory_save(
     except Exception:
         _coord_lock_path = None
 
+    effective_tenant = tenant_id or "default"
+    if idempotency_key:
+        try:
+            from infra.idempotency import get_idempotent_result
+
+            cached = get_idempotent_result(idempotency_key, tenant_id=effective_tenant)
+            if cached:
+                return json.dumps(cached)
+        except Exception as idem_exc:
+            logger.debug("memory_save idempotency lookup skipped: %s", idem_exc)
+
     try:
         # C1: route through the durable CQRS write-journal when the
         # feature flag is enabled.  The journal path performs a lock-free
@@ -169,11 +185,19 @@ def memory_save(
             importance=importance,
             context="mcp",
             note_id="",
-            tenant_id=tenant_id,
+            tenant_id=effective_tenant,
             defer_expensive=True,
             safety_wiring=True,
         )
-        return json.dumps({"note_id": result, "status": "success"})
+        resp = {"note_id": result, "status": "success"}
+        if idempotency_key:
+            try:
+                from infra.idempotency import set_idempotent_result
+
+                set_idempotent_result(idempotency_key, resp, tenant_id=effective_tenant)
+            except Exception as idem_exc:
+                logger.debug("memory_save idempotency store skipped: %s", idem_exc)
+        return json.dumps(resp)
     except SaveValidationError as e:
         return str(e)
     finally:

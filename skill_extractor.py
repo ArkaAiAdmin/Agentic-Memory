@@ -84,8 +84,30 @@ CREATE INDEX IF NOT EXISTS idx_memory_skills_hit ON "memory_skills"(hit_count DE
 """
 
 
+def _reject_invalid_skill_db_conn(conn: AnyConnection) -> None:
+    """Refuse None / literal 'None' db paths so no orphan 'None' SQLite DB is created."""
+    if conn is None or isinstance(conn, (str, Path)):
+        raise ValueError(
+            f"Refusing to initialize memory_skills schema for invalid db_path/connection: {conn!r}"
+        )
+    try:
+        rows = conn.execute("PRAGMA database_list").fetchall()
+    except Exception as exc:
+        raise ValueError(f"Refusing to initialize memory_skills schema on invalid connection: {exc}") from exc
+    for row in rows:
+        if len(row) >= 3 and row[1] == "main":
+            main_file = row[2] or ""
+            if main_file and (
+                main_file.strip() == "None" or Path(main_file).name == "None"
+            ):
+                raise ValueError(
+                    f"Refusing to initialize memory_skills schema on invalid database path: {main_file!r}"
+                )
+
+
 def ensure_skill_schema(conn: AnyConnection) -> None:
     """Create the memory_skills table if it doesn't exist. Idempotent."""
+    _reject_invalid_skill_db_conn(conn)
     conn.executescript(_SKILL_SCHEMA_SQL)
     conn.commit()
 

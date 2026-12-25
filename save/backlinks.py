@@ -23,6 +23,14 @@ from infra.memory_common import open_db, atomic_write
 logger = logging.getLogger(__name__)
 
 
+def insert_backlink(db, source_id: str, target_id: str) -> None:
+    """Insert a directed backlink edge via the centralized save/backlinks module."""
+    db.execute(
+        "INSERT OR IGNORE INTO backlinks (source_id, target_id) VALUES (?, ?)",
+        (source_id, target_id),
+    )
+
+
 def _auto_fts_backlinks(db, note_id: str, content: str, max_links: int = 3) -> None:
     """Create bidirectional backlinks based on FTS5 content overlap.
 

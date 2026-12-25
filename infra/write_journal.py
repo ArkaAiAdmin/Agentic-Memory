@@ -345,6 +345,7 @@ def _ensure_journal_columns(conn: sqlite3.Connection) -> None:
             fact_type       TEXT DEFAULT 'observation',
             defer_expensive INTEGER DEFAULT 1,
             context         TEXT DEFAULT 'generic',
+            data_subject_sub TEXT,
             metadata        TEXT,
             error           TEXT,
             retry_count     INTEGER DEFAULT 0,
@@ -356,8 +357,9 @@ def _ensure_journal_columns(conn: sqlite3.Connection) -> None:
         r[1]
         for r in conn.execute("PRAGMA table_info(journal_failed)").fetchall()
     }
-    if "metadata" not in failed_cols:
-        conn.execute("ALTER TABLE journal_failed ADD COLUMN metadata TEXT")
+    for _failed_col in ("data_subject_sub", "metadata"):
+        if _failed_col not in failed_cols:
+            conn.execute(f"ALTER TABLE journal_failed ADD COLUMN {_failed_col} TEXT")
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_journal_failed_note ON journal_failed(note_id)"
     )
@@ -702,16 +704,21 @@ def mark_retry(journal_path: Path, entry_id: int, error: str) -> int:
     backoff between attempts based on the returned count.
     """
     conn = _get_journal_conn(journal_path)
-    conn.execute(
-        "UPDATE write_journal SET status='pending', error=?, "
-        "retry_count = retry_count + 1, started_at=NULL, "
-        "processed_at=datetime('now') WHERE id=?",
-        (error[:500], entry_id),
-    )
-    row = conn.execute(
-        "SELECT retry_count FROM write_journal WHERE id=?", (entry_id,)
-    ).fetchone()
-    conn.commit()
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        conn.execute(
+            "UPDATE write_journal SET status='pending', error=?, "
+            "retry_count = retry_count + 1, started_at=NULL, "
+            "processed_at=datetime('now') WHERE id=?",
+            (error[:500], entry_id),
+        )
+        row = conn.execute(
+            "SELECT retry_count FROM write_journal WHERE id=?", (entry_id,)
+        ).fetchone()
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
     return int(row["retry_count"]) if row is not None else 0
 
 
@@ -721,26 +728,30 @@ def mark_dead_letter(journal_path: Path, entry_id: int, error: str) -> None:
     Used when an entry exhausts its retries (W3) or fails a hard
     validation (e.g. content-hash mismatch in W6).  The original row is
     deleted so it is never re-dispatched; the copy in ``journal_failed``
-    preserves the payload + error for operator inspection.  The material
-    caller is responsible for emitting the alert (see
-    ``materialize_journal_entry``).
+    preserves the payload, GDPR ``data_subject_sub``, ``metadata``, and error
+    for operator inspection.
     """
     conn = _get_journal_conn(journal_path)
-    conn.execute(
-        """INSERT INTO journal_failed
-           (original_id, note_id, agent_id, category, title_slug, content,
-            tags, pinned, is_global, importance, tenant_id,
-            epistemic_source, belief_status, asserting_agent_id, fact_type,
-            defer_expensive, context, metadata, error, retry_count, content_hash)
-           SELECT id, note_id, agent_id, category, title_slug, content,
-                  tags, pinned, is_global, importance, tenant_id,
-                  epistemic_source, belief_status, asserting_agent_id, fact_type,
-                  defer_expensive, context, metadata, ?, retry_count, content_hash
-           FROM write_journal WHERE id=?""",
-        (error[:500], entry_id),
-    )
-    conn.execute("DELETE FROM write_journal WHERE id=?", (entry_id,))
-    conn.commit()
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        conn.execute(
+            """INSERT INTO journal_failed
+               (original_id, note_id, agent_id, category, title_slug, content,
+                tags, pinned, is_global, importance, tenant_id,
+                epistemic_source, belief_status, asserting_agent_id, fact_type,
+                defer_expensive, context, data_subject_sub, metadata, error, retry_count, content_hash)
+               SELECT id, note_id, agent_id, category, title_slug, content,
+                      tags, pinned, is_global, importance, tenant_id,
+                      epistemic_source, belief_status, asserting_agent_id, fact_type,
+                      defer_expensive, context, data_subject_sub, metadata, ?, retry_count, content_hash
+               FROM write_journal WHERE id=?""",
+            (error[:500], entry_id),
+        )
+        conn.execute("DELETE FROM write_journal WHERE id=?", (entry_id,))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
 
 
 def verify_content_hash(content: str, stored_hash: str | None) -> bool:
@@ -764,9 +775,9 @@ def get_pending_by_agent(journal_path: Path, agent_id: str) -> list[dict[str, An
     conn = _get_journal_conn(journal_path)
     rows = conn.execute(
         "SELECT id, note_id, agent_id, category, title_slug, content, "
-        "tags, pinned, is_global, importance, "
+        "tags, pinned, is_global, importance, tenant_id, "
         "epistemic_source, belief_status, asserting_agent_id, fact_type, "
-        "defer_expensive, context, status, created_at "
+        "defer_expensive, context, data_subject_sub, metadata, status, created_at "
         "FROM write_journal WHERE agent_id=? AND status IN ('pending','processing') "
         "ORDER BY id",
         (agent_id,),
@@ -775,14 +786,15 @@ def get_pending_by_agent(journal_path: Path, agent_id: str) -> list[dict[str, An
 
 
 def get_entry_by_note_id(journal_path: Path, note_id: str) -> dict[str, Any] | None:
-    """Return a single entry by note_id, or None."""
+    """Return the latest entry by note_id, or None."""
     conn = _get_journal_conn(journal_path)
     row = conn.execute(
         "SELECT id, note_id, agent_id, category, title_slug, content, "
         "tags, pinned, is_global, importance, tenant_id, "
         "epistemic_source, belief_status, asserting_agent_id, fact_type, "
-        "defer_expensive, context, status, error, created_at, processed_at "
-        "FROM write_journal WHERE note_id=?",
+        "defer_expensive, context, data_subject_sub, metadata, "
+        "retry_count, content_hash, status, error, created_at, processed_at "
+        "FROM write_journal WHERE note_id=? ORDER BY id DESC LIMIT 1",
         (note_id,),
     ).fetchone()
     return dict(row) if row else None

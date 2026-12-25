@@ -288,13 +288,9 @@ def _backfill_drifted_subsystems(conn: AnyConnection, drifted: list[str]) -> dic
     # Backfill tiers
     if "tiers" in drifted:
         try:
-            count = 0
-            for nid in note_ids:
-                conn.execute(
-                    "UPDATE memories SET tier = CASE WHEN importance_score >= 4 THEN 'hot' WHEN importance_score >= 2 THEN 'warm' ELSE 'cold' END WHERE id = ? AND tier IS NULL",
-                    (nid,),
-                )
-                count += 1
+            from save.pipeline import backfill_null_tiers_for_ids
+
+            count = backfill_null_tiers_for_ids(conn, note_ids)
             conn.commit()
             stats["fixed"]["tiers"] = count
         except Exception as e:
@@ -304,12 +300,12 @@ def _backfill_drifted_subsystems(conn: AnyConnection, drifted: list[str]) -> dic
     # Backfill metadata
     if "metadata" in drifted:
         try:
+            from save.pipeline import update_memory_columns
+
             count = 0
             for nid in note_ids:
-                conn.execute(
-                    "UPDATE memories SET metadata = '{}' "
-                    "WHERE id = ? AND metadata IS NULL",
-                    (nid,),
+                update_memory_columns(
+                    conn, nid, {"metadata": "{}"}, require_null_columns=("metadata",)
                 )
                 count += 1
             conn.commit()
@@ -437,58 +433,10 @@ def _cleanup_orphaned_subsystem_data(
     except sqlite3.OperationalError:
         stats["orphaned_vec_keys"] = "no table"
 
-    # 4. Orphaned KG facts
-    try:
-        rows = conn.execute("""
-            SELECT COUNT(*) FROM kg_facts f
-            WHERE NOT EXISTS (SELECT 1 FROM memories m WHERE m.id = f.source_memory)
-        """).fetchone()
-        orphaned_facts = rows[0] if rows else 0
-        if orphaned_facts > 0 and not dry_run:
-            conn.execute("""
-                DELETE FROM kg_facts WHERE source_memory NOT IN
-                (SELECT id FROM memories)
-            """)
-        stats["orphaned_kg_facts"] = orphaned_facts
-    except sqlite3.OperationalError:
-        stats["orphaned_kg_facts"] = "no table"
+    # 4-6. Orphaned KG facts, edges, and entities via centralized cleanup
+    from save.cleanup import cleanup_orphaned_kg_rows
 
-    # 5. Orphaned KG edges (edges referencing entities with no other edges/facts)
-    try:
-        rows = conn.execute("""
-            SELECT COUNT(*) FROM kg_edges e
-            WHERE NOT EXISTS (SELECT 1 FROM kg_entities ent WHERE ent.id = e.source_id)
-               OR NOT EXISTS (SELECT 1 FROM kg_entities ent WHERE ent.id = e.target_id)
-        """).fetchone()
-        orphaned_edges = rows[0] if rows else 0
-        if orphaned_edges > 0 and not dry_run:
-            conn.execute("""
-                DELETE FROM kg_edges WHERE source_id NOT IN (SELECT id FROM kg_entities)
-                   OR target_id NOT IN (SELECT id FROM kg_entities)
-            """)
-        stats["orphaned_kg_edges"] = orphaned_edges
-    except sqlite3.OperationalError:
-        stats["orphaned_kg_edges"] = "no table"
-
-    # 6. Orphaned KG entities (no remaining edges or facts)
-    try:
-        rows = conn.execute("""
-            SELECT COUNT(*) FROM kg_entities e
-            WHERE NOT EXISTS (SELECT 1 FROM kg_edges e2 WHERE e2.source_id = e.id OR e2.target_id = e.id)
-              AND NOT EXISTS (SELECT 1 FROM kg_facts f WHERE f.subject = e.name)
-        """).fetchone()
-        orphaned_entities = rows[0] if rows else 0
-        if orphaned_entities > 0 and not dry_run:
-            conn.execute("""
-                DELETE FROM kg_entities WHERE id IN (
-                    SELECT e.id FROM kg_entities e
-                    WHERE NOT EXISTS (SELECT 1 FROM kg_edges e2 WHERE e2.source_id = e.id OR e2.target_id = e.id)
-                      AND NOT EXISTS (SELECT 1 FROM kg_facts f WHERE f.subject = e.name)
-                )
-            """)
-        stats["orphaned_kg_entities"] = orphaned_entities
-    except sqlite3.OperationalError:
-        stats["orphaned_kg_entities"] = "no table"
+    stats.update(cleanup_orphaned_kg_rows(conn, dry_run=dry_run))
 
     if not dry_run:
         conn.commit()
@@ -584,9 +532,12 @@ def run_heartbeat(
             if _TIER_ORDER.get(new_tier, 0) > _TIER_ORDER.get(current_tier, 0):
                 promoted += 1
             if not dry_run:
-                conn.execute(
-                    "UPDATE memories SET tier = ?, importance_score = ? WHERE id = ?",
-                    (new_tier, importance, memory_id),
+                from save.pipeline import update_memory_columns
+
+                update_memory_columns(
+                    conn,
+                    memory_id,
+                    {"tier": new_tier, "importance_score": importance},
                 )
 
         # Auto-archive: cold + low importance + old enough
@@ -597,9 +548,12 @@ def run_heartbeat(
             if age_days >= _ARCHIVE_MIN_AGE_DAYS:
                 archived += 1
                 if not dry_run:
-                    conn.execute(
-                        "UPDATE memories SET tier = 'cold', importance_score = ? WHERE id = ?",
-                        (importance, memory_id),
+                    from save.pipeline import update_memory_columns
+
+                    update_memory_columns(
+                        conn,
+                        memory_id,
+                        {"tier": "cold", "importance_score": importance},
                     )
 
         evaluated += 1
@@ -665,9 +619,10 @@ def archive_low_importance(
 
         archived += 1
         if not dry_run:
-            conn.execute(
-                "UPDATE memories SET tier = 'cold', importance_score = ? WHERE id = ?",
-                (imp, memory_id),
+            from save.pipeline import update_memory_columns
+
+            update_memory_columns(
+                conn, memory_id, {"tier": "cold", "importance_score": imp}
             )
 
     if not dry_run:

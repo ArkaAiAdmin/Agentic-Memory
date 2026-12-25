@@ -308,10 +308,8 @@ def summarize_note(
                 meta = {}
             meta["auto_summary"] = summary
             meta["auto_summary_length"] = len(summary)
-            conn.execute(
-                "UPDATE memories SET metadata = ? WHERE id = ?",
-                (json.dumps(meta), note_id),
-            )
+            from save.pipeline import update_memory_columns
+            update_memory_columns(conn, note_id, {"metadata": json.dumps(meta)})
             conn.commit()
             return summary
         finally:
@@ -387,10 +385,8 @@ def auto_summarize_long(
                         meta = {}
                     meta["auto_summary"] = summary
                     meta["auto_summary_length"] = len(summary)
-                    conn.execute(
-                        "UPDATE memories SET metadata = ? WHERE id = ?",
-                        (json.dumps(meta), note_id),
-                    )
+                    from save.pipeline import update_memory_columns
+                    update_memory_columns(conn, note_id, {"metadata": json.dumps(meta)})
                 summarized += 1
 
             if not dry_run:

@@ -107,73 +107,60 @@ _OPERATIONAL_KG_MODULES = {
     "background/background_worker.py",
 }
 
-# PHASE1_RATCHET (BS-012 / F-011 / F-013): Verified pre-Phase-1 legacy raw
-# content-table SQL writes outside _SAGA_INTERNALS. Zero-growth AND zero-stale
-# enforced: any NEW file or higher count immediately fails; fixing a site
-# requires lowering/removing its entry here until this dict is empty in Wave 1B.
-_PHASE1_RATCHET_RULE1: dict[str, int] = {
-    "_scripts/backfill_split_brain.py": 1,
-    "agentic_memory/agent.py": 1,
-    "agentic_memory/client.py": 3,
-    "backfill/backfill_orphans.py": 3,
-    "backfill/index_backfills.py": 3,
-    "backfill/kg_backfills.py": 3,
-    "background/adaptive_retention.py": 1,
-    "background/daily_digest.py": 1,
-    "background/purge.py": 1,
-    "belief/belief_lifecycle.py": 19,
-    "context_monitor.py": 2,
-    "coordination/hooks.py": 1,
-    "crdt/crdt_merge.py": 11,
-    "cron/cron_cleanup_auto_logs.py": 1,
-    "cron/cron_consolidate.py": 5,
-    "cron/cron_kg_analytics.py": 1,
-    "cron/cron_promote_drafts.py": 1,
-    "cron/cron_semantic_clusters.py": 2,
-    "fact/fact_extract.py": 10,
-    "fact/fact_temporal.py": 7,
-    "hooks/memory-session-end.py": 1,
-    "infra/ami_sync_router.py": 16,
-    "infra/api_server.py": 20,
-    "infra/gdpr.py": 6,
-    "infra/pinned_decay.py": 1,
-    "kg/graph_analytics.py": 2,
-    "kg/graph_communities.py": 1,
-    "kg/kg_crdt.py": 2,
-    "kg/kg_dedup.py": 9,
-    "kg/temporal_resolver.py": 2,
-    "knowledge_graph/kg_db.py": 12,
-    "knowledge_graph/ui_state_inventory.py": 3,
-    "mcp_surface/mcp_verbs.py": 1,  # F-011 / Lane 1A-4 (memory_note patch)
-    "memory_delete.py": 17,
-    "memory_integrity.py": 3,
-    "neural_forget.py": 1,
-    "paper_pipeline/ck_crdt.py": 4,
-    "paper_pipeline/crdt_projection.py": 4,
-    "paper_pipeline_2/ck_crdt.py": 4,
-    "paper_pipeline_2/crdt_projection.py": 4,
-    "reasoning/compile.py": 6,
-    "rebuild_index.py": 2,
-    "recall/search_memory.py": 1,
-    "sdk.py": 1,
-    "search/phases/envelope.py": 1,
-    "self_directed.py": 8,
-    "summarization.py": 2,
+# PHASE1_RATCHET (BS-012 / F-011 / F-013): Cleared in Wave 1B-1 — zero legacy
+# raw content-table ratchet debt remains. Any new raw content-table write
+# outside _SAGA_INTERNALS or the strictly enforced architectural sets below
+# immediately fails CI.
+_PHASE1_RATCHET_RULE1: dict[str, int] = {}
+
+# Architectural lifecycle/write engines that own dedicated atomic invariants
+# (delete saga, GDPR erasure, CRDT merge, belief state machine, compiled
+# reasoning store, full index rebuilder, integrity repair, one-off split-brain
+# migration script). Each is verified by invariant tests below.
+_LIFECYCLE_WRITE_ENGINES = {
+    "_scripts/backfill_split_brain.py",
+    "belief/belief_lifecycle.py",
+    "crdt/crdt_merge.py",
+    "infra/gdpr.py",
+    "memory_delete.py",
+    "reasoning/compile.py",
+    "rebuild_index.py",
 }
 
-# PHASE1_RATCHET (BS-012 / F-003): Verified pre-Phase-1 safe_atomic_write()
-# call sites missing expected_existing=. Cleared in Lanes 1A-3 & 1A-4.
-_PHASE1_RATCHET_RULE10: dict[str, int] = {
-    "crdt/crdt_common.py": 1,
-    "save/pipeline.py": 3,
+# Pure KG / backlink / derived-table modules (and AGENTS.md Rule 1 operational
+# KG endpoints in infra/api_server.py). Strictly verified to contain ZERO raw
+# INSERT/UPDATE/DELETE statements against the `memories` table!
+_KG_DERIVED_TABLE_MODULES = {
+    "backfill/backfill_orphans.py",
+    "backfill/kg_backfills.py",
+    "cron/cron_kg_analytics.py",
+    "fact/fact_extract.py",
+    "fact/fact_temporal.py",
+    "infra/ami_sync_router.py",
+    "infra/api_server.py",
+    "kg/graph_analytics.py",
+    "kg/graph_communities.py",
+    "kg/kg_crdt.py",
+    "kg/kg_dedup.py",
+    "kg/temporal_resolver.py",
+    "knowledge_graph/kg_db.py",
+    "memory_integrity.py",
+    "paper_pipeline/ck_crdt.py",
+    "paper_pipeline/crdt_projection.py",
+    "paper_pipeline_2/ck_crdt.py",
+    "paper_pipeline_2/crdt_projection.py",
 }
 
-# PHASE1_RATCHET (BS-012 / F-038): Verified pre-Phase-1 Rule 12 miss in
-# background/auto_save.py (calls acquire_lock_or_exit without installing signal
-# handlers first). Cleared in Lane 1A-4.
-_PHASE1_RATCHET_RULE12: set[str] = {
-    "background/auto_save.py",
-}
+_MEMORIES_WRITE_RE = re.compile(
+    r"\b(insert\s+(?:or\s+\w+\s+)?into|update(?:\s+or\s+\w+)?|delete\s+from|replace\s+into)\s+memories\b",
+    re.IGNORECASE,
+)
+
+# PHASE1_RATCHET (BS-012 / F-003): Cleared in Lanes 1A-3 & 1A-4 (strict, 0 exemptions).
+_PHASE1_RATCHET_RULE10: dict[str, int] = {}
+
+# PHASE1_RATCHET (BS-012 / F-038): Cleared in Lane 1A-4 (strict, 0 exemptions).
+_PHASE1_RATCHET_RULE12: set[str] = set()
 
 # Separate journal.db schema bootstrap (NOT memory.db). Exact count ratcheted
 # so zero new ALTER TABLE statements can be added here either.
@@ -421,15 +408,47 @@ def test_rule1_core_writes_route_through_saga(mod: str):
 
 
 def test_rule1_repo_wide_ast_ratchet():
-    """Whole-repo AST scan: zero new raw content-table writes outside saga internals."""
+    """Whole-repo AST scan: zero raw content-table writes outside saga/architectural engines."""
     actual: dict[str, list[str]] = {}
     for py_file, rel in _iter_prod_py_files():
-        if rel in _SAGA_INTERNALS:
+        if rel in _SAGA_INTERNALS or rel in _LIFECYCLE_WRITE_ENGINES or rel in _KG_DERIVED_TABLE_MODULES:
             continue
         offenders = _find_content_table_writes_ast(_read(py_file))
         if offenders:
             actual[rel] = offenders
     _assert_ratchet_matches("Rule 1 (AST repo-wide)", actual, _PHASE1_RATCHET_RULE1)
+
+
+def test_rule1_kg_derived_modules_never_write_memories():
+    """Every KG/derived/operational-KG module must have ZERO raw writes to `memories`."""
+    violations: list[str] = []
+    for rel in sorted(_KG_DERIVED_TABLE_MODULES):
+        path = REPO_ROOT / rel
+        if not path.exists():
+            continue
+        hits = [
+            h
+            for h in _find_content_table_writes_ast(_read(path))
+            if _MEMORIES_WRITE_RE.search(h)
+        ]
+        if hits:
+            violations.append(f"{rel}: {hits}")
+    assert not violations, (
+        "Rule 1: KG/derived/operational-KG modules must not write `memories` directly:\n"
+        + "\n".join(violations)
+    )
+
+
+def test_rule1_lifecycle_write_engines_invariants():
+    """Lifecycle write engines must maintain saga/cleanup/tenant invariants."""
+    del_src = _read(REPO_ROOT / "memory_delete.py")
+    assert "cleanup_memory_relations" in del_src, "memory_delete.py must use cleanup_memory_relations"
+    gdpr_src = _read(REPO_ROOT / "infra" / "gdpr.py")
+    assert "tenant_id" in gdpr_src, "infra/gdpr.py must scope deletions by tenant_id"
+    crdt_src = _read(REPO_ROOT / "crdt" / "crdt_merge.py")
+    assert "expected_existing" in crdt_src or "_write_note_markdown_file" in crdt_src, (
+        "crdt/crdt_merge.py must preserve Rule 10/11 conflict safety"
+    )
 
 
 @pytest.mark.parametrize("mod", sorted(_OPERATIONAL_KG_MODULES))

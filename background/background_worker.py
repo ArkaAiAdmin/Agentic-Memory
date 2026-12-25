@@ -408,43 +408,95 @@ def handle_evidence_chain_staleness(
         raise RuntimeError(f"evidence_chain_staleness failed: {e}") from e
 
 
+_ALLOWED_SCRIPT_ENV_KEYS: frozenset[str] = frozenset({
+    "MEMORY_DRY_RUN",
+    "MEMORY_CRON_DRY_RUN",
+    "MEMORY_LOG_LEVEL",
+    "LOG_LEVEL",
+    "MEMORY_BATCH_SIZE",
+    "MEMORY_CRON_LIMIT",
+    "MEMORY_TENANT_ID",
+    "MEMORY_CRON_TENANT_ID",
+})
+_MAX_SCRIPT_ARGS = 64
+_MAX_SCRIPT_ARG_LEN = 4096
+_MAX_SCRIPT_TIMEOUT_S = 3600
+
+
 def handle_run_script(
     payload: dict, conn: AnyConnection, db_path: Path
 ) -> str:
-    """Run a cron script as a subprocess.
+    """Run an allowlisted cron script as a subprocess.
 
     Payload fields:
-      script: relative path to the script (from repo root), e.g. "cron/cron_consolidate.py"
+      script: relative path to an allowlisted script in CRON_SCRIPT_MAP
       args: list of CLI args (optional, default [])
-      env: dict of extra env vars (optional)
-      timeout: seconds (optional, default 300)
+      env: dict of allowlisted extra env vars (optional)
+      timeout: seconds in [1, 3600] (optional, default 300)
 
     If ``task_type`` matches an entry in ``CRON_SCRIPT_MAP`` (e.g.
     ``cron_consolidate``), the script path is resolved automatically
     from the map and the explicit ``script`` field is not required.
     """
     script_rel = payload.get("script", "")
-    # Resolve from CRON_SCRIPT_MAP if the payload didn't specify a script.
     if not script_rel:
-        # payload['task_type'] is not passed here; we rely on the
-        # caller setting `script` explicitly when using the generic
-        # run_script handler.  For cron-style task types, callers
-        # should use the mapped handler directly or pass script via
-        # the CRON_SCRIPT_MAP lookup in enqueue_task.py.
         raise ValueError("missing 'script' in payload")
-    # Resolve script path relative to repo root (parent of background/)
+    if not isinstance(script_rel, str) or "\x00" in script_rel:
+        raise ValueError("invalid 'script' in payload")
+    rel_path = Path(script_rel)
+    if rel_path.is_absolute() or ".." in rel_path.parts:
+        raise ValueError(f"script path not allowed (traversal): {script_rel!r}")
+    normalized_rel = rel_path.as_posix()
+    allowed_scripts = frozenset(Path(v).as_posix() for v in CRON_SCRIPT_MAP.values())
+    if normalized_rel not in allowed_scripts:
+        raise ValueError(f"script not found in allowlist: {script_rel!r}")
+
     repo_root = Path(__file__).resolve().parent.parent
-    script = repo_root / script_rel
-    if not script.exists():
-        raise RuntimeError(f"script not found: {script}")
+    script = (repo_root / normalized_rel).resolve()
+    if not script.is_relative_to(repo_root) or script == repo_root:
+        raise ValueError(f"script path escapes repo root: {script_rel!r}")
+    if not script.is_file():
+        raise RuntimeError(f"script not found: {script.name}")
+
     venv_py = Path(sys.executable)
     if not venv_py.exists():
         raise RuntimeError(f"venv python not found at {venv_py}")
-    extra_args = payload.get("args", [])
-    timeout = int(payload.get("timeout", 300))
+
+    raw_args = payload.get("args", [])
+    if not isinstance(raw_args, (list, tuple)):
+        raise ValueError("script 'args' must be a list of strings")
+    if len(raw_args) > _MAX_SCRIPT_ARGS:
+        raise ValueError(f"too many script args (max {_MAX_SCRIPT_ARGS})")
+    extra_args: list[str] = []
+    for arg in raw_args:
+        if not isinstance(arg, str) or "\x00" in arg or len(arg) > _MAX_SCRIPT_ARG_LEN:
+            raise ValueError("invalid script argument")
+        extra_args.append(arg)
+
+    raw_timeout = payload.get("timeout", 300)
+    if isinstance(raw_timeout, bool):
+        raise ValueError("invalid script timeout")
+    try:
+        timeout = int(raw_timeout)
+    except (ValueError, TypeError) as exc:
+        raise ValueError("invalid script timeout") from exc
+    if timeout < 1 or timeout > _MAX_SCRIPT_TIMEOUT_S:
+        raise ValueError(f"script timeout must be between 1 and {_MAX_SCRIPT_TIMEOUT_S}")
+
+    raw_env = payload.get("env", {})
+    if raw_env is None:
+        raw_env = {}
+    if not isinstance(raw_env, dict):
+        raise ValueError("script 'env' must be a dict")
     env = os.environ.copy()
-    env.update(payload.get("env", {}))
+    for key, val in raw_env.items():
+        if not isinstance(key, str) or key not in _ALLOWED_SCRIPT_ENV_KEYS:
+            raise ValueError(f"disallowed env override key: {key!r}")
+        if not isinstance(val, str) or "\x00" in val:
+            raise ValueError(f"invalid env value for key: {key!r}")
+        env[key] = val
     env["MEMORY_DB_PATH"] = str(db_path)
+
     result = subprocess.run(
         [str(venv_py), str(script), *extra_args],
         capture_output=True,

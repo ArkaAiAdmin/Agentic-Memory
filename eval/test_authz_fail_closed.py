@@ -100,7 +100,8 @@ def test_gdpr_erase_ignores_body_tenant(monkeypatch):
             self._principal = Principal(id="acme-admin", kind="user", tenant_id="acme")
             self._principal_id = "acme-admin"
             self.server = types.SimpleNamespace(
-                db_path=str(Path(tempfile.mktemp(suffix=".db")))
+                db_path=str(Path(tempfile.mktemp(suffix=".db"))),
+                bump_write_epoch=lambda *a, **kw: None,
             )
             self._req = {"data_subject_sub": "x@y.com", "tenant_id": "globex"}
             self.result = None

@@ -63,31 +63,29 @@ def check_permission(
     """Check if *principal_id* has permission for *resource*+*action*.
 
     Evaluation order (highest priority first):
-      1. ACL overrides — explicit per-principal grant/deny.
-      2. Policies via role bindings — role → (resource, action, effect).
+      1. ACL overrides — explicit per-principal grant/deny (deny beats allow).
+      2. Policies via role bindings — explicit deny beats allow.
       3. Default: **deny**.
 
-    A deny in ACL overrides always wins over a policy allow.
+    A deny in ACL overrides or role policies always wins over any allow.
     """
-    # 1. ACL overrides (explicit grant/deny)
+    # 1. ACL overrides (explicit grant/deny; deny always wins over allow)
     try:
-        row = conn.execute(
+        rows = conn.execute(
             "SELECT effect FROM acl_overrides "
-            "WHERE principal_id = ? AND resource_id = ? AND action = ? "
-            "LIMIT 1",
+            "WHERE principal_id = ? AND resource_id = ? AND action = ?",
             (principal_id, resource, action),
-        ).fetchone()
-        if row:
-            return bool(row[0] == "allow")
+        ).fetchall()
+        if rows:
+            effects = {str(r[0]).strip().lower() for r in rows if r[0] is not None}
+            if "deny" in effects:
+                return False
+            return "allow" in effects
     except Exception as exc:
         # acl_overrides table may not exist yet — treat as no override.
         logger.debug("acl_overrides query failed (table may not exist): %s", exc)
 
-    # Built-in system/admin/ami/default/test-agent principals have full access unless explicitly denied in ACL
-    if str(principal_id).lower() in ("system", "admin", "ami", "default", "test-agent", "local"):
-        return True
-
-    # 2. Policies via role bindings (deny policies are excluded)
+    # 2. Policies via role bindings (explicit deny always wins over allow)
     try:
         # Check if policies table has an 'effect' column
         has_effect = any(
@@ -95,13 +93,25 @@ def check_permission(
             for col in conn.execute("PRAGMA table_info(policies)").fetchall()
         )
         if has_effect:
+            deny_row = conn.execute(
+                "SELECT 1 FROM role_bindings rb "
+                "JOIN policies p ON p.role_id = rb.role_id "
+                "WHERE rb.principal_id = ? "
+                "  AND (p.resource = ? OR p.resource = '*' OR ? LIKE p.resource || '/%') "
+                "  AND (p.action = ? OR p.action = '*') "
+                "  AND LOWER(p.effect) = 'deny' "
+                "LIMIT 1",
+                (principal_id, resource, resource, action),
+            ).fetchone()
+            if deny_row is not None:
+                return False
             row = conn.execute(
                 "SELECT 1 FROM role_bindings rb "
                 "JOIN policies p ON p.role_id = rb.role_id "
                 "WHERE rb.principal_id = ? "
                 "  AND (p.resource = ? OR p.resource = '*' OR ? LIKE p.resource || '/%') "
                 "  AND (p.action = ? OR p.action = '*') "
-                "  AND (p.effect IS NULL OR p.effect != 'deny') "
+                "  AND (p.effect IS NULL OR LOWER(p.effect) = 'allow') "
                 "LIMIT 1",
                 (principal_id, resource, resource, action),
             ).fetchone()

@@ -116,7 +116,24 @@ def _capture_pre_state_main(conn: AnyConnection, note_id: str) -> Optional[dict]
     }
 
 
-from crdt.crdt_common import _write_note_markdown_file
+from crdt.crdt_common import _write_note_markdown_file, resolve_safe_source_path
+
+
+def _snapshot_markdown_content(memory_root: Path, source_file: str) -> str | None:
+    """Read current on-disk markdown content for Rule 10 conflict detection."""
+    try:
+        md_path = resolve_safe_source_path(memory_root, source_file, ensure_md=True)
+    except ValueError:
+        return None
+    if not md_path.exists():
+        return ""
+    try:
+        return md_path.read_text(encoding="utf-8")
+    except Exception as read_exc:
+        logger.warning(
+            "crdt_save: failed to snapshot existing .md %s: %s", md_path, read_exc
+        )
+        return None
 
 
 def crdt_save(
@@ -130,6 +147,7 @@ def crdt_save(
     remote_vv_str: str = "",
     remote_logical_clock: int = 0,
     conflict_policy: Optional[str] = None,
+    tenant_id: Optional[str] = None,
 ) -> dict:
     """Save a memory note with CRDT conflict resolution.
 
@@ -201,7 +219,58 @@ def crdt_save(
     # tenant_memories TEMP VIEW. This is required by the saga undo
     # DELETE statements (which use tenant_id=tenant_id()) and by
     # _capture_pre_state_main (which reads from tenant_memories).
-    _tid = os.environ.get("MEMORY_CRON_TENANT_ID") or os.environ.get("MEMORY_TENANT_ID") or "default"
+    _tid = (
+        tenant_id
+        or os.environ.get("MEMORY_CRON_TENANT_ID")
+        or os.environ.get("MEMORY_TENANT_ID")
+        or "default"
+    )
+
+    # SEC-003: validate source_file (or fallback note_id) stays strictly
+    # beneath memory_root before any DB mutation or field-CRDT delegation.
+    effective_source = source_file or note_id
+    try:
+        resolve_safe_source_path(db_path.parent, effective_source, ensure_md=True)
+    except ValueError as path_exc:
+        logger.warning(
+            "crdt_save: rejected unsafe source_file from %s for %s: %s",
+            remote_agent_id,
+            note_id,
+            path_exc,
+        )
+        return {
+            "applied": False,
+            "rejected": True,
+            "conflict": False,
+            "policy_used": None,
+            "archived_id": None,
+            "conflict_id": None,
+        }
+
+    # SEC-010: refuse cross-tenant PK collisions before delegating or writing.
+    try:
+        with open_db(db_path, timeout=10.0, tenant_id=_tid) as _owner_conn:
+            _owner_row = _owner_conn.execute(
+                "SELECT tenant_id FROM memories WHERE id = ?",
+                (note_id,),
+            ).fetchone()
+            if _owner_row is not None and _owner_row[0] != _tid:
+                logger.warning(
+                    "crdt_save: rejected cross-tenant write for %s (owner=%s, caller=%s)",
+                    note_id,
+                    _owner_row[0],
+                    _tid,
+                )
+                return {
+                    "applied": False,
+                    "rejected": True,
+                    "conflict": False,
+                    "policy_used": None,
+                    "archived_id": None,
+                    "conflict_id": None,
+                }
+    except Exception as _owner_exc:
+        logger.debug("crdt_save: owner tenant check skipped: %s", _owner_exc)
 
     # P0-1 fix (2026-07-03): scan remote content for prompt injection
     # before any DB mutation. This closes the CRDT injection bypass where
@@ -323,6 +392,18 @@ def crdt_save(
         pre_existing_main = _capture_pre_state_main(conn, note_id)
         pre_existing_conflict = _capture_pre_state_main(
             conn, f"{note_id}__conflict_{remote_agent_id}"
+        )
+        pre_md_source = (
+            str(pre_existing_main["source_file"])
+            if pre_existing_main and pre_existing_main.get("source_file")
+            else effective_source
+        )
+        pre_existing_md = _snapshot_markdown_content(db_path.parent, pre_md_source)
+        pre_existing_conflict_md = _snapshot_markdown_content(
+            db_path.parent,
+            str(pre_existing_conflict["source_file"])
+            if pre_existing_conflict and pre_existing_conflict.get("source_file")
+            else effective_source,
         )
 
         from infra.saga import Saga, SagaStep, SagaError
@@ -570,6 +651,7 @@ def crdt_save(
                     note_id=note_id,
                     content=content,
                     conn=conn,
+                    expected_existing=pre_existing_md,
                 )
                 if conflict_id:
                     # Coexist branch: also write the conflict .md.
@@ -583,6 +665,7 @@ def crdt_save(
                             note_id=conflict_id,
                             content=_row[0],
                             conn=conn,
+                            expected_existing=pre_existing_conflict_md,
                         )
             return {
                 "applied": applied,
@@ -697,6 +780,8 @@ def crdt_sync_all(
     remote_agent_id: str,
     local_agent_id: str,
     remote_notes: dict[str, tuple[str, str, int, str, int]],
+    *,
+    tenant_id: Optional[str] = None,
 ) -> dict:
     """Bulk-sync multiple notes from a remote agent.
 
@@ -725,6 +810,7 @@ def crdt_sync_all(
             source_file,
             remote_vv_str=remote_vv,
             remote_logical_clock=remote_clock,
+            tenant_id=tenant_id,
         )
         if r["applied"]:
             results["applied"] += 1

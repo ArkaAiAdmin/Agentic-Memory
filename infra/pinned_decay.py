@@ -142,9 +142,10 @@ def check(dry_run: bool = True, db_path: Optional[Path] = None) -> dict:
 
         unpinned_ids = []
         if auto_unpin and not dry_run:
-            for m in auto_unpin:
-                conn.execute("UPDATE memories SET pinned = 0 WHERE id = ?", (m["id"],))
-                unpinned_ids.append(m["id"])
+            from save.pipeline import update_memory_columns_batch
+
+            unpinned_ids = [m["id"] for m in auto_unpin]
+            update_memory_columns_batch(conn, unpinned_ids, {"pinned": 0})
             conn.commit()
 
         pinned_total = len(metrics)

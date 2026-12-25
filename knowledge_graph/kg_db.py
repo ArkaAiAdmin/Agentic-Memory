@@ -23,6 +23,29 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def _resolve_tenant_id(conn: AnyConnection | None, tenant_id: str | None) -> str:
+    """Resolve effective tenant ID for KG DB operations, failing closed to 'default'."""
+    if tenant_id:
+        return str(tenant_id)
+    try:
+        from agent_context import get_agent
+
+        ctx = get_agent()
+        ctx_tenant = getattr(ctx, "tenant_id", None) or getattr(ctx, "agent_id", None)
+        if ctx_tenant and ctx_tenant != "default":
+            return str(ctx_tenant)
+    except Exception:
+        pass
+    if conn is not None:
+        try:
+            row = conn.execute("SELECT tenant_id()").fetchone()
+            if row and row[0]:
+                return str(row[0])
+        except Exception:
+            pass
+    return "default"
+
+
 def _get_edge_weight_params() -> tuple[float, float]:
     try:
         from infra._lazy_imports import get_config
@@ -208,6 +231,15 @@ def _upsert_edge(
 
     source_id = resolve_entity_id(conn, source_id)
     target_id = resolve_entity_id(conn, target_id)
+    for label, eid in (("source", source_id), ("target", target_id)):
+        owner = conn.execute(
+            "SELECT tenant_id FROM kg_entities WHERE id = ?",
+            (eid,),
+        ).fetchone()
+        if owner is not None and owner[0] != tenant_id:
+            raise ValueError(
+                f"Cross-tenant KG edge redirect rejected for {label}_id={eid}"
+            )
     row = conn.execute(
         "SELECT id FROM kg_edges WHERE source_id = ? AND target_id = ? AND relation = ? AND invalid_at IS NULL AND tenant_id = ?",
         (source_id, target_id, relation, tenant_id),
@@ -242,17 +274,18 @@ def _upsert_edge(
                 )
 
 
-def invalidate_edge(conn: AnyConnection, edge_id: int) -> bool:
-    """Mark an edge as invalid (soft delete). Returns True if an edge was invalidated.
-
-    After invalidation, a new version of the same (source, target, relation)
-    can be inserted because the partial index only covers current edges
-    (WHERE invalid_at IS NULL).
-    """
+def invalidate_edge(
+    conn: AnyConnection,
+    edge_id: int,
+    tenant_id: str | None = None,
+) -> bool:
+    """Mark a tenant-owned edge as invalid (soft delete). Returns True if invalidated."""
+    resolved_tenant = _resolve_tenant_id(conn, tenant_id)
     try:
         cur = conn.execute(
-            "UPDATE kg_edges SET invalid_at = datetime('now') WHERE id = ? AND invalid_at IS NULL",
-            (edge_id,),
+            "UPDATE kg_edges SET invalid_at = datetime('now') "
+            "WHERE id = ? AND tenant_id = ? AND invalid_at IS NULL",
+            (edge_id, resolved_tenant),
         )
         return (cur.rowcount or 0) > 0
     except Exception:
@@ -261,20 +294,25 @@ def invalidate_edge(conn: AnyConnection, edge_id: int) -> bool:
 
 
 def get_active_edges_for_entity(
-    conn: AnyConnection, entity_id: int, limit: int = 50
+    conn: AnyConnection,
+    entity_id: int,
+    limit: int = 50,
+    tenant_id: str | None = None,
 ) -> list[dict]:
-    """Get only non-invalidated edges for an entity."""
+    """Get only non-invalidated edges for an entity within a single tenant."""
+    resolved_tenant = _resolve_tenant_id(conn, tenant_id)
     edges = conn.execute(
         """SELECT e.id, s.name, s.entity_type, e.relation,
                   t.name, t.entity_type, e.weight
            FROM kg_edges e
-           JOIN kg_entities s ON e.source_id = s.id
-           JOIN kg_entities t ON e.target_id = t.id
+           JOIN kg_entities s ON e.source_id = s.id AND s.tenant_id = ?
+           JOIN kg_entities t ON e.target_id = t.id AND t.tenant_id = ?
            WHERE (e.source_id = ? OR e.target_id = ?)
+             AND e.tenant_id = ?
              AND e.invalid_at IS NULL
            ORDER BY e.weight DESC
            LIMIT ?""",
-        (entity_id, entity_id, limit),
+        (resolved_tenant, resolved_tenant, entity_id, entity_id, resolved_tenant, limit),
     ).fetchall()
     return [
         {
@@ -290,7 +328,12 @@ def get_active_edges_for_entity(
     ]
 
 
-def index_kg_for_memory(conn: AnyConnection, memory_id: str, content: str) -> dict:
+def index_kg_for_memory(
+    conn: AnyConnection,
+    memory_id: str,
+    content: str,
+    tenant_id: str | None = None,
+) -> dict:
     """Extract and index entities/relations from a memory note.
 
     Returns stats: {"entities": N, "relations": N, "regex_count": R,
@@ -394,11 +437,12 @@ def index_kg_for_memory(conn: AnyConnection, memory_id: str, content: str) -> di
         except Exception as cache_exc:
             logger.debug("KG extraction cache write failed: %s", cache_exc)
 
+    resolved_tenant = _resolve_tenant_id(conn, tenant_id)
     now = time.time()
     entity_ids = {}
     entity_count = 0
     for name, etype in entities:
-        eid = _upsert_entity(conn, name, etype, now)
+        eid = _upsert_entity(conn, name, etype, now, tenant_id=resolved_tenant)
         entity_ids[name.lower().strip()] = eid
         entity_count += 1
     stats["entities"] = entity_count
@@ -416,8 +460,8 @@ def index_kg_for_memory(conn: AnyConnection, memory_id: str, content: str) -> di
                 p = item[1]
                 o = item[2]
                 # Clean and upsert subject & object entities
-                sid = _upsert_entity(conn, s, "concept", now)
-                oid = _upsert_entity(conn, o, "concept", now)
+                sid = _upsert_entity(conn, s, "concept", now, tenant_id=resolved_tenant)
+                oid = _upsert_entity(conn, o, "concept", now, tenant_id=resolved_tenant)
                 
                 # Check for Markdown/filepath filtering (same as entities)
                 s_lower = s.lower().strip()
@@ -427,7 +471,7 @@ def index_kg_for_memory(conn: AnyConnection, memory_id: str, content: str) -> di
                     continue
                 
                 # Upsert directed relation edge
-                _upsert_edge(conn, sid, oid, p, now, context="")
+                _upsert_edge(conn, sid, oid, p, now, context="", tenant_id=resolved_tenant)
                 relation_count += 1
             llm_relations_extracted = True
         except Exception as e:
@@ -462,12 +506,14 @@ def index_kg_for_memory(conn: AnyConnection, memory_id: str, content: str) -> di
 
         # Batch upsert all co_occurs edges
         if all_pairs:
-            # Check existing edges in batch
+            # Check existing edges in batch scoped to tenant
             placeholders = ",".join("(?, ?)" for _ in all_pairs)
             flat_params = [p for pair in all_pairs for p in (pair[0], pair[1])]
             existing = conn.execute(
-                f"SELECT source_id, target_id FROM kg_edges WHERE (source_id, target_id) IN ({placeholders}) AND relation = 'co_occurs'",
-                flat_params,
+                f"SELECT source_id, target_id FROM kg_edges "
+                f"WHERE (source_id, target_id) IN ({placeholders}) "
+                f"AND relation = 'co_occurs' AND tenant_id = ?",
+                [*flat_params, resolved_tenant],
             ).fetchall()
             existing_pairs = {(row[0], row[1]) for row in existing}
 
@@ -475,8 +521,9 @@ def index_kg_for_memory(conn: AnyConnection, memory_id: str, content: str) -> di
             if new_pairs:
                 now_ts = now
                 conn.executemany(
-                    "INSERT INTO kg_edges (source_id, target_id, relation, created_at, valid_at) VALUES (?, ?, 'co_occurs', ?, ?)",
-                    [(p[0], p[1], now_ts, now_ts) for p in new_pairs],
+                    "INSERT INTO kg_edges (source_id, target_id, relation, created_at, valid_at, tenant_id) "
+                    "VALUES (?, ?, 'co_occurs', ?, ?, ?)",
+                    [(p[0], p[1], now_ts, now_ts, resolved_tenant) for p in new_pairs],
                 )
                 relation_count += len(new_pairs)
             # Update weight for existing pairs
@@ -484,8 +531,9 @@ def index_kg_for_memory(conn: AnyConnection, memory_id: str, content: str) -> di
             if update_pairs:
                 inc, cap = _get_edge_weight_params()
                 conn.executemany(
-                    "UPDATE kg_edges SET weight = MIN(weight + ?, ?) WHERE source_id = ? AND target_id = ? AND relation = 'co_occurs'",
-                    [(inc, cap, p[0], p[1]) for p in update_pairs],
+                    "UPDATE kg_edges SET weight = MIN(weight + ?, ?) "
+                    "WHERE source_id = ? AND target_id = ? AND relation = 'co_occurs' AND tenant_id = ?",
+                    [(inc, cap, p[0], p[1], resolved_tenant) for p in update_pairs],
                 )
                 relation_count += len(update_pairs)
 
@@ -553,6 +601,7 @@ def _write_extraction_stats(
 def index_kg_for_memory_batch(
     conn: AnyConnection,
     batch_items: list[tuple[str, str]],
+    tenant_id: str | None = None,
 ) -> dict:
     """Batch extract and index entities and relations across multiple memories.
 
@@ -588,10 +637,11 @@ def index_kg_for_memory_batch(
     if not unique_entities:
         return {"entities": 0, "relations": 0}
 
-    # Batch upsert entities
+    resolved_tenant = _resolve_tenant_id(conn, tenant_id)
+    # Batch upsert entities scoped to tenant
     conn.executemany(
-        "INSERT OR IGNORE INTO kg_entities (name, entity_type, created_at) VALUES (?, ?, ?)",
-        [(name, etype, now) for name, etype in unique_entities.items()],
+        "INSERT OR IGNORE INTO kg_entities (name, entity_type, created_at, tenant_id) VALUES (?, ?, ?, ?)",
+        [(name, etype, now, resolved_tenant) for name, etype in unique_entities.items()],
     )
 
     # Fetch mapping for names in this batch
@@ -601,7 +651,8 @@ def index_kg_for_memory_batch(
         chunk_names = all_names[i : i + 900]
         ph = ",".join("?" for _ in chunk_names)
         rows = conn.execute(
-            f"SELECT name, id FROM kg_entities WHERE name IN ({ph})", chunk_names
+            f"SELECT name, id FROM kg_entities WHERE name IN ({ph}) AND tenant_id = ?",
+            [*chunk_names, resolved_tenant],
         ).fetchall()
         for r in rows:
             name_to_id[r[0]] = r[1]
@@ -627,14 +678,14 @@ def index_kg_for_memory_batch(
                     pair = (min(present_ids[i], present_ids[j]), max(present_ids[i], present_ids[j]))
                     if pair not in seen_pairs:
                         seen_pairs.add(pair)
-                        edges_to_insert.append((pair[0], pair[1], "co_occurs", now, now))
+                        edges_to_insert.append((pair[0], pair[1], "co_occurs", now, now, resolved_tenant))
 
     if edges_to_insert:
         for i in range(0, len(edges_to_insert), 5000):
             chunk = edges_to_insert[i : i + 5000]
             conn.executemany(
-                "INSERT OR IGNORE INTO kg_edges (source_id, target_id, relation, created_at, valid_at) "
-                "VALUES (?, ?, ?, ?, ?)",
+                "INSERT OR IGNORE INTO kg_edges (source_id, target_id, relation, created_at, valid_at, tenant_id) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
                 chunk,
             )
 
