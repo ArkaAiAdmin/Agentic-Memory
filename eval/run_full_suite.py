@@ -98,8 +98,13 @@ env["OBJC_DISABLE_INITIALIZE_FORK_SAFETY"] = "YES"
 # memory_mcp import in test subprocesses.
 env["MEMORY_FAIL_ON_INTEGRITY_DRIFT"] = "0"
 
-test_files = sorted(HERE.glob("test_*.py"))
-test_files = [f for f in test_files if not f.name.startswith("test_all_")]
+REPO_ROOT = HERE.parent
+TESTS_DIR = REPO_ROOT / "tests"
+test_files = [
+    f for f in sorted(HERE.glob("test_*.py")) if not f.name.startswith("test_all_")
+]
+if TESTS_DIR.is_dir():
+    test_files.extend(sorted(TESTS_DIR.glob("test_*.py")))
 
 passed_names = []
 failed_names = []
@@ -187,9 +192,15 @@ def run_one_test(f):
     marker_args = [] if include_slow else ["-m", "not slow"]
 
     _all_slow = False
+    timed_out = False
     output = ""
     pp, ff, ss, xxf, xxp, ee = 0, 0, 0, 0, 0, 0
     result = None
+    label = (
+        f.relative_to(REPO_ROOT).as_posix()
+        if f.is_relative_to(REPO_ROOT)
+        else f.name
+    )
 
     try:
         result = subprocess.run(
@@ -226,7 +237,12 @@ def run_one_test(f):
         xxp = counts["xpassed"]
         ee = counts["errors"]
     except subprocess.TimeoutExpired as exc:
-        output = (exc.stdout.decode() if exc.stdout else "") + (exc.stderr.decode() if exc.stderr else "") + "\n[TIMEOUT after 300s]"
+        timed_out = True
+        output = (
+            (exc.stdout.decode() if isinstance(exc.stdout, bytes) else (exc.stdout or ""))
+            + (exc.stderr.decode() if isinstance(exc.stderr, bytes) else (exc.stderr or ""))
+            + "\n[TIMEOUT after 300s]"
+        )
         counts = _parse_junit(junit_path)
         pp = counts["passed"]
         ff = max(counts["failed"], 1)
@@ -246,33 +262,45 @@ def run_one_test(f):
 
     dur = time.time() - start
 
-    # Check for segfault (text heuristic — XML alone doesn't show this)
+    rc = getattr(result, "returncode", -1)
+    # Check for segfault / signal termination (negative returncode when not a timeout,
+    # plus text heuristics when faulthandler or shell reports a crash).
+    is_signal_crash = (not timed_out) and isinstance(rc, int) and rc < 0
     is_segfault = (
-        "CRASHED" in output
+        is_signal_crash
+        or "CRASHED" in output
         or "signal 11" in output
         or "Segmentation fault" in output
         or "Fatal Python error" in output
     )
 
-    rc = getattr(result, "returncode", -1)
-    if is_segfault:
-        status = "SEGFAULT"
+    if timed_out:
+        status = f"TIMEOUT ({dur:.1f}s)"
+        ee = max(ee, 0)
+    elif is_segfault:
+        status = f"SEGFAULT (rc={rc})"
         ff = (ff or 0) + 1
     elif _all_slow:
         status = f"SKIP (all slow) ({dur:.1f}s)"
-    elif rc == 5 and pp == 0 and ff == 0:
+    elif rc == 5 and pp == 0 and ff == 0 and ee == 0:
         status = f"EMPTY ({dur:.1f}s)"
-    elif ff == 0 and rc == 0:
+    elif ff == 0 and ee == 0 and rc == 0:
         status = f"OK ({dur:.1f}s)"
     else:
-        status = f"FAIL ({ff}f {ee}e) {dur:.1f}s"
+        status = f"FAIL ({ff}f {ee}e rc={rc}) {dur:.1f}s"
+
+    is_ok = (
+        status.startswith("OK")
+        or status.startswith("EMPTY")
+        or status.startswith("SKIP")
+    )
 
     with lock:
-        file_timings.append((dur, f.name, status, pp, ff))
-        if status.startswith("OK") or status.startswith("EMPTY") or status.startswith("SKIP"):
-            passed_names.append(f.name)
+        file_timings.append((dur, label, status, pp, ff))
+        if is_ok:
+            passed_names.append(label)
         else:
-            failed_names.append(f.name)
+            failed_names.append(label)
 
         summary["passed"] += pp
         summary["failed"] += ff
@@ -281,10 +309,10 @@ def run_one_test(f):
         summary["xpassed"] += xxp
         summary["errors"] += ee
 
-        if ff > 0 or is_segfault:
-            failures.append((f.name, output[-2000:]))
+        if not is_ok:
+            failures.append((label, output[-2000:]))
 
-        print(f"  {f.name} ... {status}", flush=True)
+        print(f"  {label} ... {status}", flush=True)
 
 # Run up to 6 tests concurrently (subprocess isolation prevents threading issues).
 # Use as_completed with per-future timeout so a single stuck worker doesn't hang the whole suite.
@@ -302,6 +330,7 @@ def _suite_watchdog():
 _watchdog_thread = _threading.Thread(target=_suite_watchdog, daemon=True, name="suite-watchdog")
 _watchdog_thread.start()
 
+worker_errors: list[str] = []
 max_workers = int(os.environ.get("SUITE_WORKERS") or min(os.cpu_count() or 8, 12))
 with ThreadPoolExecutor(max_workers=max_workers) as executor:
     future_to_file = {executor.submit(run_one_test, f): f for f in test_files}
@@ -310,7 +339,17 @@ with ThreadPoolExecutor(max_workers=max_workers) as executor:
         try:
             future.result(timeout=1020)
         except Exception as exc:
-            print(f"  {f.name} ... WORKER ERROR: {exc}", flush=True)
+            label = (
+                f.relative_to(REPO_ROOT).as_posix()
+                if f.is_relative_to(REPO_ROOT)
+                else f.name
+            )
+            worker_errors.append(f"{label}: {exc}")
+            with lock:
+                failed_names.append(label)
+                failures.append((label, f"WORKER ERROR: {exc}"))
+                summary["errors"] += 1
+            print(f"  {label} ... WORKER ERROR: {exc}", flush=True)
 
 _watchdog_thread.join(timeout=0)
 
@@ -353,3 +392,15 @@ if _template_db and _template_db.exists():
     _template_db.unlink(missing_ok=True)
     Path(str(_template_db) + "-wal").unlink(missing_ok=True)
     Path(str(_template_db) + "-shm").unlink(missing_ok=True)
+
+_exit_code = (
+    1
+    if (
+        failed_names
+        or worker_errors
+        or summary["failed"] > 0
+        or summary["errors"] > 0
+    )
+    else 0
+)
+sys.exit(_exit_code)

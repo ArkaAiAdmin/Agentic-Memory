@@ -762,20 +762,20 @@ def _counting_phase(
                     _json.dumps({"project": project}) if project else "{}", # metadata
                     None, # supersedes
                 )
-                new_results: list[tuple] = [synthetic]
+                count_results: list[tuple] = [synthetic]
                 existing_ids = {synthetic[0]}
                 for r in val_rows:
                     if r[0] not in existing_ids:
                         existing_ids.add(r[0])
-                        new_results.append((
+                        count_results.append((
                             r[0], r[1], r[2], r[3], r[4], 0, 0.8,
                             1.0, 3, 0, None, (r[6] or "{}") if len(r) > 6 else "{}", None,
                         ))
                 for r in results:
                     if r[0] not in existing_ids:
                         existing_ids.add(r[0])
-                        new_results.append(r)
-                return new_results[:limit]
+                        count_results.append(r)
+                return count_results[:limit]
         except Exception as exc:
             logger.debug("counting_phase target %s error: %s", target, exc)
             continue
@@ -1596,7 +1596,8 @@ def search_memories(
         mode = "fact_lookup"
 
     # Dynamic candidate retrieval expansion for sequence/list queries
-    if _LIST_ENUMERATION_RE.search(query):
+    # Skip when light=True (e.g. proactive hooks) so hook caps like limit=3 are respected.
+    if not light and _LIST_ENUMERATION_RE.search(query):
         limit = max(limit, 30)
 
     # Automatic Adaptive Tiered Retrieval: escalate to deep cross-encoder for complex reasoning/audit queries

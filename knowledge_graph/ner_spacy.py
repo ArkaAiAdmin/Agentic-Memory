@@ -39,14 +39,6 @@ _GARBAGE_RE = re.compile(
 )
 
 
-def augment_entities(text: str, existing: list[tuple[str, str]]) -> list[tuple[str, str]]:
-    """Run spaCy NER on *text*, return additional (entity_text, entity_type) pairs.
-
-    Entries that already exist in *existing* (case-insensitive match on
-    entity text) are deduplicated so regex-extracted entities take
-    precedence.  Garbage patterns (ISO dates, UUIDs, pure numbers) are
-    filtered to match the regex pipeline's garbage filter.
-    """
 _SPACY_MODEL: Any = None
 
 

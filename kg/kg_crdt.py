@@ -562,40 +562,26 @@ CREATE INDEX IF NOT EXISTS idx_kg_edge_crdt_append_applied ON kg_edge_crdt_appen
 
 
 def _ensure_kg_crdt_tenant_columns(conn: AnyConnection) -> None:
-    """Add tenant_id (and applied) columns to the CRDT tables if missing.
-
-    ``ensure_kg_crdt_schema`` uses ``CREATE TABLE IF NOT EXISTS``, which does
-    not alter already-created tables. Databases created by earlier migrations
-    (e.g. 021) have ``kg_entity_crdt`` / ``kg_edge_crdt`` without the
-    ``tenant_id`` and ``applied`` columns that the append-only op-log design
-    requires. Without this idempotent ``ALTER TABLE`` the sync server's
-    tenant-scoped INSERT/SELECT and the applied-tracking UPDATE would fail
-    with "no such column". Safe to call on every connection open.
-    """
+    """Verify CRDT columns exist and ensure the ``applied`` index (schema via migrations)."""
     for table in ("kg_entity_crdt", "kg_edge_crdt"):
         try:
             cols = {
                 r[1]
                 for r in conn.execute(f"PRAGMA table_info({table})").fetchall()
             }
-            if "tenant_id" not in cols:
-                conn.execute(
-                    f"ALTER TABLE {table} ADD COLUMN tenant_id TEXT DEFAULT 'default'"
+            expected = {"tenant_id", "applied"}
+            if table == "kg_entity_crdt":
+                expected.add("fingerprint")
+            missing = expected - cols
+            if missing:
+                logger.warning(
+                    "_ensure_kg_crdt_tenant_columns: %s missing columns %s; run migrations",
+                    table,
+                    sorted(missing),
                 )
-            if "applied" not in cols:
-                conn.execute(
-                    f"ALTER TABLE {table} ADD COLUMN applied INTEGER DEFAULT 0"
-                )
+            if "applied" in cols:
                 conn.execute(
                     f"CREATE INDEX IF NOT EXISTS idx_{table}_applied ON {table}(applied)"
-                )
-            if table == "kg_entity_crdt" and "fingerprint" not in cols:
-                # fingerprint was added to the append-only op-log design
-                # (migration 065) but the live kg_entity_crdt table created
-                # by migration 021 predates it. Align so record_entity_add
-                # / compute_entity_crdt_state can store and read it.
-                conn.execute(
-                    f"ALTER TABLE {table} ADD COLUMN fingerprint TEXT"
                 )
         except Exception as e:  # pragma: no cover - defensive
             logger.warning("_ensure_kg_crdt_tenant_columns: %s.%s: %s", table, e, type(conn).__name__)

@@ -1,21 +1,21 @@
-# Core dependencies (required)
+# Core dependencies (matches pyproject.toml [project.dependencies])
 mcp>=1.0.0,<2
-tree-sitter>=0.21.0
-tree-sitter-markdown>=0.1.0
+numpy>=2.0.0,<3
+model2vec>=0.8.0,<1
+usearch>=2.0.0,<3
 onnxruntime>=1.15.0,<2
 joserfc>=1.0.0
+tree-sitter>=0.21.0
+tree-sitter-markdown>=0.1.0
+requests>=2.31.0
+PyYAML>=6.0
+pydantic>=2.0.0
 
-# Optional: embedding & semantic search (install for full feature set)
-model2vec>=0.8.0,<1
-numpy>=2.0.0,<3
-usearch>=2.0.0,<3
-
-# Optional: cross-encoder reranker & advanced embeddings
-torch>=2.0.0,<3
-transformers>=4.0.0,<5
-
-# Optional: LTR (LambdaMART) reranking
-lightgbm>=4.0.0,<5
-
-# Dev: type checking & linting
-mypy>=1.0
+# Optional extras — install via `pip install -e ".[<extra>]"` (see pyproject.toml):
+#   auth:      cryptography>=42.0.0, joserfc>=1.0.0, defusedxml>=0.7.1, requests>=2.31.0
+#   saml:      lxml>=5.0.0, xmlsec>=1.3.13  (requires system libxmlsec1)
+#   ml:        torch>=2.0.0,<3, transformers>=4.0.0,<5, sentence-transformers>=3.0.0,<4,
+#              lightgbm>=4.0.0,<5, spacy>=3.8.0,<4
+#   dashboard: networkx>=3.0, pandas>=2.0.0, plotly>=5.0.0, streamlit>=1.30.0, playwright>=1.40.0
+#   dev:       pytest>=7.0.0, pytest-cov>=4.0.0, pytest-timeout>=2.3.1, pytest-xdist>=3.0.0,
+#              ruff>=0.8.0, mypy>=1.10.0

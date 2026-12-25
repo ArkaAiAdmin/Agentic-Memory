@@ -135,7 +135,7 @@ def _find_exact_dups(rows):
 
 def _find_canonical_dups(rows, existing_loser_ids: set):
     """Find additional duplicates that share canonical template prefixes across skill, projects, and lessons."""
-    canonical_map = {}
+    canonical_map: dict[tuple[str, str], list[str]] = {}
     for mid, content, tags, category, importance, updated in rows:
         if mid in existing_loser_ids:
             continue

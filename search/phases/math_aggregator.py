@@ -78,6 +78,17 @@ def parse_num_word(s: str) -> float | None:
         return None
 
 
+def _get_item_id(item) -> str:
+    """Extract a stable string identifier from a candidate dict, tuple, or object."""
+    if isinstance(item, dict):
+        return str(item.get("id") or id(item))
+    if isinstance(item, (list, tuple)) and len(item) > 0:
+        return str(item[0])
+    if hasattr(item, "id"):
+        return str(getattr(item, "id"))
+    return str(id(item))
+
+
 def _get_item_content(item, user_turn_only: bool = False) -> str:
     """Extract string content from a candidate tuple or dict."""
     if isinstance(item, dict):
@@ -595,8 +606,8 @@ def extract_and_aggregate_quantities(query: str, candidates: list) -> str | None
                 current_age = float(m_age.group(1))
             m_dur = re.search(r"\b(?:living\s+in|been\s+in|for\s+the\s+past)\s+(\d{1,2}|one|two|three|four|five|six|seven|eight|nine|ten)\s+years\b", cnt, re.I)
             if m_dur and years_ago is None:
-                w = m_dur.group(1).lower()
-                years_ago = float(WORD_TO_NUM.get(w, w))
+                dur_word = m_dur.group(1).lower()
+                years_ago = float(WORD_TO_NUM.get(dur_word, dur_word))
         if current_age is not None and years_ago is not None:
             res_age = int(current_age - years_ago)
             return str(res_age)
@@ -658,13 +669,13 @@ def extract_and_aggregate_quantities(query: str, candidates: list) -> str | None
 
     # Total weight of feed
     if "total weight" in query_lower:
-        weights: list[float] = []
+        feed_weights: list[float] = []
         for item in candidates[:50]:
             cnt = _get_item_content(item)
             if "feed" in cnt.lower():
                 m_w = re.search(r"(\d+)[-\s]pound|(\d+)\s*(?:lbs|pounds)", cnt, re.I)
                 if m_w:
-                    w = float(m_w.group(1) or m_w.group(2))
+                    w_val = float(m_w.group(1) or m_w.group(2))
     is_diff_query = any(pat.search(query) for pat in _DIFF_PATTERNS)
     if is_diff_query:
         diff_res = _compute_difference_delta(query, candidates)
@@ -708,9 +719,9 @@ def extract_and_aggregate_quantities(query: str, candidates: list) -> str | None
                 if ("marvel" in ent or "mcu" in ent) and ("marvel" in cnt_lower or "mcu" in cnt_lower):
                     m_mcu = re.search(r"in\s+(?:around\s+|about\s+)?(two|three|one|\d+)\s+weeks?", cnt_lower, re.I)
                     if m_mcu:
-                        v = parse_num_word(m_mcu.group(1))
-                        if v:
-                            vals[ent] = (v, cid)
+                        v_mcu = parse_num_word(m_mcu.group(1))
+                        if v_mcu:
+                            vals[ent] = (v_mcu, cid)
                             break
                 if "star wars" in ent and "star wars" in cnt_lower:
                     if "week and a half" in cnt_lower or "a week and a half" in cnt_lower:
@@ -793,24 +804,24 @@ def extract_and_aggregate_quantities(query: str, candidates: list) -> str | None
                         if ent_words and not any(w in s_item.lower() for w in ent_words):
                             continue
                         for m_w in re.finditer(rf"\b(\d{{1,3}}(?:,\d{{3}})*|\d+(?:\.\d+)?|[a-zA-Z]+)\s*(?:-|–|\s+){syn_pat}\b", s_item, re.I):
-                            v = parse_num_word(m_w.group(1))
-                            if v is not None and v > 0:
-                                vals[ent] = (v, cid)
+                            v_w = parse_num_word(m_w.group(1))
+                            if v_w is not None and v_w > 0:
+                                vals[ent] = (v_w, cid)
                                 break
                         if ent in vals:
                             break
                         if unit_name in ("people", "person"):
                             m_reach = re.search(r"(?:reached|audience\s+of)\s+(\d{1,3}(?:,\d{3})*|\d+)", s_item, re.I)
                             if m_reach:
-                                v = parse_num_word(m_reach.group(1))
-                                if v is not None and v > 0:
-                                    vals[ent] = (v, cid)
+                                v_reach = parse_num_word(m_reach.group(1))
+                                if v_reach is not None and v_reach > 0:
+                                    vals[ent] = (v_reach, cid)
                                     break
                     if ent not in vals:
                         for m_w in re.finditer(rf"\b(\d{{1,3}}(?:,\d{{3}})*|\d+(?:\.\d+)?|[a-zA-Z]+)\s*(?:-|–|\s+){syn_pat}\b", cnt, re.I):
-                            v = parse_num_word(m_w.group(1))
-                            if v is not None and v > 0:
-                                vals[ent] = (v, cid)
+                            v_w = parse_num_word(m_w.group(1))
+                            if v_w is not None and v_w > 0:
+                                vals[ent] = (v_w, cid)
                                 break
                     if unit_name in ("page", "pages") or "page" in query_lower:
                         m_p = re.search(r"(\d{1,3}(?:,\d{3})*|\d+)\s+pages?", cnt, re.I)
@@ -954,7 +965,7 @@ def extract_and_aggregate_quantities(query: str, candidates: list) -> str | None
             sub_matches = re.findall(r"\b(?:including|such as|for)\s+(.*?)(?:\?|$)", query_lower)
             if sub_matches:
                 sub_parts = re.split(r",\s*(?:and\s+)?|\s+and\s+", sub_matches[0])
-                sub_vals = {}
+                sub_counts: dict[str, float] = {}
                 for sp in sub_parts:
                     sp_clean = re.sub(r"^(?:my|the|pieces\s+for\s+the|pieces\s+for)\s+", "", sp.strip()).strip()
                     if len(sp_clean) < 3:
@@ -972,7 +983,7 @@ def extract_and_aggregate_quantities(query: str, candidates: list) -> str | None
                         if m_sp:
                             v_sp = parse_num_word(m_sp.group(1))
                             if v_sp and v_sp > 0:
-                                sub_vals[sp_clean] = v_sp
+                                sub_counts[sp_clean] = v_sp
                                 found_num = True
                                 break
 
@@ -981,11 +992,11 @@ def extract_and_aggregate_quantities(query: str, candidates: list) -> str | None
                         for c in candidates[:20]:
                             cnt = _get_item_content(c).lower()
                             if sp_clean in cnt or sp_clean.rstrip("s") in cnt:
-                                sub_vals[sp_clean] = 1.0
+                                sub_counts[sp_clean] = 1.0
                                 break
 
-                if len(sub_vals) >= 2:
-                    tot_sub = sum(sub_vals.values())
+                if len(sub_counts) >= 2:
+                    tot_sub = sum(sub_counts.values())
                     return format_numeric_val(tot_sub)
 
         if len(session_vals) >= 2:

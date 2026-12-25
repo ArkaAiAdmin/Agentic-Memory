@@ -9,6 +9,7 @@ Tests all 4 improvements together:
 from __future__ import annotations
 import json
 import hashlib
+import os
 import re
 import sqlite3
 import sys

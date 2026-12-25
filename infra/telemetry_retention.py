@@ -374,8 +374,8 @@ def run_telemetry_retention(
     if batch_size < 1:
         raise ValueError("batch_size must be >= 1")
 
-    owns_conn = not isinstance(db_path_or_conn, sqlite3.Connection)
-    if owns_conn:
+    if not isinstance(db_path_or_conn, sqlite3.Connection):
+        owns_conn = True
         db_path = Path(db_path_or_conn)
         if not db_path.exists():
             return {"error": f"database not found: {db_path}", "tables": {}, "total_deleted": 0}
@@ -383,6 +383,7 @@ def run_telemetry_retention(
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA busy_timeout=30000")
     else:
+        owns_conn = False
         conn = db_path_or_conn
 
     resolved_ttls = _resolve_ttls(ttls)

@@ -64,21 +64,52 @@ def check_architecture_md() -> list[str]:
         errors.append("scripts/generate_architecture_md.py not found")
         return errors
 
-    import subprocess
-    result = subprocess.run(
-        [sys.executable, str(generator)],
-        cwd=str(REPO),
-        capture_output=True,
-        text=True,
-    )
-    if result.returncode != 0:
-        errors.append(f"Generator failed: {result.stderr.strip()}")
+    arch_path = REPO / "docs" / "architecture.md"
+    if not arch_path.exists():
+        errors.append("docs/architecture.md not found")
         return errors
 
-    generated = (REPO / "docs" / "architecture.md").read_text(encoding="utf-8")
-    checked_in = (REPO / "docs" / "architecture.md").read_text(encoding="utf-8")
-    if generated != checked_in:
-        errors.append("docs/architecture.md has drifted — run: python scripts/generate_architecture_md.py")
+    import difflib
+    import subprocess
+    import tempfile
+
+    with tempfile.TemporaryDirectory(prefix="doc_drift_arch_") as tmpdir:
+        tmp_out = Path(tmpdir) / "architecture.md"
+        helper = (
+            "import importlib.util, pathlib, sys; "
+            "spec = importlib.util.spec_from_file_location('gen_arch', sys.argv[1]); "
+            "mod = importlib.util.module_from_spec(spec); "
+            "spec.loader.exec_module(mod); "
+            "pathlib.Path(sys.argv[2]).write_text(mod.generate_doc(), encoding='utf-8')"
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", helper, str(generator), str(tmp_out)],
+            cwd=str(REPO),
+            capture_output=True,
+            text=True,
+        )
+        if result.returncode != 0:
+            errors.append(f"Generator failed: {result.stderr.strip()}")
+            return errors
+
+        generated = tmp_out.read_text(encoding="utf-8")
+        checked_in = arch_path.read_text(encoding="utf-8")
+        if generated.strip() != checked_in.strip():
+            diff_lines = list(
+                difflib.unified_diff(
+                    checked_in.splitlines(),
+                    generated.splitlines(),
+                    fromfile="docs/architecture.md",
+                    tofile="<generated>",
+                    lineterm="",
+                    n=2,
+                )
+            )
+            preview = "\n    ".join(diff_lines[:12])
+            msg = "docs/architecture.md has drifted — run: python scripts/generate_architecture_md.py"
+            if preview:
+                msg = f"{msg}\n    {preview}"
+            errors.append(msg)
     return errors
 
 

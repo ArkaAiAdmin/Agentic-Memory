@@ -373,7 +373,8 @@ class TestBeliefLifecycleRPCv2(unittest.TestCase):
         self.assertIsNone(row_a[1])
         self.assertEqual(row_a[2], "active")
         self.assertEqual(ba_row_b[0], "deprecated")
-        self.assertEqual(ba_row_b[1], sup_res["replacement"]["id"])
+        self.assertIsInstance(ba_row_b[1], int)
+        self.assertEqual(str(ba_row_b[1]), str(sup_res["replacement"]["id"]))
 
 
 if __name__ == "__main__":

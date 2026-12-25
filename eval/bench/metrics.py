@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import re
 from collections import Counter
-from typing import Sequence
+from typing import Any, Sequence
 
 
 def compute_retrieval_metrics(

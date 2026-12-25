@@ -6,9 +6,8 @@ What this does:
 2. Provides a `bootstrap_temp_db` helper + `temp_db_path` pytest
    fixture for the H21 migration: tests should use this instead of
    inline `_init_schema()` calls.
-3. Cleans up any stale auto-save daemon at session start to prevent
-   lock contention with test DBs (the daemon holds a flock on the
-   production memory dir that can interfere with test DB operations).
+3. Keeps test daemon cleanup strictly scoped to isolated temp config
+   dirs so tests never signal or kill a live production auto-save daemon.
 """
 
 import os
@@ -87,7 +86,14 @@ import time
 import faulthandler
 
 faulthandler.enable()
-faulthandler.dump_traceback_later(15, repeat=False)
+_faulthandler_timeout = os.environ.get("MEMORY_FAULTHANDLER_TIMEOUT", "").strip()
+if _faulthandler_timeout:
+    try:
+        _fh_s = float(_faulthandler_timeout)
+        if _fh_s > 0:
+            faulthandler.dump_traceback_later(_fh_s, repeat=False)
+    except ValueError:
+        pass
 os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 os.environ.setdefault("OMP_NUM_THREADS", "1")
 
@@ -115,10 +121,56 @@ os.environ.setdefault("OMP_NUM_THREADS", "1")
 import sqlite3 as _sqlite3
 
 _ami_original_connect = _sqlite3.connect
+_EVAL_DIR_STR = str(Path(__file__).resolve().parent)
+_TESTS_DIR_STR = str(Path(__file__).resolve().parent.parent / "tests")
+_DEFAULT_PROD_CONFIG_DIR = (Path.home() / ".config" / "agentic-memory").resolve()
+_REPO_ROOT_RESOLVED = Path(__file__).resolve().parent.parent
+
+
+def _is_test_caller() -> bool:
+    """Return True only when the immediate sqlite3.connect caller is a test file."""
+    try:
+        caller_file = sys._getframe(2).f_code.co_filename
+        return caller_file.startswith(_EVAL_DIR_STR) or caller_file.startswith(
+            _TESTS_DIR_STR
+        )
+    except Exception:
+        return False
+
+
+def _is_prod_db_target(db_arg) -> bool:
+    """Return True if db_arg resolves inside a live prod or repo memory/data dir."""
+    if not db_arg:
+        return False
+    db_str = str(db_arg)
+    if db_str == ":memory:" or db_str.startswith("file::memory:"):
+        return False
+    try:
+        resolved = Path(db_str).expanduser().resolve()
+    except Exception:
+        return False
+    for protected in (
+        _DEFAULT_PROD_CONFIG_DIR / "data",
+        _DEFAULT_PROD_CONFIG_DIR / "memory",
+        _REPO_ROOT_RESOLVED / "memory",
+        _REPO_ROOT_RESOLVED / "data",
+    ):
+        try:
+            resolved.relative_to(protected.resolve())
+            return True
+        except ValueError:
+            continue
+    return False
 
 
 def _ami_patched_connect(*args, **kwargs):
     conn = _ami_original_connect(*args, **kwargs)
+    # Scope strictly to direct calls from eval/ or tests/ targeting non-prod DBs
+    # so missing tenant_memories views/functions in production modules are never
+    # silently papered over.
+    db_arg = args[0] if args else kwargs.get("database")
+    if not _is_test_caller() or _is_prod_db_target(db_arg):
+        return conn
     try:
         # M10 fix: make tenant_id configurable via env var
         _tid = os.environ.get("TEST_TENANT_ID", "default")
@@ -185,8 +237,12 @@ _sqlite3.connect = _ami_patched_connect
 
 
 def pytest_unconfigure(config):
-    """Restore the global sqlite3.connect monkey-patch on session exit."""
+    """Restore the global sqlite3.connect monkey-patch and cancel faulthandler."""
     _sqlite3.connect = _ami_original_connect
+    try:
+        faulthandler.cancel_dump_traceback_later()
+    except Exception:
+        pass
 
 
 def embedding_available() -> bool:
@@ -223,18 +279,23 @@ import pytest
 # session can interfere with flcok-based test DB operations.
 # ---------------------------------------------------------------------------
 def _cleanup_auto_save_daemon() -> None:
-    """Best-effort: stop the auto-save daemon for the default memory dir.
+    """Stop a test-scoped auto-save daemon ONLY inside an explicit temp config dir.
 
-    Sends SIGTERM and waits up to 5 s for the process to exit before
-    escalating to SIGKILL.  Without the wait, a stale daemon can hold
-    the production flock across test runs and cause cascade failures.
+    Never touches the live default ~/.config/agentic-memory daemon manifest.
     """
+    cfg_dir_env = os.environ.get("MEMORY_CONFIG_DIR", "").strip()
+    if not cfg_dir_env:
+        return
+    try:
+        cfg_dir = Path(cfg_dir_env).expanduser().resolve()
+    except Exception:
+        return
+    if cfg_dir == _DEFAULT_PROD_CONFIG_DIR or cfg_dir == _REPO_ROOT_RESOLVED:
+        return
+
     killed: list[int] = []
     try:
-        manifest_path = (
-            Path(os.environ.get("MEMORY_CONFIG_DIR", Path.home() / ".config" / "agentic-memory"))
-            / ".auto_save_daemon_manifest.json"
-        )
+        manifest_path = cfg_dir / ".auto_save_daemon_manifest.json"
         if manifest_path.exists():
             import json
             manifest = json.loads(manifest_path.read_text())
@@ -265,8 +326,6 @@ def _cleanup_auto_save_daemon() -> None:
                 os.kill(pid, signal.SIGKILL)
             except (OSError, ProcessLookupError):
                 pass
-
-_cleanup_auto_save_daemon()
 
 # Make sibling modules (eval/_fixtures.py) importable when this conftest
 # is loaded. Pytest doesn't add the conftest's directory to sys.path
@@ -658,44 +717,15 @@ def pytest_sessionfinish(session, exitstatus):  # noqa: ARG001
     except Exception:
         pass
 
-    # 3. Stop the auto-save daemon (if still running) before the flaky-test
-    #    early-return so we don't leave a stale daemon holding the flock.
+    # 3. Stop any test-scoped auto-save daemon (never prod).
     _cleanup_auto_save_daemon()
 
-    # 4. Auto-save a pinned lessons memory for any flaky tests found.
-    if not _flaky_items:
-        return
+    # 4. Cancel faulthandler timer and clear flaky tracking (no discarded temp DB write).
     try:
-        import tempfile
-        from pathlib import Path
-
-        root = Path(__file__).resolve().parent.parent
-        sys_path = str(root)
-        if sys_path not in sys.path:
-            sys.path.insert(0, sys_path)
-        from save_pipeline import save_memory  # noqa: E402
-        from infra.db_migrations import run_schema_setup
-        import sqlite3
-
-        lines = [f"- {nodeid} ({when})" for nodeid, when in _flaky_items]
-        content = "Flaky tests detected in pytest session:\n" + "\n".join(lines)
-        with tempfile.TemporaryDirectory() as tmpdir:
-            tmp_db = Path(tmpdir) / "memory.db"
-            conn = sqlite3.connect(str(tmp_db))
-            conn.execute("PRAGMA journal_mode=WAL")
-            conn.execute("PRAGMA foreign_keys=ON")
-            run_schema_setup(conn)
-            conn.close()
-            save_memory(
-                content=content,
-                category="lessons",
-                title_slug="flaky-tests-detected",
-                tags=["flaky"],
-                pinned=True,
-                db_path=str(tmp_db),
-            )
+        faulthandler.cancel_dump_traceback_later()
     except Exception:
         pass
+    _flaky_items.clear()
 
 
 @pytest.fixture(autouse=True)

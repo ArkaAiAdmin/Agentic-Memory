@@ -292,11 +292,11 @@ class APIRequestHandler(BaseHTTPRequestHandler):
 
     def handle_one_request(self) -> None:
         self._body_consumed = False
-        self._principal = None
-        self._principal_id = None
-        self._tenant_id = None
-        self._ws_subprotocol = None
-        self._pending_cookies = []
+        self._principal: Any = None
+        self._principal_id: Optional[str] = None
+        self._tenant_id: Optional[str] = None
+        self._ws_subprotocol: Optional[str] = None
+        self._pending_cookies: list[str] = []
         super().handle_one_request()
         if not getattr(self, "close_connection", True) and not getattr(self, "_body_consumed", False):
             hdrs = getattr(self, "headers", None)
@@ -449,7 +449,7 @@ class APIRequestHandler(BaseHTTPRequestHandler):
             # line is emitted first and the response stays well-formed).
             for _ck in pending_cookies:
                 self.send_header("Set-Cookie", _ck)
-            self._pending_cookies: list[str] = []
+            self._pending_cookies = []
             # CORS
             origin = self.headers.get("Origin", "")
             for hdr, val in self._cors_headers(origin):
@@ -3802,8 +3802,9 @@ class APIRequestHandler(BaseHTTPRequestHandler):
         # MUST select one and echo it, or the browser fails the handshake.
         # The subprotocol carries the auth token, so this is also the point
         # at which the authenticated channel is established.
-        if getattr(self, "_ws_subprotocol", None):
-            self.send_header("Sec-WebSocket-Protocol", self._ws_subprotocol)
+        ws_subprotocol = getattr(self, "_ws_subprotocol", None)
+        if ws_subprotocol:
+            self.send_header("Sec-WebSocket-Protocol", ws_subprotocol)
         if ws_deflate:
             self.send_header("Sec-WebSocket-Extensions", ws_ext_header)
         self.end_headers()
@@ -5102,10 +5103,10 @@ class APIServer(ThreadingHTTPServer):
         if dead_clients:
             with self._ws_lock:
                 for c in dead_clients:
-                    sock = self._ws_clients.pop(c, None)
+                    removed_sock = self._ws_clients.pop(c, None)
                     self._ws_client_meta.pop(c, None)
-                    if sock is not None:
-                        self._ws_sock_deflate.pop(id(sock), None)
+                    if removed_sock is not None:
+                        self._ws_sock_deflate.pop(id(removed_sock), None)
 
     def _broadcast_batch_clients(self, message: str) -> None:
         """Send a batched outbox message only to clients registered with batch=1."""
@@ -5123,10 +5124,10 @@ class APIServer(ThreadingHTTPServer):
         if dead_clients:
             with self._ws_lock:
                 for c in dead_clients:
-                    sock = self._ws_clients.pop(c, None)
+                    removed_sock = self._ws_clients.pop(c, None)
                     self._ws_client_meta.pop(c, None)
-                    if sock is not None:
-                        self._ws_sock_deflate.pop(id(sock), None)
+                    if removed_sock is not None:
+                        self._ws_sock_deflate.pop(id(removed_sock), None)
 
     def replay_ws_outbox(self, sock: socket.socket, *, since_event_id: int, batch: bool) -> int | None:
         """Replay missed memory_events rows after since_event_id on WS connect."""
@@ -5410,11 +5411,11 @@ class APIServer(ThreadingHTTPServer):
                         if dead_clients:
                             with self._ws_lock:
                                 for c in dead_clients:
-                                    sock = self._ws_clients.pop(c, None)
+                                    removed_sock = self._ws_clients.pop(c, None)
                                     self._ws_client_meta.pop(c, None)
-                                    if sock is not None:
-                                        self._ws_sock_deflate.pop(id(sock), None)
-                                        self._ws_sock_bits.pop(id(sock), None)
+                                    if removed_sock is not None:
+                                        self._ws_sock_deflate.pop(id(removed_sock), None)
+                                        self._ws_sock_bits.pop(id(removed_sock), None)
                 except sqlite3.Error as e:
                     logger.debug(f"Outbox SQLite error (reconnecting): {e}")
                     if outbox_conn is not None:

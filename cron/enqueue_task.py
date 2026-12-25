@@ -11,6 +11,8 @@ cron entry becomes a thin enqueue call and the background worker picks up
 the actual work with its existing locking and timeout guarantees.
 """
 
+from __future__ import annotations
+
 import argparse
 import json
 import os

@@ -11,7 +11,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 from infra.infrastructure import _err, ErrorCode
 from mcp_surface.mcp_common import (

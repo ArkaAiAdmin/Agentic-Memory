@@ -219,6 +219,7 @@ def compute_inventory_idf(db, tenant_id: str | None = None) -> dict[str, float]:
 
     df: Counter = Counter()
     n = 0
+    params: tuple[str, ...]
     if tenant_id:
         query = "SELECT vals, ctx FROM ui_state_inventory WHERE tenant_id = ?"
         params = (tenant_id,)

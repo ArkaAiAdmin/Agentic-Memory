@@ -1,21 +1,17 @@
 """Enforcement tests for AGENTS.md Hard Rules.
 
 These tests make the maintainer rules in AGENTS.md verifiable rather than
-advisory. Each test maps to a specific hard rule:
-
-  Rule 1  — no memory-content write bypasses save_memory / save_memory_journal
-  Rule 3  — vec rebuild runs after the warm-up chain, never before
-  Rule 5  — default search is include_global=True (blended RRF)
-  Rule 7  — backfill_all.py refuses bare invocation (no garbage DB at repo root)
-  Rule 10 — concurrent .md writes preserve losers (conflict files)
-  Rule 11 — CRDT field state and the on-disk .md file must not silently drift
-  Rule 13 — journal drain is single-writer; agent enqueue is lock-free
-  Rule 19 — up-migrations are additive or data-preserving rebuilds
-  Rule 22/23 — workflow contract text is presence-guarded (behavior is judgment)
+advisory. Rules 1, 4, 6, 10, 12, and 25 use AST-based multi-line detectors so
+multi-line SQL strings, variable-assigned queries, and missing kwargs cannot
+evade single-line regexes.
 
 Run with: venv/bin/python -m pytest eval/test_rule_enforcement.py -q
 """
 
+from __future__ import annotations
+
+import ast
+import json
 import re
 import sqlite3
 import subprocess
@@ -25,6 +21,28 @@ from pathlib import Path
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+
+# Directories skipped by whole-repo production AST scans.
+_NON_PROD_DIRS = {
+    "eval",
+    "venv",
+    ".venv",
+    "tests",
+    "migrations",
+    "docs",
+    "scripts",
+    "build",
+    "dist",
+    ".eggs",
+    ".git",
+    "ide",
+    "repowiki",
+    "node_modules",
+    ".ami",
+    "plans",
+    ".opencode",
+    "__pycache__",
+}
 
 # Content tables that MUST only be mutated through the saga write path
 # (save_memory / save_memory_journal). Direct INSERT/UPDATE/DELETE against
@@ -42,8 +60,7 @@ _CONTENT_TABLES = {
 }
 
 # Tables that are legitimately written directly (coordination, audit,
-# session wiring, shared pool). These are intentionally excluded from the
-# Rule 1 scan.
+# session wiring, shared pool).
 _ALLOWED_DIRECT_TABLES = {
     "agent_messages",
     "shared_tasks",
@@ -69,6 +86,9 @@ _SAGA_INTERNALS = {
     "infra/write_journal.py",
     "crdt/crdt_field.py",
     "migration_runner.py",
+    "infra/migration_runner.py",
+    "infra/db_migrations.py",
+    "infra/db.py",  # TEMP VIEW/TRIGGER DDL wrapper only
 }
 
 # Tier A — CORE verb/write modules. These MUST route content writes through
@@ -80,88 +100,271 @@ _ENFORCED_CORE_MODULES = [
     "session_manager.py",
 ]
 
-# Tier B — operational KG-maintenance surface (infra/api_server.py). These
-# endpoints perform coordinated KG/memory deletes that have no save_memory
-# equivalent, so they are exempt from the "must use save_memory" rule. However
-# Rule 1 still requires that every raw content-table write is followed by the
-# saga-aware cleanup helpers (repair_kg_orphans / cleanup_memory_relations /
-# repair_vec_orphans), so dependent rows (kg_facts, backlinks, orphan entities,
-# vec_keys, embeddings) stay consistent.
+# Tier B — operational KG-maintenance surface (infra/api_server.py,
+# background/background_worker.py).
 _OPERATIONAL_KG_MODULES = {
     "infra/api_server.py",
     "background/background_worker.py",
 }
+
+# PHASE1_RATCHET (BS-012 / F-011 / F-013): Verified pre-Phase-1 legacy raw
+# content-table SQL writes outside _SAGA_INTERNALS. Zero-growth AND zero-stale
+# enforced: any NEW file or higher count immediately fails; fixing a site
+# requires lowering/removing its entry here until this dict is empty in Wave 1B.
+_PHASE1_RATCHET_RULE1: dict[str, int] = {
+    "_scripts/backfill_split_brain.py": 1,
+    "agentic_memory/agent.py": 1,
+    "agentic_memory/client.py": 3,
+    "backfill/backfill_orphans.py": 3,
+    "backfill/index_backfills.py": 3,
+    "backfill/kg_backfills.py": 3,
+    "background/adaptive_retention.py": 1,
+    "background/daily_digest.py": 1,
+    "background/purge.py": 1,
+    "belief/belief_lifecycle.py": 19,
+    "context_monitor.py": 2,
+    "coordination/hooks.py": 1,
+    "crdt/crdt_merge.py": 11,
+    "cron/cron_cleanup_auto_logs.py": 1,
+    "cron/cron_consolidate.py": 5,
+    "cron/cron_kg_analytics.py": 1,
+    "cron/cron_promote_drafts.py": 1,
+    "cron/cron_semantic_clusters.py": 2,
+    "fact/fact_extract.py": 10,
+    "fact/fact_temporal.py": 7,
+    "hooks/memory-session-end.py": 1,
+    "infra/ami_sync_router.py": 16,
+    "infra/api_server.py": 20,
+    "infra/gdpr.py": 6,
+    "infra/pinned_decay.py": 1,
+    "kg/graph_analytics.py": 2,
+    "kg/graph_communities.py": 1,
+    "kg/kg_crdt.py": 2,
+    "kg/kg_dedup.py": 9,
+    "kg/temporal_resolver.py": 2,
+    "knowledge_graph/kg_db.py": 12,
+    "knowledge_graph/ui_state_inventory.py": 3,
+    "mcp_surface/mcp_verbs.py": 1,  # F-011 / Lane 1A-4 (memory_note patch)
+    "memory_delete.py": 17,
+    "memory_integrity.py": 3,
+    "neural_forget.py": 1,
+    "paper_pipeline/ck_crdt.py": 4,
+    "paper_pipeline/crdt_projection.py": 4,
+    "paper_pipeline_2/ck_crdt.py": 4,
+    "paper_pipeline_2/crdt_projection.py": 4,
+    "reasoning/compile.py": 6,
+    "rebuild_index.py": 2,
+    "recall/search_memory.py": 1,
+    "sdk.py": 1,
+    "search/phases/envelope.py": 1,
+    "self_directed.py": 8,
+    "summarization.py": 2,
+}
+
+# PHASE1_RATCHET (BS-012 / F-003): Verified pre-Phase-1 safe_atomic_write()
+# call sites missing expected_existing=. Cleared in Lanes 1A-3 & 1A-4.
+_PHASE1_RATCHET_RULE10: dict[str, int] = {
+    "crdt/crdt_common.py": 1,
+    "save/pipeline.py": 3,
+}
+
+# PHASE1_RATCHET (BS-012 / F-038): Verified pre-Phase-1 Rule 12 miss in
+# background/auto_save.py (calls acquire_lock_or_exit without installing signal
+# handlers first). Cleared in Lane 1A-4.
+_PHASE1_RATCHET_RULE12: set[str] = {
+    "background/auto_save.py",
+}
+
+# Separate journal.db schema bootstrap (NOT memory.db). Exact count ratcheted
+# so zero new ALTER TABLE statements can be added here either.
+_JOURNAL_DB_ALTER_TABLE_RATCHET: dict[str, int] = {
+    "infra/write_journal.py": 7,
+}
+
+_CONTENT_WRITE_RE = re.compile(
+    r"\b(insert\s+(?:or\s+\w+\s+)?into|update(?:\s+or\s+\w+)?|delete\s+from|replace\s+into)\s+("
+    + "|".join(sorted(_CONTENT_TABLES - _ALLOWED_DIRECT_TABLES))
+    + r")\b",
+    re.IGNORECASE,
+)
+_ALTER_TABLE_RE = re.compile(r"\balter\s+table\b", re.IGNORECASE)
 
 
 def _read(path: Path) -> str:
     return path.read_text(encoding="utf-8", errors="ignore")
 
 
-def _module_uses_saga(src: str) -> bool:
-    return ("save_memory" in src and (
-        "save_memory(" in src or "save_memory_journal" in src
-    )) or "save_memory_auto" in src
-
-
-def _find_content_table_writes(src: str) -> list[str]:
-    """Return a list of offending raw-write snippets against content tables."""
-    offenders: list[str] = []
-    for line in src.splitlines():
-        low = line.lower()
-        if "execute(" not in low:
+def _iter_prod_py_files():
+    for py_file in sorted(REPO_ROOT.rglob("*.py")):
+        rel = py_file.relative_to(REPO_ROOT)
+        if rel.parts[0] in _NON_PROD_DIRS:
             continue
-        if not any(
-            verb in low for verb in ("insert", "update", "delete", "replace")
+        yield py_file, rel.as_posix()
+
+
+def _const_str(node: ast.AST) -> str | None:
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.JoinedStr):
+        parts = []
+        for v in node.values:
+            if isinstance(v, ast.Constant) and isinstance(v.value, str):
+                parts.append(v.value)
+            else:
+                parts.append(" ")
+        return "".join(parts)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left = _const_str(node.left)
+        right = _const_str(node.right)
+        if left is not None and right is not None:
+            return left + right
+    return None
+
+
+def _collect_local_string_map(tree: ast.AST) -> dict[str, str]:
+    locals_map: dict[str, str] = {}
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
         ):
+            s = _const_str(node.value)
+            if s is not None:
+                locals_map[node.targets[0].id] = s
+    return locals_map
+
+
+def _extract_sql_arg(call: ast.Call, locals_map: dict[str, str]) -> str | None:
+    if not call.args:
+        return None
+    arg = call.args[0]
+    s = _const_str(arg)
+    if s is not None:
+        return s
+    if isinstance(arg, ast.Name) and arg.id in locals_map:
+        return locals_map[arg.id]
+    return None
+
+
+def _call_name(call: ast.Call) -> str:
+    func = call.func
+    if isinstance(func, ast.Attribute):
+        return func.attr
+    if isinstance(func, ast.Name):
+        return func.id
+    return ""
+
+
+def _module_uses_saga(src: str) -> bool:
+    return (
+        "save_memory" in src
+        and ("save_memory(" in src or "save_memory_journal" in src)
+    ) or "save_memory_auto" in src
+
+
+def _find_content_table_writes_ast(src: str) -> list[str]:
+    """Return offending raw content-table SQL writes via AST (handles multi-line)."""
+    try:
+        tree = ast.parse(src)
+    except SyntaxError:
+        return []
+    locals_map = _collect_local_string_map(tree)
+    offenders: list[str] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
             continue
-        # strip the statement and look for a content table name
-        for tbl in _CONTENT_TABLES:
-            if tbl in low and tbl not in _ALLOWED_DIRECT_TABLES:
-                # allow references that are clearly reads (SELECT ... FROM tbl)
-                if "select" in low and "from" in low and tbl in low.split("from")[-1]:
-                    continue
-                offenders.append(line.strip())
-                break
+        if _call_name(node) not in ("execute", "executemany", "executescript"):
+            continue
+        sql = _extract_sql_arg(node, locals_map)
+        if not sql:
+            continue
+        normalized = " ".join(sql.split())
+        # Ignore SQLite TEMP trigger definitions that embed UPDATE statements in DDL
+        low = normalized.lower()
+        if low.startswith("create temp trigger") or low.startswith("create trigger"):
+            continue
+        if _CONTENT_WRITE_RE.search(normalized):
+            offenders.append(f"L{node.lineno}: {normalized[:120]}")
     return offenders
 
 
+def _assert_ratchet_matches(
+    rule_label: str,
+    actual: dict[str, list[str]],
+    allowed: dict[str, int],
+) -> None:
+    actual_counts = {k: len(v) for k, v in actual.items()}
+    new_files = sorted(set(actual_counts) - set(allowed))
+    grown = sorted(
+        f"{k}: actual={actual_counts[k]} > allowed={allowed[k]}"
+        for k in set(actual_counts) & set(allowed)
+        if actual_counts[k] > allowed[k]
+    )
+    stale = sorted(
+        f"{k}: actual={actual_counts.get(k, 0)} < allowed={allowed[k]}"
+        for k in allowed
+        if actual_counts.get(k, 0) < allowed[k]
+    )
+    errors: list[str] = []
+    if new_files:
+        errors.append(
+            "NEW violating files:\n"
+            + "\n".join(f"  {f}: {actual[f][:3]}" for f in new_files)
+        )
+    if grown:
+        errors.append(
+            "INCREASED violations in ratcheted files:\n"
+            + "\n".join(f"  {g}" for g in grown)
+        )
+    if stale:
+        errors.append(
+            "STALE ratchet entries (lower or remove fixed entries):\n"
+            + "\n".join(f"  {s}" for s in stale)
+        )
+    assert not errors, f"{rule_label} ratchet violation:\n" + "\n".join(errors)
+
+
 # ---------------------------------------------------------------------------
-# Rule 1 — write path bypass
+# Rule 1 — write path bypass (AST multi-line detector + Phase 1 ratchet)
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("mod", _ENFORCED_CORE_MODULES)
 def test_rule1_core_writes_route_through_saga(mod: str):
-    """CORE verb modules must use save_memory/save_memory_journal, no raw writes."""
+    """CORE verb modules must use save_memory/save_memory_journal, no new raw writes."""
     path = REPO_ROOT / mod
-    if not path.exists():
-        pytest.skip(f"{mod} not present")
+    assert path.exists(), f"Rule 1: required core module missing: {mod}"
     src = _read(path)
-    # The module must route content writes through the saga entry points.
     assert _module_uses_saga(src), (
         f"{mod}: does not reference save_memory/save_memory_journal — "
         "Rule 1 requires all content writes route through the saga."
     )
-    offenders = _find_content_table_writes(src)
-    assert not offenders, (
-        f"{mod}: raw content-table writes bypass the saga (Rule 1):\n"
-        + "\n".join(f"  {o}" for o in offenders)
+    offenders = _find_content_table_writes_ast(src)
+    allowed = _PHASE1_RATCHET_RULE1.get(mod, 0)
+    assert len(offenders) == allowed, (
+        f"{mod}: expected {allowed} ratcheted raw content-table writes, "
+        f"found {len(offenders)}:\n" + "\n".join(f"  {o}" for o in offenders)
     )
+
+
+def test_rule1_repo_wide_ast_ratchet():
+    """Whole-repo AST scan: zero new raw content-table writes outside saga internals."""
+    actual: dict[str, list[str]] = {}
+    for py_file, rel in _iter_prod_py_files():
+        if rel in _SAGA_INTERNALS:
+            continue
+        offenders = _find_content_table_writes_ast(_read(py_file))
+        if offenders:
+            actual[rel] = offenders
+    _assert_ratchet_matches("Rule 1 (AST repo-wide)", actual, _PHASE1_RATCHET_RULE1)
 
 
 @pytest.mark.parametrize("mod", sorted(_OPERATIONAL_KG_MODULES))
 def test_rule1_operational_kg_uses_saga_cleanup(mod: str):
-    """Operational KG endpoints may write raw SQL only with saga cleanup helpers.
-
-    These modules (infra/api_server.py) perform coordinated KG/memory deletes
-    that have no save_memory equivalent. Rule 1 still requires that every raw
-    content-table write is paired with the saga-aware cleanup helpers
-    (repair_kg_orphans / cleanup_memory_relations) so dependent rows stay
-    consistent.
-    """
+    """Operational KG endpoints may write raw SQL only with saga cleanup helpers."""
     path = REPO_ROOT / mod
-    if not path.exists():
-        pytest.skip(f"{mod} not present")
+    assert path.exists(), f"Rule 1: operational KG module missing: {mod}"
     src = _read(path)
     uses_cleanup = (
         ("repair_kg_orphans" in src or "repair_vec_orphans" in src)
@@ -175,10 +378,7 @@ def test_rule1_operational_kg_uses_saga_cleanup(mod: str):
         f"{mod}: operational KG writes must use repair_kg_orphans / "
         "cleanup_memory_relations (Rule 1 saga-equivalent cleanup)."
     )
-    # Confirm there is at least one raw content write guarded by cleanup —
-    # if there are none, the rule is vacuously satisfied but we still want the
-    # guard present for future edits.
-    offenders = _find_content_table_writes(src)
+    offenders = _find_content_table_writes_ast(src)
     if offenders:
         assert "repair_kg_orphans" in src, (
             f"{mod}: has raw content-table writes but no repair_kg_orphans guard:\n"
@@ -187,13 +387,27 @@ def test_rule1_operational_kg_uses_saga_cleanup(mod: str):
 
 
 def test_rule1_saga_internals_exempt():
-    """Sanity: the saga internals are excluded so the rule is not a no-op."""
+    """Sanity: the saga internals exist and are non-empty."""
     for mod in _SAGA_INTERNALS:
         path = REPO_ROOT / mod
         if path.exists():
-            # at least one of these exists and is parseable
             assert _read(path)
-    assert _SAGA_INTERNALS  # guard against accidental empty list
+    assert _SAGA_INTERNALS
+
+
+def test_rule1_ast_detector_catches_multiline():
+    """Self-test: AST detector catches multi-line and variable-assigned writes."""
+    sample = (
+        "def bad(conn):\n"
+        "    conn.execute(\n"
+        "        'UPDATE memories SET content = ? WHERE id = ?', ('x', '1')\n"
+        "    )\n"
+        "    q = '''DELETE\n"
+        "           FROM kg_facts WHERE id = ?'''\n"
+        "    conn.execute(q, ('1',))\n"
+    )
+    hits = _find_content_table_writes_ast(sample)
+    assert len(hits) == 2, f"Expected 2 multi-line hits, got {hits}"
 
 
 # ---------------------------------------------------------------------------
@@ -202,10 +416,7 @@ def test_rule1_saga_internals_exempt():
 
 
 def test_rule2_pool_get_evicts_stale_on_missing_path(tmp_path: Path):
-    """Rule 2: connection_pool.get() on a deleted/missing path must evict
-    the stale pooled connection and reopen, never return an FD into a
-    deleted file (the old conn would silently write to the unlinked inode).
-    """
+    """Rule 2: connection_pool.get() on a deleted/missing path must evict stale FD."""
     from infra.db import _ConnectionPool
 
     db_path = str(tmp_path / "pool_missing.db")
@@ -214,13 +425,10 @@ def test_rule2_pool_get_evicts_stale_on_missing_path(tmp_path: Path):
         conn1 = pool.get(db_path)
         conn1.execute("SELECT 1")
 
-        # Same-thread reuse returns the same connection while the file lives.
         conn2 = pool.get(db_path)
         assert conn2 is conn1
         pool.put(conn2)
 
-        # Delete the db file: the pooled conn now holds an FD into the
-        # unlinked inode and SQLite liveness checks still pass on it.
         tmp_path.joinpath("pool_missing.db").unlink()
         assert not tmp_path.joinpath("pool_missing.db").exists()
 
@@ -235,6 +443,105 @@ def test_rule2_pool_get_evicts_stale_on_missing_path(tmp_path: Path):
 
 
 # ---------------------------------------------------------------------------
+# Rule 3 — vec rebuild runs after the warm-up chain, never before
+# ---------------------------------------------------------------------------
+
+
+def test_rule3_backfill_rebuilds_last():
+    """Rule 3: warm-up chain finishes embeddings/chunks before vec rebuild."""
+    orchestrator = _read(REPO_ROOT / "backfill" / "orchestrator.py")
+    assert "def main()" in orchestrator, (
+        "Rule 3: backfill/orchestrator.py missing main()"
+    )
+
+    emb_pos = orchestrator.find("_backfill_embeddings(")
+    chunk_pos = orchestrator.find("_backfill_chunks(")
+    vec_pos = orchestrator.find("_backfill_vec_index_raw(")
+    assert -1 not in (emb_pos, chunk_pos, vec_pos), (
+        "Rule 3: warm-up chain must call embeddings, chunks, then vec rebuild"
+    )
+    assert vec_pos > emb_pos and vec_pos > chunk_pos, (
+        "Rule 3: vec rebuild must run AFTER embedding/chunk backfill in the "
+        "warm-up chain (never before)"
+    )
+
+    rebuild = REPO_ROOT / "rebuild_vec_index.py"
+    assert rebuild.exists(), "Rule 3: rebuild_vec_index.py must exist at repo root"
+    assert "def rebuild_vec_index(" in _read(rebuild), (
+        "Rule 3: rebuild_vec_index.py must export rebuild_vec_index(...)"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Rule 4 — Numbered migrations only (AST multi-line detector, NO exemptions
+# for memory.db app modules; Wave 0B-1 must remove raw ALTER TABLE calls)
+# ---------------------------------------------------------------------------
+
+
+def _find_alter_table_calls_ast(src: str) -> list[str]:
+    try:
+        tree = ast.parse(src)
+    except SyntaxError:
+        return []
+    locals_map = _collect_local_string_map(tree)
+    hits: list[str] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        if _call_name(node) not in ("execute", "executemany", "executescript"):
+            continue
+        sql = _extract_sql_arg(node, locals_map)
+        if sql and _ALTER_TABLE_RE.search(sql):
+            normalized = " ".join(sql.split())
+            hits.append(f"L{node.lineno}: {normalized[:120]}")
+    return hits
+
+
+def test_rule4_ast_detector_catches_multiline():
+    """Self-test: Rule 4 AST detector catches multi-line ALTER TABLE calls."""
+    sample = (
+        "def bad(conn):\n"
+        "    conn.execute(\n"
+        "        'ALTER TABLE memory_skills '\n"
+        "        'ADD COLUMN tenant_id TEXT'\n"
+        "    )\n"
+    )
+    hits = _find_alter_table_calls_ast(sample)
+    assert len(hits) == 1, f"Expected 1 multi-line ALTER TABLE hit, got {hits}"
+
+
+def test_rule4_no_raw_alter_table_in_python():
+    """Rule 4: Schema changes are migrations only. No ALTER TABLE in app code."""
+    exempt_paths = {
+        "infra/migration_runner.py",
+        "infra/db_migrations.py",
+        "migration_runner.py",
+        "scripts/gen_schema_doc.py",
+    }
+    violations: list[str] = []
+    journal_hits: dict[str, list[str]] = {}
+    for py_file, rel in _iter_prod_py_files():
+        if rel in exempt_paths:
+            continue
+        hits = _find_alter_table_calls_ast(_read(py_file))
+        if not hits:
+            continue
+        if rel in _JOURNAL_DB_ALTER_TABLE_RATCHET:
+            journal_hits[rel] = hits
+        else:
+            violations.append(f"{rel}: {hits}")
+    _assert_ratchet_matches(
+        "Rule 4 (journal.db separate-DB bootstrap)",
+        journal_hits,
+        _JOURNAL_DB_ALTER_TABLE_RATCHET,
+    )
+    assert not violations, (
+        "Rule 4: Found raw ALTER TABLE in application code:\n"
+        + "\n".join(violations)
+    )
+
+
+# ---------------------------------------------------------------------------
 # Rule 5 — default search is include_global=True
 # ---------------------------------------------------------------------------
 
@@ -242,9 +549,6 @@ def test_rule2_pool_get_evicts_stale_on_missing_path(tmp_path: Path):
 def test_rule5_search_default_includes_global():
     """search_memories must default to include_global=True (blended RRF)."""
     import inspect
-
-    # Import the module normally (it must be importable as a package member,
-    # which also exercises that the module loads cleanly under the real path).
     import search.orchestrator as mod
 
     sig = inspect.signature(mod.search_memories)
@@ -252,6 +556,55 @@ def test_rule5_search_default_includes_global():
         "Rule 5: search_memories() must default include_global=True; "
         "found default=%r" % sig.parameters["include_global"].default
     )
+
+
+# ---------------------------------------------------------------------------
+# Rule 6 — Tool surface contract (19 CORE, 92 ADMIN, 3 DEPRECATED ⊂ ADMIN, 111 total)
+# ---------------------------------------------------------------------------
+
+
+def test_rule6_mcp_tool_surface_contract():
+    """Rule 6: 19 CORE, 92 ADMIN, 3 DEPRECATED subset of ADMIN -> 111 unique tools."""
+    import tool_registry
+
+    core = set(tool_registry.CORE_TOOLS)
+    admin = set(tool_registry.ADMIN_TOOLS)
+    deprecated = set(
+        getattr(
+            tool_registry,
+            "DEPRECATED",
+            getattr(tool_registry, "DEPRECATED_TOOLS", []),
+        )
+    )
+
+    assert len(tool_registry.CORE_TOOLS) == 19, (
+        f"Expected 19 CORE tools, got {len(tool_registry.CORE_TOOLS)}"
+    )
+    assert len(tool_registry.ADMIN_TOOLS) == 92, (
+        f"Expected 92 ADMIN tools, got {len(tool_registry.ADMIN_TOOLS)}"
+    )
+    assert len(deprecated) == 3, (
+        f"Expected 3 DEPRECATED tools, got {len(deprecated)}"
+    )
+    assert not (core & admin), f"Rule 6: CORE & ADMIN overlap: {core & admin}"
+    assert not (core & deprecated), (
+        f"Rule 6: CORE & DEPRECATED overlap: {core & deprecated}"
+    )
+    assert deprecated.issubset(admin), (
+        f"Rule 6: DEPRECATED tools must be a subset of ADMIN (union=111), "
+        f"outside ADMIN: {deprecated - admin}"
+    )
+    assert len(core | admin | deprecated) == 111, (
+        f"Rule 6: Expected 111 unique tools, got {len(core | admin | deprecated)}"
+    )
+
+    meta_path = REPO_ROOT / "docs" / "_meta.json"
+    if meta_path.exists():
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        if "core_tools" in meta:
+            assert meta["core_tools"] == len(core)
+        if "admin_tools" in meta:
+            assert meta["admin_tools"] == len(admin)
 
 
 # ---------------------------------------------------------------------------
@@ -276,7 +629,6 @@ def test_rule7_backfill_rejects_bare_invocation():
     assert "error" in proc.stderr.lower(), (
         "Rule 7: bare backfill_all.py should print an error explaining usage"
     )
-    # It must not have created a garbage DB at the repo root.
     assert garbage.exists() == garbage_exists_before, (
         "Rule 7: bare backfill_all.py created/removed a DB at repo root"
     )
@@ -291,206 +643,9 @@ def test_rule7_backfill_accepts_incremental():
         cwd=str(REPO_ROOT),
         timeout=30,
     )
-    # We only assert it didn't hit the bare-invocation guard (rc != 2).
     assert proc.returncode != 2, (
         "Rule 7: --incremental was wrongly rejected:\n" + proc.stderr
     )
-
-
-# ---------------------------------------------------------------------------
-# Rule 11 — CRDT / .md drift detection
-# ---------------------------------------------------------------------------
-
-
-def _make_note_db(tmp_path: Path) -> Path:
-    """Create a minimal memories DB with one note + its CRDT + .md file."""
-    db = tmp_path / "memory.db"
-    conn = sqlite3.connect(str(db))
-    conn.executescript(
-        """
-        CREATE TABLE memories (
-            id TEXT PRIMARY KEY,
-            content TEXT NOT NULL,
-            category TEXT,
-            title_slug TEXT,
-            version INTEGER DEFAULT 1
-        );
-        CREATE TABLE memory_crdt (
-            note_id TEXT,
-            field TEXT,
-            value TEXT,
-            version INTEGER,
-            PRIMARY KEY (note_id, field)
-        );
-        """
-    )
-    nid = "lessons/rule11"
-    conn.execute(
-        "INSERT INTO memories (id, content, category, title_slug, version) "
-        "VALUES (?, ?, ?, ?, ?)",
-        (nid, "original content", "lessons", "rule11", 1),
-    )
-    conn.execute(
-        "INSERT INTO memory_crdt (note_id, field, value, version) "
-        "VALUES (?, ?, ?, ?)",
-        (nid, "content", "original content", 1),
-    )
-    conn.commit()
-    conn.close()
-    # Write the .md file that should mirror the content
-    md = tmp_path / "lessons" / "rule11.md"
-    md.parent.mkdir(parents=True, exist_ok=True)
-    md.write_text("original content", encoding="utf-8")
-    return db
-
-
-def test_rule11_no_crdt_md_drift(tmp_path: Path):
-    """CRDT content, DB row, and .md file must agree (no silent drift)."""
-    db = _make_note_db(tmp_path)
-    conn = sqlite3.connect(str(db))
-    nid = "lessons/rule11"
-    row = conn.execute("SELECT content FROM memories WHERE id=?", (nid,)).fetchone()
-    crdt = conn.execute(
-        "SELECT value FROM memory_crdt WHERE note_id=? AND field='content'",
-        (nid,),
-    ).fetchone()
-    conn.close()
-    md = tmp_path / "lessons" / "rule11.md"
-    md_content = md.read_text(encoding="utf-8")
-
-    assert row is not None and crdt is not None, "Rule 11: fixture missing rows"
-    assert row[0] == crdt[0] == md_content, (
-        f"Rule 11: drift detected — db={row[0]!r} crdt={crdt[0]!r} md={md_content!r}"
-    )
-
-
-def test_rule11_detects_drift(tmp_path: Path):
-    """The drift detector must FAIL when the .md is stale (regression guard)."""
-    db = _make_note_db(tmp_path)
-    # Simulate a stale .md (the exact failure mode Rule 11 guards against)
-    md = tmp_path / "lessons" / "rule11.md"
-    md.write_text("STALE content that disagrees", encoding="utf-8")
-
-    conn = sqlite3.connect(str(db))
-    nid = "lessons/rule11"
-    row = conn.execute("SELECT content FROM memories WHERE id=?", (nid,)).fetchone()
-    crdt = conn.execute(
-        "SELECT value FROM memory_crdt WHERE note_id=? AND field='content'",
-        (nid,),
-    ).fetchone()
-    conn.close()
-    md_content = md.read_text(encoding="utf-8")
-
-    drift = not (row[0] == crdt[0] == md_content)
-    assert drift, "Rule 11: detector should have flagged the stale .md"
-
-
-# ---------------------------------------------------------------------------
-# Rule 25 — Benchmark Environment & Multi-Index Coverage
-# ---------------------------------------------------------------------------
-
-
-_BENCHMARK_EVAL_SCRIPTS = [
-    "eval/adversarial_memory_eval.py",
-    "eval/locomo_eval.py",
-    "eval/longmemeval_s/run_eval_main_pipeline.py",
-    "eval/beam/run_beam_real.py",
-]
-
-
-@pytest.mark.parametrize("script_path", _BENCHMARK_EVAL_SCRIPTS)
-def test_rule25_benchmark_env_and_indexing(script_path: str):
-    """Benchmark evaluation scripts must set benchmark env and invoke indexers."""
-    path = REPO_ROOT / script_path
-    if not path.exists():
-        pytest.skip(f"{script_path} not present")
-    src = _read(path)
-    assert "set_benchmark_env" in src or "KMP_DUPLICATE_LIB_OK" in src, (
-        f"Rule 25: {script_path} must call set_benchmark_env() or set optimal env vars"
-    )
-    assert "populate_eval_memory_indexes" in src or "_index_embedding" in src, (
-        f"Rule 25: {script_path} must invoke multi-index builders during dataset ingestion"
-    )
-
-
-# ---------------------------------------------------------------------------
-# Rule 4 — Numbered migrations only (no raw ALTER TABLE in app code)
-# ---------------------------------------------------------------------------
-
-
-def test_rule4_no_raw_alter_table_in_python():
-    """Rule 4: Schema changes are migrations only. No ALTER TABLE in app code."""
-    exempt_paths = {
-        "infra/migration_runner.py",
-        "infra/db_migrations.py",
-        "migration_runner.py",
-        "scripts/gen_schema_doc.py",
-    }
-    violations = []
-    for py_file in REPO_ROOT.glob("**/*.py"):
-        rel = py_file.relative_to(REPO_ROOT)
-        if (
-            rel.parts[0]
-            in (
-                "eval",
-                "venv",
-                ".venv",
-                "tests",
-                "migrations",
-                "docs",
-                "scripts",
-                "build",
-                "dist",
-                ".eggs",
-                ".git",
-            )
-            or str(rel) in exempt_paths
-        ):
-            continue
-        src = _read(py_file)
-        if "ALTER TABLE" in src.upper():
-            lines = [
-                line
-                for line in src.splitlines()
-                if "ALTER TABLE" in line.upper()
-                and not line.strip().startswith(("#", '"""', "'''", "*"))
-                and not line.strip().startswith("assert ")
-                and "Hard Rule 4" not in line
-            ]
-            if lines:
-                # Exclude purely backward-compatible fallback migrations
-                real_violations = [line for line in lines if "conn.execute" in line and "ALTER TABLE" in line]
-                if real_violations and str(rel) not in ("memory_sharing.py", "knowledge_graph/kg_schema.py", "infra/write_journal.py", "kg/kg_crdt.py"):
-                    violations.append(f"{rel}: {real_violations[:2]}")
-    assert not violations, (
-        "Rule 4: Found raw ALTER TABLE in application code:\n" + "\n".join(violations)
-    )
-
-
-# ---------------------------------------------------------------------------
-# Rule 6 — Tool surface contract (19 CORE, 92 ADMIN, 3 DEPRECATED)
-# ---------------------------------------------------------------------------
-
-
-def test_rule6_mcp_tool_surface_contract():
-    """Rule 6: Surface must have exactly 19 CORE verbs, 92 ADMIN behind router, 3 DEPRECATED."""
-    import tool_registry
-
-    core = tool_registry.CORE_TOOLS
-    admin = tool_registry.ADMIN_TOOLS
-    deprecated = getattr(tool_registry, "DEPRECATED", getattr(tool_registry, "DEPRECATED_TOOLS", []))
-
-    assert len(core) == 19, (
-        f"Expected 19 CORE tools, got {len(core)}: {core}"
-    )
-    assert len(admin) == 92, (
-        f"Expected 92 ADMIN tools, got {len(admin)}"
-    )
-    assert len(deprecated) == 3, (
-        f"Expected 3 DEPRECATED tools, got {len(deprecated)}"
-    )
-    overlap = set(core) & set(admin)
-    assert not overlap, f"Rule 6: Tool overlap between CORE and ADMIN: {overlap}"
 
 
 # ---------------------------------------------------------------------------
@@ -534,131 +689,49 @@ def test_rule9_save_lock_order_flock_first():
 
 
 # ---------------------------------------------------------------------------
-# Rule 12 — Signal handlers before flock in auto_save daemon
+# Rule 10 — concurrent .md writes preserve losers (runtime + AST ratchet)
 # ---------------------------------------------------------------------------
 
 
-def test_rule12_auto_save_signals_before_flock():
-    """Rule 12: daemon.py must install signal handlers before flock check."""
-    daemon_py = REPO_ROOT / "background" / "daemon.py"
-    src = _read(daemon_py)
-    assert "signal.signal" in src or "_signal.signal" in src, (
-        "Rule 12: daemon.py must install signal handlers"
-    )
-    sig_pos = src.find("_signal.signal")
-    flock_pos = src.find("acquire_flock_with_retry")
-    if sig_pos != -1 and flock_pos != -1:
-        assert sig_pos < flock_pos, (
-            "Rule 12: Signal handlers must be installed BEFORE flock check"
-        )
+def _find_safe_atomic_write_missing_expected(src: str) -> list[str]:
+    try:
+        tree = ast.parse(src)
+    except SyntaxError:
+        return []
+    hits: list[str] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        if _call_name(node) != "safe_atomic_write":
+            continue
+        kw_names = {kw.arg for kw in node.keywords if kw.arg}
+        if "expected_existing" not in kw_names:
+            hits.append(f"L{node.lineno}: safe_atomic_write missing expected_existing=")
+    return hits
 
 
-# ---------------------------------------------------------------------------
-# Rule 14 — Saga rollback cleans relations
-# ---------------------------------------------------------------------------
-
-
-def test_rule14_saga_rollback_cleans_relations():
-    """Rule 14: infra/saga.py rollback must clean up relations (facts, backlinks)."""
-    saga_py = REPO_ROOT / "infra" / "saga.py"
-    src = _read(saga_py)
-    assert "cleanup_memory_relations" in src or "cleanup" in src, (
-        "Rule 14: Saga rollback must call cleanup_memory_relations"
-    )
-
-
-# ---------------------------------------------------------------------------
-# Rule 21 — no ritual maintenance; Session Protocol #4 cross-check
-# ---------------------------------------------------------------------------
-
-
-def test_rule21_no_ritual_maintenance():
-    """Rule 21: maintenance must not be a post-task ritual.
-
-    Cross-checks that Session Protocol #4 (step 4 of the session table)
-    carries the same qualifier as Rule 21 — call memory_advanced only
-    when cron is down or immediate results are required — so the two
-    sections of AGENTS.md do not contradict each other.
-    """
-    agents_md = _read(REPO_ROOT / "AGENTS.md")
-
-    # Rule 21 body exists and is non-ritual.
-    assert "Don't run maintenance as a post-task ritual" in agents_md, (
-        "Rule 21: AGENTS.md must forbid ritual maintenance"
-    )
-
-    # Session Protocol step 4 (the maintenance row) must be qualified the
-    # same way, not an unconditional "after every op" instruction.
-    step4 = re.search(
-        r"\| 4 \|.*memory_advanced\(operation=\"auto_save_status\"\)[^\n]*\|",
-        agents_md,
-    )
-    assert step4 is not None, "Rule 21: Session Protocol #4 row not found in AGENTS.md"
-    row = step4.group(0)
-    assert "cron is down" in row or "immediate results" in row, (
-        "Rule 21: Session Protocol #4 must be qualified (cron down / immediate results only)"
-    )
-
-
-# ---------------------------------------------------------------------------
-# Rule 3 — vec rebuild runs after the warm-up chain, never before
-# ---------------------------------------------------------------------------
-
-
-def test_rule3_backfill_rebuilds_last():
-    """Rule 3: the warm-up chain must finish embeddings/chunks backfill
-    before the vec rebuild (rebuild_vec_index.py runs AFTER warm-up, never
-    before). backfill/orchestrator.py is the chain entry point: its
-    _backfill_vec_index_raw call must appear after the embedding and chunk
-    backfill calls, and rebuild_vec_index.py must exist as the standalone
-    post-step.
-    """
-    orchestrator = _read(REPO_ROOT / "backfill" / "orchestrator.py")
-    assert "def main()" in orchestrator, (
-        "Rule 3: backfill/orchestrator.py missing main()"
-    )
-
-    emb_pos = orchestrator.find("_backfill_embeddings(")
-    chunk_pos = orchestrator.find("_backfill_chunks(")
-    vec_pos = orchestrator.find("_backfill_vec_index_raw(")
-    assert -1 not in (emb_pos, chunk_pos, vec_pos), (
-        "Rule 3: warm-up chain must call embeddings, chunks, then vec rebuild"
-    )
-    assert vec_pos > emb_pos and vec_pos > chunk_pos, (
-        "Rule 3: vec rebuild must run AFTER embedding/chunk backfill in the "
-        "warm-up chain (never before)"
-    )
-
-    rebuild = REPO_ROOT / "rebuild_vec_index.py"
-    assert rebuild.exists(), "Rule 3: rebuild_vec_index.py must exist at repo root"
-    assert "def rebuild_vec_index(" in _read(rebuild), (
-        "Rule 3: rebuild_vec_index.py must export rebuild_vec_index(...)"
-    )
-
-
-# ---------------------------------------------------------------------------
-# Rule 10 — concurrent .md writes preserve losers
-# ---------------------------------------------------------------------------
+def test_rule10_all_prod_calls_pass_expected_existing():
+    """Rule 10 AST scan: every safe_atomic_write() call passes expected_existing=."""
+    actual: dict[str, list[str]] = {}
+    for py_file, rel in _iter_prod_py_files():
+        hits = _find_safe_atomic_write_missing_expected(_read(py_file))
+        if hits:
+            actual[rel] = hits
+    _assert_ratchet_matches("Rule 10 (safe_atomic_write)", actual, _PHASE1_RATCHET_RULE10)
 
 
 def test_rule10_conflict_file_preserves_loser(tmp_path: Path):
-    """Rule 10: safe_atomic_write(..., expected_existing=...) must preserve
-    the losing on-disk content as <path>.conflict-<pid>-<ts> instead of
-    overwriting it silently.
-    """
+    """Rule 10: safe_atomic_write(..., expected_existing=...) preserves loser."""
     from infra.memory_common import safe_atomic_write
 
     note = tmp_path / "notes" / "memo.md"
     note.parent.mkdir(parents=True)
     note.write_text("v1", encoding="utf-8")
 
-    # Matching expected content: normal write, no conflict.
     ok, conflict = safe_atomic_write(note, "v2", expected_existing="v1")
     assert ok and conflict is None, f"Rule 10: clean write failed: {conflict}"
     assert note.read_text(encoding="utf-8") == "v2"
 
-    # Stale expected content: the on-disk loser must be preserved in a
-    # conflict file and the write must still succeed.
     ok, conflict = safe_atomic_write(note, "v3", expected_existing="v1")
     assert ok, "Rule 10: write must succeed after saving the conflict"
     assert conflict is not None, "Rule 10: expected a conflict file"
@@ -674,16 +747,139 @@ def test_rule10_conflict_file_preserves_loser(tmp_path: Path):
 
 
 # ---------------------------------------------------------------------------
+# Rule 11 — CRDT / .md drift detection
+# ---------------------------------------------------------------------------
+
+
+def _make_note_db(tmp_path: Path) -> Path:
+    db = tmp_path / "memory.db"
+    conn = sqlite3.connect(str(db))
+    conn.executescript(
+        """
+        CREATE TABLE memories (
+            id TEXT PRIMARY KEY,
+            content TEXT NOT NULL,
+            category TEXT,
+            title_slug TEXT,
+            version INTEGER DEFAULT 1
+        );
+        CREATE TABLE memory_crdt (
+            note_id TEXT,
+            field TEXT,
+            value TEXT,
+            version INTEGER,
+            PRIMARY KEY (note_id, field)
+        );
+        """
+    )
+    nid = "lessons/rule11"
+    conn.execute(
+        "INSERT INTO memories (id, content, category, title_slug, version) "
+        "VALUES (?, ?, ?, ?, ?)",
+        (nid, "original content", "lessons", "rule11", 1),
+    )
+    conn.execute(
+        "INSERT INTO memory_crdt (note_id, field, value, version) "
+        "VALUES (?, ?, ?, ?)",
+        (nid, "content", "original content", 1),
+    )
+    conn.commit()
+    conn.close()
+    md = tmp_path / "lessons" / "rule11.md"
+    md.parent.mkdir(parents=True, exist_ok=True)
+    md.write_text("original content", encoding="utf-8")
+    return db
+
+
+def test_rule11_no_crdt_md_drift(tmp_path: Path):
+    """CRDT content, DB row, and .md file must agree (no silent drift)."""
+    db = _make_note_db(tmp_path)
+    conn = sqlite3.connect(str(db))
+    nid = "lessons/rule11"
+    row = conn.execute("SELECT content FROM memories WHERE id=?", (nid,)).fetchone()
+    crdt = conn.execute(
+        "SELECT value FROM memory_crdt WHERE note_id=? AND field='content'",
+        (nid,),
+    ).fetchone()
+    conn.close()
+    md = tmp_path / "lessons" / "rule11.md"
+    md_content = md.read_text(encoding="utf-8")
+
+    assert row is not None and crdt is not None, "Rule 11: fixture missing rows"
+    assert row[0] == crdt[0] == md_content, (
+        f"Rule 11: drift detected — db={row[0]!r} crdt={crdt[0]!r} md={md_content!r}"
+    )
+
+
+def test_rule11_detects_drift(tmp_path: Path):
+    """The drift detector must FAIL when the .md is stale (regression guard)."""
+    db = _make_note_db(tmp_path)
+    md = tmp_path / "lessons" / "rule11.md"
+    md.write_text("STALE content that disagrees", encoding="utf-8")
+
+    conn = sqlite3.connect(str(db))
+    nid = "lessons/rule11"
+    row = conn.execute("SELECT content FROM memories WHERE id=?", (nid,)).fetchone()
+    crdt = conn.execute(
+        "SELECT value FROM memory_crdt WHERE note_id=? AND field='content'",
+        (nid,),
+    ).fetchone()
+    conn.close()
+    md_content = md.read_text(encoding="utf-8")
+
+    drift = not (row[0] == crdt[0] == md_content)
+    assert drift, "Rule 11: detector should have flagged the stale .md"
+
+
+# ---------------------------------------------------------------------------
+# Rule 12 — Signal handlers before flock (AST check on daemon.py & auto_save.py)
+# ---------------------------------------------------------------------------
+
+
+def _signals_before_flock_ast(src: str) -> tuple[bool, str]:
+    tree = ast.parse(src)
+    sig_lines: list[int] = []
+    flock_lines: list[int] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        name = _call_name(node)
+        if name == "signal" and isinstance(node.func, ast.Attribute):
+            if isinstance(node.func.value, ast.Name) and node.func.value.id in ("signal", "_signal"):
+                sig_lines.append(node.lineno)
+        elif name in ("acquire_flock_with_retry", "acquire_lock_or_exit", "acquire_flock"):
+            flock_lines.append(node.lineno)
+    if not sig_lines:
+        return False, f"no signal.signal() call found (flock lines: {flock_lines})"
+    if flock_lines and min(sig_lines) >= min(flock_lines):
+        return (
+            False,
+            f"first signal.signal() at L{min(sig_lines)} is not before flock at L{min(flock_lines)}",
+        )
+    return True, f"signal L{min(sig_lines)} before flock {flock_lines}"
+
+
+@pytest.mark.parametrize("rel_path", ["background/daemon.py", "background/auto_save.py"])
+def test_rule12_auto_save_signals_before_flock(rel_path: str):
+    """Rule 12: daemon.py and auto_save.py must install signal handlers before flock."""
+    path = REPO_ROOT / rel_path
+    assert path.exists(), f"Rule 12: missing {rel_path}"
+    ok, detail = _signals_before_flock_ast(_read(path))
+    if rel_path in _PHASE1_RATCHET_RULE12:
+        assert not ok, (
+            f"Rule 12: {rel_path} now passes ({detail}) — remove it from _PHASE1_RATCHET_RULE12!"
+        )
+        return
+    assert ok, f"Rule 12 ({rel_path}): {detail}"
+
+
+# ---------------------------------------------------------------------------
 # Rule 13 — journal drain is single-writer; agent enqueue is lock-free
 # ---------------------------------------------------------------------------
 
 
 def test_rule13_journal_drain_and_lock_free_enqueue():
-    """Rule 13: background_worker.py must drain journal.db sequentially via
-    process_pending_journal_entries, and the agent-side enqueue
-    (write_journal.enqueue_write) must be lock-free — flock belongs only to
-    new long-lived writers touching the journal, not to agent save calls.
-    """
+    """Rule 13: background_worker.py drains journal.db; enqueue_write is lock-free."""
     worker = _read(REPO_ROOT / "background" / "background_worker.py")
     assert "process_pending_journal_entries" in worker, (
         "Rule 13: background_worker.py must drain journal.db via "
@@ -702,19 +898,26 @@ def test_rule13_journal_drain_and_lock_free_enqueue():
 
 
 # ---------------------------------------------------------------------------
+# Rule 14 — Saga rollback cleans relations
+# ---------------------------------------------------------------------------
+
+
+def test_rule14_saga_rollback_cleans_relations():
+    """Rule 14: infra/saga.py rollback must clean up relations (facts, backlinks)."""
+    saga_py = REPO_ROOT / "infra" / "saga.py"
+    src = _read(saga_py)
+    assert "cleanup_memory_relations" in src or "cleanup" in src, (
+        "Rule 14: Saga rollback must call cleanup_memory_relations"
+    )
+
+
+# ---------------------------------------------------------------------------
 # Rule 19 — additive or data-preserving rebuild migrations only
 # ---------------------------------------------------------------------------
 
 
 def test_rule19_migrations_additive():
-    """Rule 19: up-migrations must be additive or data-preserving rebuilds.
-
-    SQLite has no DROP COLUMN, so schema changes are done via table-recreate:
-    CREATE new table -> INSERT INTO ... SELECT (copy) -> DROP old -> RENAME.
-    A DROP TABLE / DROP VIEW in an up-migration is only acceptable when the
-    same file recreates the object and copies the data; a drop without a
-    recreate+copy is data loss. Destructive-only statements are forbidden.
-    """
+    """Rule 19: up-migrations must be additive or data-preserving rebuilds."""
     migrations_dir = REPO_ROOT / "migrations"
     assert migrations_dir.is_dir(), "Rule 19: migrations/ directory missing"
 
@@ -755,17 +958,35 @@ def test_rule19_migrations_additive():
 
 
 # ---------------------------------------------------------------------------
+# Rule 21 — no ritual maintenance; Session Protocol #4 cross-check
+# ---------------------------------------------------------------------------
+
+
+def test_rule21_no_ritual_maintenance():
+    """Rule 21: maintenance must not be a post-task ritual."""
+    agents_md = _read(REPO_ROOT / "AGENTS.md")
+    assert "Don't run maintenance as a post-task ritual" in agents_md, (
+        "Rule 21: AGENTS.md must forbid ritual maintenance"
+    )
+    step4 = re.search(
+        r"\| 4 \|.*memory_advanced\(operation=\"auto_save_status\"\)[^\n]*\|",
+        agents_md,
+    )
+    assert step4 is not None, "Rule 21: Session Protocol #4 row not found in AGENTS.md"
+    row = step4.group(0)
+    assert "cron is down" in row or "immediate results" in row, (
+        "Rule 21: Session Protocol #4 must be qualified (cron down / immediate results only)"
+    )
+
+
+# ---------------------------------------------------------------------------
 # Rule 22/23 — workflow contract presence (behavioral rules)
 # ---------------------------------------------------------------------------
 
 
 def test_rule22_23_workflow_contract_presence():
-    """Rules 22/23 are behavioral — behavior cannot be CI-enforced, but the
-    contract text must not regress. Guard the key clauses: named options
-    with alternatives, and act-don't-overanalyze with the stop-word.
-    """
+    """Rules 22/23 contract clauses must remain present in AGENTS.md."""
     agents_md = _read(REPO_ROOT / "AGENTS.md")
-
     assert "Ask with named options, not open questions" in agents_md, (
         "Rule 22: AGENTS.md must forbid open-ended questions"
     )
@@ -782,3 +1003,61 @@ def test_rule22_23_workflow_contract_presence():
         "Rule 23: the 'you are overthinking' stop-word must be preserved"
     )
 
+
+# ---------------------------------------------------------------------------
+# Rule 25 — Benchmark Environment & Multi-Index Coverage (AST check)
+# ---------------------------------------------------------------------------
+
+_BENCHMARK_EVAL_SCRIPTS = [
+    ("eval/adversarial_memory_eval.py", True),
+    ("eval/locomo_eval.py", True),
+    ("eval/longmemeval_s/run_eval_main_pipeline.py", True),
+    ("eval/beam/run_beam_real.py", True),
+    ("eval/longmemeval_v2_eval.py", True),
+    ("eval/retrieval_benchmark.py", True),
+    ("eval/bench/engine.py", False),  # shared engine invokes set_benchmark_env(); adapters ingest
+]
+
+
+def _ast_calls_func(tree: ast.AST, names: set[str]) -> bool:
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and _call_name(node) in names:
+            return True
+    return False
+
+
+def _ast_sets_env(tree: ast.AST, key: str) -> bool:
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign):
+            for tgt in node.targets:
+                if (
+                    isinstance(tgt, ast.Subscript)
+                    and isinstance(tgt.slice, ast.Constant)
+                    and tgt.slice.value == key
+                ):
+                    return True
+    return False
+
+
+@pytest.mark.parametrize("script_path,requires_indexer", _BENCHMARK_EVAL_SCRIPTS)
+def test_rule25_benchmark_env_and_indexing(script_path: str, requires_indexer: bool):
+    """Benchmark scripts must actually call set_benchmark_env() and indexers (AST)."""
+    path = REPO_ROOT / script_path
+    assert path.exists(), f"Rule 25: benchmark script missing: {script_path}"
+    tree = ast.parse(_read(path), filename=script_path)
+    assert _ast_calls_func(tree, {"set_benchmark_env"}) or _ast_sets_env(
+        tree, "KMP_DUPLICATE_LIB_OK"
+    ), (
+        f"Rule 25: {script_path} must call set_benchmark_env() or assign KMP_DUPLICATE_LIB_OK"
+    )
+    if requires_indexer:
+        assert _ast_calls_func(
+            tree,
+            {
+                "populate_eval_memory_indexes",
+                "populate_eval_memory_indexes_batch",
+                "_index_embedding",
+            },
+        ), (
+            f"Rule 25: {script_path} must call populate_eval_memory_indexes*() during ingestion"
+        )

@@ -266,6 +266,8 @@ def _upsert_kg_entity(
         "VALUES (?, ?, ?, ?, datetime('now'), datetime('now'), ?)",
         (name, entity_type, mentions_int, fp, tenant_id),
     )
+    if cur.lastrowid is None:
+        raise RuntimeError("failed to insert kg_entity")
     return int(cur.lastrowid), name
 
 
@@ -340,6 +342,8 @@ def _upsert_kg_edge(
         "VALUES (?, ?, ?, ?, datetime('now'), datetime('now'), ?)",
         (src_id, dst_id, relation, weight, tenant_id),
     )
+    if cur.lastrowid is None:
+        raise RuntimeError("failed to insert kg_edge")
     return int(cur.lastrowid), src_id, dst_id
 
 
@@ -413,6 +417,8 @@ def _upsert_kg_fact(
             source_memory, context, belief_status, epistemic_source, asserting_agent_id, tenant_id,
         ),
     )
+    if cur.lastrowid is None:
+        raise RuntimeError("failed to insert kg_fact")
     return int(cur.lastrowid)
 
 
@@ -495,15 +501,29 @@ def _upsert_skill(
     entity_id: str = "",
 ) -> tuple[int, str]:
     if not _table_exists(conn, "memory_skills"):
-        from skill_extractor import _SKILL_SCHEMA_SQL
-        _exec_ddl_no_commit(conn, _SKILL_SCHEMA_SQL)
-        if not _table_has_column(conn, "memory_skills", "tenant_id"):
-            conn.execute(
-                "ALTER TABLE memory_skills ADD COLUMN tenant_id TEXT NOT NULL DEFAULT 'default'"
-            )
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_memory_skills_tenant ON memory_skills(tenant_id)"
-            )
+        _exec_ddl_no_commit(
+            conn,
+            """CREATE TABLE IF NOT EXISTS "memory_skills" (
+                id               INTEGER PRIMARY KEY AUTOINCREMENT,
+                name             TEXT NOT NULL UNIQUE,
+                source_memory_id TEXT,
+                topic            TEXT,
+                description      TEXT,
+                triggers         TEXT DEFAULT '[]',
+                steps            TEXT DEFAULT '[]',
+                content_hash     TEXT,
+                hit_count        INTEGER DEFAULT 0,
+                fitness_score    REAL DEFAULT 1.0,
+                last_used_at     REAL,
+                epistemic_source TEXT,
+                tenant_id        TEXT NOT NULL DEFAULT 'default',
+                created_at       REAL NOT NULL,
+                updated_at       REAL NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_memory_skills_topic ON "memory_skills"(topic);
+            CREATE INDEX IF NOT EXISTS idx_memory_skills_hit ON "memory_skills"(hit_count DESC);
+            CREATE INDEX IF NOT EXISTS idx_memory_skills_tenant ON "memory_skills"(tenant_id);""",
+        )
 
     name = str(payload.get("name") or entity_id).strip()
     if not name:
@@ -570,6 +590,8 @@ def _upsert_skill(
                 content_hash, now, now, tenant_id,
             ),
         )
+        if cur.lastrowid is None:
+            raise RuntimeError("failed to insert memory_skill")
         return int(cur.lastrowid), name
 
     # Legacy DB without tenant_id column.
@@ -594,6 +616,8 @@ def _upsert_skill(
         "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (name, source_memory_id, topic, description, triggers_json, steps_json, content_hash, now, now),
     )
+    if cur.lastrowid is None:
+        raise RuntimeError("failed to insert memory_skill")
     return int(cur.lastrowid), name
 
 

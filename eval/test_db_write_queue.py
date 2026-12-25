@@ -14,8 +14,8 @@ import pytest
 sys.path.insert(0, os.path.expandvars("$HOME/.config/agentic-memory") or os.path.expanduser("~/.config/agentic-memory"))
 
 from infra.db import open_db
-
 from infra.db_write_queue import sqlite_write_queue  # noqa: E402
+from eval._wait_until import wait_until  # noqa: E402
 
 
 # 2026-07-08: bound the idle timeout so a forgotten/abandoned session
@@ -105,65 +105,83 @@ class TestWriteQueueSessionTimeout:
         """A session left open (no close sent) must release the lock within
         MEMORY_WRITE_QUEUE_IDLE_S seconds so competing writers can proceed."""
         sess = sqlite_write_queue.start_session(self.db_path)
-        sess.execute("INSERT INTO t (v) VALUES (?)", ("held",))
+        try:
+            sess.execute("INSERT INTO t (v) VALUES (?)", ("held",))
 
-        # A separate connection should be blocked only until the idle
-        # timeout fires and the session force-rollbacks.
-        result = {}
+            # A separate connection should be blocked only until the idle
+            # timeout fires and the session force-rollbacks.
+            done = threading.Event()
+            result: dict[str, object] = {}
 
-        def competing():
-            import sqlite3
+            def competing():
+                import sqlite3
 
-            c = sqlite3.connect(str(self.db_path), timeout=10.0)
-            c.execute("PRAGMA busy_timeout=10000")
-            t0 = time.time()
-            try:
-                c.execute("INSERT INTO t (v) VALUES (?)", ("competing",))
-                c.commit()
-                result["status"] = "ok"
-                result["elapsed"] = time.time() - t0
-            except sqlite3.OperationalError as e:
-                result["status"] = f"fail: {e}"
-            finally:
-                c.close()
+                c = sqlite3.connect(str(self.db_path), timeout=5.0)
+                c.execute("PRAGMA busy_timeout=5000")
+                t0 = time.monotonic()
+                try:
+                    c.execute("INSERT INTO t (v) VALUES (?)", ("competing",))
+                    c.commit()
+                    result["status"] = "ok"
+                    result["elapsed"] = time.monotonic() - t0
+                except sqlite3.OperationalError as e:
+                    result["status"] = f"fail: {e}"
+                finally:
+                    c.close()
+                    done.set()
 
-        th = threading.Thread(target=competing)
-        th.start()
-        th.join(timeout=15)
+            th = threading.Thread(target=competing)
+            th.start()
+            assert done.wait(timeout=5.0), "competing write did not finish within 5s"
+            th.join(timeout=1.0)
 
-        # The competing write must succeed, and within ~idle_timeout + slack.
-        assert result.get("status") == "ok", f"competing write failed: {result}"
-        assert result.get("elapsed", 999) < 10.0, (
-            f"lock held too long ({result.get('elapsed'):.1f}s) — idle timeout not releasing"
-        )
+            # The competing write must succeed, and within ~idle_timeout + slack.
+            assert result.get("status") == "ok", f"competing write failed: {result}"
+            elapsed = float(result.get("elapsed", 999.0))  # type: ignore[arg-type]
+            assert elapsed < 3.0, (
+                f"lock held too long ({elapsed:.2f}s) — idle timeout not releasing"
+            )
+        finally:
+            # Session was already evicted by idle timeout on the worker thread;
+            # prevent ProxyConnection.__del__ from blocking RESP_TIMEOUT_S on a
+            # dead cmd_queue (tracked separately in infra/db_write_queue.py:244).
+            sess._closed = True
 
     def test_abandoned_session_does_not_block_forever(self):
         """Even if the caller vanishes mid-session, a fresh caller's writes
         must eventually succeed (bounded by idle timeout)."""
-        sess = sqlite_write_queue.start_session(self.db_path)
-        sess.execute("INSERT INTO t (v) VALUES (?)", ("abandoned",))
-        # Deliberately do NOT call sess.close() — simulate a dead caller.
-
-        # Give the idle timeout time to fire, then verify a new write works.
-        time.sleep(3.0)
         import sqlite3
 
-        c = sqlite3.connect(str(self.db_path), timeout=10.0)
-        c.execute("PRAGMA busy_timeout=10000")
+        sess = sqlite_write_queue.start_session(self.db_path)
         try:
-            c.execute("INSERT INTO t (v) VALUES (?)", ("after_abandon",))
-            c.commit()
-            ok = True
-        except sqlite3.OperationalError:
-            ok = False
+            sess.execute("INSERT INTO t (v) VALUES (?)", ("abandoned",))
+            # Deliberately do NOT call sess.close() — simulate a dead caller.
+
+            def _write_succeeds() -> bool:
+                c = sqlite3.connect(str(self.db_path), timeout=0.05)
+                c.execute("PRAGMA busy_timeout=50")
+                try:
+                    c.execute("INSERT INTO t (v) VALUES (?)", ("after_abandon",))
+                    c.commit()
+                    return True
+                except sqlite3.OperationalError:
+                    return False
+                finally:
+                    c.close()
+
+            wait_until(
+                _write_succeeds,
+                timeout=5.0,
+                interval=0.05,
+                message="write after abandoned session failed — lock not released",
+            )
         finally:
-            c.close()
-        assert ok, "write after abandoned session failed — lock not released"
+            sess._closed = True
 
 
 @pytest.fixture(autouse=True, scope="module")
 def _set_and_restore_write_queue_env():
-    os.environ["MEMORY_WRITE_QUEUE_IDLE_S"] = "2"
-    os.environ["MEMORY_WRITE_QUEUE_RESP_TIMEOUT_S"] = "10"
+    os.environ["MEMORY_WRITE_QUEUE_IDLE_S"] = "0.35"
+    os.environ["MEMORY_WRITE_QUEUE_RESP_TIMEOUT_S"] = "5"
     yield
     _restore_env()

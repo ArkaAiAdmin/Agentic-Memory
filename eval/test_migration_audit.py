@@ -35,6 +35,28 @@ from infra.migration_runner import (
 
 ISSUES = []
 
+# Known pre-existing migration issues tracked outside Wave 0A-2's write globs
+# (migrations/ is owned by Wave 0B-1 / Phase 2). Zero-growth ratchet: any
+# NEW missing index or empty down-migration fails immediately, and once fixed
+# the stale entry fails until removed.
+_KNOWN_MISSING_INDEXES_FROM_078 = {
+    ("idx_kg_entities_fingerprint", "kg_entities"),
+    ("idx_kg_entities_name", "kg_entities"),
+}
+_KNOWN_COMMENT_ONLY_DOWN_MIGRATIONS = {64}
+
+
+def _reset_issues() -> None:
+    ISSUES.clear()
+
+
+def _assert_no_issues(severities: tuple[str, ...] = ("HIGH",)) -> None:
+    bad = [(sev, msg) for sev, msg in ISSUES if sev in severities]
+    assert not bad, "Migration audit failures:\n" + "\n".join(
+        f"  [{sev}] {msg}" for sev, msg in bad
+    )
+
+
 def issue(severity, msg):
     ISSUES.append((severity, msg))
     print(f"  [{severity}] {msg}")
@@ -45,6 +67,7 @@ def ok(msg):
 
 # === 1. Migration runner forward-ref handling ===
 def test_forward_ref_handling():
+    _reset_issues()
     print("\n=== 1. Forward-ref handling in migration_runner ===")
     
     # Create fresh DB and apply all migrations
@@ -102,10 +125,12 @@ def test_forward_ref_handling():
         conn.close()
     finally:
         os.unlink(db_path)
+    _assert_no_issues(("HIGH", "MEDIUM"))
 
 
 # === 2. Idempotency: run twice on fresh DB ===
 def test_idempotency():
+    _reset_issues()
     print("\n=== 2. Idempotency (run twice on fresh DB) ===")
     
     with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as f:
@@ -135,27 +160,39 @@ def test_idempotency():
     finally:
         if os.path.exists(db_path):
             os.unlink(db_path)
+    _assert_no_issues(("HIGH", "MEDIUM"))
 
 
 # === 3. Down migration coverage ===
 def test_down_migration_coverage():
+    _reset_issues()
     print("\n=== 3. Down migration coverage ===")
     
     up_migrations = _get_available_migrations()
     down_migrations = _get_down_migrations()
+    up_nums = [num for num, _ in up_migrations]
     down_nums = {num for num, _ in down_migrations}
-    
+
+    # Verify contiguous numbering 000..SCHEMA_VERSION with no duplicates.
+    expected_nums = list(range(0, SCHEMA_VERSION + 1))
+    assert len(up_nums) == len(set(up_nums)), f"Duplicate migration numbers: {up_nums}"
+    assert sorted(up_nums) == expected_nums, (
+        f"Migration numbering mismatch: got {sorted(up_nums)}, expected 0..{SCHEMA_VERSION}"
+    )
+
     for num, path in up_migrations:
         if num == 0:
             continue  # 000 base schema is special
         if num not in down_nums:
             issue("MEDIUM", f"Migration {num:03d} ({path.name}) has NO .down.sql file")
-    
+
     ok(f"Checked {len(up_migrations)} up-migrations against {len(down_migrations)} down-migrations")
+    _assert_no_issues(("HIGH", "MEDIUM"))
 
 
 # === 4. All expected tables present after full migration ===
 def test_tables_present():
+    _reset_issues()
     print("\n=== 4. All expected tables present ===")
     
     with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as f:
@@ -273,10 +310,12 @@ def test_tables_present():
         conn.close()
     finally:
         os.unlink(db_path)
+    _assert_no_issues(("HIGH", "MEDIUM"))
 
 
 # === 5. Key columns present ===
 def test_columns_present():
+    _reset_issues()
     print("\n=== 5. Key columns present ===")
     
     with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as f:
@@ -373,10 +412,12 @@ def test_columns_present():
         conn.close()
     finally:
         os.unlink(db_path)
+    _assert_no_issues(("HIGH", "MEDIUM"))
 
 
 # === 6. Key indexes present ===
 def test_indexes_present():
+    _reset_issues()
     print("\n=== 6. Key indexes present ===")
     
     with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as f:
@@ -438,21 +479,30 @@ def test_indexes_present():
         }
         
         missing = expected_indexes - indexes
-        if missing:
-            for idx_name, tbl in sorted(missing):
-                issue("MEDIUM", f"Missing index: {idx_name} on {tbl}")
-        else:
+        unexpected_missing = missing - _KNOWN_MISSING_INDEXES_FROM_078
+        stale_known = _KNOWN_MISSING_INDEXES_FROM_078 - missing
+        if unexpected_missing:
+            for idx_name, tbl in sorted(unexpected_missing):
+                issue("HIGH", f"Missing index: {idx_name} on {tbl}")
+        if stale_known:
+            issue(
+                "HIGH",
+                f"Stale _KNOWN_MISSING_INDEXES_FROM_078 entries (now present — remove from allowlist): {sorted(stale_known)}",
+            )
+        if not missing:
             ok(f"All {len(expected_indexes)} expected indexes present")
-        
+
         ok(f"Total indexes: {len(indexes)}")
-        
+
         conn.close()
     finally:
         os.unlink(db_path)
+    _assert_no_issues(("HIGH", "MEDIUM"))
 
 
 # === 7. Forward reference scan in migration SQL ===
 def test_forward_refs_in_sql():
+    _reset_issues()
     print("\n=== 7. Forward reference scan in migration SQL ===")
     
     available = _get_available_migrations()
@@ -536,10 +586,12 @@ def test_forward_refs_in_sql():
                         issue("HIGH", f"Migration {num:03d}: SELECT FROM {from_tbl} references table created by migration {tables_created_by[from_tbl]:03d}")
     
     ok(f"Scanned {len(available)} migrations for forward references")
+    _assert_no_issues(("HIGH", "MEDIUM"))
 
 
 # === 8. Check specific known issues ===
 def test_known_issues():
+    _reset_issues()
     print("\n=== 8. Specific known issues ===")
     
     # Check that migration 005 does NOT reference backlinks (the checkpoint said it did)
@@ -594,12 +646,15 @@ def test_known_issues():
     path_054 = MIGRATIONS_DIR / "054_seed_default_principal_roles.sql"
     content_054 = path_054.read_text()
     for tbl in ["roles", "policies", "role_bindings", "principals"]:
+        assert tbl in content_054.lower(), f"Migration 054 missing reference to {tbl}"
         if "INSERT" in content_054 and tbl in content_054.lower():
             ok(f"Migration 054 seeds {tbl} (created in 043/045 - OK)")
+    _assert_no_issues(("HIGH", "MEDIUM"))
 
 
 # === 9. Verify specific migration 018 behavior ===
 def test_migration_018_deferred_retry():
+    _reset_issues()
     print("\n=== 9. Migration 018 deferred-retry behavior ===")
     
     with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as f:
@@ -634,10 +689,12 @@ def test_migration_018_deferred_retry():
         conn.close()
     finally:
         os.unlink(db_path)
+    _assert_no_issues(("HIGH", "MEDIUM"))
 
 
 # === 10. Verify migration 005 does not have forward refs ===
 def test_migration_005_no_forward_refs():
+    _reset_issues()
     print("\n=== 10. Migration 005 forward-ref check ===")
     
     path_005 = MIGRATIONS_DIR / "005_columns_indexes_chunks.sql"
@@ -665,24 +722,38 @@ def test_migration_005_no_forward_refs():
                     issue("HIGH", f"Migration 005 references {tbl} which is created later")
     
     ok("Migration 005 forward-ref check complete")
+    _assert_no_issues(("HIGH", "MEDIUM"))
 
 
 # === 11. Down migration content spot-check ===
 def test_down_migration_content():
+    _reset_issues()
     print("\n=== 11. Down migration content spot-check ===")
-    
+
     down_migrations = _get_down_migrations()
-    
+    empty_down_nums: set[int] = set()
+
     for num, path in down_migrations:
         content = path.read_text()
         # Check that down migrations don't have empty content
         stmts = _parse_sql_file(path)
         if not stmts:
-            # Some down migrations are intentionally empty (marker files)
-            if "SELECT 1" not in content and "--" in content:
-                issue("MEDIUM", f"Down migration {num:03d} has no SQL statements (may be intentionally empty)")
-    
+            empty_down_nums.add(num)
+            if num not in _KNOWN_COMMENT_ONLY_DOWN_MIGRATIONS:
+                issue(
+                    "HIGH",
+                    f"Down migration {num:03d} ({path.name}) has no SQL statements",
+                )
+
+    stale_empty = _KNOWN_COMMENT_ONLY_DOWN_MIGRATIONS - empty_down_nums
+    if stale_empty:
+        issue(
+            "HIGH",
+            f"Stale _KNOWN_COMMENT_ONLY_DOWN_MIGRATIONS entries (remove): {sorted(stale_empty)}",
+        )
+
     ok(f"Checked {len(down_migrations)} down migrations")
+    _assert_no_issues(("HIGH", "MEDIUM"))
 
 
 # === Main ===

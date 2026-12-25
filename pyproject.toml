@@ -3,7 +3,7 @@ requires = ["setuptools>=64.0", "wheel"]
 build-backend = "setuptools.build_meta"
 
 # 2026-06-20: L7 audit fix — explicit Python version floor.
-# CI matrix tests 3.11, 3.12, 3.14. Anything below 3.11 will fail
+# CI matrix tests 3.11, 3.12, 3.13. Anything below 3.11 will fail
 # (we use `tomllib`, `Literal[False]`, `match`/`case`, and other
 # 3.10+ syntax). README should mirror this; this file is the
 # authoritative source.
@@ -40,12 +40,38 @@ classifiers = [
 dependencies = [
     "mcp>=1.0.0,<2",
     "numpy>=2.0.0,<3",
+    "model2vec>=0.8.0,<1",
+    "usearch>=2.0.0,<3",
+    "onnxruntime>=1.15.0,<2",
+    "joserfc>=1.0.0",
+    "tree-sitter>=0.21.0",
+    "tree-sitter-markdown>=0.1.0",
+    "requests>=2.31.0",
+    "PyYAML>=6.0",
+    "pydantic>=2.0.0",
 ]
 
 [project.optional-dependencies]
 embeddings = [
     "model2vec>=0.8.0,<1",
     "usearch>=2.0.0,<3",
+]
+auth = [
+    "cryptography>=42.0.0",
+    "joserfc>=1.0.0",
+    "defusedxml>=0.7.1",
+    "requests>=2.31.0",
+]
+saml = [
+    "lxml>=5.0.0",
+    "xmlsec>=1.3.13",
+]
+ml = [
+    "torch>=2.0.0,<3",
+    "transformers>=4.0.0,<5",
+    "sentence-transformers>=3.0.0,<4",
+    "lightgbm>=4.0.0,<5",
+    "spacy>=3.8.0,<4",
 ]
 reranker = [
     "torch>=2.0.0,<3",
@@ -60,7 +86,10 @@ ner = [
 dev = [
     "pytest>=7.0.0",
     "pytest-cov>=4.0.0",
+    "pytest-timeout>=2.3.1",
     "pytest-xdist>=3.0.0",
+    "ruff>=0.8.0",
+    "mypy>=1.10.0",
 ]
 docs = [
     "mkdocs>=1.6.0",
@@ -71,6 +100,7 @@ langchain = [
     "langchain-community>=0.4.0",
 ]
 dashboard = [
+    "networkx>=3.0",
     "pandas>=2.0.0",
     "plotly>=5.0.0",
     "streamlit>=1.30.0",
@@ -84,7 +114,7 @@ crewai = [
     "langchain-core>=0.2.0",
 ]
 all = [
-    "agentic-memory[langchain,crewai,embeddings,reranker,ltr,ner]",
+    "agentic-memory[auth,langchain,crewai,embeddings,ml,dashboard]",
 ]
 
 # Console scripts — installed by `pip install -e .`
@@ -138,7 +168,7 @@ data_file = ".coverage"
 [tool.coverage.report]
 show_missing = true
 skip_covered = true
-# Aligned with CI (--cov-fail-under=70 in .github/workflows/ci.yml).
+# Enforced by CONSTRAINTS.md (--cov-fail-under=70).
 fail_under = 70
 
 [tool.pyright]
@@ -415,5 +445,5 @@ ignore_missing_imports = true
 select = ["E722"]
 
 [tool.pytest.ini_options]
-testpaths = ["eval"]
+testpaths = ["eval", "tests"]
 python_files = ["test_*.py"]

@@ -28,7 +28,10 @@ import time
 from pathlib import Path
 
 logger = logging.getLogger("agentic_memory.cron_runner")
-DEFAULT_SCHEDULE = Path("/app/cron/schedule.json")
+DEFAULT_SCHEDULE = Path("/app/docker/schedule.json")
+BACKOFF_BASE_SECONDS = 30.0
+BACKOFF_MAX_SECONDS = 3600.0
+PYTHON_ALIASES = {"python", "python3", "venv/bin/python"}
 
 
 def load_schedule(path: Path) -> list[dict]:
@@ -44,21 +47,64 @@ def _entry_key(entry: dict) -> str:
     return entry.get("cmd") or entry.get("name") or json.dumps(entry, sort_keys=True)
 
 
-def run_once(entry: dict, scripts_dir: Path) -> None:
+def compute_backoff_seconds(consecutive_failures: int) -> float:
+    """Return bounded exponential backoff delay in seconds."""
+    if consecutive_failures <= 0:
+        return 0.0
+    exponent = min(consecutive_failures - 1, 16)
+    return float(min(BACKOFF_BASE_SECONDS * (2 ** exponent), BACKOFF_MAX_SECONDS))
+
+
+def _resolve_module_exists(module_name: str, repo_root: Path) -> bool:
+    rel = Path(*module_name.split("."))
+    for base in (Path.cwd(), repo_root):
+        if (base / f"{rel}.py").exists() or (base / rel / "__init__.py").exists():
+            return True
+    return False
+
+
+def run_once(entry: dict, scripts_dir: Path) -> bool:
     cmd = entry.get("cmd")
+    repo_root = scripts_dir.parent
     if cmd:
-        # New format: full command string relative to the project root.
+        # New format: command string executed via sys.executable when invoking Python.
         parts = shlex.split(cmd)
-        script = Path(parts[0])
-        if not script.is_absolute() and not script.exists():
-            # Resolve relative to scripts_dir (legacy layout) or project root.
-            candidate = scripts_dir / parts[0]
-            if candidate.exists():
-                script = candidate
-        if not script.exists():
-            logger.error("script not found: %s", script)
-            return
-        full_cmd = [str(script), *parts[1:]]
+        if not parts:
+            logger.error("empty command in schedule entry: %s", entry)
+            return False
+        exe = parts[0]
+        if exe in PYTHON_ALIASES or exe.endswith("/venv/bin/python"):
+            if len(parts) >= 3 and parts[1] == "-m":
+                module_name = parts[2]
+                if not _resolve_module_exists(module_name, repo_root):
+                    logger.error("module not found: %s", module_name)
+                    return False
+                full_cmd = [sys.executable, *parts[1:]]
+            elif len(parts) >= 2:
+                script = Path(parts[1])
+                if not script.is_absolute() and not script.exists():
+                    for base in (repo_root, scripts_dir):
+                        candidate = base / parts[1]
+                        if candidate.exists():
+                            script = candidate
+                            break
+                if not script.exists():
+                    logger.error("script not found: %s", script)
+                    return False
+                full_cmd = [sys.executable, str(script), *parts[2:]]
+            else:
+                logger.error("incomplete python command: %s", cmd)
+                return False
+        else:
+            script = Path(exe)
+            if not script.is_absolute() and not script.exists():
+                candidate = scripts_dir / exe
+                if candidate.exists():
+                    script = candidate
+            if not script.exists():
+                logger.error("script not found: %s", script)
+                return False
+            full_cmd = [str(script), *parts[1:]]
     else:
         # Legacy format: name + args resolved under scripts_dir.
         name = entry["name"]
@@ -66,7 +112,7 @@ def run_once(entry: dict, scripts_dir: Path) -> None:
         script_path = scripts_dir / name
         if not script_path.exists():
             logger.error("script not found: %s", script_path)
-            return
+            return False
         full_cmd = [sys.executable, str(script_path), *args]
 
     extra_env = entry.get("env", {})
@@ -86,16 +132,21 @@ def run_once(entry: dict, scripts_dir: Path) -> None:
         label = _entry_key(entry)
         if result.returncode == 0:
             logger.info("ok %s in %.1fs", label, elapsed)
-        else:
-            logger.error(
-                "fail %s rc=%d in %.1fs — stderr=%s",
-                label,
-                result.returncode,
-                elapsed,
-                result.stderr[:500],
-            )
+            return True
+        logger.error(
+            "fail %s rc=%d in %.1fs — stderr=%s",
+            label,
+            result.returncode,
+            elapsed,
+            result.stderr[:500],
+        )
+        return False
     except subprocess.TimeoutExpired:
         logger.error("timeout %s after %ds", _entry_key(entry), entry.get("timeout_seconds", 300))
+        return False
+    except OSError as exc:
+        logger.error("exec error %s: %s", _entry_key(entry), exc)
+        return False
 
 
 def _cron_fields(schedule: str) -> list[str]:
@@ -153,13 +204,11 @@ def next_due(entry: dict, now_ts: float, last_run: float) -> float:
     """
     schedule = entry.get("schedule")
     if schedule:
-        # For cron expressions we compute from now, not from last run, so we don't
-        # drift when the process restarts. But if a run is overdue (last_run older
-        # than the next scheduled slot), fire immediately.
-        nxt = _next_cron_due(schedule, now_ts, last_run)
-        if last_run == 0 or last_run < nxt - 60:
-            return now_ts if last_run == 0 else min(nxt, now_ts)
-        return nxt
+        if last_run == 0:
+            return now_ts
+        # Advance from the minute after last_run so a completed run never
+        # re-triggers within the same cron interval.
+        return _next_cron_due(schedule, last_run + 60.0, last_run)
     interval_s = entry["interval_minutes"] * 60
     if last_run == 0:
         return now_ts
@@ -172,7 +221,7 @@ def main() -> int:
         "--schedule",
         type=Path,
         default=DEFAULT_SCHEDULE,
-        help="Path to schedule.json (default: /app/cron/schedule.json)",
+        help="Path to schedule.json (default: /app/docker/schedule.json)",
     )
     parser.add_argument(
         "--once",
@@ -202,21 +251,42 @@ def main() -> int:
     )
 
     if args.once:
+        failures = 0
         for entry in enabled:
-            run_once(entry, args.scripts_dir)
-        return 0
+            if not run_once(entry, args.scripts_dir):
+                failures += 1
+        return 1 if failures else 0
 
     last_runs: dict[str, float] = {}
+    failure_counts: dict[str, int] = {}
+    retry_after: dict[str, float] = {}
     logger.info("entering cron loop — pid=%d", os.getpid())
     while True:
         now_ts = time.time()
         for entry in enabled:
             key = _entry_key(entry)
+            if now_ts < retry_after.get(key, 0.0):
+                continue
             last = last_runs.get(key, 0)
             due = next_due(entry, now_ts, last)
             if due <= now_ts:
-                run_once(entry, args.scripts_dir)
-                last_runs[key] = time.time()
+                ok = run_once(entry, args.scripts_dir)
+                finished = time.time()
+                if ok:
+                    last_runs[key] = finished
+                    failure_counts.pop(key, None)
+                    retry_after.pop(key, None)
+                else:
+                    count = failure_counts.get(key, 0) + 1
+                    failure_counts[key] = count
+                    delay = compute_backoff_seconds(count)
+                    retry_after[key] = finished + delay
+                    logger.warning(
+                        "backing off %s for %.0fs (consecutive_failures=%d)",
+                        key,
+                        delay,
+                        count,
+                    )
         time.sleep(5)
 
 

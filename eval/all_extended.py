@@ -13,6 +13,7 @@ os.environ["MEMORY_DB_PATH"] = f"{INSTALL_ROOT}/memory/memory.db"
 DB = os.environ["MEMORY_DB_PATH"]
 
 import config as cfg
+from infra import db_migrations, migration_runner
 from pathlib import Path
 import subprocess as sp
 

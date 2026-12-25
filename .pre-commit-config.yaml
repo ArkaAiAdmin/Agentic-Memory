@@ -75,7 +75,7 @@ repos:
       - id: doc-refs-current
         name: doc-refs-current
         description: Verify generated reference docs (mcp-tools, schema, configuration) match live code
-        entry: venv/bin/python scripts/gen_mcp_tools_doc.py --check && venv/bin/python scripts/gen_schema_doc.py --check && venv/bin/python scripts/gen_config_doc.py --check
+        entry: bash -c 'venv/bin/python scripts/gen_mcp_tools_doc.py --check && venv/bin/python scripts/gen_schema_doc.py --check && venv/bin/python scripts/gen_config_doc.py --check'
         language: system
         pass_filenames: false
         always_run: true

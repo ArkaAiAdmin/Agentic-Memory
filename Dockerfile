@@ -47,7 +47,7 @@ RUN pip install --no-cache-dir --upgrade pip && \
 # Verify the install: import the package and confirm version.
 # If this fails, the build fails loudly instead of producing a
 # broken image that surfaces only at runtime.
-RUN python -c "import cli, mcp_instance, sync_server; print('imports ok')"
+RUN python -c "import cli, mcp_surface.mcp_instance, sync_server; print('imports ok')"
 
 # Entrypoint uses tini for signal handling. The script picks
 # the service from $SERVICE.
@@ -60,8 +60,6 @@ ENV SERVICE=mcp
 # how opencode consumes it). The sync server exposes 9877.
 EXPOSE 9877
 
-# Health check: only meaningful for the sync service. For mcp/cron
-# the script exits 0 (we are alive). The compose file overrides
-# this per-service.
+# Health check: real per-service probe.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
-    CMD test -f "$MEMORY_DB_PATH" || exit 0
+    CMD /bin/sh -c 'set -e; case "${SERVICE:-mcp}" in sync) port="${MEMORY_SYNC_LISTEN_PORT:-9877}"; if [ -n "${MEMORY_SYNC_TLS_CERT:-}" ]; then curl -fsS --cacert "$MEMORY_SYNC_TLS_CERT" "https://127.0.0.1:${port}/health" >/dev/null; else curl -fsS "http://127.0.0.1:${port}/health" >/dev/null; fi ;; cron) python -c "import os, pathlib, sqlite3, sys; db=os.environ.get(\"MEMORY_DB_PATH\",\"/data/memory.db\"); con=sqlite3.connect(f\"file:{db}?mode=ro\", uri=True, timeout=3); con.execute(\"SELECT 1 FROM sqlite_master LIMIT 1\").fetchone(); con.close(); alive=any(\"cron_runner.py\" in p.read_bytes().decode(\"utf-8\",\"ignore\") for p in pathlib.Path(\"/proc\").glob(\"[0-9]*/cmdline\") if p.is_file()); sys.exit(0 if alive else 1)" ;; *) python -c "import os, sqlite3; db=os.environ.get(\"MEMORY_DB_PATH\",\"/data/memory.db\"); con=sqlite3.connect(f\"file:{db}?mode=ro\", uri=True, timeout=3); con.execute(\"SELECT 1 FROM sqlite_master LIMIT 1\").fetchone(); con.close()" ;; esac'

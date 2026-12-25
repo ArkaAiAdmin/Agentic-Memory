@@ -329,11 +329,11 @@ def main(db_path: Path | None = None):
         query_hash = hashlib.md5(query.encode()).hexdigest()
         cached_items = _file_cache_get(query_hash, cache_file, db_mtime)
         if cached_items is not None:
-            items = cached_items
+            items = cached_items[:limit]
         else:
             in_mem = _cache_get(query)
             if in_mem is not None:
-                items = in_mem
+                items = in_mem[:limit]
             else:
                 results = search_memories(
                     db_path=db_path,
@@ -345,6 +345,7 @@ def main(db_path: Path | None = None):
                 items = results.get("results", [])
                 if not isinstance(items, list):
                     items = []
+                items = items[:limit]
                 _cache_put(query, items)
                 _file_cache_put(query_hash, items, cache_file, db_mtime)
 

@@ -29,6 +29,9 @@ def _root_modules() -> list[str]:
 
 setup(
     py_modules=_root_modules(),
-    packages=find_packages(exclude=["eval", "eval.*", "memory", "memory.*", "venv", "venv.*"]),
-    package_data={"": ["*.toml", "*.sh", "*.json", "*.yaml", "*.yml"]},
+    packages=find_packages(
+        exclude=["eval", "eval.*", "tests", "tests.*", "memory", "memory.*", "venv", "venv.*"]
+    ),
+    package_data={"": ["*.toml", "*.sh", "*.json", "*.yaml", "*.yml", "*.sql"]},
+    data_files=[("migrations", sorted(glob("migrations/*.sql")))],
 )

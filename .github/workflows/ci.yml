@@ -2,152 +2,100 @@ name: CI
 
 on:
   push:
-    branches: [master]
+    branches: [main]
   pull_request:
-    branches: [master]
+    branches: [main]
+
+permissions:
+  contents: read
 
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  KMP_DUPLICATE_LIB_OK: "TRUE"
+  OMP_NUM_THREADS: "1"
+  OBJC_DISABLE_INITIALIZE_FORK_SAFETY: "YES"
+  HF_HUB_OFFLINE: "1"
+  MEMORY_RERANKER_DISABLED: "1"
+  MEMORY_CTR_TUNING: "0"
+
 jobs:
-  # ── TypeScript ────────────────────────────────────────────────────────
-  typecheck:
-    name: Typecheck
+  quality:
+    name: Lint, Typecheck, Rules & Wheel
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: pnpm/action-setup@v4
+      - name: Set up Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          version: 9
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            pyproject.toml
+            requirements.txt
 
-      - uses: actions/setup-node@v4
+      - name: Set up Node.js 22 (for ts-sdk drift check)
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 22
-          cache: pnpm
+          node-version: "22"
 
-      - run: pnpm install --frozen-lockfile
-      - run: pnpm typecheck
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev,auth]"
+
+      - name: Ruff lint
+        run: python -m ruff check . --config pyproject.toml
+
+      - name: Mypy typecheck
+        run: python -m mypy --config-file pyproject.toml
+
+      - name: Verify rules & read-only doc checks
+        run: |
+          python scripts/check_worktrees.py
+          python scripts/check_agents_md.py
+          python scripts/tool_drift_check.py
+          python scripts/schema_version_check.py
+          python scripts/doc_drift_check.py
+          python scripts/verify_doc_meta.py
+          python scripts/gen_mcp_tools_doc.py --check
+          python scripts/gen_schema_doc.py --check
+          python scripts/gen_config_doc.py --check
+          python scripts/check_ts_sdk_drift.py
+
+      - name: Verify wheel packaging (includes migrations/)
+        run: python scripts/build_wheel.py --check
 
   test:
-    name: Tests
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: pnpm/action-setup@v4
-        with:
-          version: 9
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: pnpm
-
-      - run: pnpm install --frozen-lockfile
-      - run: pnpm -r test
-
-  # ── Rust ──────────────────────────────────────────────────────────────
-  cargo-check:
-    name: Cargo Check
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: dtolnay/rust-toolchain@stable
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: apps/desktop/src-tauri -> target
-
-      - name: Install system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libgtk-3-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev
-
-      - name: Cargo check
-        working-directory: apps/desktop/src-tauri
-        run: cargo check --workspace
-
-  cargo-test:
-    name: Cargo Tests
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: dtolnay/rust-toolchain@stable
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: apps/desktop/src-tauri -> target
-
-      - name: Install system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libgtk-3-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev
-
-      - name: Cargo test
-        working-directory: apps/desktop/src-tauri
-        run: cargo test --workspace
-
-  # ── Bundle (on push to master only) ──────────────────────────────────
-  bundle:
-    name: Bundle (${{ matrix.os }})
-    needs: [typecheck, test, cargo-check, cargo-test]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+    name: Tests (${{ matrix.os }} · Python ${{ matrix.python-version }})
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: ubuntu-latest
-            target: linux
-          - os: macos-latest
-            target: macos
-          - os: windows-latest
-            target: windows
+        os: [ubuntu-latest, macos-latest]
+        python-version: ["3.11", "3.12", "3.13"]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: pnpm/action-setup@v4
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          version: 9
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: |
+            pyproject.toml
+            requirements.txt
 
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: pnpm
-
-      - uses: dtolnay/rust-toolchain@stable
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: apps/desktop/src-tauri -> target
-
-      - name: Install system dependencies (Linux)
-        if: matrix.target == 'linux'
+      - name: Install dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libgtk-3-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev,auth]"
 
-      - run: pnpm install --frozen-lockfile
-
-      - name: Build Tauri app
-        working-directory: apps/desktop
-        run: pnpm tauri build
-        env:
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-
-      - name: Upload artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: bundle-${{ matrix.target }}
-          path: |
-            apps/desktop/src-tauri/target/release/bundle/**/*.dmg
-            apps/desktop/src-tauri/target/release/bundle/**/*.app.tar.gz
-            apps/desktop/src-tauri/target/release/bundle/**/*.deb
-            apps/desktop/src-tauri/target/release/bundle/**/*.AppImage
-            apps/desktop/src-tauri/target/release/bundle/**/*.msi
-          retention-days: 7
+      - name: Run eval/ and tests/ suites
+        run: |
+          python -m pytest eval/ tests/ -q -m "not slow" --tb=short -p no:cacheprovider --timeout=60

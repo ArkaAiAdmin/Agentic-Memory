@@ -171,13 +171,8 @@ def _index_names(db_path: Path) -> set:
 
 
 def _safe_save(**kwargs):
-    """Call save_memory, xfail on migration checksum drift (pre-existing bug)."""
-    try:
-        return save_memory(**kwargs)
-    except Exception as e:
-        if "checksum" in str(e).lower() or "migration" in str(e).lower():
-            pytest.xfail(f"PRE-EXISTING BUG: Migration checksum drift: {e}")
-        raise
+    """Call save_memory directly (no xfail masking)."""
+    return save_memory(**kwargs)
 
 
 # ===================================================================
@@ -365,16 +360,8 @@ class TestWriteIsolation:
         """save_memory with agent-a context should set tenant_id=agent-a."""
         _set_agent("agent-a")
         try:
-            try:
-                nid = save_memory(content="A note", category="lessons",
-                                  title_slug="w-test-a", db_path=str(db_path), is_global=False)
-            except Exception as e:
-                if "checksum" in str(e).lower() or "migration" in str(e).lower():
-                    pytest.xfail(
-                        f"PRE-EXISTING BUG: Migration checksum drift prevents "
-                        f"save_memory from running: {e}"
-                    )
-                raise
+            nid = save_memory(content="A note", category="lessons",
+                              title_slug="w-test-a", db_path=str(db_path), is_global=False)
             r = _row(db_path, nid)
             assert r is not None
             assert r["tenant_id"] == "agent-a"
@@ -386,13 +373,8 @@ class TestWriteIsolation:
     def test_global_keeps_default(self, db_path: Path):
         _set_agent("agent-a")
         try:
-            try:
-                nid = save_memory(content="Global", category="lessons",
-                                  title_slug="w-glob", db_path=str(db_path), is_global=True)
-            except Exception as e:
-                if "checksum" in str(e).lower() or "migration" in str(e).lower():
-                    pytest.xfail(f"PRE-EXISTING BUG: Migration checksum drift: {e}")
-                raise
+            nid = save_memory(content="Global", category="lessons",
+                              title_slug="w-glob", db_path=str(db_path), is_global=True)
             r = _row(db_path, nid)
             assert r is not None
             assert r["tenant_id"] == "default"
@@ -402,13 +384,8 @@ class TestWriteIsolation:
     def test_b_write_not_in_a(self, db_path: Path):
         _set_agent("agent-b")
         try:
-            try:
-                save_memory(content="B-only", category="lessons",
-                            title_slug="w-b", db_path=str(db_path), is_global=False)
-            except Exception as e:
-                if "checksum" in str(e).lower() or "migration" in str(e).lower():
-                    pytest.xfail(f"PRE-EXISTING BUG: Migration checksum drift: {e}")
-                raise
+            save_memory(content="B-only", category="lessons",
+                        title_slug="w-b", db_path=str(db_path), is_global=False)
         finally:
             clear_agent()
         with sqlite3.connect(str(db_path)) as conn:

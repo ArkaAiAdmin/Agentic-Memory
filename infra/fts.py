@@ -182,13 +182,12 @@ def cleanup_fts5_orphans(conn: AnyConnection) -> int:
     """
     try:
         if _is_external_content_fts(conn):
-            orphan_count = int(
-                conn.execute(
-                    "SELECT COUNT(*) FROM memories_fts_docsize d "
-                    "LEFT JOIN memories m ON d.id = m.rowid "
-                    "WHERE m.rowid IS NULL OR m.deleted_at IS NOT NULL"
-                ).fetchone()[0]
-            )
+            orphan_row = conn.execute(
+                "SELECT COUNT(*) FROM memories_fts_docsize d "
+                "LEFT JOIN memories m ON d.id = m.rowid "
+                "WHERE m.rowid IS NULL OR m.deleted_at IS NOT NULL"
+            ).fetchone()
+            orphan_count = int(orphan_row[0]) if orphan_row is not None else 0
             if orphan_count == 0:
                 return 0
             conn.execute("SAVEPOINT fts_cleanup_sp")
@@ -279,7 +278,8 @@ def migrate_fts5_external_content(conn: AnyConnection) -> dict[str, Any]:
             if not triggers_ok:
                 _recreate_memory_fts_triggers(conn, external_content=True)
                 triggers_updated = True
-            count = int(conn.execute("SELECT COUNT(*) FROM memories_fts_docsize").fetchone()[0])
+            count_row = conn.execute("SELECT COUNT(*) FROM memories_fts_docsize").fetchone()
+            count = int(count_row[0]) if count_row is not None else 0
             return {
                 "migrated": False,
                 "triggers_updated": triggers_updated,
@@ -304,9 +304,8 @@ def migrate_fts5_external_content(conn: AnyConnection) -> dict[str, Any]:
                 except Exception:
                     pass
                 raise
-            count = int(
-                conn.execute("SELECT COUNT(*) FROM memories WHERE deleted_at IS NULL").fetchone()[0]
-            )
+            count_row = conn.execute("SELECT COUNT(*) FROM memories WHERE deleted_at IS NULL").fetchone()
+            count = int(count_row[0]) if count_row is not None else 0
             return {
                 "migrated": True,
                 "triggers_updated": True,

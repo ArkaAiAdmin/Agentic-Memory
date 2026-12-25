@@ -15,6 +15,8 @@ CREATE TABLE IF NOT EXISTS kg_entities (
     entity_type TEXT,
     mentions INTEGER DEFAULT 1,
     centrality REAL DEFAULT 0.0,
+    community_id INTEGER DEFAULT 0,
+    betweenness REAL DEFAULT 0.0,
     created_at TEXT,
     updated_at TEXT,
     fingerprint TEXT,
@@ -95,55 +97,35 @@ END;
 def ensure_kg_schema(conn: AnyConnection) -> None:
     """Create KG tables if they don't exist. Also add temporal columns to existing tables."""
     conn.executescript(_KG_SCHEMA_SQL)
-    # Migrate existing tables: add valid_at/invalid_at/centrality/tenant_id if missing
+    # Schema evolution is managed exclusively by numbered SQL migrations (Rule 4).
     try:
         cols_edges = {
             row[1] for row in conn.execute("PRAGMA table_info(kg_edges)").fetchall()
         }
-        if "valid_at" not in cols_edges:
-            conn.execute("ALTER TABLE kg_edges ADD COLUMN valid_at TEXT")
-        if "invalid_at" not in cols_edges:
-            conn.execute("ALTER TABLE kg_edges ADD COLUMN invalid_at TEXT")
-        if "tenant_id" not in cols_edges:
-            conn.execute("ALTER TABLE kg_edges ADD COLUMN tenant_id TEXT NOT NULL DEFAULT 'default'")
+        missing_edges = {"valid_at", "invalid_at", "tenant_id"} - cols_edges
+        if missing_edges:
+            logger.debug(
+                "ensure_kg_schema: kg_edges missing columns %s; run migrations",
+                sorted(missing_edges),
+            )
 
         cols_entities = {
             row[1] for row in conn.execute("PRAGMA table_info(kg_entities)").fetchall()
         }
-        if "centrality" not in cols_entities:
-            # H7: canonical DDL moved to migration 076.  Only ALTER TABLE as
-            # a fallback if the migration has not yet been applied.
-            _migration_076_applied = False
-            try:
-                _row = conn.execute("SELECT version FROM schema_version WHERE id=1").fetchone()
-                _migration_076_applied = _row is not None and _row[0] >= 76
-            except Exception:
-                pass
-            if not _migration_076_applied:
-                logger.debug("ensure_kg_schema: kg_entities.centrality safety net (pre-076)")
-                conn.execute("ALTER TABLE kg_entities ADD COLUMN centrality REAL DEFAULT 0.0")
-        if "community_id" not in cols_entities:
-            try:
-                conn.execute("ALTER TABLE kg_entities ADD COLUMN community_id INTEGER DEFAULT 0")
-            except Exception as e:
-                logger.warning("ensure_kg_schema failed: %s", e)
-        if "betweenness" not in cols_entities:
-            try:
-                conn.execute("ALTER TABLE kg_entities ADD COLUMN betweenness REAL DEFAULT 0.0")
-            except Exception as e:
-                logger.warning("ensure_kg_schema failed: %s", e)
-        if "fingerprint" not in cols_entities:
-            try:
-                conn.execute("ALTER TABLE kg_entities ADD COLUMN fingerprint TEXT")
-            except Exception as e:
-                logger.warning("ensure_kg_schema failed: %s", e)
-        if "tenant_id" not in cols_entities:
-            try:
-                conn.execute("ALTER TABLE kg_entities ADD COLUMN tenant_id TEXT NOT NULL DEFAULT 'default'")
-            except Exception as e:
-                logger.warning("ensure_kg_schema failed: %s", e)
+        missing_entities = {
+            "centrality",
+            "community_id",
+            "betweenness",
+            "fingerprint",
+            "tenant_id",
+        } - cols_entities
+        if missing_entities:
+            logger.debug(
+                "ensure_kg_schema: kg_entities missing columns %s; run migrations",
+                sorted(missing_entities),
+            )
     except Exception as exc:
-        logger.debug("KG schema migration (ALTER TABLE) skipped: %s", exc)
+        logger.debug("KG schema column check skipped: %s", exc)
 
     # FTS5 entity search index
     try:

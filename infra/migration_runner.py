@@ -164,7 +164,9 @@ def _migration_lock(conn: "AnyConnection | None" = None):
 # 2026-07-25: bumped to 74 — recreate two indexes silently destroyed by
 # table-recreation migrations (017 destroyed idx_backlinks_source_id,
 # 042 destroyed idx_memories_active partial index).
-SCHEMA_VERSION = 81
+# 2026-12-25: bumped to 82 — align belief_assertions and memory_skills with
+# Rust ami-memory-local v5 schema (Gate 4 = A).
+SCHEMA_VERSION = 82
 
 # Schema is locked at the version above. Set to False when a new
 # migration is intentionally added, then back to True once the

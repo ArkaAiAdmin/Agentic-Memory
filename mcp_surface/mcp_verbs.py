@@ -858,7 +858,7 @@ def memory_note(
                         ).fetchone()
                         if not row:
                             return _err(ErrorCode.NOT_FOUND, f"note '{note_id}' not found or deleted")
-                        curr_meta = {}
+                        curr_meta: dict[str, Any] = {}
                         try:
                             curr_meta = json.loads(row[0] or "{}") if row[0] else {}
                         except Exception:

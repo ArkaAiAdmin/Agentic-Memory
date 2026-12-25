@@ -53,7 +53,7 @@ services:
     networks:
       - agentic-mem
     healthcheck:
-      test: ["CMD-SHELL", "test -f /data/memory.db"]
+      test: ["CMD", "python", "-c", "import os, sqlite3; db=os.environ.get('MEMORY_DB_PATH','/data/memory.db'); con=sqlite3.connect(f'file:{db}?mode=ro', uri=True, timeout=3); con.execute('SELECT 1 FROM sqlite_master LIMIT 1').fetchone(); con.close()"]
       interval: 30s
       timeout: 5s
       retries: 3
@@ -84,7 +84,7 @@ services:
     networks:
       - agentic-mem
     healthcheck:
-      test: ["CMD-SHELL", "test -f /data/memory.db"]
+      test: ["CMD-SHELL", "port=\"$${MEMORY_SYNC_LISTEN_PORT:-9877}\"; if [ -n \"$${MEMORY_SYNC_TLS_CERT:-}\" ]; then curl -fsS --cacert \"$$MEMORY_SYNC_TLS_CERT\" \"https://127.0.0.1:$${port}/health\" >/dev/null; else curl -fsS \"http://127.0.0.1:$${port}/health\" >/dev/null; fi"]
       interval: 30s
       timeout: 5s
       retries: 3
@@ -108,7 +108,7 @@ services:
       - agentic-mem
     # Cron is a long-lived loop. No port exposure.
     healthcheck:
-      test: ["CMD-SHELL", "test -f /data/memory.db"]
+      test: ["CMD", "python", "-c", "import os, pathlib, sqlite3, sys; db=os.environ.get('MEMORY_DB_PATH','/data/memory.db'); con=sqlite3.connect(f'file:{db}?mode=ro', uri=True, timeout=3); con.execute('SELECT 1 FROM sqlite_master LIMIT 1').fetchone(); con.close(); alive=any('cron_runner.py' in p.read_bytes().decode('utf-8','ignore') for p in pathlib.Path('/proc').glob('[0-9]*/cmdline') if p.is_file()); sys.exit(0 if alive else 1)"]
       interval: 30s
       timeout: 5s
       retries: 3

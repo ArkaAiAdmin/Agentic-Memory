@@ -60,3 +60,54 @@ class TestAdaptiveTieredRetrieval:
 
     def test_how_did_pattern(self):
         assert _LIST_ENUMERATION_RE.search("how did the incident unfold")
+
+    def test_light_mode_does_not_expand_list_limit_to_30(self, tmp_path):
+        """Lightweight hook searches (light=True) must respect their small limit."""
+        import sqlite3
+        from eval._fixtures import bootstrap_temp_db_clean
+        from search.orchestrator import search_memories
+
+        db_path = tmp_path / "memory.db"
+        bootstrap_temp_db_clean(db_path)
+        topics = [
+            "alpha authentication oauth token refresh workflow",
+            "beta sqlite wal checkpoint compaction tuning",
+            "gamma react fiber reconciliation render scheduling",
+            "delta rust tokio async runtime cancellation",
+            "epsilon webpack esbuild tree shaking bundle",
+            "zeta docker container network bridge isolation",
+            "eta kubernetes pod autoscaling memory limits",
+            "theta postgres btree index vacuum bloat",
+        ]
+        conn = sqlite3.connect(str(db_path))
+        try:
+            for i, topic in enumerate(topics):
+                conn.execute(
+                    "INSERT INTO memories (id, content, source_file, tags, created_at, updated_at, observed_at, tenant_id) "
+                    "VALUES (?, ?, ?, '[]', datetime('now'), datetime('now'), datetime('now'), 'default')",
+                    (
+                        f"lessons/session-event-{i}",
+                        f"Session event {i}: {topic}",
+                        f"lessons/session-event-{i}.md",
+                    ),
+                )
+            conn.commit()
+        finally:
+            conn.close()
+
+        light_res = search_memories(
+            db_path=db_path,
+            query="list all session events",
+            limit=3,
+            include_global=False,
+            light=True,
+        )
+        full_res = search_memories(
+            db_path=db_path,
+            query="list all session events",
+            limit=3,
+            include_global=False,
+            light=False,
+        )
+        assert len(light_res["results"]) == 3
+        assert len(full_res["results"]) > 3

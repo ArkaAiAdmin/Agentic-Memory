@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 """L82: Migration forward/rollback tests.
 
-Verifies that each migration (000-073):
-  1. Applies cleanly on a fresh DB
-  2. Creates expected tables and columns
-  3. Rolls back cleanly via the corresponding .down.sql file
-  4. Leaves the schema in a consistent state after rollback
+Verifies that each migration (000-082):
+  1. Applies cleanly on a fresh DB (and legacy pre-000 / altered v81 DBs)
+  2. Creates expected tables and columns matching Rust v5 schema parity
+  3. Preserves seeded rows across migration and rollback (Rule 19)
+  4. Rolls back cleanly via .down.sql files with zero orphan tables
 """
 
 from __future__ import annotations
 
+import shutil
 import sqlite3
 import sys
 from pathlib import Path
@@ -113,6 +114,7 @@ TABLES_BY_MIGRATION: dict[int, list[str]] = {
     79: ["ui_state_inventory"],
     80: [],  # belief_review tenancy indexes
     81: [],  # ui_state_inventory tenancy column and index
+    82: [],  # IDE schema parity (belief_assertions + memory_skills)
 }
 
 # Column checks: for migrations that add specific columns, verify a
@@ -123,6 +125,7 @@ COLUMN_CHECKS: dict[int, tuple[str, str]] = {
     49: ("gdpr_requests", "id"),
     62: ("memories", "data_subject_sub"),
     81: ("ui_state_inventory", "tenant_id"),
+    82: ("belief_assertions", "superseded_by"),
 }
 
 
@@ -154,14 +157,101 @@ def _get_schema_version(conn: sqlite3.Connection) -> int:
     return row[0] if row else 0
 
 
+def _get_table_info(conn: sqlite3.Connection, table: str) -> dict[str, tuple[str, int, str | None]]:
+    """Return {col_name: (type, notnull, dflt_value)} for a table."""
+    return {
+        r[1]: (r[2].upper(), int(r[3]), r[4])
+        for r in conn.execute(f"PRAGMA table_info({table})").fetchall()
+    }
+
+
+def _seed_core_rows(conn: sqlite3.Connection) -> None:
+    """Seed representative rows across core tables for Rule 19 data-loss checks."""
+    conn.execute(
+        "INSERT INTO memories (id, content, source_file, tags, created_at, updated_at, observed_at, tenant_id) "
+        "VALUES ('seed/m1', 'Seed memory content', 'seed/m1.md', '[\"seed\"]', "
+        "'2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z', 'tenant-a')"
+    )
+    conn.execute(
+        "INSERT INTO kg_entities (id, name, entity_type, mentions, created_at, updated_at, fingerprint, tenant_id) "
+        "VALUES (101, 'SeedAlpha', 'service', 2, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z', 'fp-seed-alpha', 'tenant-a'), "
+        "(102, 'SeedBeta', 'db', 1, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z', 'fp-seed-beta', 'tenant-a')"
+    )
+    conn.execute(
+        "INSERT INTO kg_edges (id, source_id, target_id, relation, weight, created_at, tenant_id) "
+        "VALUES (201, 101, 102, 'uses', 1.0, '2026-12-01T00:00:00Z', 'tenant-a')"
+    )
+    conn.execute(
+        "INSERT INTO kg_facts (id, subject, predicate, object, confidence, first_seen, last_seen, source_memory, tenant_id) "
+        "VALUES (301, 'SeedAlpha', 'uses', 'SQLite', 0.9, 1700000000.0, 1700000000.0, 'seed/m1', 'tenant-a'), "
+        "(302, 'SeedAlpha', 'uses', 'WAL', 1.0, 1700000001.0, 1700000001.0, 'seed/m1', 'tenant-a')"
+    )
+    conn.execute(
+        "INSERT INTO belief_assertions "
+        "(id, fact_id, memory_id, belief_status, confidence, epistemic_source, rationale, created_at, updated_at, tenant_id) "
+        "VALUES (401, 301, 'seed/m1', 'deprecated', 0.7, 'agent', 'old belief', 1700000000.0, 1700000000.0, 'tenant-a'), "
+        "(402, 302, 'seed/m1', 'active', 0.95, 'user', 'current belief', 1700000001.0, 1700000001.0, 'tenant-a')"
+    )
+    conn.execute(
+        "INSERT INTO memory_skills "
+        "(id, name, source_memory_id, topic, description, triggers, steps, content_hash, created_at, updated_at, tenant_id) "
+        "VALUES (501, 'seed-skill', 'seed/m1', 'sqlite', 'WAL skill', '[\"wal\"]', '[\"enable wal\"]', "
+        "'hash-501', 1700000000.0, 1700000000.0, 'tenant-a')"
+    )
+    conn.execute(
+        "INSERT INTO shared_memories (id, agent_id, content, category, tags, shared_at, source_note_id, tenant_id) "
+        "VALUES ('sh-1', 'agent-a', 'shared note', 'lessons', '[]', 1700000000.0, 'seed/m1', 'tenant-a')"
+    )
+    conn.execute(
+        "INSERT INTO memory_ctr_feedback (query_id, id, returned_at, clicked_at, source) "
+        "VALUES ('q-1', 'seed/m1', 1700000000.0, 1700000005.0, 'fts')"
+    )
+    conn.commit()
+
+
 # ---------------------------------------------------------------------------
 # Fixtures
 # ---------------------------------------------------------------------------
 
+
+@pytest.fixture(scope="module")
+def migrated_template_db(tmp_path_factory) -> Path:
+    """Apply all migrations once per module so individual tests copy a snapshot."""
+    db_path = tmp_path_factory.mktemp("migrations_tpl") / "template.db"
+    conn = sqlite3.connect(str(db_path))
+    conn.execute("PRAGMA foreign_keys=ON")
+    try:
+        run_migrations(conn)
+        assert _get_schema_version(conn) == SCHEMA_VERSION
+    finally:
+        conn.close()
+    return db_path
+
+
+@pytest.fixture(scope="module")
+def migrated_conn(migrated_template_db: Path):
+    """Read-only-style shared connection over a migrated DB (stepped forward once)."""
+    conn = sqlite3.connect(str(migrated_template_db))
+    conn.execute("PRAGMA foreign_keys=ON")
+    yield conn
+    conn.close()
+
+
 @pytest.fixture
-def fresh_db(tmp_path):
-    """Create a fresh SQLite database with PRAGMA foreign_keys ON."""
+def migrated_db_copy(migrated_template_db: Path, tmp_path: Path):
+    """Fast per-test copy of the fully migrated DB."""
     db_path = tmp_path / "test_migrations.db"
+    shutil.copy2(migrated_template_db, db_path)
+    conn = sqlite3.connect(str(db_path))
+    conn.execute("PRAGMA foreign_keys=ON")
+    yield conn, db_path
+    conn.close()
+
+
+@pytest.fixture
+def fresh_db(tmp_path: Path):
+    """Create a fresh empty SQLite database with PRAGMA foreign_keys ON."""
+    db_path = tmp_path / "test_fresh.db"
     conn = sqlite3.connect(str(db_path))
     conn.execute("PRAGMA foreign_keys=ON")
     yield conn, db_path
@@ -174,13 +264,12 @@ def fresh_db(tmp_path):
 
 
 class TestMigrationsForward:
-    """Apply each migration forward and verify schema state."""
+    """Verify full forward migration state (migrated once per module)."""
 
-    def test_run_all_migrations_forward(self, fresh_db):
-        """All migrations 000-080 apply cleanly on a fresh DB."""
-        conn, db_path = fresh_db
-        run_migrations(conn)
-        version = _get_schema_version(conn)
+    def test_run_all_migrations_forward(self, migrated_conn):
+        """All migrations 000-082 apply cleanly on a fresh DB."""
+        version = _get_schema_version(migrated_conn)
+        assert SCHEMA_VERSION == 82
         assert version == SCHEMA_VERSION, (
             f"Expected schema_version={SCHEMA_VERSION} after full forward, got {version}"
         )
@@ -194,15 +283,10 @@ class TestMigrationsForward:
         ],
         ids=[f"M{num:03d}" for num, tbls in sorted(TABLES_BY_MIGRATION.items()) if tbls],
     )
-    def test_migration_creates_expected_tables(self, fresh_db, migration_num, expected_tables):
-        """After applying migrations up to N, expected tables exist."""
-        conn, db_path = fresh_db
-        run_migrations(conn)
-
-        actual_tables = _get_tables(conn)
+    def test_migration_creates_expected_tables(self, migrated_conn, migration_num, expected_tables):
+        """After applying migrations through current, expected tables exist."""
+        actual_tables = _get_tables(migrated_conn)
         for table in expected_tables:
-            # Some tables get recreated under new names (e.g. kg_entities_new
-            # is temporary); skip temp tables that don't persist.
             if table.endswith("_new") or table.endswith("_backup_019"):
                 continue
             assert table in actual_tables, (
@@ -218,116 +302,211 @@ class TestMigrationsForward:
         ],
         ids=[f"M{num:03d}_{t}.{c}" for num, (t, c) in COLUMN_CHECKS.items()],
     )
-    def test_migration_adds_expected_column(self, fresh_db, migration_num, table, column):
+    def test_migration_adds_expected_column(self, migrated_conn, migration_num, table, column):
         """After applying migration N, expected column exists."""
-        conn, db_path = fresh_db
-        run_migrations(conn)
-
-        columns = _get_columns(conn, table)
+        columns = _get_columns(migrated_conn, table)
         assert column in columns, (
             f"Migration {migration_num:03d} should add column '{column}' to "
             f"'{table}', but columns are: {sorted(columns)}"
         )
 
-    def test_schema_version_after_full_forward(self, fresh_db):
+    def test_rust_v5_schema_parity(self, migrated_conn):
+        """Migration 082 aligns belief_assertions and memory_skills with Rust v5 schema."""
+        ba_info = _get_table_info(migrated_conn, "belief_assertions")
+        assert ba_info["content"][0] == "TEXT"
+        assert ba_info["pinned"][0] == "INTEGER"
+        assert ba_info["pinned"][1] == 1
+        assert ba_info["pinned"][2] == "0"
+        assert ba_info["superseded_by"][0] == "INTEGER"
+        assert ba_info["supersedes"][0] == "INTEGER"
+
+        ba_fks = {
+            row[3]: (row[2], row[4], row[6])
+            for row in migrated_conn.execute("PRAGMA foreign_key_list(belief_assertions)").fetchall()
+        }
+        assert ba_fks.get("superseded_by") == ("belief_assertions", "id", "SET NULL")
+        assert ba_fks.get("supersedes") == ("belief_assertions", "id", "SET NULL")
+
+        skill_info = _get_table_info(migrated_conn, "memory_skills")
+        assert skill_info["epistemic_source"][0] == "TEXT"
+        assert skill_info["epistemic_source"][1] == 1
+        assert skill_info["epistemic_source"][2] == "'agent'"
+        assert skill_info["fitness_score"][0] == "REAL"
+        assert skill_info["tenant_id"][0] == "TEXT"
+        assert skill_info["tenant_id"][1] == 1
+
+    def test_schema_version_after_full_forward(self, migrated_conn):
         """schema_version equals SCHEMA_VERSION after all migrations."""
-        conn, _ = fresh_db
+        assert _get_schema_version(migrated_conn) == SCHEMA_VERSION
+
+    def test_no_pending_migrations_after_full_forward(self, migrated_db_copy):
+        """Running run_migrations twice is idempotent (no-op second time)."""
+        conn, _ = migrated_db_copy
         run_migrations(conn)
         assert _get_schema_version(conn) == SCHEMA_VERSION
 
-    def test_no_pending_migrations_after_full_forward(self, fresh_db):
-        """Running run_migrations twice is idempotent (no-op second time)."""
-        conn, _ = fresh_db
-        run_migrations(conn)
-        # Second run should be a no-op — no errors, same version
+    def test_migration_082_upgrades_legacy_text_superseded_by_without_data_loss(self, migrated_db_copy):
+        """Rule 19: upgrading an already-altered v81 DB preserves rows and casts valid IDs to INTEGER."""
+        conn, _ = migrated_db_copy
+        migrate_down(conn, target_version=81)
+        assert _get_schema_version(conn) == 81
+
+        # Simulate legacy runtime ALTER TABLE columns from pre-082 belief_lifecycle.py.
+        conn.execute("ALTER TABLE belief_assertions ADD COLUMN pinned INTEGER DEFAULT 0")
+        conn.execute("ALTER TABLE belief_assertions ADD COLUMN superseded_by TEXT")
+        conn.execute("ALTER TABLE belief_assertions ADD COLUMN content TEXT")
+        conn.execute("ALTER TABLE belief_assertions ADD COLUMN source_sessions TEXT")
+        conn.execute(
+            "INSERT INTO memories (id, content, source_file, created_at, updated_at, observed_at, tenant_id) "
+            "VALUES ('leg/m1', 'legacy note', 'leg/m1.md', '2026-12-01T00:00:00Z', "
+            "'2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z', 'default')"
+        )
+        conn.execute(
+            "INSERT INTO kg_facts (id, subject, predicate, object, tenant_id) VALUES "
+            "(1, 'A', 'p', '1', 'default'), (2, 'A', 'p', '2', 'default'), "
+            "(3, 'A', 'p', '3', 'default'), (4, 'A', 'p', '4', 'default')"
+        )
+        conn.execute(
+            "INSERT INTO belief_assertions "
+            "(id, fact_id, memory_id, belief_status, confidence, epistemic_source, pinned, superseded_by, content, source_sessions, tenant_id) VALUES "
+            "(1, 1, 'leg/m1', 'deprecated', 0.8, 'agent', 1, '2', 'first', '[\"s1\"]', 'default'), "
+            "(2, 2, 'leg/m1', 'active', 1.0, 'user', NULL, 'legacy/non-numeric', 'second', '[\"s2\"]', 'default'), "
+            "(3, 3, 'leg/m1', 'active', 0.6, 'agent', 0, '999999', 'third', NULL, 'default'), "
+            "(4, 4, 'leg/m1', 'active', 0.5, 'agent', 0, '', 'fourth', '[]', 'default')"
+        )
+        conn.execute(
+            "INSERT INTO memory_skills (id, name, topic, created_at, updated_at, tenant_id) "
+            "VALUES (10, 'legacy-skill', 'ops', 1700000000.0, 1700000000.0, 'tenant-x')"
+        )
+        conn.commit()
+
         run_migrations(conn)
         assert _get_schema_version(conn) == SCHEMA_VERSION
+        assert _get_table_info(conn, "belief_assertions")["superseded_by"][0] == "INTEGER"
+
+        rows = conn.execute(
+            "SELECT id, pinned, superseded_by, content, source_sessions "
+            "FROM belief_assertions ORDER BY id"
+        ).fetchall()
+        assert rows == [
+            (1, 1, 2, "first", '["s1"]'),
+            (2, 0, None, "second", '["s2"]'),
+            (3, 0, None, "third", None),
+            (4, 0, None, "fourth", "[]"),
+        ]
+        assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+        skill_row = conn.execute(
+            "SELECT name, tenant_id, epistemic_source, fitness_score FROM memory_skills WHERE id = 10"
+        ).fetchone()
+        assert skill_row == ("legacy-skill", "tenant-x", "agent", 1.0)
+
+    def test_fp018_legacy_pre000_upgrade_compatibility(self, fresh_db):
+        """FP-018: run_migrations handles both fresh DBs and pre-000 DBs lacking 005/035 columns."""
+        conn, _ = fresh_db
+        conn.execute(
+            "CREATE TABLE memories (id TEXT PRIMARY KEY, content TEXT)"
+        )
+        conn.execute(
+            "CREATE TABLE shared_memories (id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, "
+            "content TEXT NOT NULL, shared_at REAL NOT NULL)"
+        )
+        conn.execute("INSERT INTO memories (id, content) VALUES ('pre000/1', 'legacy body')")
+        conn.execute(
+            "INSERT INTO shared_memories (id, agent_id, content, shared_at) "
+            "VALUES ('pre000/s1', 'agent-0', 'legacy share', 1700000000.0)"
+        )
+        conn.commit()
+
+        run_migrations(conn)
+        assert _get_schema_version(conn) == SCHEMA_VERSION
+        assert conn.execute("SELECT content FROM memories WHERE id='pre000/1'").fetchone() == ("legacy body",)
+        assert conn.execute(
+            "SELECT content FROM shared_memories WHERE id='pre000/s1'"
+        ).fetchone() == ("legacy share",)
+        assert {"target_agent_id", "shared_with"}.issubset(_get_columns(conn, "shared_memories"))
+        assert {"valid_from", "superseded_by", "deleted_at"}.issubset(_get_columns(conn, "memories"))
 
 
 class TestMigrationsRollback:
-    """Roll back migrations and verify schema state."""
+    """Roll back migrations and verify schema state and Rule 19 data preservation."""
 
-    def test_rollback_to_zero(self, fresh_db):
-        """Roll back all migrations to version 0."""
-        conn, _ = fresh_db
-        run_migrations(conn)
-        assert _get_schema_version(conn) == SCHEMA_VERSION
-
-        migrate_down(conn, target_version=0)
-        version = _get_schema_version(conn)
-        assert version == 0, f"Expected schema_version=0 after full rollback, got {version}"
-
-    @pytest.mark.parametrize(
-        "target",
-        [0, 1, 4, 10, 20, 30, 40, 50, 60, 70],
-        ids=["to-0", "to-1", "to-4", "to-10", "to-20", "to-30", "to-40", "to-50", "to-60", "to-70"],
-    )
-    def test_rollback_to_target_version(self, fresh_db, target):
-        """Roll back to a specific target version and verify."""
-        conn, _ = fresh_db
-        run_migrations(conn)
-
-        migrate_down(conn, target_version=target)
-        version = _get_schema_version(conn)
-        assert version == target, (
-            f"Expected schema_version={target} after rollback, got {version}"
+    def test_stepped_rollback_milestones_and_reapply(self, migrated_db_copy):
+        """Step 082 -> 81 -> 70 -> ... -> 0 -> 82 once with seeded rows and zero orphan tables (BS-008)."""
+        conn, _ = migrated_db_copy
+        _seed_core_rows(conn)
+        conn.execute(
+            "UPDATE belief_assertions SET content = 'old belief', pinned = 1, superseded_by = 402 WHERE id = 401"
         )
-
-    def test_rollback_removes_tables(self, fresh_db):
-        """After rollback, tables introduced after target version are gone."""
-        conn, _ = fresh_db
-        run_migrations(conn)
-
-        # Roll back to version 0 — all tables except base should be gone
-        migrate_down(conn, target_version=0)
-        tables = _get_tables(conn)
-        # After full rollback, core tables from migration 000 may also be gone
-        # (000 has a down migration). Verify at least some are removed.
-        assert "memory_field_crdt" not in tables, "memory_field_crdt should be removed after rollback to 0"
-
-    def test_rollback_removes_post_target_tables(self, fresh_db):
-        """After rollback, tables introduced after target version are gone."""
-        conn, _ = fresh_db
-        run_migrations(conn)
-
-        # Roll back to version 14 (before drift_alarms was added in M015)
-        migrate_down(conn, target_version=14)
-        tables = _get_tables(conn)
-        assert "drift_alarms" not in tables, (
-            f"drift_alarms should not exist after rollback to v14, "
-            f"but found: {sorted(tables)}"
+        conn.execute(
+            "UPDATE memory_skills SET epistemic_source = 'user', fitness_score = 0.85 WHERE id = 501"
         )
-        # Verify tables from M014 and earlier still exist
-        assert "arc_ghosts" in tables, "arc_ghosts should still exist after rollback to v14"
+        conn.commit()
 
-    def test_forward_after_rollback(self, fresh_db):
-        """After rollback, running forward again re-applies cleanly."""
-        conn, _ = fresh_db
-        run_migrations(conn)
-        migrate_down(conn, target_version=0)
-        assert _get_schema_version(conn) == 0
+        # Verify 082 -> 81 preserves every core table row and round-trips cleanly back to 82.
+        migrate_down(conn, target_version=81)
+        assert _get_schema_version(conn) == 81
+        assert conn.execute("SELECT content, tenant_id FROM memories WHERE id='seed/m1'").fetchone() == (
+            "Seed memory content", "tenant-a"
+        )
+        assert conn.execute("SELECT name, tenant_id FROM kg_entities WHERE id=101").fetchone() == (
+            "SeedAlpha", "tenant-a"
+        )
+        assert conn.execute("SELECT relation, tenant_id FROM kg_edges WHERE id=201").fetchone() == (
+            "uses", "tenant-a"
+        )
+        assert conn.execute("SELECT COUNT(*) FROM kg_facts WHERE id IN (301, 302)").fetchone()[0] == 2
+        assert conn.execute("SELECT rationale, tenant_id FROM belief_assertions WHERE id=401").fetchone() == (
+            "old belief", "tenant-a"
+        )
+        assert conn.execute("SELECT name, tenant_id FROM memory_skills WHERE id=501").fetchone() == (
+            "seed-skill", "tenant-a"
+        )
+        assert conn.execute("SELECT content FROM shared_memories WHERE id='sh-1'").fetchone() == ("shared note",)
+        assert conn.execute("SELECT source FROM memory_ctr_feedback WHERE query_id='q-1'").fetchone() == ("fts",)
 
-        # Re-apply all migrations
+        # Re-apply 81 -> 82 and confirm zero data loss / clean FKs before walking to 0.
         run_migrations(conn)
         assert _get_schema_version(conn) == SCHEMA_VERSION
+        assert conn.execute("SELECT COUNT(*) FROM memories WHERE id='seed/m1'").fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM belief_assertions WHERE id IN (401, 402)").fetchone()[0] == 2
+        assert conn.execute("SELECT COUNT(*) FROM memory_skills WHERE id=501").fetchone()[0] == 1
+        assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
 
-    def test_partial_rollback_then_forward(self, fresh_db):
-        """Partial rollback then full forward works."""
-        conn, _ = fresh_db
-        run_migrations(conn)
+        for target in (81, 70, 60, 50, 40, 30, 20, 14, 10, 4, 1, 0):
+            migrate_down(conn, target_version=target)
+            assert _get_schema_version(conn) == target, (
+                f"Expected schema_version={target} after rollback, got {_get_schema_version(conn)}"
+            )
+            if target == 40:
+                assert conn.execute("SELECT content FROM memories WHERE id='seed/m1'").fetchone() == (
+                    "Seed memory content",
+                )
+                assert conn.execute("SELECT COUNT(*) FROM kg_facts WHERE id IN (301, 302)").fetchone()[0] == 2
+                assert conn.execute("SELECT COUNT(*) FROM belief_assertions WHERE id IN (401, 402)").fetchone()[0] == 2
+                assert conn.execute("SELECT name FROM memory_skills WHERE id=501").fetchone() == ("seed-skill",)
+            elif target == 14:
+                tables = _get_tables(conn)
+                assert "drift_alarms" not in tables, (
+                    f"drift_alarms should not exist after rollback to v14, but found: {sorted(tables)}"
+                )
+                assert "arc_ghosts" in tables, "arc_ghosts should still exist after rollback to v14"
+            elif target == 0:
+                tables = _get_tables(conn)
+                assert "memory_ctr_feedback" not in tables, (
+                    f"memory_ctr_feedback leaked on full rollback: {sorted(tables)}"
+                )
+                assert tables == {"schema_version"}, (
+                    f"Unexpected orphan tables after full rollback to 0: {sorted(tables)}"
+                )
 
-        # Roll back to v40
-        migrate_down(conn, target_version=40)
-        assert _get_schema_version(conn) == 40
-
-        # Re-apply from v40 to current
+        # Full 000 -> 082 re-apply succeeds cleanly.
         run_migrations(conn)
         assert _get_schema_version(conn) == SCHEMA_VERSION
+        assert "belief_assertions" in _get_tables(conn)
+        assert "memory_ctr_feedback" in _get_tables(conn)
 
-    def test_no_down_migration_is_noop(self, fresh_db):
+    def test_no_down_migration_is_noop(self, migrated_db_copy):
         """If target_version >= current, migrate_down is a no-op."""
-        conn, _ = fresh_db
-        run_migrations(conn)
-
+        conn, _ = migrated_db_copy
         migrate_down(conn, target_version=SCHEMA_VERSION)
         assert _get_schema_version(conn) == SCHEMA_VERSION

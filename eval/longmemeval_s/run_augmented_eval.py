@@ -5,6 +5,7 @@ Strategy: FTS results always come first. Embedding results fill gaps.
 from __future__ import annotations
 import json
 import hashlib
+import os
 import re
 import sqlite3
 import sys

@@ -134,9 +134,9 @@ class TestPipelineHealth:
         assert out["state"] == "none"
 
     def test_previous_sentinel_pending_with_age(self, conn):
-        from cron.cron_pipeline_health import _previous_sentinel_outcome
+        from cron.cron_pipeline_health import SENTINEL_TYPE, _previous_sentinel_outcome
 
-        task_id = enqueue_task(conn, SENTINEL_TYPE if False else "cron_pipeline_sentinel", payload={})
+        task_id = enqueue_task(conn, SENTINEL_TYPE, payload={})
         conn.execute(
             "UPDATE task_queue SET created_at = datetime('now', '-10 minutes') "
             "WHERE id = ?",

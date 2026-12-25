@@ -414,21 +414,15 @@ def get_belief_assertion_columns(conn: AnyConnection) -> set[str]:
 
 
 def ensure_belief_lifecycle_columns(conn: AnyConnection) -> set[str]:
-    """Idempotently ensure lifecycle columns (pinned, superseded_by, content, source_sessions) exist."""
+    """Return existing ``belief_assertions`` columns (schema managed by migration 082)."""
     cols = get_belief_assertion_columns(conn)
-    desired = (
-        ("pinned", "INTEGER DEFAULT 0"),
-        ("superseded_by", "TEXT"),
-        ("content", "TEXT"),
-        ("source_sessions", "TEXT"),
-    )
-    for col_name, col_def in desired:
-        if col_name not in cols:
-            try:
-                conn.execute(f"ALTER TABLE belief_assertions ADD COLUMN {col_name} {col_def}")
-                cols.add(col_name)
-            except Exception as exc:
-                logger.debug("ensure_belief_lifecycle_columns(%s): %s", col_name, exc)
+    expected = {"pinned", "superseded_by", "supersedes", "content", "source_sessions"}
+    missing = expected - cols
+    if missing:
+        logger.debug(
+            "ensure_belief_lifecycle_columns: missing columns %s; run migrations (v82)",
+            sorted(missing),
+        )
     return cols
 
 
@@ -823,6 +817,8 @@ def confirm_belief_record(
             "SELECT fact_id, memory_id FROM belief_assertions WHERE id = ? AND tenant_id = ?",
             (target, tenant_id),
         ).fetchone()
+        if row is None:
+            return None
         fact_id, memory_id = row[0], row[1]
         conn.execute(
             "UPDATE belief_assertions SET confidence = 1.0, belief_status = 'active', "
@@ -859,6 +855,8 @@ def confirm_belief_record(
             "WHERE id = ? AND tenant_id = ? AND deleted_at IS NULL",
             (target, tenant_id),
         ).fetchone()
+        if mem_row is None:
+            return None
         meta = _parse_json_dict(mem_row[9])
         prev_count = int(meta.get("evidence_count") or mem_row[8] or 1)
         meta["confidence"] = 1.0
@@ -913,6 +911,8 @@ def pin_belief_record(
             "SELECT fact_id, memory_id FROM belief_assertions WHERE id = ? AND tenant_id = ?",
             (target, tenant_id),
         ).fetchone()
+        if row is None:
+            return None
         fact_id, memory_id = row[0], row[1]
         conn.execute(
             "UPDATE belief_assertions SET pinned = 1, confidence = 1.0, updated_at = ? "
@@ -944,6 +944,8 @@ def pin_belief_record(
             "SELECT metadata FROM memories WHERE id = ? AND tenant_id = ? AND deleted_at IS NULL",
             (target, tenant_id),
         ).fetchone()
+        if mem_row is None:
+            return None
         meta = _parse_json_dict(mem_row[0])
         meta["pinned"] = True
         meta["confidence"] = 1.0
@@ -997,6 +999,8 @@ def retract_belief_record(
             "SELECT fact_id, memory_id FROM belief_assertions WHERE id = ? AND tenant_id = ?",
             (target, tenant_id),
         ).fetchone()
+        if row is None:
+            return None
         fact_id, memory_id = row[0], row[1]
         conn.execute(
             "UPDATE belief_assertions SET belief_status = 'retracted', "
@@ -1032,6 +1036,8 @@ def retract_belief_record(
             "SELECT metadata FROM memories WHERE id = ? AND tenant_id = ? AND deleted_at IS NULL",
             (target, tenant_id),
         ).fetchone()
+        if mem_row is None:
+            return None
         meta = _parse_json_dict(mem_row[0])
         meta["belief_status"] = "retracted"
         if clean_reason:
@@ -1090,6 +1096,8 @@ def supersede_belief_record(
             "FROM belief_assertions WHERE id = ? AND tenant_id = ?",
             (target, tenant_id),
         ).fetchone()
+        if row is None:
+            return None
         old_fact_id, old_memory_id, epistemic_source, agent_id, certainty_tier = row
 
         new_fact_id: int | None = None
@@ -1233,6 +1241,8 @@ def supersede_belief_record(
                     replacement_content,
                 ),
             )
+            if cur_ba.lastrowid is None:
+                raise RuntimeError("failed to insert replacement belief_assertion")
             new_ba_id = int(cur_ba.lastrowid)
 
         # Deprecate original belief_assertion and point superseded_by -> new_ba_id
@@ -1241,7 +1251,7 @@ def supersede_belief_record(
             "superseded_by = ?, rationale = COALESCE(?, rationale), "
             "last_reviewed_at = ?, updated_at = ? "
             "WHERE id = ? AND tenant_id = ?",
-            (str(new_ba_id), clean_reason, now, now, target, tenant_id),
+            (new_ba_id, clean_reason, now, now, target, tenant_id),
         )
 
         if old_fact_id is not None:
@@ -1262,6 +1272,8 @@ def supersede_belief_record(
             "FROM memories WHERE id = ? AND tenant_id = ? AND deleted_at IS NULL",
             (target, tenant_id),
         ).fetchone()
+        if old_mem is None:
+            return None
         new_memory_id = f"beliefs/{uuid.uuid4().hex[:12]}"
         new_meta = {
             "confidence": 1.0,

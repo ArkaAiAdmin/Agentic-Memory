@@ -76,9 +76,9 @@ def parse_natural_or_iso_date(text: str, default_year: int = 2023) -> tuple[date
 
     m_iso = _DATE_RE.search(text)
     if m_iso:
-        dt = parse_iso_date(m_iso.group(1))
-        if dt:
-            return dt, m_iso.group(1)
+        parsed_dt = parse_iso_date(m_iso.group(1))
+        if parsed_dt:
+            return parsed_dt, m_iso.group(1)
 
     # M/D or M/D/YYYY dates (e.g. 1/15 or 1/20/2023)
     m_slash = re.search(r"\b(\d{1,2})/(\d{1,2})(?:/(\d{2,4}))?\b", text)
@@ -526,7 +526,7 @@ def calculate_temporal_delta(query: str, candidates: list[tuple], as_of: float |
                         extracted_events.append((ev_clean, dt))
 
         if len(extracted_events) >= 2:
-            seen_events = {}
+            seen_events: dict[str, datetime] = {}
             for name, dt in extracted_events:
                 clean_name = name.strip()
                 if clean_name not in seen_events or dt < seen_events[clean_name]:

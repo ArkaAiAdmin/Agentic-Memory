@@ -92,19 +92,16 @@ def _ensure_shared_table(conn: AnyConnection) -> None:
             tenant_id TEXT NOT NULL DEFAULT 'default'
         )
     """)
+    cols: set[str] = set()
     try:
         cols = {r[1] for r in conn.execute(f"PRAGMA table_info({_SHARED_TABLE})").fetchall()}
-        if "tenant_id" not in cols:
-            # H7: tenant_id added by migration 000 (base schema).  This
-            # safety net is dead code for all modern DBs; only triggers
-            # on pre-000 databases that somehow bypassed the migration
-            # runner.  Kept as a harmless backward-compat guard.
-            conn.execute(f"ALTER TABLE {_SHARED_TABLE} ADD COLUMN tenant_id TEXT DEFAULT 'default'")
-            conn.execute(f"UPDATE {_SHARED_TABLE} SET tenant_id = 'default' WHERE tenant_id IS NULL")
-        if "target_agent_id" not in cols:
-            conn.execute(f"ALTER TABLE {_SHARED_TABLE} ADD COLUMN target_agent_id TEXT DEFAULT NULL")
-        if "shared_with" not in cols:
-            conn.execute(f"ALTER TABLE {_SHARED_TABLE} ADD COLUMN shared_with TEXT DEFAULT NULL")
+        missing = {"tenant_id", "target_agent_id", "shared_with"} - cols
+        if missing:
+            logger.warning(
+                "_ensure_shared_table: %s missing columns %s; run migrations",
+                _SHARED_TABLE,
+                sorted(missing),
+            )
     except Exception as e:
         logger.warning("_ensure_shared_table failed: %s", e)
     conn.execute(
@@ -113,15 +110,18 @@ def _ensure_shared_table(conn: AnyConnection) -> None:
     conn.execute(
         f"CREATE INDEX IF NOT EXISTS idx_shared_category ON {_SHARED_TABLE}(category)"
     )
-    conn.execute(
-        f"CREATE INDEX IF NOT EXISTS idx_shared_target_agent ON {_SHARED_TABLE}(target_agent_id)"
-    )
-    conn.execute(
-        f"CREATE INDEX IF NOT EXISTS idx_shared_shared_with ON {_SHARED_TABLE}(shared_with)"
-    )
-    conn.execute(
-        f"CREATE INDEX IF NOT EXISTS idx_shared_tenant_id ON {_SHARED_TABLE}(tenant_id)"
-    )
+    if "target_agent_id" in cols:
+        conn.execute(
+            f"CREATE INDEX IF NOT EXISTS idx_shared_target_agent ON {_SHARED_TABLE}(target_agent_id)"
+        )
+    if "shared_with" in cols:
+        conn.execute(
+            f"CREATE INDEX IF NOT EXISTS idx_shared_shared_with ON {_SHARED_TABLE}(shared_with)"
+        )
+    if "tenant_id" in cols:
+        conn.execute(
+            f"CREATE INDEX IF NOT EXISTS idx_shared_tenant_id ON {_SHARED_TABLE}(tenant_id)"
+        )
 
 
 def _sidecar_path(local_mem: Path, note_id: str) -> Path:

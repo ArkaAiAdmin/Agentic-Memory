@@ -229,7 +229,8 @@ def facts_list(
             pass
     if not resolved_tenant and conn is not None:
         try:
-            val = conn.execute("SELECT tenant_id()").fetchone()[0]
+            _trow = conn.execute("SELECT tenant_id()").fetchone()
+            val = _trow[0] if _trow is not None else None
             if val:
                 resolved_tenant = str(val)
         except Exception:

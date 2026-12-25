@@ -2267,12 +2267,11 @@ def _project_sql_to_crdt(db_path_obj: Path, note_id: str, conn: Optional[AnyConn
 # ── Coordination integration helpers ───────────────────────────────────
 
 
-_coord_lock_context: dict | None = None
-"""Thread-local tracking: holds the active FencingLock dict during a save."""
+_coord_lock_local = threading.local()
+"""Thread-local tracking: holds each thread's active FencingLock dict during a save."""
 
 def _coordination_acquire_lock(file_path: str, db_path_obj: Path | None = None) -> None:
     """Acquire coordination lock for a file save. Best-effort, never raises."""
-    global _coord_lock_context
     if not file_path:
         return
     try:
@@ -2281,7 +2280,7 @@ def _coordination_acquire_lock(file_path: str, db_path_obj: Path | None = None) 
         if not lock["acquired"]:
             logger.warning("coordination: could not acquire save lock for %s (held by %s)", file_path, lock.get("holder", "?"))
             return
-        _coord_lock_context = lock
+        _coord_lock_local.context = lock
         logger.debug("coordination: acquired lock for %s (version %d)", file_path, lock["version"])
     except Exception as exc:
         logger.debug("coordination: acquire_save_lock skipped: %s", exc)
@@ -2289,10 +2288,10 @@ def _coordination_acquire_lock(file_path: str, db_path_obj: Path | None = None) 
 
 def _coordination_verify_fence(file_path: str) -> bool:
     """Verify fencing token hasn't changed. Logs and returns False if stolen."""
-    global _coord_lock_context
-    if not _coord_lock_context:
+    lock_ctx: dict[str, Any] | None = getattr(_coord_lock_local, "context", None)
+    if not lock_ctx:
         return True
-    version = _coord_lock_context.get("version", 0)
+    version = lock_ctx.get("version", 0)
     if version == 0:
         return True
     try:
@@ -2307,7 +2306,6 @@ def _coordination_verify_fence(file_path: str) -> bool:
 
 
 def _coordination_release_lock(file_path: str, db_path_obj: Path | None = None) -> None:
-    global _coord_lock_context
     try:
         if not file_path:
             return
@@ -2316,7 +2314,7 @@ def _coordination_release_lock(file_path: str, db_path_obj: Path | None = None) 
     except Exception as exc:
         logger.debug("coordination: release_save_lock skipped: %s", exc)
     finally:
-        _coord_lock_context = None
+        _coord_lock_local.context = None
 
 
 def _coordination_update_activity(
