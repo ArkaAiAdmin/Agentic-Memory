@@ -109,8 +109,10 @@ class TestMemoryConfigDefaults:
         assert cfg.search.reranker_disabled is False
 
     def test_default_contextual_retrieval(self):
+        # Wave 2 config honesty: off by default since context_prefix is unpopulated
+        # in the default model2vec setup (opt in via memory.toml or env var).
         cfg = MemoryConfig()
-        assert cfg.search.contextual_retrieval is True
+        assert cfg.search.contextual_retrieval is False
 
     def test_default_multi_agent(self):
         cfg = MemoryConfig()

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import threading
 from typing import Any, Optional
 
@@ -58,8 +59,16 @@ class SearchConfig(BaseModel):
     embedding_prefilter_k_large: int = 500    # for corpora > 10000 notes
     embedding_threshold_small: float = 0.35   # higher threshold for small corpora (less noise)
     embedding_threshold_large: float = 0.20   # lower threshold for large corpora (more recall)
-    # RRF: lower k = stronger rank differentiation (paper default=60, tuned=45)
+    # RRF & hybrid fusion channel weights (forwarded from MemoryConfig.hybrid)
+    hybrid_fts_weight: float = 1.0
+    hybrid_semantic_weight: float = 1.0
+    hybrid_chunk_fts_weight: float = 0.8
+    hybrid_splade_weight: float = 0.6
+    hybrid_chunk_vec_weight: float = 0.5
+    hybrid_chunk_vec_enabled: bool = True
     hybrid_rrf_k: int = 45
+    hybrid_semantic_overfetch: int = 8
+    hybrid_rank_proxy_scale: float = 30.0
     temporal_decay_weight: float = 0.15
     entity_boost_factor: float = 1.15
     inference_embedding_downweight: float = 0.3
@@ -69,10 +78,43 @@ class SearchConfig(BaseModel):
 
 
 def _coerce_float(value: Any, default: float) -> float:
-    try:
-        return float(value)
-    except (TypeError, ValueError):
+    if isinstance(value, bool) or not isinstance(value, (int, float, str, bytes)):
         return default
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return parsed if math.isfinite(parsed) else default
+
+
+def _coerce_nonneg_float(value: Any, default: float) -> float:
+    parsed = _coerce_float(value, default)
+    return parsed if parsed >= 0.0 else default
+
+
+def _coerce_int(value: Any, default: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, (int, float, str, bytes)):
+        return default
+    if isinstance(value, float) and not math.isfinite(value):
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
+def _coerce_bool(value: Any, default: bool) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str):
+        low = value.strip().lower()
+        if low in ("1", "true", "yes", "on"):
+            return True
+        if low in ("0", "false", "no", "off"):
+            return False
+    return default
 
 
 def _build_search_config(cfg: object = None) -> SearchConfig:
@@ -103,16 +145,33 @@ def _build_search_config(cfg: object = None) -> SearchConfig:
         rerank_weights = _DEFAULT_RERANK_WEIGHTS
 
     # rerank_half_life_days: legacy nested path rerank.half_life_days fallback.
-    rerank_half_life_days = 180.0
+    _missing = object()
     try:
-        rerank_half_life_days = float(getattr(cfg, "rerank_half_life_days", 180.0))
+        _raw_hl = getattr(cfg, "rerank_half_life_days", _missing)
     except Exception:
-        rerank = getattr(cfg, "rerank", None)
-        if rerank is not None:
-            try:
-                rerank_half_life_days = float(getattr(rerank, "half_life_days", 180.0))
-            except Exception:
-                rerank_half_life_days = 180.0
+        _raw_hl = _missing
+    rerank_half_life_days = _coerce_float(_raw_hl, float("nan"))
+    if not math.isfinite(rerank_half_life_days):
+        try:
+            _rerank = getattr(cfg, "rerank", None)
+            _raw_nested_hl = getattr(_rerank, "half_life_days", _missing) if _rerank is not None else _missing
+        except Exception:
+            _raw_nested_hl = _missing
+        rerank_half_life_days = _coerce_float(_raw_nested_hl, 180.0)
+
+    hybrid_rrf_k = _coerce_int(getattr(cfg, "hybrid_rrf_k", 45), 45)
+    if hybrid_rrf_k < 1:
+        hybrid_rrf_k = 45
+    hybrid_semantic_overfetch = _coerce_int(
+        getattr(cfg, "hybrid_semantic_overfetch", 8), 8
+    )
+    if hybrid_semantic_overfetch < 1:
+        hybrid_semantic_overfetch = 8
+    hybrid_rank_proxy_scale = _coerce_float(
+        getattr(cfg, "hybrid_rank_proxy_scale", 30.0), 30.0
+    )
+    if hybrid_rank_proxy_scale <= 0.0:
+        hybrid_rank_proxy_scale = 30.0
 
     return SearchConfig(
         rerank_weights=rerank_weights,
@@ -131,8 +190,12 @@ def _build_search_config(cfg: object = None) -> SearchConfig:
         embedding_score_threshold=_coerce_float(
             getattr(cfg, "embedding_score_threshold", 0.25), 0.25
         ),
-        embedding_prefilter_enabled=bool(getattr(cfg, "embedding_prefilter_enabled", True)),
-        embedding_prefilter_k=int(getattr(cfg, "embedding_prefilter_k", 200)),
+        embedding_prefilter_enabled=_coerce_bool(
+            getattr(cfg, "embedding_prefilter_enabled", True), True
+        ),
+        embedding_prefilter_k=_coerce_int(
+            getattr(cfg, "embedding_prefilter_k", 200), 200
+        ),
         temporal_decay_weight=_coerce_float(
             getattr(cfg, "temporal_decay_weight", 0.15), 0.15
         ),
@@ -142,13 +205,41 @@ def _build_search_config(cfg: object = None) -> SearchConfig:
         inference_embedding_downweight=_coerce_float(
             getattr(cfg, "inference_embedding_downweight", 0.3), 0.3
         ),
-        embedding_prefilter_k_small=int(getattr(cfg, "embedding_prefilter_k_small", 50)),
-        embedding_prefilter_k_large=int(getattr(cfg, "embedding_prefilter_k_large", 500)),
+        embedding_prefilter_k_small=_coerce_int(
+            getattr(cfg, "embedding_prefilter_k_small", 50), 50
+        ),
+        embedding_prefilter_k_large=_coerce_int(
+            getattr(cfg, "embedding_prefilter_k_large", 500), 500
+        ),
         embedding_threshold_small=_coerce_float(
             getattr(cfg, "embedding_threshold_small", 0.35), 0.35
         ),
         embedding_threshold_large=_coerce_float(
             getattr(cfg, "embedding_threshold_large", 0.20), 0.20
+        ),
+        hybrid_fts_weight=_coerce_nonneg_float(
+            getattr(cfg, "hybrid_fts_weight", 1.0), 1.0
+        ),
+        hybrid_semantic_weight=_coerce_nonneg_float(
+            getattr(cfg, "hybrid_semantic_weight", 1.0), 1.0
+        ),
+        hybrid_chunk_fts_weight=_coerce_nonneg_float(
+            getattr(cfg, "hybrid_chunk_fts_weight", 0.8), 0.8
+        ),
+        hybrid_splade_weight=_coerce_nonneg_float(
+            getattr(cfg, "hybrid_splade_weight", 0.6), 0.6
+        ),
+        hybrid_chunk_vec_weight=_coerce_nonneg_float(
+            getattr(cfg, "hybrid_chunk_vec_weight", 0.5), 0.5
+        ),
+        hybrid_chunk_vec_enabled=_coerce_bool(
+            getattr(cfg, "hybrid_chunk_vec_enabled", True), True
+        ),
+        hybrid_rrf_k=hybrid_rrf_k,
+        hybrid_semantic_overfetch=hybrid_semantic_overfetch,
+        hybrid_rank_proxy_scale=hybrid_rank_proxy_scale,
+        hybrid_sem_boost_threshold=_coerce_int(
+            getattr(cfg, "hybrid_sem_boost_threshold", 0), 0
         ),
         search_compute_budget_ms=_coerce_float(
             getattr(cfg, "search_compute_budget_ms", 200.0), 200.0

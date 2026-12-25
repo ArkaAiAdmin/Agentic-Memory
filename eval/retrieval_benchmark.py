@@ -209,10 +209,15 @@ def _seed_db(db_path: Path, golden: _GOLDEN_SET) -> None:
             conn.close()
 
         try:
-            from rebuild_vec_index import rebuild_vec_index
+            from rebuild_vec_index import rebuild_vec_index, rebuild_chunk_vec_index
             stats = rebuild_vec_index(str(db_path))
             print(
                 f"✓ Vector index built: {stats.get('n_indexed')} items ({stats.get('serialized_bytes')} bytes) in {stats.get('elapsed_s', 0.0):.2f}s",
+                flush=True,
+            )
+            cv_stats = rebuild_chunk_vec_index(str(db_path))
+            print(
+                f"✓ Chunk vector index built: {cv_stats.get('n_indexed')} chunks ({cv_stats.get('serialized_bytes')} bytes) in {cv_stats.get('elapsed_s', 0.0):.2f}s",
                 flush=True,
             )
         except Exception:
@@ -365,13 +370,14 @@ class RetrievalBenchmark:
         tags: list[str] | None,
         limit: int = 10,
     ) -> dict:
-        """Run FTS-only search (rerank disabled, light mode, no facts)."""
+        """Run FTS-only search (mode='fts', rerank disabled, light mode, no facts)."""
         from search.orchestrator import search_memories
 
         return search_memories(
             db_path,
             query,
             limit=limit,
+            mode="fts",
             category=category,
             tags=tags,
             include_global=True,

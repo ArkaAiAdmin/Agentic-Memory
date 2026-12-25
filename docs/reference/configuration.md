@@ -37,8 +37,8 @@ query_cache = true                    # MEMORY_QUERY_CACHE
 search_parallel_enabled = true        # MEMORY_SEARCH_PARALLEL — run FTS + KG fact search in parallel when both are requested
 reranker_disabled = false             # MEMORY_RERANKER_DISABLED — Qwen3-0.6B primary, BGE-m3 fallback (both MPS-safe to load, verified 2026-06-15). Set to true to disable. On Apple Silicon the deep reranker AUTO-disables by default (2026-06-19 MPS kernel hang); set MEMORY_RERANKER_MPS_ENABLED=1 to force it on.
 deep_rerank_timeout = 30              # MEMORY_DEEP_RERANK_TIMEOUT — wall-clock seconds before the deep reranker subprocess is killed (2026-06-19 MPS hang insurance). Set to 0 to disable the timeout (run in-process, fast but no kill switch on hang). Pairs with MEMORY_RERANKER_MPS_ENABLED: on MPS the deep reranker stays off unless that env var is truthy.
-contextual_retrieval = true           # MEMORY_CONTEXTUAL_RETRIEVAL — prepend category+tags context to embeddings
-contextual_enrichment = true          # MEMORY_CONTEXTUAL_ENRICHMENT
+contextual_retrieval = false          # MEMORY_CONTEXTUAL_RETRIEVAL — OFF by default (context_prefix unpopulated: 0/9,213 rows in default setup)
+contextual_enrichment = false         # MEMORY_CONTEXTUAL_ENRICHMENT — OFF by default (no enrichment data populated in default setup)
 forgetting_curve = true               # MEMORY_FORGETTING_CURVE — Ebbinghaus decay boosts recent notes
 forgetting_curve_half_life = 30       # MEMORY_FORGETTING_CURVE_HALF_LIFE — Ebbinghaus half-life in DAYS (float, e.g. 30 or 7.5). Used by neural_forget.py and the search scoring pipeline.
 vec_rebuild_threshold = 15           # MEMORY_VEC_REBUILD_THRESHOLD — count of drift rows (vec_keys/embeddings mismatch) that triggers an automatic vec index rebuild. Default 15 (was 5, raised 2026-06-23) tolerates single-row drift without forcing a rebuild. Set to 0 to disable auto-rebuild, or 100+ to make it very lazy (drift will accumulate).
@@ -61,11 +61,10 @@ temporal_decay_weight = 0.15         # MEMORY_TEMPORAL_DECAY_WEIGHT
 ce_blend = 0.85                       # MEMORY_CE_BLEND — PR1.2 single-CE blend (weak/chunk/deep all use this)
 ce_chunk_blend = 0.7                   # MEMORY_CE_CHUNK_BLEND — PR1.2 chunk-CE blend (matches PR1.1-validated full pipeline; weak/deep use ce_blend=0.85)
 ce_deep_enabled = false              # MEMORY_CE_DEEP — gate deep (Qwen3) CE on env MEMORY_CE_DEEP=1
-colbert_enabled = true               # MEMORY_COLBERT_ENABLED — enable ColBERT MaxSim reranking (Phase 3)
-splade_enabled = true                # MEMORY_SPLADE_ENABLED — enable SPLADE sparse recall (Phase 4)
-hybrid_splade_weight = 0.6           # MEMORY_HYBRID_SPLADE_WEIGHT — SPLADE weight in RRF fusion
-answer_rerank_enabled = true         # MEMORY_ANSWER_RERANK_ENABLED — enable answer-level reranking (Phase 5)
-ctr_weight_learning = true           # MEMORY_CTR_WEIGHT_LEARNING — enable per-query-type CTR weight learning (Phase 6)
+colbert_enabled = false             # MEMORY_COLBERT_ENABLED — OFF by default (colbert_tokens=0 and torch not installed in default venv)
+splade_enabled = false               # MEMORY_SPLADE_ENABLED — OFF by default (torch not installed in default venv)
+answer_rerank_enabled = false        # MEMORY_ANSWER_RERANK_ENABLED — OFF by default (requires neural cross-encoder / sentence-transformers)
+ctr_weight_learning = false          # MEMORY_CTR_WEIGHT_LEARNING — OFF by default (memory_query_type_stats=0)
 search_compute_budget_ms = 0         # MEMORY_SEARCH_COMPUTE_BUDGET_MS — max ms for search (0=unlimited). <50 skips CE, <100 skips chunk CE, <300 skips ColBERT+answer rerank. Set to 0 for unlimited (full pipeline). Override with env MEMORY_SEARCH_COMPUTE_BUDGET_MS=0 for unlimited.
 
 [features]
@@ -95,11 +94,11 @@ feature_temporal_kg_llm = true        # MEMORY_TEMPORAL_KG_LLM (T11, 2026-06-30)
 temporal_kg_llm_tier = "light"        # MEMORY_TEMPORAL_KG_LLM_TIER — "light" (max_new_tokens=4, threshold=0.5, cheaper) or "heavy" (max_new_tokens=8, threshold=0.7, thorough). Default "light".
 feature_belief_layer = true           # MEMORY_BELIEF_LAYER (Sprint 1, 2026-07-03) — fact/belief separation. Creates belief_assertions for every kg_facts row. Default ON. Set to false to disable belief assertion creation (reverts to plain kg_facts with no belief layer).
 self_editing = true                   # MEMORY_SELF_EDITING (Sprint 2, 2026-07-03) — patch, supersede, revert_supersede actions. Default ON. Set to false to disable the self-editing tool surface.
-knowledge_compilation = true          # MEMORY_KNOWLEDGE_COMPILATION (Sprint 3, 2026-07-03) — concepts/ corpus, entailment chains, skill enrichment. Default ON. Set to false to disable background compilation tasks.
+knowledge_compilation = false         # MEMORY_KNOWLEDGE_COMPILATION (Sprint 3, 2026-07-03) — OFF by default (entailment_chains=0 in default setup)
 graph_centrality_boost = true         # MEMORY_GRAPH_CENTRALITY_BOOST (Sprint 4, 2026-07-03) — centrality-boosted search scoring. Default ON. Set to false to disable centrality weighting in search.
 graph_communities = true              # MEMORY_GRAPH_COMMUNITIES (Sprint 4, 2026-07-03) — community detection (connected components + Louvain). Default ON. Set to false to disable background community detection tasks.
-graph_evolution_tracking = true       # MEMORY_GRAPH_EVOLUTION_TRACKING (Sprint 4, 2026-07-03) — graph snapshot and evolution diff tracking. Default ON. Set to false to disable snapshot capture.
-ner_spacy_enabled = true              # MEMORY_NER_SPACY — optional spaCy NER augmentation. Requires: pip install agentic-memory[ner] && python -m spacy download en_core_web_trf
+graph_evolution_tracking = false      # MEMORY_GRAPH_EVOLUTION_TRACKING (Sprint 4, 2026-07-03) — OFF by default (graph_snapshots=0 in default setup)
+ner_spacy_enabled = false             # MEMORY_NER_SPACY — OFF by default (spacy not installed in default venv; requires agentic-memory[ner] + en_core_web_trf)
 
 [write]
 defer_expensive = true                # MEMORY_DEFER_EXPENSIVE — defer expensive post-save hooks (contradiction/KG) to background worker
@@ -171,12 +170,14 @@ threshold = 0.92                     # MEMORY_KG_DEDUP_THRESHOLD
 
 [hybrid]
 # Reciprocal rank fusion parameters in _hybrid_fusion.
-# Channel weights — multiply per-channel RRF contribution.
-# Default 1.0 = equal weight (same as no weight multiplier).
+# Calibrated for the default model2vec (minishlab/potion-base-8M) backend.
 fts_weight = 1.0                     # MEMORY_HYBRID_FTS_WEIGHT
-semantic_weight = 2.0                # MEMORY_HYBRID_SEMANTIC_WEIGHT — boost semantic with bge-large
+semantic_weight = 1.0                # MEMORY_HYBRID_SEMANTIC_WEIGHT — balanced with FTS for potion-base-8M
 chunk_fts_weight = 0.8               # MEMORY_HYBRID_CHUNK_FTS_WEIGHT — chunk-level FTS RRF channel weight
-rrf_k = 30                           # MEMORY_HYBRID_RRF_K — lower k = stronger rank signal
+splade_weight = 0.6                  # MEMORY_HYBRID_SPLADE_WEIGHT — SPLADE weight in RRF fusion (when enabled)
+chunk_vec_weight = 0.5               # MEMORY_HYBRID_CHUNK_VEC_WEIGHT — chunk-level dense RRF channel weight
+chunk_vec_enabled = true             # MEMORY_CHUNK_VEC_CHANNEL — 5th RRF channel (recovers answers buried past 500-char doc truncation)
+rrf_k = 45                           # MEMORY_HYBRID_RRF_K — unified RRF smoothing constant
 strong_bm25_threshold = 0.95         # MEMORY_SEARCH_STRONG_BM25_THRESHOLD — hard strong-match boost gate
 semantic_overfetch = 8               # MEMORY_HYBRID_SEMANTIC_OVERFETCH — more candidates from embedding search
 rank_proxy_scale = 30.0              # MEMORY_HYBRID_RANK_PROXY_SCALE

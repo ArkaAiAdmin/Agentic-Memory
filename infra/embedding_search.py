@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import os
 import sqlite3
 import sys
@@ -1017,6 +1018,10 @@ class EmbeddingSearch:
         """
         if not self._ensure_model():
             return None
+        raw_metric = meta.get("metric")
+        metric = "cos" if raw_metric is None else str(raw_metric).strip().lower()
+        if metric not in ("cos", "cosine"):
+            return None
         n_vectors = meta["n_vectors"]
         if n_vectors == 0:
             return []
@@ -1772,6 +1777,10 @@ class EmbeddingSearch:
     ) -> list[dict] | None:
         if not self._ensure_model():
             return None
+        raw_metric = meta.get("metric")
+        metric = "cos" if raw_metric is None else str(raw_metric).strip().lower()
+        if metric not in ("cos", "cosine"):
+            return None
         n_vectors = meta["n_vectors"]
         if n_vectors == 0:
             return []
@@ -1809,7 +1818,13 @@ class EmbeddingSearch:
             if entry is None:
                 continue
             parent_id = entry["parent_id"]
-            score = float(matches.distances[index_in_matches])
+            # usearch returns cosine distance (0 = identical, 2 = opposite);
+            # convert to cosine similarity so higher score means closer match,
+            # matching _search_via_index and _search_chunks_full_scan.
+            dist = float(matches.distances[index_in_matches])
+            if not math.isfinite(dist):
+                continue
+            score = max(-1.0, min(1.0, 1.0 - dist))
             if parent_id not in mid_scores or score > mid_scores[parent_id]["score"]:
                 mid_scores[parent_id] = {"parent_id": parent_id, "score": score, "chunk_id": entry["chunk_id"]}
         ranked = sorted(mid_scores.values(), key=lambda x: x["score"], reverse=True)[:limit]

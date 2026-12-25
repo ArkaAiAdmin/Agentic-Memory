@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import sys
 import threading
@@ -360,8 +361,8 @@ class SearchConfig:
     reranker_disabled: bool = False
     llm_allow_remote_code: bool = False
     deep_rerank_timeout: float = 30.0
-    contextual_retrieval: bool = True
-    contextual_enrichment: bool = True
+    contextual_retrieval: bool = False
+    contextual_enrichment: bool = False
     forgetting_curve: bool = True
     forgetting_curve_half_life: float = 30.0
     vec_rebuild_threshold: int = 15
@@ -519,11 +520,14 @@ class LLMConfig:
 
 @dataclass(frozen=True)
 class HybridSearchConfig:
-    fts_weight: float = 0.5
-    semantic_weight: float = 0.3
+    fts_weight: float = 1.0
+    semantic_weight: float = 1.0
     chunk_fts_weight: float = 0.8
-    rrf_k: int = 60
-    semantic_overfetch: int = 50
+    splade_weight: float = 0.6
+    chunk_vec_weight: float = 0.5
+    chunk_vec_enabled: bool = True
+    rrf_k: int = 45
+    semantic_overfetch: int = 8
     rank_proxy_scale: float = 30.0
 
 
@@ -565,10 +569,10 @@ class FeatureFlagsConfig:
     temporal_kg_llm_tier: str = "light"
     feature_belief_layer: bool = True
     self_editing: bool = True
-    knowledge_compilation: bool = True
+    knowledge_compilation: bool = False
     graph_centrality_boost: bool = True
     graph_communities: bool = True
-    graph_evolution_tracking: bool = True
+    graph_evolution_tracking: bool = False
     ner_spacy_enabled: bool = False
     session_memory: bool = True
     session_decision_llm: bool = False
@@ -806,7 +810,15 @@ class MemoryConfig:
             "auto_save_keyword_routing": lambda self: self.auto_save.keyword_routing,
             "auto_save_always_sessions": lambda self: self.auto_save.always_sessions,
             "auto_save_async_enabled": lambda self: self.auto_save.async_enabled,
+            "hybrid_fts_weight": lambda self: self.hybrid.fts_weight,
+            "hybrid_semantic_weight": lambda self: self.hybrid.semantic_weight,
             "hybrid_chunk_fts_weight": lambda self: self.hybrid.chunk_fts_weight,
+            "hybrid_splade_weight": lambda self: self.hybrid.splade_weight,
+            "hybrid_chunk_vec_weight": lambda self: self.hybrid.chunk_vec_weight,
+            "hybrid_chunk_vec_enabled": lambda self: self.hybrid.chunk_vec_enabled,
+            "hybrid_rrf_k": lambda self: self.hybrid.rrf_k,
+            "hybrid_semantic_overfetch": lambda self: self.hybrid.semantic_overfetch,
+            "hybrid_rank_proxy_scale": lambda self: self.hybrid.rank_proxy_scale,
             "embedding_backend": lambda self: self.embedding.backend,
             "embedding_model_id": lambda self: self.embedding.model_id,
             "embedding_model_revision": lambda self: self.embedding.model_revision,
@@ -953,8 +965,8 @@ _CONFIG_FIELD_SPECS: tuple[tuple[str, str, str, str, type | None, Any], ...] = (
     ("search", "reranker_disabled", "MEMORY_RERANKER_DISABLED", "search.reranker_disabled", bool, False),
     ("search", "llm_allow_remote_code", "MEMORY_LLM_ALLOW_REMOTE_CODE", "features.llm_allow_remote_code", bool, False),
     ("search", "deep_rerank_timeout", "MEMORY_DEEP_RERANK_TIMEOUT", "search.deep_rerank_timeout", float, 30.0),
-    ("search", "contextual_retrieval", "MEMORY_CONTEXTUAL_RETRIEVAL", "search.contextual_retrieval", bool, True),
-    ("search", "contextual_enrichment", "MEMORY_CONTEXTUAL_ENRICHMENT", "search.contextual_enrichment", bool, True),
+    ("search", "contextual_retrieval", "MEMORY_CONTEXTUAL_RETRIEVAL", "search.contextual_retrieval", bool, False),
+    ("search", "contextual_enrichment", "MEMORY_CONTEXTUAL_ENRICHMENT", "search.contextual_enrichment", bool, False),
     ("search", "forgetting_curve", "MEMORY_FORGETTING_CURVE", "search.forgetting_curve", bool, True),
     ("search", "forgetting_curve_half_life", "MEMORY_FORGETTING_CURVE_HALF_LIFE", "search.forgetting_curve_half_life", float, 30.0),
     ("search", "vec_rebuild_threshold", "MEMORY_VEC_REBUILD_THRESHOLD", "search.vec_rebuild_threshold", int, 15),
@@ -995,10 +1007,10 @@ _CONFIG_FIELD_SPECS: tuple[tuple[str, str, str, str, type | None, Any], ...] = (
     ("features", "temporal_kg_llm_tier", "MEMORY_TEMPORAL_KG_LLM_TIER", "features.temporal_kg_llm_tier", str, "light"),
     ("features", "feature_belief_layer", "MEMORY_BELIEF_LAYER", "features.feature_belief_layer", bool, True),
     ("features", "self_editing", "MEMORY_SELF_EDITING", "features.self_editing", bool, True),
-    ("features", "knowledge_compilation", "MEMORY_KNOWLEDGE_COMPILATION", "features.knowledge_compilation", bool, True),
+    ("features", "knowledge_compilation", "MEMORY_KNOWLEDGE_COMPILATION", "features.knowledge_compilation", bool, False),
     ("features", "graph_centrality_boost", "MEMORY_GRAPH_CENTRALITY_BOOST", "features.graph_centrality_boost", bool, True),
     ("features", "graph_communities", "MEMORY_GRAPH_COMMUNITIES", "features.graph_communities", bool, True),
-    ("features", "graph_evolution_tracking", "MEMORY_GRAPH_EVOLUTION_TRACKING", "features.graph_evolution_tracking", bool, True),
+    ("features", "graph_evolution_tracking", "MEMORY_GRAPH_EVOLUTION_TRACKING", "features.graph_evolution_tracking", bool, False),
     ("features", "ner_spacy_enabled", "MEMORY_NER_SPACY", "features.ner_spacy_enabled", bool, False),
     ("features", "session_memory", "MEMORY_SESSION_MEMORY", "session_memory.enabled", bool, True),
     ("features", "session_decision_llm", "MEMORY_SESSION_DECISION_LLM", "session_memory.decision_llm", bool, False),
@@ -1081,11 +1093,14 @@ _CONFIG_FIELD_SPECS: tuple[tuple[str, str, str, str, type | None, Any], ...] = (
     ("llm", "extraction_hybrid_threshold", "MEMORY_LLM_HYBRID_THRESHOLD", "llm_extraction.hybrid_threshold", float, 0.5),
     ("llm", "extraction_force", "MEMORY_LLM_FORCE", "llm_extraction.force", bool, False),
     # hybrid
-    ("hybrid", "fts_weight", "MEMORY_HYBRID_FTS_WEIGHT", "hybrid.fts_weight", float, 0.5),
-    ("hybrid", "semantic_weight", "MEMORY_HYBRID_SEMANTIC_WEIGHT", "hybrid.semantic_weight", float, 0.3),
+    ("hybrid", "fts_weight", "MEMORY_HYBRID_FTS_WEIGHT", "hybrid.fts_weight", float, 1.0),
+    ("hybrid", "semantic_weight", "MEMORY_HYBRID_SEMANTIC_WEIGHT", "hybrid.semantic_weight", float, 1.0),
     ("hybrid", "chunk_fts_weight", "MEMORY_HYBRID_CHUNK_FTS_WEIGHT", "hybrid.chunk_fts_weight", float, 0.8),
-    ("hybrid", "rrf_k", "MEMORY_HYBRID_RRF_K", "hybrid.rrf_k", int, 60),
-    ("hybrid", "semantic_overfetch", "MEMORY_HYBRID_SEMANTIC_OVERFETCH", "hybrid.semantic_overfetch", int, 50),
+    ("hybrid", "splade_weight", "MEMORY_HYBRID_SPLADE_WEIGHT", "hybrid.splade_weight", float, 0.6),
+    ("hybrid", "chunk_vec_weight", "MEMORY_HYBRID_CHUNK_VEC_WEIGHT", "hybrid.chunk_vec_weight", float, 0.5),
+    ("hybrid", "chunk_vec_enabled", "MEMORY_CHUNK_VEC_CHANNEL", "hybrid.chunk_vec_enabled", bool, True),
+    ("hybrid", "rrf_k", "MEMORY_HYBRID_RRF_K", "hybrid.rrf_k", int, 45),
+    ("hybrid", "semantic_overfetch", "MEMORY_HYBRID_SEMANTIC_OVERFETCH", "hybrid.semantic_overfetch", int, 8),
     ("hybrid", "rank_proxy_scale", "MEMORY_HYBRID_RANK_PROXY_SCALE", "hybrid.rank_proxy_scale", float, 30.0),
     # rerank
     ("rerank", "half_life_days", "MEMORY_RERANK_HALF_LIFE_DAYS", "search.rerank_half_life_days", float, 180.0),
@@ -1177,6 +1192,19 @@ def _build_config_from_toml(toml_data: dict) -> MemoryConfig:
             sections["api"]["listen_port"] = int(_api_port_env)
         except ValueError:
             pass
+
+    # Backward-compat: fall back to legacy [search].hybrid_splade_weight when
+    # MEMORY_HYBRID_SPLADE_WEIGHT is unset and [hybrid].splade_weight is absent.
+    _splade_env = os.environ.get("MEMORY_HYBRID_SPLADE_WEIGHT", "").strip()
+    if not _splade_env and _deep_get(toml_data, "hybrid.splade_weight") is None:
+        _legacy_splade = _deep_get(toml_data, "search.hybrid_splade_weight")
+        if _legacy_splade is not None and not isinstance(_legacy_splade, bool):
+            try:
+                _parsed_splade = float(_legacy_splade)
+                if math.isfinite(_parsed_splade):
+                    sections["hybrid"]["splade_weight"] = _parsed_splade
+            except (TypeError, ValueError, OverflowError):
+                pass
 
     _validate_model_revision(sections["embedding"]["model_revision"])
 
@@ -1409,7 +1437,7 @@ def get_feature_flags() -> dict:
             _f.knowledge_compilation,
             "MEMORY_KNOWLEDGE_COMPILATION",
             "features.knowledge_compilation",
-            True,
+            False,
         ),
         "graph_centrality_boost": _flag(
             _f.graph_centrality_boost,
@@ -1427,7 +1455,7 @@ def get_feature_flags() -> dict:
             _f.graph_evolution_tracking,
             "MEMORY_GRAPH_EVOLUTION_TRACKING",
             "features.graph_evolution_tracking",
-            True,
+            False,
         ),
         "ner_spacy_enabled": _flag(
             _f.ner_spacy_enabled,
@@ -1469,7 +1497,7 @@ def get_feature_flags() -> dict:
             cfg.search.contextual_retrieval,
             "MEMORY_CONTEXTUAL_RETRIEVAL",
             "search.contextual_retrieval",
-            True,
+            False,
         ),
         "defer_expensive": _flag(
             cfg.write.defer_expensive,

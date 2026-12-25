@@ -755,11 +755,11 @@ class TestSearchBooleanOperators:
         if prefix is None:
             prefix = _unique_slug("bool")
         notes = [
-            ("apple banana cherry", "fruit"),
-            ("apple banana durian", "fruit2"),
-            ("banana cherry elderberry", "fruit3"),
-            ("apple durian elderberry", "fruit4"),
-            ("fig grape honeydew", "fruit5"),
+            ("apple banana cherry harvested monday", "fruit"),
+            ("apple banana durian picked tuesday", "fruit2"),
+            ("banana cherry elderberry crate wednesday", "fruit3"),
+            ("apple durian elderberry basket thursday", "fruit4"),
+            ("fig grape honeydew market friday", "fruit5"),
         ]
         ids = []
         for i, (content, cat) in enumerate(notes):

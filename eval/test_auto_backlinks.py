@@ -652,6 +652,262 @@ class TestAutoFtsBacklinks(unittest.TestCase):
         mock_write.assert_not_called()
 
 
+def _make_tenant_fts_test_db(
+    *, with_mem_tenant: bool = True, with_backlink_tenant: bool = True
+) -> sqlite3.Connection:
+    """Create an in-memory FTS test DB with configurable tenant_id columns and backlinks FK."""
+    conn = sqlite3.connect(":memory:")
+    conn.execute("PRAGMA foreign_keys = ON")
+    mem_tenant_col = "tenant_id TEXT NOT NULL DEFAULT 'default'," if with_mem_tenant else ""
+    conn.execute(
+        f"""
+        CREATE TABLE memories (
+            id TEXT PRIMARY KEY,
+            note_id TEXT UNIQUE NOT NULL,
+            content TEXT,
+            tags TEXT DEFAULT '[]',
+            category TEXT DEFAULT '',
+            source_file TEXT DEFAULT '',
+            pinned INTEGER DEFAULT 0,
+            is_global INTEGER DEFAULT 0,
+            {mem_tenant_col}
+            metadata TEXT DEFAULT '{{}}',
+            created_at TEXT DEFAULT (datetime('now')),
+            updated_at TEXT DEFAULT (datetime('now')),
+            accessed_at TEXT DEFAULT (datetime('now')),
+            access_count INTEGER DEFAULT 0,
+            success_score REAL DEFAULT 1.0,
+            adaptive_halflife_days REAL DEFAULT 30.0,
+            tier TEXT DEFAULT 'warm',
+            psi REAL DEFAULT 0.0,
+            deleted_at TEXT
+        )
+        """
+    )
+    if with_backlink_tenant:
+        conn.execute(
+            """
+            CREATE TABLE backlinks (
+                source_id TEXT NOT NULL,
+                target_id TEXT NOT NULL,
+                tenant_id TEXT NOT NULL DEFAULT 'default',
+                PRIMARY KEY (source_id, target_id),
+                FOREIGN KEY (source_id) REFERENCES memories(id) ON DELETE CASCADE
+            )
+            """
+        )
+    else:
+        conn.execute(
+            """
+            CREATE TABLE backlinks (
+                source_id TEXT NOT NULL,
+                target_id TEXT NOT NULL,
+                PRIMARY KEY (source_id, target_id),
+                FOREIGN KEY (source_id) REFERENCES memories(id) ON DELETE CASCADE
+            )
+            """
+        )
+    conn.execute(
+        """
+        CREATE VIRTUAL TABLE memories_fts USING fts5(
+            content,
+            tags,
+            tokenize='porter unicode61'
+        )
+        """
+    )
+    return conn
+
+
+def _insert_fts_memory(
+    conn: sqlite3.Connection,
+    rowid: int,
+    note_id: str,
+    content: str,
+    *,
+    tenant_id: str | None = "default",
+    is_global: int = 0,
+    deleted_at: str | None = None,
+) -> None:
+    """Insert a memory row and matching FTS5 row with explicit rowid."""
+    if tenant_id is not None:
+        conn.execute(
+            "INSERT INTO memories (rowid, id, note_id, content, source_file, tenant_id, is_global, deleted_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (rowid, note_id, note_id, content, f"{note_id}.md", tenant_id, is_global, deleted_at),
+        )
+    else:
+        conn.execute(
+            "INSERT INTO memories (rowid, id, note_id, content, source_file, is_global, deleted_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (rowid, note_id, note_id, content, f"{note_id}.md", is_global, deleted_at),
+        )
+    conn.execute(
+        "INSERT INTO memories_fts (rowid, content, tags) VALUES (?, ?, ?)",
+        (rowid, content, "[]"),
+    )
+
+
+class TestAutoFtsBacklinksTenantIsolation(unittest.TestCase):
+    """Tenant scoping and legacy-schema fallback tests for _auto_fts_backlinks."""
+
+    def test_cross_tenant_isolation_and_no_default_or_deleted_leak(self):
+        """Explicit tenant_id links strictly within that tenant; ignores other tenants, default globals, and deleted notes."""
+        from save_pipeline import _auto_fts_backlinks
+
+        conn = _make_tenant_fts_test_db()
+        try:
+            _insert_fts_memory(conn, 1, "tenant-a/query", "quantumcryptography", tenant_id="tenant-a")
+            _insert_fts_memory(conn, 2, "tenant-a/peer", "quantumcryptography", tenant_id="tenant-a")
+            _insert_fts_memory(
+                conn,
+                3,
+                "tenant-b/secret",
+                "quantumcryptography " * 10,
+                tenant_id="tenant-b",
+            )
+            _insert_fts_memory(
+                conn,
+                4,
+                "default/global",
+                "quantumcryptography " * 10,
+                tenant_id="default",
+                is_global=1,
+            )
+            _insert_fts_memory(
+                conn,
+                5,
+                "tenant-a/deleted",
+                "quantumcryptography " * 10,
+                tenant_id="tenant-a",
+                deleted_at="2026-01-01T00:00:00Z",
+            )
+
+            # max_links=1 ensures higher-ranked cross-tenant/global/deleted hits cannot crowd out tenant-a/peer.
+            _auto_fts_backlinks(
+                conn, "tenant-a/query", "quantumcryptography", max_links=1, tenant_id="tenant-a"
+            )
+            rows = set(conn.execute("SELECT source_id, target_id, tenant_id FROM backlinks").fetchall())
+            self.assertEqual(
+                rows,
+                {
+                    ("tenant-a/query", "tenant-a/peer", "tenant-a"),
+                    ("tenant-a/peer", "tenant-a/query", "tenant-a"),
+                },
+            )
+
+            # A lone tenant-b note must create zero edges (no links to tenant-a or default).
+            _auto_fts_backlinks(
+                conn,
+                "tenant-b/secret",
+                "quantumcryptography",
+                max_links=3,
+                tenant_id="tenant-b",
+            )
+            rows_after = set(
+                conn.execute("SELECT source_id, target_id, tenant_id FROM backlinks").fetchall()
+            )
+            self.assertEqual(rows_after, rows)
+        finally:
+            conn.close()
+
+    def test_implicit_tenant_udf_scopes_backlinks(self):
+        """When tenant_id=None, SELECT tenant_id() UDF scopes both query and stamped edges."""
+        from save.backlinks import _auto_fts_backlinks
+
+        conn = _make_tenant_fts_test_db()
+        try:
+            conn.create_function("tenant_id", 0, lambda: "tenant-a")
+            _insert_fts_memory(conn, 1, "tenant-a/query", "cryptanalysis", tenant_id="tenant-a")
+            _insert_fts_memory(conn, 2, "tenant-a/peer", "cryptanalysis", tenant_id="tenant-a")
+            _insert_fts_memory(conn, 3, "tenant-b/other", "cryptanalysis", tenant_id="tenant-b")
+            _insert_fts_memory(conn, 4, "default/other", "cryptanalysis", tenant_id="default")
+
+            _auto_fts_backlinks(conn, "tenant-a/query", "cryptanalysis")
+            rows = set(conn.execute("SELECT source_id, target_id, tenant_id FROM backlinks").fetchall())
+            self.assertEqual(
+                rows,
+                {
+                    ("tenant-a/query", "tenant-a/peer", "tenant-a"),
+                    ("tenant-a/peer", "tenant-a/query", "tenant-a"),
+                },
+            )
+        finally:
+            conn.close()
+
+    def test_implicit_default_tenant_without_udf(self):
+        """Without tenant_id arg or UDF, resolution falls back to 'default' and still excludes other tenants."""
+        from save.backlinks import _auto_fts_backlinks
+
+        conn = _make_tenant_fts_test_db()
+        try:
+            _insert_fts_memory(conn, 1, "default/query", "latticework", tenant_id="default")
+            _insert_fts_memory(conn, 2, "default/peer", "latticework", tenant_id="default")
+            _insert_fts_memory(conn, 3, "tenant-a/other", "latticework", tenant_id="tenant-a")
+
+            _auto_fts_backlinks(conn, "default/query", "latticework")
+            rows = set(conn.execute("SELECT source_id, target_id, tenant_id FROM backlinks").fetchall())
+            self.assertEqual(
+                rows,
+                {
+                    ("default/query", "default/peer", "default"),
+                    ("default/peer", "default/query", "default"),
+                },
+            )
+        finally:
+            conn.close()
+
+    def test_legacy_schema_without_backlinks_tenant_column(self):
+        """When memories has tenant_id but backlinks is 2-col legacy, FTS still filters by tenant without raising."""
+        from save.backlinks import _auto_fts_backlinks
+
+        conn = _make_tenant_fts_test_db(with_mem_tenant=True, with_backlink_tenant=False)
+        try:
+            _insert_fts_memory(conn, 1, "tenant-a/query", "homomorphic", tenant_id="tenant-a")
+            _insert_fts_memory(conn, 2, "tenant-a/peer", "homomorphic", tenant_id="tenant-a")
+            _insert_fts_memory(conn, 3, "tenant-b/other", "homomorphic", tenant_id="tenant-b")
+
+            _auto_fts_backlinks(conn, "tenant-a/query", "homomorphic", tenant_id="tenant-a")
+            rows = set(conn.execute("SELECT source_id, target_id FROM backlinks").fetchall())
+            self.assertEqual(
+                rows,
+                {
+                    ("tenant-a/query", "tenant-a/peer"),
+                    ("tenant-a/peer", "tenant-a/query"),
+                },
+            )
+        finally:
+            conn.close()
+
+    def test_legacy_schema_without_memories_tenant_column(self):
+        """When memories lacks tenant_id but backlinks has tenant_id, FTS succeeds and stamps eff_tenant."""
+        from save.backlinks import _auto_fts_backlinks
+
+        conn = _make_tenant_fts_test_db(with_mem_tenant=False, with_backlink_tenant=True)
+        try:
+            _insert_fts_memory(conn, 1, "a/query", "steganography", tenant_id=None)
+            _insert_fts_memory(conn, 2, "a/peer", "steganography", tenant_id=None)
+
+            _auto_fts_backlinks(conn, "a/query", "steganography", tenant_id="tenant-a")
+            rows = set(conn.execute("SELECT source_id, target_id, tenant_id FROM backlinks").fetchall())
+            self.assertEqual(
+                rows,
+                {
+                    ("a/query", "a/peer", "tenant-a"),
+                    ("a/peer", "a/query", "tenant-a"),
+                },
+            )
+        finally:
+            conn.close()
+
+    def test_save_pipeline_reexport_matches_save_backlinks(self):
+        """save_pipeline._auto_fts_backlinks re-exports save.backlinks._auto_fts_backlinks."""
+        from save.backlinks import _auto_fts_backlinks as direct_fn
+        from save_pipeline import _auto_fts_backlinks as reexport_fn
+
+        self.assertIs(reexport_fn, direct_fn)
+
+
 if __name__ == '__main__':
     # Ensure unittest.mock is available
     import unittest.mock

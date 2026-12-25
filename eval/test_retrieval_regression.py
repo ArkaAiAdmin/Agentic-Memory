@@ -173,6 +173,7 @@ class TestHybridImprovesOverFTS(unittest.TestCase):
                 self._db,
                 case.query,
                 limit=5,
+                mode="fts",
                 category=case.category or "",
                 tags=case.tags,
                 include_global=True,

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import os
 import sqlite3
 import threading
@@ -32,13 +33,43 @@ _HYBRID_EXECUTOR = ThreadPoolExecutor(
     thread_name_prefix="hybrid-retrieval",
 )
 
-# Chunk-vector RRF channel (5th channel). OFF by default: it requires
-# memory_chunk_embeddings plus the memory_chunk_vec_idx usearch blob to be
-# populated (rebuild_vec_index.py --subsystems embeddings,chunk_vec_idx).
-# Enable with MEMORY_CHUNK_VEC_CHANNEL=1.
-_CHUNK_VEC_CHANNEL_ENABLED = os.environ.get("MEMORY_CHUNK_VEC_CHANNEL", "0").lower() in (
-    "1", "true", "yes",
-)
+def _is_chunk_vec_enabled(sc: object | None = None) -> bool:
+    """Resolve whether the 5th (chunk-vector) RRF channel is enabled.
+
+    Env var ``MEMORY_CHUNK_VEC_CHANNEL`` takes precedence when explicitly set
+    (preserving dynamic runtime/test overrides); otherwise reads
+    ``SearchConfig.hybrid_chunk_vec_enabled`` from ``memory.toml`` /
+    ``MemoryConfig``.
+    """
+    raw_env = os.environ.get("MEMORY_CHUNK_VEC_CHANNEL")
+    if raw_env is not None and raw_env.strip():
+        return raw_env.strip().lower() in ("1", "true", "yes", "on")
+    from search.config import _coerce_bool, get_search_config
+
+    if sc is None:
+        sc = get_search_config()
+    return _coerce_bool(getattr(sc, "hybrid_chunk_vec_enabled", True), True)
+
+
+def _passes_score_threshold(hit: dict, thresh: float) -> bool:
+    """Return True if a semantic/chunk-vec hit passes ``thresh``.
+
+    Omitted ``"score"`` and ``"score": None`` both pass so legacy/mock hit
+    dicts without scores are preserved cleanly. Non-numeric, ``bool``, or
+    non-finite (``NaN``/``inf``) scores return ``False`` without raising.
+    """
+    if "score" not in hit:
+        return True
+    raw = hit.get("score")
+    if raw is None:
+        return True
+    if isinstance(raw, bool):
+        return False
+    try:
+        score = float(raw)
+    except (TypeError, ValueError):
+        return False
+    return math.isfinite(score) and score >= thresh
 
 # Cached corpus size to avoid COUNT(*) on every hybrid search.
 # Invalidated when db_path changes or after 60 seconds.
@@ -178,9 +209,9 @@ def _hybrid_fusion(
             _corpus_size = 1000
         from search.config import get_search_config
         _sc = get_search_config()
-        _base_overfetch = int(getattr(get_config(), "hybrid_semantic_overfetch", 3))
+        _base_overfetch = int(getattr(_sc, "hybrid_semantic_overfetch", 8))
         _overfetch = compute_adaptive_overfetch(_corpus_size, _base_overfetch)
-        _rrf_k = int(getattr(_sc, "hybrid_rrf_k", 60))
+        _rrf_k = int(getattr(_sc, "hybrid_rrf_k", 45))
         _rank_scale = float(getattr(_sc, "hybrid_rank_proxy_scale", 30.0))
         _fts_w = float(getattr(_sc, "hybrid_fts_weight", 1.0))
         _sem_w = float(getattr(_sc, "hybrid_semantic_weight", 1.0))
@@ -189,6 +220,8 @@ def _hybrid_fusion(
         _chunk_fts_w = float(getattr(_sc, "hybrid_chunk_fts_weight", 0.8))
         _splade_w = float(getattr(_sc, "hybrid_splade_weight", 0.6))
         _chunk_vec_w = float(getattr(_sc, "hybrid_chunk_vec_weight", 0.5))
+        _chunk_vec_enabled = _is_chunk_vec_enabled(_sc)
+        _sem_score_thresh = float(getattr(_sc, "embedding_score_threshold", 0.25))
 
         fts_ranked = [r[0] for r in results]
         from infra.db import get_include_global, set_include_global
@@ -294,7 +327,7 @@ def _hybrid_fusion(
             channel — chunk-level dense sees every ~405-char chunk.
             Returns parent_ids ranked by best-chunk score.
             """
-            if not _CHUNK_VEC_CHANNEL_ENABLED:
+            if not _chunk_vec_enabled:
                 return []
             if not (db_path and Path(db_path).exists()):
                 return []
@@ -315,7 +348,9 @@ def _hybrid_fusion(
                 return [
                     h["parent_id"]
                     for h in (hits or [])
-                    if isinstance(h, dict) and h.get("parent_id")
+                    if isinstance(h, dict)
+                    and h.get("parent_id")
+                    and _passes_score_threshold(h, _sem_score_thresh)
                 ]
             except Exception as _cv_exc:
                 _phase_inc("search.fusion.chunk_vec", _cv_exc)
@@ -340,7 +375,13 @@ def _hybrid_fusion(
         splade_ranked = fut_s.result()
         chunk_vec_ranked = fut_cv.result()
 
-        sem_ranked = [h.get("id") for h in _es_results if h.get("id")]
+        sem_ranked = [
+            h.get("id")
+            for h in _es_results
+            if isinstance(h, dict)
+            and h.get("id")
+            and _passes_score_threshold(h, _sem_score_thresh)
+        ]
         if chunk_hits_out is not None:
             chunk_hits_out.append(merged_chunks)
         chunk_fts_ranked = [p_id for p_id, _, _, _, _ in merged_chunks]
@@ -352,11 +393,10 @@ def _hybrid_fusion(
         # inside this try and was silently swallowed. They contributed nothing
         # to any validated baseline and have been removed. Only the q_type
         # channel weights below were ever live.
-        # q_type/_is_procedure are initialized BEFORE the try so a calibration
+        # q_type is initialized BEFORE the try so a calibration
         # failure can never raise NameError at the adaptive-weighting branch
         # below (which would abort fusion and silently drop 3 of 4 channels).
         q_type = "general"
-        _is_procedure = False
         try:
             from search.query_parser import _detect_query_type
             q_type = _detect_query_type(normalized_query)
@@ -371,7 +411,6 @@ def _hybrid_fusion(
                 # Code/symbol query: prioritize exact lexical FTS
                 _fts_w *= 1.30
                 _sem_w *= 0.85
-            _is_procedure = q_type == "procedure"
         except Exception as _qtype_exc:
             logger.debug("query type calibration skipped: %s", _qtype_exc)
 
@@ -390,18 +429,13 @@ def _hybrid_fusion(
             _sem_w *= 0.80
 
         # Fusion over Document FTS, Semantic, Chunk FTS, SPLADE, and
-        # (flag-gated) Chunk-vector channels.
+        # (config-gated) Chunk-vector channels.
         _rrf_lists = [fts_ranked, sem_ranked, chunk_fts_ranked, splade_ranked]
         _rrf_weights = [_fts_w, _sem_w, _chunk_fts_w, _splade_w]
-        if _CHUNK_VEC_CHANNEL_ENABLED:
+        if _chunk_vec_enabled:
             _rrf_lists.append(chunk_vec_ranked)
             _rrf_weights.append(_chunk_vec_w)
         rrf = _reciprocal_rank_fusion(_rrf_lists, k=_rrf_k, weights=_rrf_weights)
-
-        if _is_procedure:
-            for doc_id in list(rrf.keys()):
-                if "session" in doc_id:
-                    rrf[doc_id] *= 1.25
 
         # Single-channel rescue: documents appearing in only 1 channel
         # but ranking high there get a floor score so they aren't buried.
@@ -428,7 +462,7 @@ def _hybrid_fusion(
         new_hit_ids: list = []
         new_hit_seen: set = set()
         for hit_id in sem_ranked + chunk_fts_ranked + splade_ranked + (
-            chunk_vec_ranked if _CHUNK_VEC_CHANNEL_ENABLED else []
+            chunk_vec_ranked if _chunk_vec_enabled else []
         ):
             if hit_id and hit_id not in existing_ids and hit_id not in new_hit_seen:
                 new_hit_seen.add(hit_id)

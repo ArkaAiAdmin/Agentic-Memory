@@ -26,8 +26,8 @@ logger = logging.getLogger(__name__)
 
 def _resolve_backlink_tenant(db, tenant_id: str | None = None) -> str:
     """Resolve the active tenant_id for backlink writes."""
-    if tenant_id:
-        return str(tenant_id)
+    if tenant_id and str(tenant_id).strip():
+        return str(tenant_id).strip()
     try:
         row = db.execute("SELECT tenant_id()").fetchone()
         if row and row[0]:
@@ -83,22 +83,44 @@ def _auto_fts_backlinks(
         if not search_terms:
             return
 
+        has_mem_tenant = _has_column(db, "memories", "tenant_id")
+        has_backlink_tenant = _has_column(db, "backlinks", "tenant_id")
+        eff_tenant = (
+            _resolve_backlink_tenant(db, tenant_id)
+            if (has_mem_tenant or has_backlink_tenant)
+            else None
+        )
+
         related = []
         seen = set()
         for term in search_terms[:5]:
             try:
                 safe_term = '"' + term.replace('"', '""') + '"'
-                rows = db.execute(
-                    """SELECT m.id
-                       FROM memories_fts fts
-                       JOIN memories m ON m.rowid = fts.rowid
-                       WHERE memories_fts MATCH ?
-                       AND m.id != ?
-                       AND m.deleted_at IS NULL
-                       ORDER BY rank
-                       LIMIT ?""",
-                    (safe_term, note_id, max_links),
-                ).fetchall()
+                if has_mem_tenant:
+                    rows = db.execute(
+                        """SELECT m.id
+                           FROM memories_fts fts
+                           JOIN memories m ON m.rowid = fts.rowid
+                           WHERE memories_fts MATCH ?
+                           AND m.id != ?
+                           AND m.deleted_at IS NULL
+                           AND m.tenant_id = ?
+                           ORDER BY rank
+                           LIMIT ?""",
+                        (safe_term, note_id, eff_tenant, max_links),
+                    ).fetchall()
+                else:
+                    rows = db.execute(
+                        """SELECT m.id
+                           FROM memories_fts fts
+                           JOIN memories m ON m.rowid = fts.rowid
+                           WHERE memories_fts MATCH ?
+                           AND m.id != ?
+                           AND m.deleted_at IS NULL
+                           ORDER BY rank
+                           LIMIT ?""",
+                        (safe_term, note_id, max_links),
+                    ).fetchall()
                 for (rid,) in rows:
                     if rid not in seen:
                         seen.add(rid)
@@ -112,14 +134,20 @@ def _auto_fts_backlinks(
         if not related:
             return
 
-        has_tenant = _has_column(db, "backlinks", "tenant_id")
-        eff_tenant = _resolve_backlink_tenant(db, tenant_id) if has_tenant else None
         for target_id in related[:max_links]:
             insert_backlink(
-                db, note_id, target_id, tenant_id=eff_tenant, _has_tenant=has_tenant
+                db,
+                note_id,
+                target_id,
+                tenant_id=eff_tenant,
+                _has_tenant=has_backlink_tenant,
             )
             insert_backlink(
-                db, target_id, note_id, tenant_id=eff_tenant, _has_tenant=has_tenant
+                db,
+                target_id,
+                note_id,
+                tenant_id=eff_tenant,
+                _has_tenant=has_backlink_tenant,
             )
     except Exception as e:
         logger.debug("Auto-FTS-backlinks skipped for %s: %s", note_id, e)

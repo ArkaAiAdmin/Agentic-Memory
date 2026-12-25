@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import re
 import sqlite3
 from typing import TYPE_CHECKING
@@ -226,6 +227,28 @@ _STOP_WORDS = frozenset({
 # is never displaced by an arbitrary synthetic rank, and within the
 # supplementary block stronger edges rank higher.
 _KG_SUPPLEMENT_GAP = 0.5
+
+
+def _supplementary_base_rank(results: list) -> float:
+    """Return the worst (least-negative) rank among existing results.
+
+    SQLite FTS5 ranks and RRF rank proxies are negative (more negative = better).
+    Supplementary KG/multi-hop rows must rank strictly after genuine hits, so
+    anchor at the maximum existing rank rather than the minimum (best) rank.
+    """
+    ranks: list[float] = []
+    for r in results:
+        if not isinstance(r, (list, tuple)) or len(r) <= 5 or r[5] is None:
+            continue
+        if isinstance(r[5], bool):
+            continue
+        try:
+            val = float(r[5])
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(val):
+            ranks.append(val)
+    return max(ranks, default=0.0)
 
 
 def _target_memories_table(db: AnyConnection) -> str:
@@ -488,10 +511,11 @@ def _text_multi_hop_traversal(
             # Reshape to the canonical 13-column tuple the pipeline
             # expects: (id, content, source_file, tags, created, rank,
             # final_score, fitness, importance, pinned, last_accessed,
-            # metadata, supersedes). Supplementary rows rank last (rank
-            # = len(results), score 0.0) so they never displace genuine
-            # hits; final ordering is re-asserted by the caller.
-            base_rank = min((float(r[5]) for r in results if len(r) > 5 and r[5] is not None), default=0.0)
+            # metadata, supersedes).
+            # Supplementary rows rank strictly after the worst genuine hit so
+            # they never displace FTS/semantic matches; FTS5 ranks are negative
+            # (more negative = better), so worst = max().
+            base_rank = _supplementary_base_rank(results)
             _supp_rank = base_rank + 0.1
             for _r in new_rows.values():
                 mid = _r[0]
@@ -687,7 +711,7 @@ def _phase_ten_kg_boost(
         # Fetch full rows and append them.  KG-discovered items are placed
         # *below* the genuine result set (supplementary) and ordered by edge
         # weight, so a weak direct match is never displaced by an arbitrary
-        # synthetic rank.  base_rank is the best (smallest) genuine rank.
+        # synthetic rank.
         cat_params = (category,) if (category and "m.category = ?" in repo_filter) else ()
         new_rows = _fetch_rows_by_ids(
             db, new_memory_ids,
@@ -697,7 +721,9 @@ def _phase_ten_kg_boost(
             include_global=include_global,
             **({"project": project} if project else {}),
         )
-        base_rank = min((float(r[5]) for r in results if len(r) > 5), default=0.0)
+        # Anchor supplementary KG hits strictly after the worst (least-negative)
+        # genuine rank so they never displace direct FTS/semantic matches.
+        base_rank = _supplementary_base_rank(results)
         added = 0
         for mid in new_memory_ids:
             row = new_rows.get(mid)
@@ -707,7 +733,7 @@ def _phase_ten_kg_boost(
                 #  importance, pinned, last_accessed, metadata, access_count)
                 w = new_memory_weights.get(mid, 1.0)
                 w_norm = min(1.0, max(0.0, w))
-                rank_val = base_rank + _KG_SUPPLEMENT_GAP * (1.0 - w_norm)
+                rank_val = base_rank + 0.01 + _KG_SUPPLEMENT_GAP * (1.0 - w_norm)
                 results.append((
                     mid,
                     row[1] if len(row) > 1 else "",
@@ -959,7 +985,7 @@ def _phase_ten_multi_hop_kg(
             include_global=include_global,
             **({"project": project} if project else {}),
         )
-        base_rank = min((float(r[5]) for r in results if len(r) > 5), default=0.0)
+        base_rank = _supplementary_base_rank(results)
         for mid, score in new_memory_scores:
             row = new_rows.get(mid)
             if row is None:
@@ -968,7 +994,7 @@ def _phase_ten_multi_hop_kg(
                 continue
             seen_ids.add(mid)
             s_norm = min(1.0, max(0.0, float(score)))
-            rank_val = base_rank + _KG_SUPPLEMENT_GAP * (1.0 - s_norm)
+            rank_val = base_rank + 0.01 + _KG_SUPPLEMENT_GAP * (1.0 - s_norm)
             results.append((
                 mid,
                 row[1] if len(row) > 1 else "",
