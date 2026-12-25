@@ -1040,7 +1040,9 @@ def search_memories(
                 query, db_path, conn=db, mode=mode_effective, q_type=_search_qtype
             )
             _reasoning_t0 = time.time()
-            expansion_terms = _reasoning_expand(db_path, query, conn=db, tenant_id=effective_tenant)
+            expansion_terms = _reasoning_expand(
+                db_path, query, conn=db, tenant_id=effective_tenant, include_global=include_global
+            )
             if expansion_terms:
                 fts_query = f"{fts_query} OR {' OR '.join(_sanitize_fts_term(t) for t in expansion_terms[:5])}"
             _record_phase_latency("reasoning_expand", _reasoning_t0)
@@ -1236,6 +1238,7 @@ def search_memories(
                         epistemic_source=epistemic_source,
                         fact_type=fact_type,
                         tenant_id=effective_tenant,
+                        include_global=include_global,
                     )
                     _record_phase_latency("search.kg_facts", _t0_kg)
                 except Exception as _kg_exc:
@@ -1297,6 +1300,7 @@ def search_memories(
                     epistemic_source=epistemic_source,
                     fact_type=fact_type,
                     tenant_id=effective_tenant,
+                    include_global=include_global,
                 )
                 _record_phase_latency("search.kg_facts", _t0_kg)
             hybrid = False
@@ -1306,6 +1310,8 @@ def search_memories(
                 db, normalized_query, db_path, _retrieval_limit * 5 if _effective_rerank else _retrieval_limit, repo_filter, category,
                 tag_filter_sql=_tag_filter_sql, tag_filter_params=tuple(_tag_filter_params),
                 project=_project_filter,
+                tenant_id=effective_tenant,
+                include_global=include_global,
             )
             _record_phase_latency("search.embedding_fallback", _t0)
             if include_facts:
@@ -1317,6 +1323,7 @@ def search_memories(
                     epistemic_source=epistemic_source,
                     fact_type=fact_type,
                     tenant_id=effective_tenant,
+                    include_global=include_global,
                 )
                 _record_phase_latency("search.kg_facts", _t0_kg)
             hybrid = False
@@ -1332,6 +1339,7 @@ def search_memories(
                     epistemic_source=epistemic_source,
                     fact_type=fact_type,
                     tenant_id=effective_tenant,
+                    include_global=include_global,
                 )
                 _record_phase_latency("search.kg_facts", _t0_kg)
             hybrid = False
@@ -1387,6 +1395,7 @@ def search_memories(
                             epistemic_source=epistemic_source,
                             fact_type=fact_type,
                             tenant_id=effective_tenant,
+                            include_global=include_global,
                         )
                     except Exception as _kg_exc:
                         _phase_inc("search.kg_facts", _kg_exc)
@@ -1425,6 +1434,7 @@ def search_memories(
                         epistemic_source=epistemic_source,
                         fact_type=fact_type,
                         tenant_id=effective_tenant,
+                        include_global=include_global,
                     )
                     _record_phase_latency("search.kg_facts", _t0_kg)
 
@@ -1432,15 +1442,18 @@ def search_memories(
         if not results:
             _is_opaque = bool(re.fullmatch(r"[A-Za-z0-9_\-]{6,}", query or ""))
             if not _is_opaque and mode == "hybrid":
+                _t0 = time.time()
                 try:
-                    from search import search_pipeline as _sp_mod2
-                    _t0 = time.time()
-                    results = _sp_mod2._fallback_embedding_search(  # type: ignore[attr-defined]
+                    results = _fallback_embedding_search(
                         db, normalized_query, db_path, _retrieval_limit, repo_filter, category,
                         tag_filter_sql=_tag_filter_sql, tag_filter_params=tuple(_tag_filter_params),
+                        tenant_id=effective_tenant,
+                        include_global=include_global,
                         **({"project": _project_filter} if _project_filter else {}),
                     )
-                except ImportError:
+                except Exception as _fb_exc:
+                    _phase_inc("search.embedding_fallback", _fb_exc)
+                    logger.warning("Phase 6 embedding fallback failed: %s", _fb_exc)
                     results = []
                 _record_phase_latency("search.embedding_fallback", _t0)
             if not results:
@@ -1495,6 +1508,7 @@ def search_memories(
                 chunk_hits_out=_fusion_chunk_hits,
                 embedding_weight_override=_fusion_emb_override,
                 tenant_id=effective_tenant,
+                include_global=include_global,
                 **({"project": _project_filter} if _project_filter else {}),
             )
             _record_phase_latency("search.hybrid_fusion", _t0)
@@ -1561,6 +1575,8 @@ def search_memories(
             results = _enhance_with_chunks(
                 db, results, fts_query, _retrieval_limit if _project_filter else limit, include_invalid, repo_filter, category=category or None,
                 merged_chunks=_merged_chunks,
+                tenant_id=effective_tenant,
+                include_global=include_global,
                 **({"project": _project_filter} if _project_filter else {}),
             )
             # Phase 9.1: UI-state inventory lookup (flag-gated, default off).
@@ -1639,6 +1655,8 @@ def search_memories(
             try:
                 results = _phase_ten_kg_boost(
                     db, results, normalized_query, _retrieval_limit if _project_filter else limit, repo_filter, category=category or None,
+                    tenant_id=effective_tenant,
+                    include_global=include_global,
                     **({"project": _project_filter} if _project_filter else {}),
                 )
             except Exception as _kgb_exc:
@@ -1652,6 +1670,8 @@ def search_memories(
                 try:
                     results = _phase_ten_multi_hop_kg(
                         db, results, normalized_query, _retrieval_limit if _project_filter else limit, repo_filter, category=category or None,
+                        tenant_id=effective_tenant,
+                        include_global=include_global,
                         **({"project": _project_filter} if _project_filter else {}),
                     )
                 except Exception as _mhkg_exc:
@@ -1664,6 +1684,8 @@ def search_memories(
                 try:
                     results = _text_multi_hop_traversal(
                         db, results, query, _retrieval_limit if _project_filter else limit, repo_filter, category=category or None,
+                        tenant_id=effective_tenant,
+                        include_global=include_global,
                         **({"project": _project_filter} if _project_filter else {}),
                     )
                 except Exception as _tmh_exc:

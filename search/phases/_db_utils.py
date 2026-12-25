@@ -90,6 +90,29 @@ def _validate_sql_columns(columns: str) -> bool:
     return True
 
 
+def _tenant_where_clause(
+    alias: str,
+    tenant_id: str | None,
+    include_global: bool = True,
+) -> tuple[str, tuple]:
+    """Return a parameterized leading tenant predicate and params tuple.
+
+    Always emits an explicit ``tenant_id`` predicate so SQLite can seek
+    covering/partial indexes whose leading column is ``tenant_id`` (such as
+    ``idx_memories_project`` and ``idx_st_vocab_covering``).
+
+    - When ``include_global=True`` and ``tenant_id`` is a non-default tenant:
+      ``"{col} IN (?, 'default')"`` with ``(tenant_id,)``.
+    - Otherwise (``tenant_id`` is ``'default'``/empty or ``include_global=False``):
+      ``"{col} = ?"`` with ``(effective_tenant,)``.
+    """
+    effective = tenant_id if tenant_id else "default"
+    col = f"{alias}.tenant_id" if alias else "tenant_id"
+    if include_global and effective != "default":
+        return f"{col} IN (?, 'default')", (effective,)
+    return f"{col} = ?", (effective,)
+
+
 def _fetch_rows_by_ids(
     db: AnyConnection,
     ids: list,
@@ -98,6 +121,8 @@ def _fetch_rows_by_ids(
     extra_filter: str = "",
     extra_params: tuple = (),
     project: str | None = None,
+    tenant_id: str | None = None,
+    include_global: bool = True,
 ) -> dict:
     """Batch-fetch rows by IDs to avoid N+1 queries. Returns {id: row_tuple}.
 
@@ -134,17 +159,28 @@ def _fetch_rows_by_ids(
         except Exception:
             _target_table = "memories"
 
-    _project_filter = " AND json_extract(m.metadata, '$.project') = ?" if project else ""
+    _project_filter = (
+        " AND m.metadata IS NOT NULL AND json_valid(m.metadata)"
+        " AND json_extract(m.metadata, '$.project') = ?"
+        if project else ""
+    )
     _project_params = (project,) if project else ()
+
+    _tenant_prefix = ""
+    _tenant_params: tuple = ()
+    if tenant_id is not None:
+        _t_sql, _tenant_params = _tenant_where_clause("m", tenant_id, include_global)
+        _tenant_prefix = f"{_t_sql} AND "
 
     for i in range(0, len(ids), _CHUNK_SIZE):
         chunk = ids[i : i + _CHUNK_SIZE]
         placeholders = ",".join("?" * len(chunk))
-        query = f"SELECT {columns} FROM {_target_table} m WHERE m.id IN ({placeholders}) AND m.deleted_at IS NULL{extra_filter}{_project_filter}"
+        query = f"SELECT {columns} FROM {_target_table} m WHERE {_tenant_prefix}m.id IN ({placeholders}) AND m.deleted_at IS NULL{extra_filter}{_project_filter}"
+        exec_params = [*_tenant_params, *chunk, *extra_params, *_project_params]
         try:
-            rows = db.execute(query, [*chunk, *extra_params, *_project_params]).fetchall()
+            rows = db.execute(query, exec_params).fetchall()
             result.update({row[0]: row for row in rows})
         except sqlite3.Error as _sql_err:
-            logger.warning("_fetch_rows_by_ids: chunk of %d ids failed: %s (query=%s, params=%s)", len(chunk), _sql_err, query, [*chunk, *extra_params, *_project_params][:5])
+            logger.warning("_fetch_rows_by_ids: chunk of %d ids failed: %s (query=%s, params=%s)", len(chunk), _sql_err, query, exec_params[:5])
             continue
     return result

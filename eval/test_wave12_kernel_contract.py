@@ -934,7 +934,7 @@ def test_l2r3_02_embedding_fallback_and_fusion_project_pushdown():
                 conn.close()
 
             class _StubEmbeddingSearch:
-                def search(self, query, dbp, limit=10, category=""):
+                def search(self, query, dbp, limit=10, category="", tenant_id=None, include_global=False):
                     return [
                         {"id": "lessons/emb-hit-ok", "score": 0.95},
                         {"id": "lessons/emb-wrong-tag", "score": 0.94},

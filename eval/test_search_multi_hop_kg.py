@@ -34,7 +34,8 @@ CREATE TABLE IF NOT EXISTS kg_entities (
     mentions INTEGER DEFAULT 1,
     centrality REAL DEFAULT 0.0,
     created_at TEXT,
-    updated_at TEXT
+    updated_at TEXT,
+    tenant_id TEXT NOT NULL DEFAULT 'default'
 );
 """
 
@@ -47,7 +48,8 @@ CREATE TABLE IF NOT EXISTS kg_edges (
     weight REAL DEFAULT 1.0,
     created_at TEXT,
     valid_at TEXT,
-    invalid_at TEXT
+    invalid_at TEXT,
+    tenant_id TEXT NOT NULL DEFAULT 'default'
 );
 """
 
@@ -57,7 +59,8 @@ CREATE TABLE IF NOT EXISTS kg_facts (
     subject_entity_id INTEGER,
     object_entity_id INTEGER,
     source_memory TEXT,
-    invalid_at TEXT
+    invalid_at TEXT,
+    tenant_id TEXT NOT NULL DEFAULT 'default'
 );
 """
 
@@ -86,7 +89,8 @@ CREATE TABLE IF NOT EXISTS memories (
     deleted_at          TEXT,
     category            TEXT DEFAULT 'lessons',
     last_accessed       TEXT,
-    metadata            TEXT
+    metadata            TEXT,
+    tenant_id           TEXT NOT NULL DEFAULT 'default'
 );
 """
 

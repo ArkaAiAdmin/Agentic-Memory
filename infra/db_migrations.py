@@ -372,27 +372,10 @@ def _migrate_add_fk_constraints(conn) -> None:
         ("user_profile_access_log", "note_id", "memories", "id", "CASCADE"),
     ]
 
-    # Clean up backlinks if it was previously migrated with FK constraints
-    try:
-        fks = conn.execute("PRAGMA foreign_key_list(backlinks)").fetchall()
-        if fks:
-            conn.execute("DROP TABLE IF EXISTS backlinks_backup")
-            conn.execute("CREATE TABLE backlinks_backup AS SELECT * FROM backlinks")
-            conn.execute("DROP TABLE backlinks")
-            conn.execute("""
-                CREATE TABLE backlinks (
-                    source_id TEXT,
-                    target_id TEXT,
-                    PRIMARY KEY (source_id, target_id)
-                )
-            """)
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_backlinks_target_id ON backlinks(target_id)"
-            )
-            conn.execute("INSERT INTO backlinks SELECT * FROM backlinks_backup")
-            conn.execute("DROP TABLE backlinks_backup")
-    except sqlite3.OperationalError:
-        pass
+    # backlinks intentionally keeps its source_id -> memories(id) ON DELETE CASCADE
+    # FK (migration 017/084) while leaving target_id unconstrained for wiki red-links.
+    # The legacy FK-stripping block that dropped backlinks.tenant_id and stranded
+    # backlinks_backup was removed in Wave 1 (P0-M1).
 
     table_schemas = {
         "memory_chunks": """
@@ -598,7 +581,7 @@ def _migrate_add_fk_constraints(conn) -> None:
 
 
 def _migrate_fix_kg_edges_fk(conn) -> None:
-    """Fix kg_edges FK ON DELETE from NO ACTION to CASCADE."""
+    """Fix kg_edges FK ON DELETE from NO ACTION to SET NULL (matching migration 017)."""
     fks = conn.execute("PRAGMA foreign_key_list(kg_edges)").fetchall()
     needs_fix = any(fk[6] == "NO ACTION" for fk in fks)
     if not needs_fix:
@@ -606,7 +589,7 @@ def _migrate_fix_kg_edges_fk(conn) -> None:
     # Get existing data using the current schema's column list so we only
     # migrate columns that actually exist (avoids mismatch after an
     # ALTER TABLE ADD COLUMN like _migrate_kg_edges_tenant_id runs first).
-    old_cols = [d[0] for d in conn.execute("PRAGMA table_info(kg_edges)").fetchall()]
+    old_cols = [d[1] for d in conn.execute("PRAGMA table_info(kg_edges)").fetchall()]
     rows = conn.execute(
         f"SELECT {','.join(old_cols)} FROM kg_edges"
     ).fetchall()
@@ -614,8 +597,8 @@ def _migrate_fix_kg_edges_fk(conn) -> None:
     conn.execute("""
         CREATE TABLE kg_edges (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
-            source_id INTEGER NOT NULL REFERENCES kg_entities(id) ON DELETE CASCADE,
-            target_id INTEGER NOT NULL REFERENCES kg_entities(id) ON DELETE CASCADE,
+            source_id INTEGER REFERENCES kg_entities(id) ON DELETE SET NULL,
+            target_id INTEGER REFERENCES kg_entities(id) ON DELETE SET NULL,
             relation TEXT NOT NULL DEFAULT 'related_to',
             weight REAL DEFAULT 1.0,
             created_at TEXT,
@@ -636,6 +619,9 @@ def _migrate_fix_kg_edges_fk(conn) -> None:
     )
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_kg_edges_invalid_at ON kg_edges(invalid_at)",
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_kg_edges_tenant_id ON kg_edges(tenant_id)",
     )
     # Re-insert using old column list; tenant_id falls back to DEFAULT.
     if rows:

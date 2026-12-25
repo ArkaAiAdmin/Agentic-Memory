@@ -611,9 +611,11 @@ def test_fusion_propagates_include_global_and_no_cross_thread_db(tmp_path: Path)
     conn.close()
 
     observed_ig: list[bool] = []
+    observed_kwargs: list[tuple[str | None, bool | None]] = []
 
-    def _spy_chunks(thread_conn, fts_q, limit=10):
+    def _spy_chunks(thread_conn, fts_q, limit=10, tenant_id=None, include_global=None):
         observed_ig.append(get_include_global())
+        observed_kwargs.append((tenant_id, include_global))
         return []
 
     src = (REPO_ROOT / "search" / "phases" / "fusion.py").read_text(encoding="utf-8")
@@ -641,6 +643,7 @@ def test_fusion_propagates_include_global_and_no_cross_thread_db(tmp_path: Path)
         read_conn.close()
 
     assert observed_ig == [True]
+    assert observed_kwargs == [("t1", True)]
 
 
 def test_telemetry_and_arc_skip_replaced_db_inode_and_no_wal_pragma(tmp_path: Path) -> None:

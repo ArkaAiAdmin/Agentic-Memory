@@ -13,7 +13,11 @@ from concurrent.futures import ThreadPoolExecutor
 
 from infra.error_counter import increment as _phase_inc
 from search.scoring import _reciprocal_rank_fusion
-from search.phases._db_utils import _fetch_rows_by_ids, _get_memories_columns
+from search.phases._db_utils import (
+    _fetch_rows_by_ids,
+    _get_memories_columns,
+    _tenant_where_clause,
+)
 
 if TYPE_CHECKING:
     from infra.db import AnyConnection
@@ -92,17 +96,31 @@ def _merge_chunk_hits(chunk_hits: list) -> list:
     return merged
 
 
-def _search_chunks_enhanced(db: AnyConnection, fts_query: str, limit: int) -> list:
+def _search_chunks_enhanced(
+    db: AnyConnection,
+    fts_query: str,
+    limit: int,
+    tenant_id: str = "default",
+    include_global: bool = True,
+) -> list:
     """Enhanced chunk search that returns parent_id metadata directly.
 
     Returns (parent_id, chunk_idx, chunk_text, start_offset, end_offset,
     rank) tuples, same as _qw5_search_chunks but with parent_id included
-    in the FTS index for faster merging.
+    in the FTS index for faster merging. Scoped to ``tenant_id`` (and
+    ``'default'`` when ``include_global=True``, Rule 5).
     """
+    t_sql, t_params = _tenant_where_clause("mc", tenant_id, include_global)
     try:
         rows = db.execute(
-            "SELECT mc.parent_id, mc.chunk_idx, mc.content,\n                      mc.start_offset, mc.end_offset, fts.rank\n               FROM memory_chunks_fts fts\n               JOIN memory_chunks mc ON mc.id = fts.rowid\n               WHERE memory_chunks_fts MATCH ?\n               ORDER BY fts.rank\n               LIMIT ?",
-            (fts_query, limit),
+            "SELECT mc.parent_id, mc.chunk_idx, mc.content,\n"
+            "                      mc.start_offset, mc.end_offset, fts.rank\n"
+            "               FROM memory_chunks_fts fts\n"
+            "               JOIN memory_chunks mc ON mc.id = fts.rowid\n"
+            f"               WHERE memory_chunks_fts MATCH ? AND {t_sql}\n"
+            "               ORDER BY fts.rank\n"
+            "               LIMIT ?",
+            (fts_query, *t_params, limit),
         ).fetchall()
     except sqlite3.Error:
         return []
@@ -122,6 +140,7 @@ def _hybrid_fusion(
     embedding_weight_override: float | None = None,
     tenant_id: str | None = None,
     project: str | None = None,
+    include_global: bool | None = None,
 ) -> list:
     """Merge FTS, semantic, chunk FTS, and SPLADE results using RRF.
 
@@ -174,16 +193,28 @@ def _hybrid_fusion(
         fts_ranked = [r[0] for r in results]
         from infra.db import get_include_global, set_include_global
 
-        _caller_include_global = get_include_global()
+        _caller_include_global = (
+            get_include_global() if include_global is None else bool(include_global)
+        )
+        _eff_tenant = tenant_id if tenant_id else "default"
 
         def _do_vector() -> list:
+            set_include_global(_caller_include_global)
             try:
-                res = _es.search(normalized_query, db_path, limit=limit * _overfetch, tenant_id=tenant_id)
+                res = _es.search(
+                    normalized_query,
+                    db_path,
+                    limit=limit * _overfetch,
+                    tenant_id=tenant_id,
+                    include_global=_caller_include_global,
+                )
                 return res if isinstance(res, list) else []
             except Exception as _vec_exc:
                 _phase_inc("search.fusion.vector", _vec_exc)
                 logger.debug("vector channel skipped: %s", _vec_exc)
                 return []
+            finally:
+                set_include_global(False)
 
         def _do_chunks() -> list:
             if not (db_path and Path(db_path).exists()):
@@ -194,7 +225,13 @@ def _hybrid_fusion(
                 from infra._lazy_imports import connection_pool
 
                 thread_conn = connection_pool.get(str(db_path), timeout=5.0, tenant_id=tenant_id)
-                hits = _search_chunks_enhanced(thread_conn, fts_query, limit=limit * 2)
+                hits = _search_chunks_enhanced(
+                    thread_conn,
+                    fts_query,
+                    limit=limit * 2,
+                    tenant_id=_eff_tenant,
+                    include_global=_caller_include_global,
+                )
                 return _merge_chunk_hits(hits)
             except Exception as _chk_exc:
                 _phase_inc("search.fusion.chunks", _chk_exc)
@@ -225,7 +262,13 @@ def _hybrid_fusion(
                 from infra._lazy_imports import connection_pool
 
                 thread_conn = connection_pool.get(str(db_path), timeout=5.0, tenant_id=tenant_id)
-                splade_results = splade_search(thread_conn, query_sparse, top_k=limit * _overfetch)
+                splade_results = splade_search(
+                    thread_conn,
+                    query_sparse,
+                    top_k=limit * _overfetch,
+                    tenant_id=_eff_tenant,
+                    include_global=_caller_include_global,
+                )
                 return [mid for mid, _ in splade_results]
             except Exception as _splade_exc:
                 _phase_inc("search.fusion.splade", _splade_exc)
@@ -261,7 +304,14 @@ def _hybrid_fusion(
                 from infra._lazy_imports import connection_pool
 
                 thread_conn = connection_pool.get(str(db_path), timeout=5.0, tenant_id=tenant_id)
-                hits = _es.search_chunks(thread_conn, normalized_query, limit=limit * 2, db_path=str(db_path))
+                hits = _es.search_chunks(
+                    thread_conn,
+                    normalized_query,
+                    limit=limit * 2,
+                    db_path=str(db_path),
+                    tenant_id=tenant_id,
+                    include_global=_caller_include_global,
+                )
                 return [
                     h["parent_id"]
                     for h in (hits or [])
@@ -389,6 +439,8 @@ def _hybrid_fusion(
             new_hit_ids,
             extra_filter=repo_filter,
             extra_params=cat_params,
+            tenant_id=_eff_tenant,
+            include_global=_caller_include_global,
             **({"project": project} if project else {}),
         )
         semantic_only = []
@@ -472,6 +524,8 @@ def _enhance_with_chunks(
     category: str | None = None,
     merged_chunks: list | None = None,
     project: str | None = None,
+    tenant_id: str = "default",
+    include_global: bool = True,
 ) -> list:
     """Add chunk-level matches to results.
 
@@ -481,7 +535,9 @@ def _enhance_with_chunks(
     """
     try:
         if merged_chunks is None:
-            chunk_hits = _search_chunks_enhanced(db, fts_query, limit=limit * 2)
+            chunk_hits = _search_chunks_enhanced(
+                db, fts_query, limit=limit * 2, tenant_id=tenant_id, include_global=include_global
+            )
             if not chunk_hits:
                 return results
             merged_chunks = _merge_chunk_hits(chunk_hits)
@@ -497,6 +553,8 @@ def _enhance_with_chunks(
             chunk_parent_ids,
             extra_filter=repo_filter,
             extra_params=chunk_params,
+            tenant_id=tenant_id,
+            include_global=include_global,
             **({"project": project} if project else {}),
         )
         # P0-6 fix (2026-06-23): batch the valid_to check instead of
@@ -518,9 +576,10 @@ def _enhance_with_chunks(
                 ]
                 if check_ids:
                     placeholders = ",".join("?" * len(check_ids))
+                    t_sql, t_params = _tenant_where_clause("", tenant_id, include_global)
                     _rows = db.execute(
-                        f"SELECT id, valid_to FROM tenant_memories WHERE id IN ({placeholders})",
-                        check_ids,
+                        f"SELECT id, valid_to FROM tenant_memories WHERE {t_sql} AND id IN ({placeholders})",
+                        [*t_params, *check_ids],
                     ).fetchall()
                     invalid_ids = {row[0] for row in _rows if row[1] not in (None, "")}
         for parent_id, chunk_idx, chunk_text, chunk_rank, chunk_count in merged_chunks:

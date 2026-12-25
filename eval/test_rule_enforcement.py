@@ -1193,3 +1193,31 @@ def test_rule25_benchmark_env_and_indexing(script_path: str, requires_indexer: b
         ), (
             f"Rule 25: {script_path} must call populate_eval_memory_indexes*() during ingestion"
         )
+
+
+def test_runtime_schema_helpers_omit_083_dropped_indexes():
+    """P1-M1: runtime Python schema DDL must not resurrect indexes dropped by migration 083."""
+    dropped_083 = (
+        "idx_belief_assertions_fact",
+        "idx_belief_assertions_tenant",
+        "idx_belief_assertions_status",
+        "idx_kg_edges_source",
+        "idx_kg_entities_tenant",
+        "idx_kg_facts_spo",
+        "idx_kg_facts_subject",
+    )
+    schema_files = (
+        "belief/belief_schema.py",
+        "knowledge_graph/kg_schema.py",
+        "fact/fact_schema.py",
+    )
+    offenders = []
+    for rel in schema_files:
+        text = _read(REPO_ROOT / rel)
+        for idx_name in dropped_083:
+            if re.search(rf"\b{re.escape(idx_name)}\b", text):
+                offenders.append(f"{rel}: {idx_name}")
+    assert not offenders, (
+        "Runtime schema helper recreates index(es) dropped by migration 083:\n"
+        + "\n".join(offenders)
+    )

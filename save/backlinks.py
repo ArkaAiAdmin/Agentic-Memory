@@ -19,19 +19,54 @@ from pathlib import Path
 from typing import Optional
 
 from infra.memory_common import open_db, atomic_write
+from save.cleanup import _has_column
 
 logger = logging.getLogger(__name__)
 
 
-def insert_backlink(db, source_id: str, target_id: str) -> None:
+def _resolve_backlink_tenant(db, tenant_id: str | None = None) -> str:
+    """Resolve the active tenant_id for backlink writes."""
+    if tenant_id:
+        return str(tenant_id)
+    try:
+        row = db.execute("SELECT tenant_id()").fetchone()
+        if row and row[0]:
+            return str(row[0])
+    except sqlite3.Error:
+        pass
+    return "default"
+
+
+def insert_backlink(
+    db,
+    source_id: str,
+    target_id: str,
+    tenant_id: str | None = None,
+    *,
+    _has_tenant: bool | None = None,
+) -> None:
     """Insert a directed backlink edge via the centralized save/backlinks module."""
-    db.execute(
-        "INSERT OR IGNORE INTO backlinks (source_id, target_id) VALUES (?, ?)",
-        (source_id, target_id),
+    has_tenant = (
+        _has_column(db, "backlinks", "tenant_id")
+        if _has_tenant is None
+        else _has_tenant
     )
+    if has_tenant:
+        eff_tenant = _resolve_backlink_tenant(db, tenant_id)
+        db.execute(
+            "INSERT OR IGNORE INTO backlinks (source_id, target_id, tenant_id) VALUES (?, ?, ?)",
+            (source_id, target_id, eff_tenant),
+        )
+    else:
+        db.execute(
+            "INSERT OR IGNORE INTO backlinks (source_id, target_id) VALUES (?, ?)",
+            (source_id, target_id),
+        )
 
 
-def _auto_fts_backlinks(db, note_id: str, content: str, max_links: int = 3) -> None:
+def _auto_fts_backlinks(
+    db, note_id: str, content: str, max_links: int = 3, tenant_id: str | None = None
+) -> None:
     """Create bidirectional backlinks based on FTS5 content overlap.
 
     Extracts significant terms from content, queries memories_fts for notes
@@ -77,14 +112,14 @@ def _auto_fts_backlinks(db, note_id: str, content: str, max_links: int = 3) -> N
         if not related:
             return
 
+        has_tenant = _has_column(db, "backlinks", "tenant_id")
+        eff_tenant = _resolve_backlink_tenant(db, tenant_id) if has_tenant else None
         for target_id in related[:max_links]:
-            db.execute(
-                "INSERT OR IGNORE INTO backlinks (source_id, target_id) VALUES (?, ?)",
-                (note_id, target_id),
+            insert_backlink(
+                db, note_id, target_id, tenant_id=eff_tenant, _has_tenant=has_tenant
             )
-            db.execute(
-                "INSERT OR IGNORE INTO backlinks (source_id, target_id) VALUES (?, ?)",
-                (target_id, note_id),
+            insert_backlink(
+                db, target_id, note_id, tenant_id=eff_tenant, _has_tenant=has_tenant
             )
     except Exception as e:
         logger.debug("Auto-FTS-backlinks skipped for %s: %s", note_id, e)

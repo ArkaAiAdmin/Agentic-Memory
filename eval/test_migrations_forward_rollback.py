@@ -116,6 +116,7 @@ TABLES_BY_MIGRATION: dict[int, list[str]] = {
     81: [],  # ui_state_inventory tenancy column and index
     82: [],  # IDE schema parity (belief_assertions + memory_skills)
     83: [],  # drop redundant indexes + add covering/partial/expression indexes
+    84: [],  # repair backlinks recovery/FK/tenant_id, kg_entities, idx_memories_project
 }
 
 # Column checks: for migrations that add specific columns, verify a
@@ -127,6 +128,7 @@ COLUMN_CHECKS: dict[int, tuple[str, str]] = {
     62: ("memories", "data_subject_sub"),
     81: ("ui_state_inventory", "tenant_id"),
     82: ("belief_assertions", "superseded_by"),
+    84: ("kg_entities", "centrality"),
 }
 
 
@@ -268,9 +270,9 @@ class TestMigrationsForward:
     """Verify full forward migration state (migrated once per module)."""
 
     def test_run_all_migrations_forward(self, migrated_conn):
-        """All migrations 000-083 apply cleanly on a fresh DB."""
+        """All migrations 000-084 apply cleanly on a fresh DB."""
         version = _get_schema_version(migrated_conn)
-        assert SCHEMA_VERSION == 83
+        assert SCHEMA_VERSION == 84
         assert version == SCHEMA_VERSION, (
             f"Expected schema_version={SCHEMA_VERSION} after full forward, got {version}"
         )
@@ -560,3 +562,347 @@ class TestMigrationsRollback:
         conn, _ = migrated_db_copy
         migrate_down(conn, target_version=SCHEMA_VERSION)
         assert _get_schema_version(conn) == SCHEMA_VERSION
+
+
+class TestWave1Migration084Regressions:
+    """Wave 1 Stream A regression tests for P0-M1, P0-M2, P0-M3, P1-M1, P1-M6."""
+
+    def test_v77_upgrade_via_run_schema_setup_preserves_backlinks(self, tmp_path: Path):
+        """P0-M1: run_schema_setup() upgrading v77->v84 keeps backlinks rows, tenant_id, FK, and drops backup."""
+        from infra.db_migrations import run_schema_setup
+
+        db_path = tmp_path / "v77_upgrade.db"
+        conn = sqlite3.connect(str(db_path))
+        try:
+            run_migrations(conn)
+            migrate_down(conn, target_version=77)
+            assert _get_schema_version(conn) == 77
+            conn.execute(
+                "INSERT INTO memories (id, content, source_file, created_at, updated_at, observed_at, tenant_id) "
+                "VALUES ('m/src', 'source note', 'm/src.md', '2026-12-01T00:00:00Z', "
+                "'2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z', 'tenant-a')"
+            )
+            conn.execute(
+                "INSERT INTO backlinks (source_id, target_id) VALUES ('m/src', 'm/red-link')"
+            )
+            conn.commit()
+
+            run_schema_setup(conn)
+            assert _get_schema_version(conn) == SCHEMA_VERSION
+            assert "backlinks_backup" not in _get_tables(conn)
+            assert conn.execute(
+                "SELECT source_id, target_id, tenant_id FROM backlinks"
+            ).fetchall() == [("m/src", "m/red-link", "default")]
+            fks = conn.execute("PRAGMA foreign_key_list(backlinks)").fetchall()
+            assert any(fk[2] == "memories" and fk[3] == "source_id" and fk[6] == "CASCADE" for fk in fks)
+            indexes = {
+                r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='index'").fetchall()
+            }
+            assert "idx_backlinks_tenant" in indexes
+            assert "idx_backlinks_target_id" in indexes
+            assert "backlinks_backup" not in _get_tables(conn)
+        finally:
+            conn.close()
+
+    def test_084_recovers_stranded_backlinks_backup_and_cleans_orphans(self, migrated_db_copy):
+        """P0-M1: damaged v83 DB with 2-col backlinks + populated backlinks_backup recovers valid rows."""
+        conn, _ = migrated_db_copy
+        migrate_down(conn, target_version=83)
+        conn.execute(
+            "INSERT INTO memories (id, content, source_file, created_at, updated_at, observed_at, tenant_id) "
+            "VALUES ('m/live', 'live note', 'm/live.md', '2026-12-01T00:00:00Z', "
+            "'2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z', 'tenant-a')"
+        )
+        # Simulate the damaged state created by the deleted _migrate_add_fk_constraints() block.
+        conn.execute("DROP TABLE backlinks")
+        conn.execute("CREATE TABLE backlinks (source_id TEXT, target_id TEXT, PRIMARY KEY (source_id, target_id))")
+        conn.execute("CREATE TABLE backlinks_backup (source_id TEXT, target_id TEXT, tenant_id TEXT)")
+        conn.execute(
+            "INSERT INTO backlinks_backup (source_id, target_id, tenant_id) VALUES "
+            "('m/live', 'm/target-a', 'tenant-a'), "
+            "('m/live', 'm/target-b', ''), "
+            "('m/deleted-orphan', 'm/target-c', 'tenant-a')"
+        )
+        conn.commit()
+
+        run_migrations(conn)
+        assert _get_schema_version(conn) == SCHEMA_VERSION
+        assert "backlinks_backup" not in _get_tables(conn)
+        assert conn.execute(
+            "SELECT source_id, target_id, tenant_id FROM backlinks ORDER BY target_id"
+        ).fetchall() == [
+            ("m/live", "m/target-a", "tenant-a"),
+            ("m/live", "m/target-b", "default"),
+        ]
+        fks = conn.execute("PRAGMA foreign_key_list(backlinks)").fetchall()
+        assert any(fk[2] == "memories" and fk[3] == "source_id" and fk[6] == "CASCADE" for fk in fks)
+
+    def test_084_merges_non_empty_backlinks_with_backlinks_backup(self, migrated_db_copy):
+        """R1-P0: non-empty 2-col backlinks still merges stranded backlinks_backup rows and prefers non-default tenant_id."""
+        conn, _ = migrated_db_copy
+        migrate_down(conn, target_version=83)
+        conn.execute(
+            "INSERT INTO memories (id, content, source_file, created_at, updated_at, observed_at, tenant_id) "
+            "VALUES ('m/live', 'live note', 'm/live.md', '2026-12-01T00:00:00Z', "
+            "'2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z', 'tenant-a')"
+        )
+        conn.execute("DROP TABLE backlinks")
+        conn.execute("CREATE TABLE backlinks (source_id TEXT, target_id TEXT, PRIMARY KEY (source_id, target_id))")
+        # Post-wipe row + colliding row (gets 'default' from ALTER TABLE on 2-col backlinks)
+        conn.execute(
+            "INSERT INTO backlinks (source_id, target_id) VALUES "
+            "('m/live', 'm/post-wipe'), "
+            "('m/live', 'm/colliding')"
+        )
+        conn.execute("CREATE TABLE backlinks_backup (source_id TEXT, target_id TEXT, tenant_id TEXT)")
+        conn.execute(
+            "INSERT INTO backlinks_backup (source_id, target_id, tenant_id) VALUES "
+            "('m/live', 'm/stranded', 'tenant-a'), "
+            "('m/live', 'm/colliding', 'tenant-b'), "
+            "('m/orphan', 'm/dropped', 'tenant-a')"
+        )
+        conn.commit()
+
+        run_migrations(conn)
+        assert _get_schema_version(conn) == SCHEMA_VERSION
+        assert "backlinks_backup" not in _get_tables(conn)
+        assert conn.execute(
+            "SELECT source_id, target_id, tenant_id FROM backlinks ORDER BY target_id"
+        ).fetchall() == [
+            ("m/live", "m/colliding", "tenant-b"),
+            ("m/live", "m/post-wipe", "default"),
+            ("m/live", "m/stranded", "tenant-a"),
+        ]
+
+    def test_084_handles_2col_backlinks_backup(self, migrated_db_copy):
+        """R1-P2: pre-078 damaged DB with 2-col backlinks_backup (no tenant_id) upgrades cleanly."""
+        conn, _ = migrated_db_copy
+        migrate_down(conn, target_version=83)
+        conn.execute(
+            "INSERT INTO memories (id, content, source_file, created_at, updated_at, observed_at, tenant_id) "
+            "VALUES ('m/live', 'live note', 'm/live.md', '2026-12-01T00:00:00Z', "
+            "'2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z', 'default')"
+        )
+        conn.execute("DROP TABLE backlinks")
+        conn.execute("CREATE TABLE backlinks (source_id TEXT, target_id TEXT, PRIMARY KEY (source_id, target_id))")
+        conn.execute("INSERT INTO backlinks (source_id, target_id) VALUES ('m/live', 'm/new-link')")
+        conn.execute("CREATE TABLE backlinks_backup (source_id TEXT, target_id TEXT)")
+        conn.execute(
+            "INSERT INTO backlinks_backup (source_id, target_id) VALUES "
+            "('m/live', 'm/old-link'), ('m/missing', 'm/orphan')"
+        )
+        conn.commit()
+
+        run_migrations(conn)
+        assert _get_schema_version(conn) == SCHEMA_VERSION
+        assert "backlinks_backup" not in _get_tables(conn)
+        assert conn.execute(
+            "SELECT source_id, target_id, tenant_id FROM backlinks ORDER BY target_id"
+        ).fetchall() == [
+            ("m/live", "m/new-link", "default"),
+            ("m/live", "m/old-link", "default"),
+        ]
+
+    def test_084_rebuilds_kg_entities_fts_and_passes_integrity_check(self, migrated_db_copy):
+        """R1-P1: kg_entities inserted/updated while v83 triggers are absent are searchable and mutable at v84."""
+        conn, _ = migrated_db_copy
+        migrate_down(conn, target_version=83)
+        conn.execute(
+            "INSERT INTO kg_entities (id, name, entity_type) VALUES "
+            "(501, 'V83InsertedToken', 'concept'), "
+            "(502, 'V83OriginalToken', 'concept')"
+        )
+        conn.execute("UPDATE kg_entities SET name = 'V83UpdatedToken' WHERE id = 502")
+        conn.commit()
+
+        run_migrations(conn)
+        assert _get_schema_version(conn) == SCHEMA_VERSION
+
+        # Both v83-inserted and v83-updated rows are indexed in kg_entities_fts.
+        assert conn.execute(
+            "SELECT rowid FROM kg_entities_fts WHERE kg_entities_fts MATCH 'V83InsertedToken'"
+        ).fetchall() == [(501,)]
+        assert conn.execute(
+            "SELECT rowid FROM kg_entities_fts WHERE kg_entities_fts MATCH 'V83UpdatedToken'"
+        ).fetchall() == [(502,)]
+        assert conn.execute(
+            "SELECT rowid FROM kg_entities_fts WHERE kg_entities_fts MATCH 'V83OriginalToken'"
+        ).fetchall() == []
+
+        # Subsequent UPDATE and DELETE work cleanly without FTS5 desync.
+        conn.execute("UPDATE kg_entities SET name = 'V84RenamedToken' WHERE id = 501")
+        conn.execute("DELETE FROM kg_entities WHERE id = 502")
+        conn.commit()
+
+        assert conn.execute(
+            "SELECT rowid FROM kg_entities_fts WHERE kg_entities_fts MATCH 'V84RenamedToken'"
+        ).fetchall() == [(501,)]
+        assert conn.execute(
+            "SELECT rowid FROM kg_entities_fts WHERE kg_entities_fts MATCH 'V83InsertedToken'"
+        ).fetchall() == []
+        assert conn.execute(
+            "SELECT rowid FROM kg_entities_fts WHERE kg_entities_fts MATCH 'V83UpdatedToken'"
+        ).fetchall() == []
+
+        # FTS5 integrity-check succeeds with zero corruption/mismatch.
+        conn.execute("INSERT INTO kg_entities_fts(kg_entities_fts) VALUES('integrity-check')")
+
+    def test_084_handles_empty_and_malformed_json_metadata(self, migrated_db_copy):
+        """P0-M2: metadata='' and malformed JSON upgrade cleanly and allow subsequent writes."""
+        conn, _ = migrated_db_copy
+        # Simulate a v83 DB where idx_memories_project was dropped/absent while
+        # active rows already contain empty and malformed JSON metadata.
+        migrate_down(conn, target_version=83)
+        conn.execute("DROP INDEX IF EXISTS idx_memories_project")
+        conn.execute(
+            "INSERT INTO memories (id, content, source_file, created_at, updated_at, observed_at, tenant_id, metadata) VALUES "
+            "('m/empty', 'e', 'm/empty.md', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z', 't1', ''), "
+            "('m/bad', 'b', 'm/bad.md', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z', 't1', 'not-json'), "
+            "('m/ok', 'o', 'm/ok.md', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z', 't1', '{\"project\":\"alpha\"}')"
+        )
+        conn.commit()
+
+        # Upgrading through 084 normalizes '' -> NULL, preserves 'not-json', and creates a safe index.
+        run_migrations(conn)
+        assert _get_schema_version(conn) == SCHEMA_VERSION
+        assert conn.execute("SELECT metadata FROM memories WHERE id='m/empty'").fetchone() == (None,)
+        assert conn.execute("SELECT metadata FROM memories WHERE id='m/bad'").fetchone() == ("not-json",)
+
+        # Subsequent writes with empty or malformed JSON metadata succeed without OperationalError.
+        conn.execute(
+            "INSERT INTO memories (id, content, source_file, created_at, updated_at, observed_at, tenant_id, metadata) VALUES "
+            "('m/empty2', 'e', 'm/empty2.md', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z', 't1', ''), "
+            "('m/bad2', 'b', 'm/bad2.md', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z', 't1', 'not-json')"
+        )
+        conn.commit()
+
+        eqp = " | ".join(
+            str(r[3])
+            for r in conn.execute(
+                "EXPLAIN QUERY PLAN SELECT id FROM memories "
+                "WHERE tenant_id = 't1' AND deleted_at IS NULL AND json_valid(metadata) "
+                "AND json_extract(metadata, '$.project') = 'alpha'"
+            ).fetchall()
+        )
+        assert "idx_memories_project" in eqp
+
+    def test_084_restores_kg_entities_centrality_indexes_and_fts_triggers(self, migrated_conn):
+        """P0-M3: kg_entities has centrality, all 6 restored indexes, and 3 FTS triggers."""
+        assert "centrality" in _get_columns(migrated_conn, "kg_entities")
+        indexes = {
+            r[0]
+            for r in migrated_conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='kg_entities'"
+            ).fetchall()
+        }
+        expected_indexes = {
+            "idx_kg_entities_name",
+            "idx_kg_entities_type",
+            "idx_kg_entities_community_id",
+            "idx_kg_entities_betweenness",
+            "idx_kg_entities_fingerprint",
+            "idx_kg_entities_centrality",
+        }
+        assert expected_indexes.issubset(indexes), f"Missing: {expected_indexes - indexes}"
+        triggers = {
+            r[0]
+            for r in migrated_conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='trigger' AND tbl_name='kg_entities'"
+            ).fetchall()
+        }
+        assert {"kg_entities_fts_ai", "kg_entities_fts_ad", "kg_entities_fts_au"}.issubset(triggers)
+
+    def test_084_roundtrip_84_to_83_to_84(self, migrated_db_copy):
+        """Migration 084 down/up roundtrip preserves rows (including malformed JSON) and restores indexes and triggers."""
+        conn, _ = migrated_db_copy
+        _seed_core_rows(conn)
+        conn.execute("UPDATE kg_entities SET centrality = 0.75 WHERE id = 101")
+        conn.execute("INSERT INTO backlinks (source_id, target_id, tenant_id) VALUES ('seed/m1', 'seed/m2', 'tenant-a')")
+        conn.execute(
+            "INSERT INTO memories (id, content, source_file, created_at, updated_at, observed_at, tenant_id, metadata) "
+            "VALUES ('seed/badjson', 'bad meta', 'seed/badjson.md', '2026-12-01T00:00:00Z', "
+            "'2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z', 'default', '{bad json')"
+        )
+        conn.commit()
+
+        migrate_down(conn, target_version=83)
+        assert _get_schema_version(conn) == 83
+        assert conn.execute("SELECT centrality FROM kg_entities WHERE id = 101").fetchone() == (0.75,)
+        assert conn.execute("SELECT metadata FROM memories WHERE id = 'seed/badjson'").fetchone() == ("{bad json",)
+
+        run_migrations(conn)
+        assert _get_schema_version(conn) == 84
+        assert conn.execute("SELECT centrality FROM kg_entities WHERE id = 101").fetchone() == (0.75,)
+        assert conn.execute("SELECT metadata FROM memories WHERE id = 'seed/badjson'").fetchone() == ("{bad json",)
+        assert conn.execute(
+            "SELECT source_id, target_id, tenant_id FROM backlinks WHERE source_id='seed/m1'"
+        ).fetchall() == [("seed/m1", "seed/m2", "tenant-a")]
+        fts_hits = conn.execute(
+            "SELECT rowid FROM kg_entities_fts WHERE kg_entities_fts MATCH 'SeedAlpha'"
+        ).fetchall()
+        assert fts_hits == [(101,)]
+
+    def test_migrate_fix_kg_edges_fk_uses_column_names(self):
+        """P1-M6: _migrate_fix_kg_edges_fk() uses d[1] (name), preserves rows, and recreates tenant index."""
+        from infra.db_migrations import _migrate_fix_kg_edges_fk
+
+        conn = sqlite3.connect(":memory:")
+        try:
+            conn.execute("PRAGMA foreign_keys = ON")
+            conn.execute("CREATE TABLE kg_entities (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT)")
+            conn.execute("INSERT INTO kg_entities (id, name) VALUES (1, 'A'), (2, 'B')")
+            conn.execute(
+                "CREATE TABLE kg_edges ("
+                "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                "source_id INTEGER NOT NULL REFERENCES kg_entities(id), "
+                "target_id INTEGER NOT NULL REFERENCES kg_entities(id), "
+                "relation TEXT NOT NULL DEFAULT 'related_to', "
+                "weight REAL DEFAULT 1.0, created_at TEXT, valid_at TEXT, invalid_at TEXT, "
+                "tenant_id TEXT DEFAULT 'default', UNIQUE(source_id, target_id, relation))"
+            )
+            conn.execute(
+                "INSERT INTO kg_edges (id, source_id, target_id, relation, tenant_id) "
+                "VALUES (10, 1, 2, 'uses', 'tenant-z')"
+            )
+            conn.commit()
+
+            _migrate_fix_kg_edges_fk(conn)
+            assert conn.execute(
+                "SELECT id, source_id, target_id, relation, tenant_id FROM kg_edges"
+            ).fetchall() == [(10, 1, 2, "uses", "tenant-z")]
+            fks = conn.execute("PRAGMA foreign_key_list(kg_edges)").fetchall()
+            assert all(fk[6] == "SET NULL" for fk in fks)
+            indexes = {
+                r[0]
+                for r in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='kg_edges'"
+                ).fetchall()
+            }
+            assert "idx_kg_edges_tenant_id" in indexes
+        finally:
+            conn.close()
+
+    def test_ensure_schema_helpers_do_not_resurrect_083_dropped_indexes(self, migrated_db_copy):
+        """P1-M1: runtime ensure_*_schema() helpers must not recreate the 7 indexes dropped by 083."""
+        from belief.belief_schema import ensure_beliefs_schema
+        from fact.fact_schema import ensure_facts_schema
+        from knowledge_graph.kg_schema import ensure_kg_schema
+
+        conn, _ = migrated_db_copy
+        ensure_beliefs_schema(conn)
+        ensure_kg_schema(conn)
+        ensure_facts_schema(conn)
+        indexes = {
+            r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='index'").fetchall()
+        }
+        dropped_083 = {
+            "idx_belief_assertions_fact",
+            "idx_belief_assertions_tenant",
+            "idx_belief_assertions_status",
+            "idx_kg_edges_source",
+            "idx_kg_entities_tenant",
+            "idx_kg_facts_spo",
+            "idx_kg_facts_subject",
+        }
+        resurrected = dropped_083 & indexes
+        assert not resurrected, f"Runtime ensure_*_schema resurrected 083-dropped indexes: {sorted(resurrected)}"

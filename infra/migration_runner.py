@@ -168,7 +168,10 @@ def _migration_lock(conn: "AnyConnection | None" = None):
 # Rust ami-memory-local v5 schema (Gate 4 = A).
 # 2026-12-25: bumped to 83 — drop redundant/duplicate indexes and add
 # covering/partial/expression indexes for hot queries (F-027 / P-009 / P-012 / P-019).
-SCHEMA_VERSION = 83
+# 2026-12-25: bumped to 84 — repair backlinks recovery/FK/tenant_id, restore
+# kg_entities.centrality + 6 indexes + FTS triggers, and guard idx_memories_project
+# with json_valid(metadata) (Wave 1 P0-M1/M2/M3).
+SCHEMA_VERSION = 84
 
 # Schema is locked at the version above. Set to False when a new
 # migration is intentionally added, then back to True once the

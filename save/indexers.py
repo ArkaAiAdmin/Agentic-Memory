@@ -20,15 +20,15 @@ from search_pipeline import _qw5_index_chunks_for
 logger = logging.getLogger(__name__)
 
 
-def _index_backlinks(db, note_id: str, content: str):
-    """Extract [[wiki-links]] from content and insert bidirectional backlinks.
+def _index_backlinks(db, note_id: str, content: str, tenant_id: str | None = None):
+    """Extract [[wiki-links]] from content and insert backlinks.
 
     When A references [[B]], we insert:
-      - source_id=A, target_id=B  (A links to B)
-      - source_id=B, target_id=A  (B is referenced by A)
-
-    The reverse link ensures that searching for B surfaces A as a
-    related memory, even though B's content never mentions A.
+      - source_id=A, target_id=B  (A links to B; always inserted to preserve
+        unresolved "red links" while A exists in ``memories``)
+      - source_id=B, target_id=A  (B is referenced by A; inserted only when B
+        resolves to an existing ``memories.id`` so ``FOREIGN KEY (source_id)
+        REFERENCES memories(id)`` is always satisfied)
 
     BLK-1 (2026-06-10): target_id now stores the full note_id
     (e.g. ``lessons/foo``) when the target memory exists.  This
@@ -38,6 +38,14 @@ def _index_backlinks(db, note_id: str, content: str):
     target's first save.
     """
     links = re.findall("\\[\\[(.*?)\\]\\]", content)
+    if not links:
+        return
+    from save.backlinks import _resolve_backlink_tenant, insert_backlink
+    from save.cleanup import _has_column
+
+    has_tenant = _has_column(db, "backlinks", "tenant_id")
+    eff_tenant = _resolve_backlink_tenant(db, tenant_id) if has_tenant else None
+
     for link in links:
         target = link.split("|")[0].strip()
         target_slug = target.replace(".md", "").lower().replace("\\", "/")
@@ -49,6 +57,7 @@ def _index_backlinks(db, note_id: str, content: str):
             continue
 
         # Try to resolve the full note_id for the target
+        row = None
         try:
             row = db.execute(
                 "SELECT id FROM tenant_memories WHERE id = ? OR id LIKE ?",
@@ -63,16 +72,15 @@ def _index_backlinks(db, note_id: str, content: str):
             )
             target_id = target_slug
 
-        # Forward link: note_id -> target_id
-        db.execute(
-            "INSERT OR IGNORE INTO backlinks (source_id, target_id) VALUES (?, ?)",
-            (note_id, target_id),
+        # Forward link: note_id -> target_id (preserves unresolved red-links)
+        insert_backlink(
+            db, note_id, target_id, tenant_id=eff_tenant, _has_tenant=has_tenant
         )
-        # Reverse link: target_id -> note_id (bidirectional)
-        db.execute(
-            "INSERT OR IGNORE INTO backlinks (source_id, target_id) VALUES (?, ?)",
-            (target_id, note_id),
-        )
+        # Reverse link: target_id -> note_id only when target exists in memories
+        if row is not None:
+            insert_backlink(
+                db, target_id, note_id, tenant_id=eff_tenant, _has_tenant=has_tenant
+            )
 
 
 def _index_chunks(db, note_id: str, content: str):

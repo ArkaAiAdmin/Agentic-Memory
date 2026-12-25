@@ -528,7 +528,9 @@ class MemoryClient:
                 where_clauses.append("category = ?")
                 sql_params.append(category)
             if project:
-                where_clauses.append("json_extract(metadata, '$.project') = ?")
+                where_clauses.append(
+                    "metadata IS NOT NULL AND json_valid(metadata) AND json_extract(metadata, '$.project') = ?"
+                )
                 sql_params.append(project)
             sql_params.extend([limit, offset])
             rows = conn.execute(

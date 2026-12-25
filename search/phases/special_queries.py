@@ -153,7 +153,7 @@ def _counting_phase(
                 clause = " AND m.tenant_id = ?"
             params_list: list[Any] = [f'"{safe_target}"', effective_tenant]
             if project:
-                clause += " AND json_extract(m.metadata, '$.project') = ?"
+                clause += " AND m.metadata IS NOT NULL AND json_valid(m.metadata) AND json_extract(m.metadata, '$.project') = ?"
                 params_list.append(project)
             # Query all sessions matching the target
             rows = db.execute(
@@ -363,7 +363,7 @@ def _temporal_compare(
                     tenant_clause = "AND m.tenant_id = ? "
                 project_clause = ""
                 if project:
-                    project_clause = "AND json_extract(m.metadata, '$.project') = ? "
+                    project_clause = "AND m.metadata IS NOT NULL AND json_valid(m.metadata) AND json_extract(m.metadata, '$.project') = ? "
                     sql_params.append(project)
 
                 try:
@@ -476,7 +476,7 @@ def _temporal_compare(
                     clause = " AND m.tenant_id = ?"
                 ord_params: list[Any] = [f'"{safe_cand}"', effective_tenant]
                 if project:
-                    clause += " AND json_extract(m.metadata, '$.project') = ?"
+                    clause += " AND m.metadata IS NOT NULL AND json_valid(m.metadata) AND json_extract(m.metadata, '$.project') = ?"
                     ord_params.append(project)
                 rows = db.execute(
                     "SELECT m.id, m.content, m.source_file, m.tags, m.created_at, m.observed_at, m.metadata "
@@ -561,7 +561,7 @@ def _temporal_compare(
                         m_clause = " AND tenant_id = ?"
                     m_params_list: list[Any] = [ledger_fact["source_memory"], effective_tenant]
                     if project:
-                        m_clause += " AND json_extract(metadata, '$.project') = ?"
+                        m_clause += " AND metadata IS NOT NULL AND json_valid(metadata) AND json_extract(metadata, '$.project') = ?"
                         m_params_list.append(project)
                     m_row = db.execute(
                         f"SELECT id, content, source_file, tags, created_at, observed_at, metadata FROM memories WHERE id = ?{m_clause}",
@@ -588,7 +588,7 @@ def _temporal_compare(
                     rec_clause = " AND m.tenant_id = ?"
                 rec_params: list[Any] = [f'"{safe_target}"', effective_tenant]
                 if project:
-                    rec_clause += " AND json_extract(m.metadata, '$.project') = ?"
+                    rec_clause += " AND m.metadata IS NOT NULL AND json_valid(m.metadata) AND json_extract(m.metadata, '$.project') = ?"
                     rec_params.append(project)
                 rows = db.execute(
                     "SELECT m.id, m.content, m.source_file, m.tags, m.created_at, m.observed_at, m.metadata "
@@ -752,7 +752,7 @@ def _conjoint_entity_phase(
             where_sql = f"memories_fts MATCH ? AND m.deleted_at IS NULL AND {t_where}"
             params: list[Any] = [f'"{safe_conj}"', effective_tenant]
             if project:
-                where_sql += " AND json_extract(m.metadata, '$.project') = ?"
+                where_sql += " AND m.metadata IS NOT NULL AND json_valid(m.metadata) AND json_extract(m.metadata, '$.project') = ?"
                 params.append(project)
 
             rows = db.execute(
@@ -771,7 +771,7 @@ def _conjoint_entity_phase(
                     kw_where = f"memories_fts MATCH ? AND m.deleted_at IS NULL AND {t_where}"
                     kw_params: list[Any] = [" AND ".join(kw_terms), effective_tenant]
                     if project:
-                        kw_where += " AND json_extract(m.metadata, '$.project') = ?"
+                        kw_where += " AND m.metadata IS NOT NULL AND json_valid(m.metadata) AND json_extract(m.metadata, '$.project') = ?"
                         kw_params.append(project)
                     rows_kw = db.execute(
                         f"SELECT m.id, m.content, m.source_file, m.tags, m.created_at, m.observed_at, m.metadata "

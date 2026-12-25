@@ -8,8 +8,9 @@ import sqlite3
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from infra.error_counter import increment as _phase_inc
 from search.config import get_search_config
-from search.phases._db_utils import _fetch_rows_by_ids
+from search.phases._db_utils import _fetch_rows_by_ids, _tenant_where_clause
 
 if TYPE_CHECKING:
     from infra.db import AnyConnection
@@ -36,18 +37,14 @@ def _fts_search(
     include_global: bool = True,
     project: str | None = None,
 ) -> list:
-    _tenant_sql = ""
-    _tenant_params: tuple = ()
-    if tenant_id and tenant_id != "default":
-        if include_global:
-            _tenant_sql = " AND (m.tenant_id = ? OR m.tenant_id = 'default')"
-        else:
-            _tenant_sql = " AND m.tenant_id = ?"
-        _tenant_params = (tenant_id,)
-    elif tenant_id == "default" and not include_global:
-        _tenant_sql = " AND m.tenant_id = 'default'"
+    _t_clause, _tenant_params = _tenant_where_clause("m", tenant_id, include_global)
+    _tenant_sql = f" AND {_t_clause}"
 
-    _project_sql = " AND json_extract(m.metadata, '$.project') = ?" if project else ""
+    _project_sql = (
+        " AND m.metadata IS NOT NULL AND json_valid(m.metadata)"
+        " AND json_extract(m.metadata, '$.project') = ?"
+        if project else ""
+    )
     _project_params: tuple = (project,) if project else ()
 
     if prefilter_ids:
@@ -105,6 +102,8 @@ def _fallback_embedding_search(
     tag_filter_sql: str = "",
     tag_filter_params: tuple = (),
     project: str | None = None,
+    tenant_id: str = "default",
+    include_global: bool = True,
 ) -> list:
     """Try embedding search as fallback when FTS returns nothing."""
     try:
@@ -112,7 +111,14 @@ def _fallback_embedding_search(
 
         _es = get_embedding_search()
         _es_limit = max(limit * 20, 200) if project else limit * 10
-        _es_results = _es.search(normalized_query, db_path, limit=_es_limit, category=category)
+        _es_results = _es.search(
+            normalized_query,
+            db_path,
+            limit=_es_limit,
+            category=category,
+            tenant_id=tenant_id,
+            include_global=include_global,
+        )
         if not isinstance(_es_results, list) or not _es_results:
             return []
 
@@ -132,6 +138,8 @@ def _fallback_embedding_search(
             hit_ids,
             extra_filter=_extra_filter,
             extra_params=_params,
+            tenant_id=tenant_id,
+            include_global=include_global,
             **({"project": project} if project else {}),
         )
 
@@ -178,6 +186,7 @@ def _fallback_embedding_search(
             )
         return fb_rows
     except Exception as e:
+        _phase_inc("search.embedding_fallback", e)
         logger.warning("_fallback_embedding_search failed: %s", e)
         return []
 
@@ -192,6 +201,7 @@ def _search_kg_facts(
     epistemic_source: str | None = None,
     fact_type: str | None = None,
     tenant_id: str = "default",
+    include_global: bool = True,
 ) -> list[dict]:
     """Surfaces structured facts (``subject --[predicate]--> object``) alongside
     the memory results.  Uses the same FTS5 query string as the memories
@@ -268,13 +278,14 @@ def _search_kg_facts(
                 "kf.event_time_granularity, kf.contradiction_score, kg_facts_fts.rank, "
                 "kf.belief_status, kf.epistemic_source, kf.fact_type "
             )
+        _kg_t_sql, _kg_t_params = _tenant_where_clause("kf", tenant_id, include_global)
         rows = db.execute(
             "SELECT " + select_cols + "FROM kg_facts_fts "
             "JOIN kg_facts kf ON kf.rowid = kg_facts_fts.rowid "
-            f"WHERE kg_facts_fts MATCH ? AND kf.tenant_id = ?{invalid_filter}{belief_filter} "
+            f"WHERE kg_facts_fts MATCH ? AND {_kg_t_sql}{invalid_filter}{belief_filter} "
             "ORDER BY kg_facts_fts.rank "
             "LIMIT ?",
-            (fts_query, tenant_id, *belief_params, limit),
+            (fts_query, *_kg_t_params, *belief_params, limit),
         ).fetchall()
     except sqlite3.Error:
         logger.warning("KG fact search failed; returning empty list", exc_info=True)
@@ -314,7 +325,14 @@ def _search_kg_facts(
     return results
 
 
-def _reasoning_expand(db_path: Path, query: str, limit: int = 5, conn=None, tenant_id: str = "default") -> list[str]:
+def _reasoning_expand(
+    db_path: Path,
+    query: str,
+    limit: int = 5,
+    conn=None,
+    tenant_id: str = "default",
+    include_global: bool = True,
+) -> list[str]:
     """A3.1: expand a natural-language query using entailment-chain objects.
 
     When the query contains an entailment-predicate keyword (``is a``,
@@ -372,14 +390,15 @@ def _reasoning_expand(db_path: Path, query: str, limit: int = 5, conn=None, tena
     if conn is None:
         try:
             from infra._lazy_imports import connection_pool
-            _pooled_conn = connection_pool.get(str(db_path), timeout=10.0)
+            _pooled_conn = connection_pool.get(str(db_path), timeout=10.0, tenant_id=tenant_id)
             conn = _pooled_conn
         except Exception as exc:
             logger.warning("reasoning_expand connection failed: %s", exc)
             return []
     try:
+        _re_t_sql, _re_t_params = _tenant_where_clause("kf", tenant_id, include_global)
         rows = conn.execute(
-            """
+            f"""
             SELECT DISTINCT kf.object
             FROM kg_facts kf
             JOIN entailment_chains ec ON ec.derived_fact_id = kf.id
@@ -387,11 +406,11 @@ def _reasoning_expand(db_path: Path, query: str, limit: int = 5, conn=None, tena
                                    'part_of','has_part','located_in','subclass_of')
               AND kf.belief_status = 'active'
               AND kf.is_entailed = 1
-              AND (kf.tenant_id = ? OR kf.tenant_id IS NULL)
+              AND {_re_t_sql}
               AND (kf.subject LIKE ? ESCAPE '\\' OR kf.object LIKE ? ESCAPE '\\')
             LIMIT ?
             """,
-            (tenant_id, like_pattern, like_pattern, limit),
+            (*_re_t_params, like_pattern, like_pattern, limit),
         ).fetchall()
         return [row[0] for row in rows if row[0]]
     except Exception as exc:

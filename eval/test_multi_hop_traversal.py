@@ -58,7 +58,8 @@ CREATE TABLE kg_entities (
     entity_type TEXT,
     mentions INTEGER DEFAULT 1,
     created_at TEXT,
-    updated_at TEXT
+    updated_at TEXT,
+    tenant_id TEXT NOT NULL DEFAULT 'default'
 );
 CREATE TABLE kg_edges (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -68,6 +69,7 @@ CREATE TABLE kg_edges (
     weight REAL DEFAULT 1.0,
     created_at TEXT,
     invalid_at TEXT,
+    tenant_id TEXT NOT NULL DEFAULT 'default',
     FOREIGN KEY (source_id) REFERENCES kg_entities(id),
     FOREIGN KEY (target_id) REFERENCES kg_entities(id)
 )

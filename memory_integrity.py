@@ -628,7 +628,7 @@ def check_index_integrity(db_path: str | Path, deep: bool = False) -> dict[str, 
             # a silent-data-corruption signal — the DB has content
             # the user can no longer read in their editor.  The
             # ``--recover-orphan-files`` CLI option re-creates them.
-            memory_root = db_path.parent
+            memory_root = db_path.resolve().parent
             if memory_root.exists():
                 for orphan in find_orphan_files(db, memory_root):
                     findings.append(
@@ -1326,7 +1326,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.recover_orphan_files:
-        memory_root = args.memory_root or args.db_path.parent
+        memory_root = args.memory_root or args.db_path.resolve().parent
         result = recover_orphan_files(args.db_path, memory_root, dry_run=args.dry_run)
         mode = " (dry run)" if args.dry_run else ""
         print(f"Orphan files detected: {len(result['orphans'])}{mode}")

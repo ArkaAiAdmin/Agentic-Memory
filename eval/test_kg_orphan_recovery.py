@@ -23,6 +23,7 @@ Coverage:
 """
 
 import json
+import sqlite3
 import sys
 import tempfile
 import unittest
@@ -145,11 +146,22 @@ class _KgTestBase(unittest.TestCase):
             return int(cur.lastrowid or 0)
 
     def _seed_backlink(self, source_id: str, target_id: str) -> None:
-        with open_db(self.db_path) as conn:
-            conn.execute(
-                "INSERT INTO backlinks (source_id, target_id) VALUES (?, ?)",
-                (source_id, target_id),
-            )
+        # Use a raw sqlite3 connection because open_db() wraps statements in
+        # BEGIN IMMEDIATE via sqlite_write_queue, and SQLite ignores
+        # PRAGMA foreign_keys = OFF inside a transaction.
+        raw = sqlite3.connect(str(self.db_path), timeout=30.0)
+        try:
+            raw.execute("PRAGMA foreign_keys = OFF")
+            try:
+                raw.execute(
+                    "INSERT INTO backlinks (source_id, target_id) VALUES (?, ?)",
+                    (source_id, target_id),
+                )
+                raw.commit()
+            finally:
+                raw.execute("PRAGMA foreign_keys = ON")
+        finally:
+            raw.close()
 
     def _count(self, table: str, where: str = "1", params: tuple = ()) -> int:
         with open_db(self.db_path) as conn:

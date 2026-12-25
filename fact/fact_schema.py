@@ -49,10 +49,8 @@ CREATE TABLE IF NOT EXISTS kg_facts (
     UNIQUE(subject, predicate, object)
 );
 
-CREATE INDEX IF NOT EXISTS idx_kg_facts_subject ON kg_facts(subject);
 CREATE INDEX IF NOT EXISTS idx_kg_facts_predicate ON kg_facts(predicate);
 CREATE INDEX IF NOT EXISTS idx_kg_facts_object ON kg_facts(object);
-CREATE INDEX IF NOT EXISTS idx_kg_facts_spo ON kg_facts(subject, predicate, object);
 """
 
 

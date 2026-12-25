@@ -181,7 +181,8 @@ class TestMigration083IndexesAndEQP:
             _setup_tenant_view(conn, "tenant-a", fail_closed=True)
             p_proj = _eqp(
                 conn,
-                "SELECT id FROM tenant_memories WHERE deleted_at IS NULL AND json_extract(metadata, '$.project') = ?",
+                "SELECT id FROM tenant_memories WHERE deleted_at IS NULL AND json_valid(metadata) "
+                "AND json_extract(metadata, '$.project') = ?",
                 ("proj-1",),
             )
             assert "idx_memories_project" in p_proj

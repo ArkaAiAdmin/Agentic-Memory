@@ -39,10 +39,7 @@ ISSUES = []
 # (migrations/ is owned by Wave 0B-1 / Phase 2). Zero-growth ratchet: any
 # NEW missing index or empty down-migration fails immediately, and once fixed
 # the stale entry fails until removed.
-_KNOWN_MISSING_INDEXES_FROM_078 = {
-    ("idx_kg_entities_fingerprint", "kg_entities"),
-    ("idx_kg_entities_name", "kg_entities"),
-}
+_KNOWN_MISSING_INDEXES_FROM_078: set[tuple[str, str]] = set()
 _KNOWN_COMMENT_ONLY_DOWN_MIGRATIONS = {64}
 
 
@@ -447,6 +444,7 @@ def test_indexes_present():
             # kg_entities (tenant_id covered by UNIQUE(tenant_id, fingerprint))
             ("idx_kg_entities_name", "kg_entities"),
             ("idx_kg_entities_fingerprint", "kg_entities"),
+            ("idx_kg_entities_centrality", "kg_entities"),
             # backlinks (source_id covered by PRIMARY KEY(source_id, target_id))
             ("idx_backlinks_target_id", "backlinks"),
             # task_queue

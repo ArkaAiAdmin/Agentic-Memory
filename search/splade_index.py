@@ -137,6 +137,8 @@ def splade_search(
     conn: Any,
     query_sparse: list[tuple[int, float]],
     top_k: int = 100,
+    tenant_id: str = "default",
+    include_global: bool = True,
 ) -> list[tuple[str, float]]:
     """Search for memories using SPLADE maxsim scoring.
 
@@ -149,6 +151,9 @@ def splade_search(
         conn: Database connection with splade_tokens populated.
         query_sparse: List of (vocab_id, weight) pairs from query encoding.
         top_k: Maximum results to return.
+        tenant_id: Active tenant scope (leading predicate for idx_st_vocab_covering).
+        include_global: When True and tenant_id != 'default', also include
+            rows from tenant 'default' (Rule 5).
 
     Returns:
         List of (memory_id, score) tuples sorted by descending score.
@@ -156,13 +161,16 @@ def splade_search(
     if not query_sparse:
         return []
 
+    from search.phases._db_utils import _tenant_where_clause
+
     vocab_ids = [vid for vid, _ in query_sparse]
     weight_map = {vid: w for vid, w in query_sparse}
 
+    t_sql, t_params = _tenant_where_clause("", tenant_id, include_global)
     ph = ",".join("?" * len(vocab_ids))
     rows = conn.execute(
-        f"SELECT memory_id, vocab_id, weight FROM splade_tokens WHERE vocab_id IN ({ph})",
-        vocab_ids,
+        f"SELECT memory_id, vocab_id, weight FROM splade_tokens WHERE {t_sql} AND vocab_id IN ({ph})",
+        [*t_params, *vocab_ids],
     ).fetchall()
 
     # Maxsim: for each (memory_id, query_vocab_id), track max doc weight

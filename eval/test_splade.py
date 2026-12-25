@@ -139,6 +139,7 @@ class TestSpladeSearch:
                 memory_id   TEXT NOT NULL,
                 vocab_id    INTEGER NOT NULL,
                 weight      REAL NOT NULL,
+                tenant_id   TEXT NOT NULL DEFAULT 'default',
                 created_at  REAL NOT NULL DEFAULT (unixepoch())
             )
             """
@@ -204,6 +205,7 @@ class TestSpladeAblation:
                 memory_id   TEXT NOT NULL,
                 vocab_id    INTEGER NOT NULL,
                 weight      REAL NOT NULL,
+                tenant_id   TEXT NOT NULL DEFAULT 'default',
                 created_at  REAL NOT NULL DEFAULT (unixepoch())
             )
             """

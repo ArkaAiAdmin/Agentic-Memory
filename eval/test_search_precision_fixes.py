@@ -106,13 +106,13 @@ class TestSearchPrecisionFixes(unittest.TestCase):
         conn.commit()
         conn.close()
 
-        def fake_search_chunks(db, fts_query, limit):
+        def fake_search_chunks(db, fts_query, limit, **kwargs):
             return [("doc/chunk-only", 0, "buried sigmoid bug detail", 0, 100, 1.0)]
 
         def fake_merge(chunks):
             return [(p_id, chunk_idx, c, s, e) for p_id, chunk_idx, c, s, e, r in chunks]
 
-        def fake_fetch_by_ids(db, ids, table="tenant_memories", columns=None, extra_filter="", extra_params=()):
+        def fake_fetch_by_ids(db, ids, table="tenant_memories", columns=None, extra_filter="", extra_params=(), **kwargs):
             result = {}
             for mid in ids:
                 row = db.execute("SELECT id, content, source_file, tags, created_at, fitness_score, "

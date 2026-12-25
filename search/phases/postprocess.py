@@ -109,67 +109,130 @@ def _maybe_reformat_output(state: PipelineState) -> None:
 
 
 def apply_safety_demoting(state: PipelineState) -> None:
-     """Phase 13.1: apply injection-detection safety demoting to results."""
-     try:
-         import memory_injection
+    """Phase 13.1: apply injection-detection safety demoting to results.
 
-         if not isinstance(state.result_items, list):
-             raise TypeError("result_items must be a list")
-         _rtd_by_id = {r[0]: r for r in state.results_to_display}
-         _demote_input = [
-             {
-                 "id": item["id"],
-                 "content": _rtd_by_id.get(item["id"], (None, ""))[1] or "",
-                 "score": float(item.get("final_score") or 0.0),
-             }
-             for item in state.result_items
-         ]
-         _demoted = memory_injection.demote_results_by_injection(_demote_input)
-         _id_to_idx = {item["id"]: i for i, item in enumerate(state.result_items)}
-         _new_order = []
-         for _d in _demoted:
-             if _d["id"] in _id_to_idx:
-                 _new_order.append(_id_to_idx[_d["id"]])
-         _seen = set(_new_order)
-         for _i in range(len(state.result_items)):
-             if _i not in _seen:
-                 _new_order.append(_i)
-         state.result_items = [state.result_items[_i] for _i in _new_order]
-         _new_output = [state.output[0]] if state.output else []
-         if not getattr(state, "_defer_format", False) and len(state.output) > len(_new_order):
-             for _old_idx in _new_order:
-                 _new_output.append(state.output[_old_idx + 1])
-             state.output = _new_output
-         else:
-             state._output_dirty = True
-         state.results_to_display = [state.results_to_display[_i] for _i in _new_order]
-     except Exception as e:
-         _phase_inc("search.safety_demoting", e)
-         logger.warning("safety_demoting failed: %s", e)
-         return
+    Persists demoted scores into ``item["final_score"]`` (and ``item["score"]``
+    when present), ensures injection-flagged items rank strictly below clean
+    items, updates ``results_to_display`` tuple score slot 6, and then sorts
+    by ``final_score`` descending so the rank-first lock preserves demotion.
+    """
+    try:
+        import memory_injection
 
-     # RANK-FIRST LOCK: restore final_score-descending order after
-     # safety demoting reorders by injection risk.  The CE reranker
-     # owns final ordering; safety demoting adjusts scores in place
-     # but must not change the relative rank order.
-     try:
-         _ri_order = sorted(
-             range(len(state.result_items)),
-             key=lambda i: float(state.result_items[i].get("final_score") or 0.0),
-             reverse=True,
-         )
-         state.result_items = [state.result_items[i] for i in _ri_order]
-         if not getattr(state, "_defer_format", False) and len(state.output) > len(_ri_order):
-             _new_output = [state.output[0]]
-             for _ri in _ri_order:
-                 _new_output.append(state.output[_ri + 1])
-             state.output = _new_output
-         else:
-             state._output_dirty = True
-         state.results_to_display = [state.results_to_display[_ri] for _ri in _ri_order]
-     except Exception as e:
-         _phase_inc("search.safety_demoting_rank", e)
-         logger.warning("safety_demoting rank lock failed: %s", e)
+        if not isinstance(state.result_items, list):
+            raise TypeError("result_items must be a list")
+        _rtd_by_id = {r[0]: r for r in state.results_to_display}
+        _demote_input = [
+            {
+                "id": item["id"],
+                "content": _rtd_by_id.get(item["id"], (None, ""))[1] or "",
+                "score": float(item.get("final_score") or 0.0),
+            }
+            for item in state.result_items
+        ]
+        _demoted = memory_injection.demote_results_by_injection(_demote_input)
+        _demoted_by_id = {_d["id"]: _d for _d in _demoted}
+        _orig_score_by_id = {d["id"]: float(d["score"]) for d in _demote_input}
+
+        _clean_scores: list[float] = []
+        _flagged_ids: set = set()
+        _new_scores: dict = {}
+        _risks: dict = {}
+
+        for item in state.result_items:
+            _iid = item["id"]
+            _d = _demoted_by_id.get(_iid)
+            if _d is None:
+                continue
+            _orig = _orig_score_by_id.get(_iid, 0.0)
+            _risk = float(_d.get("_injection_risk") or 0.0)
+            _risks[_iid] = _risk
+            _demoted_score = float(_d.get("score") or 0.0)
+            if _risk > 0.0:
+                if _orig <= 0.0:
+                    _demoted_score = _orig - 0.5 * _risk
+                _flagged_ids.add(_iid)
+            else:
+                _clean_scores.append(_demoted_score)
+            _new_scores[_iid] = _demoted_score
+
+        if _clean_scores and _flagged_ids:
+            _min_clean = min(_clean_scores)
+            _ceiling = _min_clean - max(1e-6, abs(_min_clean) * 0.01)
+            for _fid in _flagged_ids:
+                if _new_scores[_fid] >= _min_clean:
+                    _r = _risks.get(_fid, 0.25)
+                    if _ceiling > 0.0:
+                        _new_scores[_fid] = _ceiling * (1.0 - 0.5 * _r)
+                    else:
+                        _new_scores[_fid] = _ceiling - 0.5 * _r
+
+        for item in state.result_items:
+            _iid = item["id"]
+            if _iid in _risks and _risks[_iid] > 0.0:
+                item["_injection_risk"] = _risks[_iid]
+            if _iid in _new_scores:
+                _ns = _new_scores[_iid]
+                item["final_score"] = _ns
+                if "score" in item:
+                    item["score"] = _ns
+
+        _new_rtd = []
+        for _row in state.results_to_display:
+            _rid = _row[0]
+            if _rid in _new_scores and len(_row) > 6:
+                _rlist = list(_row)
+                _rlist[6] = _new_scores[_rid]
+                _new_rtd.append(tuple(_rlist))
+            else:
+                _new_rtd.append(_row)
+        state.results_to_display = _new_rtd
+
+        _id_to_idx = {item["id"]: i for i, item in enumerate(state.result_items)}
+        _new_order = []
+        for _d in _demoted:
+            if _d["id"] in _id_to_idx:
+                _new_order.append(_id_to_idx[_d["id"]])
+        _seen = set(_new_order)
+        for _i in range(len(state.result_items)):
+            if _i not in _seen:
+                _new_order.append(_i)
+        state.result_items = [state.result_items[_i] for _i in _new_order]
+        _new_output = [state.output[0]] if state.output else []
+        if not getattr(state, "_defer_format", False) and len(state.output) > len(_new_order):
+            for _old_idx in _new_order:
+                _new_output.append(state.output[_old_idx + 1])
+            state.output = _new_output
+        else:
+            state._output_dirty = True
+        state.results_to_display = [state.results_to_display[_i] for _i in _new_order]
+    except Exception as e:
+        _phase_inc("search.safety_demoting", e)
+        logger.warning("safety_demoting failed: %s", e)
+        return
+
+    # RANK-FIRST LOCK: sort by the updated final_score descending so the
+    # persisted injection demotion scores govern final ordering cleanly.
+    try:
+        _ri_order = sorted(
+            range(len(state.result_items)),
+            key=lambda i: float(state.result_items[i].get("final_score") or 0.0),
+            reverse=True,
+        )
+        state.result_items = [state.result_items[i] for i in _ri_order]
+        if not getattr(state, "_defer_format", False) and len(state.output) > len(_ri_order):
+            _new_output = [state.output[0]]
+            for _ri in _ri_order:
+                _new_output.append(state.output[_ri + 1])
+            state.output = _new_output
+        else:
+            state._output_dirty = True
+        state.results_to_display = [state.results_to_display[_ri] for _ri in _ri_order]
+        if _flagged_ids:
+            _maybe_reformat_output(state)
+    except Exception as e:
+        _phase_inc("search.safety_demoting_rank", e)
+        logger.warning("safety_demoting rank lock failed: %s", e)
 
 
 def apply_quality_gates(state: PipelineState) -> None:
@@ -242,6 +305,9 @@ def apply_strong_match_boost(state: PipelineState) -> None:
     successful search.
     """
     try:
+        if not state.result_items:
+            return
+        _ri_by_id = {ri.get("id"): ri for ri in state.result_items}
         strong_id = None
         for r in state.results_to_display or []:
             try:
@@ -251,9 +317,12 @@ def apply_strong_match_boost(state: PipelineState) -> None:
             rv = max(-60.0, min(60.0, rv))
             bm = 1.0 / (1.0 + math.exp(rv))
             if bm >= 0.95:
+                _cand_ri = _ri_by_id.get(r[0])
+                if _cand_ri is not None and float(_cand_ri.get("_injection_risk") or 0.0) > 0.0:
+                    continue
                 strong_id = r[0]
                 break
-        if strong_id is None or not state.result_items:
+        if strong_id is None:
             return
         hit_idx = next(
             (i for i, ri in enumerate(state.result_items) if ri.get("id") == strong_id),
@@ -261,7 +330,16 @@ def apply_strong_match_boost(state: PipelineState) -> None:
         )
         if hit_idx is None or hit_idx == 0:
             return
+        max_score = max(float(ri.get("final_score") or 0.0) for ri in state.result_items)
         strong = state.result_items.pop(hit_idx)
+        current_score = float(strong.get("final_score") or 0.0)
+        if current_score <= max_score:
+            boosted_score = max_score + max(1e-4, abs(max_score) * 1e-3)
+            strong["final_score"] = boosted_score
+            if "score" in strong:
+                strong["score"] = boosted_score
+        else:
+            boosted_score = current_score
         state.result_items.insert(0, strong)
         disp_idx = next(
             (i for i, rr in enumerate(state.results_to_display) if rr[0] == strong_id),
@@ -269,11 +347,14 @@ def apply_strong_match_boost(state: PipelineState) -> None:
         )
         if disp_idx is not None:
             disp_row = state.results_to_display.pop(disp_idx)
+            if len(disp_row) > 6:
+                _dlist = list(disp_row)
+                _dlist[6] = boosted_score
+                disp_row = tuple(_dlist)
             state.results_to_display.insert(0, disp_row)
-        # RANK-FIRST LOCK: restore final_score-descending order after
-        # strong-match boost moves items by FTS5 rank rather than by
-        # final_score.  The CE reranker owns ordering; strong-match is
-        # a pure score boost, not an ordering override.
+        # RANK-FIRST LOCK: sort by final_score descending so the persisted
+        # boost governs final ordering while keeping result_items and
+        # results_to_display synchronized.
         state.result_items.sort(
             key=lambda _ri: (float(_ri.get("final_score") or 0.0), str(_ri.get("id") or "")),
             reverse=True,

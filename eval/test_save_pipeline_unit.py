@@ -858,20 +858,38 @@ class TestIndexBacklinks(unittest.TestCase):
         import sqlite3
         from save_pipeline import _index_backlinks
 
-        # Create temp DB
+        # Create temp DB mirroring tenant_memories view + FK target resolution
         tmp = Path(tempfile.mktemp(suffix=".db"))
         conn = sqlite3.connect(str(tmp))
-        conn.execute("CREATE TABLE backlinks (source_id TEXT, target_id TEXT)")
-        _index_backlinks(conn, "test/source", "See [[target-note]] for details")
-        rows = conn.execute("SELECT * FROM backlinks ORDER BY source_id").fetchall()
-        # Bidirectional: source->target AND target->source
-        self.assertEqual(len(rows), 2)
-        self.assertEqual(rows[0][0], "target-note")
-        self.assertEqual(rows[0][1], "test/source")
-        self.assertEqual(rows[1][0], "test/source")
-        self.assertEqual(rows[1][1], "target-note")
-        conn.close()
-        tmp.unlink(missing_ok=True)
+        try:
+            conn.execute(
+                "CREATE TABLE memories (id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL DEFAULT 'default')"
+            )
+            conn.execute(
+                "CREATE TEMP VIEW tenant_memories AS SELECT * FROM memories WHERE tenant_id = 'default'"
+            )
+            conn.execute("CREATE TABLE backlinks (source_id TEXT, target_id TEXT)")
+
+            # Unresolved red-link: forward edge only (no dangling reverse edge)
+            _index_backlinks(conn, "test/source", "See [[missing-note]] for details")
+            rows = conn.execute("SELECT * FROM backlinks ORDER BY source_id").fetchall()
+            self.assertEqual(rows, [("test/source", "missing-note")])
+
+            # Resolved target: bidirectional edges inserted
+            conn.execute("INSERT INTO memories (id) VALUES ('target-note')")
+            _index_backlinks(conn, "test/source", "See [[target-note]] for details")
+            rows = conn.execute("SELECT * FROM backlinks ORDER BY source_id, target_id").fetchall()
+            self.assertEqual(
+                rows,
+                [
+                    ("target-note", "test/source"),
+                    ("test/source", "missing-note"),
+                    ("test/source", "target-note"),
+                ],
+            )
+        finally:
+            conn.close()
+            tmp.unlink(missing_ok=True)
 
 
 class TestFitnessScoreValues(_TempDbTestMixin, unittest.TestCase):

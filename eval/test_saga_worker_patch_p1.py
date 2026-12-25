@@ -1199,7 +1199,8 @@ def test_r1_p1_5_cleanup_selective_and_orphan_preservation(tmp_path: Path) -> No
             "VALUES ('Subj', 'new_rel', 'NewObj', 'lessons/keep-note', 'tenant-a')"
         )
         conn.execute(
-            "INSERT INTO backlinks (source_id, target_id) VALUES ('lessons/keep-note', 'lessons/other')"
+            "INSERT INTO backlinks (source_id, target_id, tenant_id) "
+            "VALUES ('lessons/keep-note', 'lessons/other', 'tenant-a')"
         )
         conn.commit()
 

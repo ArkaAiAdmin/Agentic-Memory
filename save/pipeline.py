@@ -920,7 +920,7 @@ def _update_memory_index_incremental(
         )
         if _is_crdt_enabled():
             _crdt_bump_version(conn, note_id, cols)
-        _index_backlinks(conn, note_id, content)
+        _index_backlinks(conn, note_id, content, tenant_id=tenant_id)
         _index_chunks(conn, note_id, content)
         _index_chunk_embeddings(conn, note_id)
         if not defer_expensive:
@@ -933,7 +933,7 @@ def _update_memory_index_incremental(
                          fact_type=fact_type)
             _enrich_context(conn, note_id, content, category, tags)
             _auto_semantic_backlinks(conn, note_id, content, db_path=str(db_path))
-        _auto_fts_backlinks(conn, note_id, content)
+        _auto_fts_backlinks(conn, note_id, content, tenant_id=tenant_id)
         _index_adaptive_retention(conn, note_id, db_path=str(db_path), tags=tags)
         if defer_expensive:
             _defer_indexing_background_tasks(db_path, note_id, content, source_file,

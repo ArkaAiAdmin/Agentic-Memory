@@ -8,7 +8,7 @@ import sqlite3
 from typing import TYPE_CHECKING
 
 from infra.error_counter import increment as _phase_inc
-from search.phases._db_utils import _fetch_rows_by_ids
+from search.phases._db_utils import _fetch_rows_by_ids, _tenant_where_clause
 
 if TYPE_CHECKING:
     from infra.db import AnyConnection
@@ -237,27 +237,35 @@ def _target_memories_table(db: AnyConnection) -> str:
 
 
 def _entity_name_to_memory_id(
-    db: AnyConnection, entity_name: str, seen_ids: set[str]
+    db: AnyConnection,
+    entity_name: str,
+    seen_ids: set[str],
+    tenant_id: str = "default",
+    include_global: bool = True,
 ) -> list[str]:
     """Map a KG entity name to candidate memory IDs using indexed foreign keys.
 
     Extracts potential memory IDs via indexed kg_facts foreign keys, avoiding
-    expensive full-table scans with leading wildcards.
+    expensive full-table scans with leading wildcards. Scoped to ``tenant_id``
+    (and ``'default'`` when ``include_global=True``, Rule 5).
     """
     found: list[str] = []
     if not entity_name:
         return found
+    ft_sql, ft_params = _tenant_where_clause("f", tenant_id, include_global)
+    et_sql, et_params = _tenant_where_clause("e", tenant_id, include_global)
     # 1. Fast indexed join through kg_facts (0.01ms)
     try:
         rows = db.execute(
-            """
-            SELECT f.source_memory 
-            FROM kg_facts f 
+            f"""
+            SELECT f.source_memory
+            FROM kg_facts f
             JOIN kg_entities e ON (f.subject_entity_id = e.id OR f.object_entity_id = e.id)
-            WHERE e.name = ? AND f.invalid_at IS NULL AND f.source_memory IS NOT NULL
+            WHERE e.name = ? AND {ft_sql} AND {et_sql}
+              AND f.invalid_at IS NULL AND f.source_memory IS NOT NULL
             LIMIT 3
             """,
-            (entity_name,),
+            (entity_name, *ft_params, *et_params),
         ).fetchall()
         for row in rows:
             mid = row[0] if not isinstance(row, sqlite3.Row) else row["source_memory"]
@@ -271,6 +279,7 @@ def _entity_name_to_memory_id(
     # 2. Fast exact slug lookup fallback
     if not found:
         try:
+            mt_sql, mt_params = _tenant_where_clause("", tenant_id, include_global)
             exact_slugs = [
                 f"lessons/{entity_name}",
                 f"decisions/{entity_name}",
@@ -281,8 +290,8 @@ def _entity_name_to_memory_id(
             ]
             ph = ",".join("?" for _ in exact_slugs)
             exact_rows = db.execute(
-                f"SELECT id FROM memories WHERE id IN ({ph}) AND deleted_at IS NULL LIMIT 3",
-                exact_slugs,
+                f"SELECT id FROM memories WHERE {mt_sql} AND id IN ({ph}) AND deleted_at IS NULL LIMIT 3",
+                [*mt_params, *exact_slugs],
             ).fetchall()
             for row in exact_rows:
                 mid = row[0] if not isinstance(row, sqlite3.Row) else row["id"]
@@ -302,6 +311,8 @@ def _text_multi_hop_traversal(
     repo_filter: str = "",
     category: str | None = None,
     project: str | None = None,
+    tenant_id: str = "default",
+    include_global: bool = True,
 ) -> list:
     """Discover multi-hop reasoning chains through entity and phrase bridging.
 
@@ -341,6 +352,9 @@ def _text_multi_hop_traversal(
                     all_props.append(p)
 
         tgt_table = _target_memories_table(db)
+        mt_sql, mt_params = _tenant_where_clause("m", tenant_id, include_global)
+        ft_sql, ft_params = _tenant_where_clause("", tenant_id, include_global)
+        ft_kf_sql, ft_kf_params = _tenant_where_clause("kf", tenant_id, include_global)
         _query_budget = [8]
 
         def _fast_find_rows(term: str, limit: int = 10) -> list[tuple[str, str]]:
@@ -355,16 +369,16 @@ def _text_multi_hop_traversal(
                     fts_rows = db.execute(
                         "SELECT m.id, m.content FROM memories_fts f "
                         "JOIN memories m ON f.rowid = m.rowid "
-                        "WHERE memories_fts MATCH ? AND m.deleted_at IS NULL LIMIT ?",
-                        (f'"{clean}"', limit),
+                        f"WHERE {mt_sql} AND memories_fts MATCH ? AND m.deleted_at IS NULL LIMIT ?",
+                        (*mt_params, f'"{clean}"', limit),
                     ).fetchall()
                 else:
                     fts_rows = db.execute(
                         f"SELECT m.id, m.content FROM memories_fts f "
                         f"JOIN memories base ON f.rowid = base.rowid "
                         f"JOIN {tgt_table} m ON m.id = base.id "
-                        "WHERE memories_fts MATCH ? AND m.deleted_at IS NULL LIMIT ?",
-                        (f'"{clean}"', limit),
+                        f"WHERE {mt_sql} AND memories_fts MATCH ? AND m.deleted_at IS NULL LIMIT ?",
+                        (*mt_params, f'"{clean}"', limit),
                     ).fetchall()
                 return fts_rows or []
             except Exception:
@@ -429,14 +443,16 @@ def _text_multi_hop_traversal(
                 try:
                     clean_p = p.strip()
                     fact_rows = db.execute(
-                        "SELECT source_memory FROM kg_facts WHERE (subject = ? OR object = ?) AND invalid_at IS NULL LIMIT 10",
-                        (clean_p, clean_p),
+                        f"SELECT source_memory FROM kg_facts WHERE {ft_sql} AND (subject = ? OR object = ?) AND invalid_at IS NULL LIMIT 10",
+                        (*ft_params, clean_p, clean_p),
                     ).fetchall()
                     if not fact_rows:
                         try:
                             fact_rows = db.execute(
-                                "SELECT source_memory FROM kg_facts_fts WHERE kg_facts_fts MATCH ? LIMIT 10",
-                                (f'"{clean_p}"',),
+                                "SELECT kf.source_memory FROM kg_facts_fts "
+                                "JOIN kg_facts kf ON kf.rowid = kg_facts_fts.rowid "
+                                f"WHERE kg_facts_fts MATCH ? AND {ft_kf_sql} LIMIT 10",
+                                (f'"{clean_p}"', *ft_kf_params),
                             ).fetchall()
                         except Exception:
                             pass
@@ -458,6 +474,8 @@ def _text_multi_hop_traversal(
                 table=tgt_table,
                 extra_filter=repo_filter,
                 extra_params=cat_params,
+                tenant_id=tenant_id,
+                include_global=include_global,
                 **({"project": project} if project else {}),
             )
             # P0: _fetch_rows_by_ids returns the raw 12-column layout
@@ -511,6 +529,8 @@ def _phase_ten_kg_boost(
     repo_filter: str = "",
     category: str | None = None,
     project: str | None = None,
+    tenant_id: str = "default",
+    include_global: bool = True,
 ) -> list:
     """Phase 10: KG concept/centrality boost — expand candidates via KG edges.
 
@@ -568,14 +588,17 @@ def _phase_ten_kg_boost(
             return results
 
         # Look up matching KG entities (WARN-2: batched IN instead of per-token round trips).
+        et_sql, et_params = _tenant_where_clause("", tenant_id, include_global)
+        et_e_sql, et_e_params = _tenant_where_clause("e", tenant_id, include_global)
+        ed_t_sql, ed_t_params = _tenant_where_clause("ed", tenant_id, include_global)
         kg_entity_ids: set[int] = set()
         token_sample = list(entity_tokens)[:20]
         if token_sample:
             kg_ph = ",".join("?" * len(token_sample))
             try:
                 rows = db.execute(
-                    f"SELECT id FROM kg_entities WHERE name IN ({kg_ph})",
-                    token_sample,
+                    f"SELECT id FROM kg_entities WHERE {et_sql} AND name IN ({kg_ph})",
+                    [*et_params, *token_sample],
                 ).fetchall()
                 for row in rows:
                     kg_entity_ids.add(row[0] if not isinstance(row, sqlite3.Row) else row[0])
@@ -595,12 +618,13 @@ def _phase_ten_kg_boost(
             f"SELECT DISTINCT e.id, e.name, ed.weight "
             f"FROM kg_edges ed "
             f"JOIN kg_entities e ON (e.id = CASE WHEN ed.source_id IN ({placeholders}) THEN ed.target_id ELSE ed.source_id END) "
-            f"WHERE (ed.source_id IN ({not_in_placeholders}) OR ed.target_id IN ({not_in_placeholders})) "
+            f"WHERE {ed_t_sql} AND {et_e_sql} "
+            f"AND (ed.source_id IN ({not_in_placeholders}) OR ed.target_id IN ({not_in_placeholders})) "
             f"AND e.id NOT IN ({not_in_placeholders}) "
             f"AND ed.invalid_at IS NULL "
             f"ORDER BY ed.weight DESC "
             f"LIMIT ?",
-            eid_list + eid_list + eid_list + eid_list + [limit * 2],
+            eid_list + list(ed_t_params) + list(et_e_params) + eid_list + eid_list + eid_list + [limit * 2],
         ).fetchall()
 
         # 2nd-hop KG expansion if capacity allows
@@ -615,12 +639,13 @@ def _phase_ten_kg_boost(
                         f"SELECT DISTINCT e.id, e.name, ed.weight * 0.8 "
                         f"FROM kg_edges ed "
                         f"JOIN kg_entities e ON (e.id = CASE WHEN ed.source_id IN ({h2_ph}) THEN ed.target_id ELSE ed.source_id END) "
-                        f"WHERE (ed.source_id IN ({h2_ph}) OR ed.target_id IN ({h2_ph})) "
+                        f"WHERE {ed_t_sql} AND {et_e_sql} "
+                        f"AND (ed.source_id IN ({h2_ph}) OR ed.target_id IN ({h2_ph})) "
                         f"AND e.id NOT IN ({all_seen_ph}) "
                         f"AND ed.invalid_at IS NULL "
                         f"ORDER BY ed.weight DESC "
                         f"LIMIT ?",
-                        hop2_entity_ids + hop2_entity_ids + hop2_entity_ids + all_seen_eids + [limit],
+                        hop2_entity_ids + list(ed_t_params) + list(et_e_params) + hop2_entity_ids + hop2_entity_ids + all_seen_eids + [limit],
                     ).fetchall()
                     related_rows = list(related_rows) + list(hop2_rows)
                 except sqlite3.Error:
@@ -642,7 +667,9 @@ def _phase_ten_kg_boost(
                 entity_name = row[1]
                 edge_weight = row[2]
             edge_weight = float(edge_weight) if edge_weight is not None else 1.0
-            matches = _entity_name_to_memory_id(db, entity_name, seen_ids)
+            matches = _entity_name_to_memory_id(
+                db, entity_name, seen_ids, tenant_id=tenant_id, include_global=include_global
+            )
             for mid in matches:
                 if mid not in new_memory_ids:
                     new_memory_ids.append(mid)
@@ -666,6 +693,8 @@ def _phase_ten_kg_boost(
             db, new_memory_ids,
             extra_filter=repo_filter,
             extra_params=cat_params,
+            tenant_id=tenant_id,
+            include_global=include_global,
             **({"project": project} if project else {}),
         )
         base_rank = min((float(r[5]) for r in results if len(r) > 5), default=0.0)
@@ -712,6 +741,8 @@ def _phase_ten_multi_hop_kg(
     repo_filter: str = "",
     category: str | None = None,
     project: str | None = None,
+    tenant_id: str = "default",
+    include_global: bool = True,
 ) -> list:
     """Phase 10: Multi-hop KG traversal for cross-category queries.
 
@@ -749,7 +780,8 @@ def _phase_ten_multi_hop_kg(
 
     try:
         seen_ids = {r[0] for r in results}
-        # Round 1: find KG entities matching query tokens.
+        et_sql, et_params = _tenant_where_clause("", tenant_id, include_global)
+        ed_t_sql, ed_t_params = _tenant_where_clause("ed", tenant_id, include_global)
         # Round 1: find KG entities matching query tokens (WARN-2: batched IN).
         query_entity_ids: set[int] = set()
         entity_name_to_id: dict[str, int] = {}
@@ -758,8 +790,8 @@ def _phase_ten_multi_hop_kg(
             mh_ph = ",".join("?" * len(token_sample))
             try:
                 rows = db.execute(
-                    f"SELECT id, name FROM kg_entities WHERE name IN ({mh_ph})",
-                    token_sample,
+                    f"SELECT id, name FROM kg_entities WHERE {et_sql} AND name IN ({mh_ph})",
+                    [*et_params, *token_sample],
                 ).fetchall()
                 for row in rows:
                     eid = row[0] if not isinstance(row, sqlite3.Row) else row[0]
@@ -776,14 +808,14 @@ def _phase_ten_multi_hop_kg(
         hop1_entities: dict[int, float] = {}
         eid_list = list(query_entity_ids)
         placeholders = ",".join("?" * len(eid_list))
-        hop1_params = tuple(eid_list) * 3 + (limit * 5,)
+        hop1_params = tuple(eid_list) + ed_t_params + tuple(eid_list) * 2 + (limit * 5,)
         hop1_rows = db.execute(
             f"SELECT DISTINCT "
             f"  CASE WHEN ed.source_id IN ({placeholders}) THEN ed.target_id ELSE ed.source_id END AS neighbor_id, "
             f"  ed.weight, "
             f"  1 AS hop_distance "
             f"FROM kg_edges ed "
-            f"WHERE (ed.source_id IN ({placeholders}) OR ed.target_id IN ({placeholders})) "
+            f"WHERE {ed_t_sql} AND (ed.source_id IN ({placeholders}) OR ed.target_id IN ({placeholders})) "
             f"AND ed.invalid_at IS NULL "
             f"LIMIT ?",
             hop1_params,
@@ -804,14 +836,14 @@ def _phase_ten_multi_hop_kg(
             hp1 = ",".join("?" * len(hop1_ids))
             not_in_ids = list(query_entity_ids) + hop1_ids
             not_in_ph = ",".join("?" * len(not_in_ids))
-            hop2_params = tuple(hop1_ids) * 4 + tuple(not_in_ids) + (limit * 3,)
+            hop2_params = tuple(hop1_ids) + ed_t_params + tuple(hop1_ids) * 3 + tuple(not_in_ids) + (limit * 3,)
             hop2_rows = db.execute(
                 f"SELECT DISTINCT "
                 f"  CASE WHEN ed.source_id IN ({hp1}) THEN ed.target_id ELSE ed.source_id END AS result_id, "
                 f"  ed.weight, "
                 f"  2 AS hop_distance "
                 f"FROM kg_edges ed "
-                f"WHERE (ed.source_id IN ({hp1}) OR ed.target_id IN ({hp1})) "
+                f"WHERE {ed_t_sql} AND (ed.source_id IN ({hp1}) OR ed.target_id IN ({hp1})) "
                 f"AND ed.invalid_at IS NULL "
                 f"AND CASE WHEN ed.source_id IN ({hp1}) THEN ed.target_id ELSE ed.source_id END "
                 f"  NOT IN ({not_in_ph}) "
@@ -833,7 +865,7 @@ def _phase_ten_multi_hop_kg(
             hp2 = ",".join("?" * len(hop2_ids))
             not_in_ids_3 = list(query_entity_ids) + list(hop1_entities.keys()) + hop2_ids
             not_in_ph_3 = ",".join("?" * len(not_in_ids_3))
-            hop3_params = tuple(hop2_ids) * 4 + tuple(not_in_ids_3) + (limit * 2,)
+            hop3_params = tuple(hop2_ids) + ed_t_params + tuple(hop2_ids) * 3 + tuple(not_in_ids_3) + (limit * 2,)
             try:
                 hop3_rows = db.execute(
                     f"SELECT DISTINCT "
@@ -841,7 +873,7 @@ def _phase_ten_multi_hop_kg(
                     f"  ed.weight, "
                     f"  3 AS hop_distance "
                     f"FROM kg_edges ed "
-                    f"WHERE (ed.source_id IN ({hp2}) OR ed.target_id IN ({hp2})) "
+                    f"WHERE {ed_t_sql} AND (ed.source_id IN ({hp2}) OR ed.target_id IN ({hp2})) "
                     f"AND ed.invalid_at IS NULL "
                     f"AND CASE WHEN ed.source_id IN ({hp2}) THEN ed.target_id ELSE ed.source_id END "
                     f"  NOT IN ({not_in_ph_3}) "
@@ -889,8 +921,8 @@ def _phase_ten_multi_hop_kg(
         entity_names: dict[int, str] = {}
         try:
             name_rows = db.execute(
-                f"SELECT id, name FROM kg_entities WHERE id IN ({re_ph})",
-                result_eid_list,
+                f"SELECT id, name FROM kg_entities WHERE {et_sql} AND id IN ({re_ph})",
+                [*et_params, *result_eid_list],
             ).fetchall()
             for row in name_rows:
                 eid = row[0] if not isinstance(row, sqlite3.Row) else row[0]
@@ -905,7 +937,9 @@ def _phase_ten_multi_hop_kg(
             ename = entity_names.get(eid, "")
             if not ename:
                 continue
-            matches = _entity_name_to_memory_id(db, ename, seen_ids)
+            matches = _entity_name_to_memory_id(
+                db, ename, seen_ids, tenant_id=tenant_id, include_global=include_global
+            )
             for mid in matches:
                 new_memory_scores.append((mid, score))
 
@@ -921,6 +955,8 @@ def _phase_ten_multi_hop_kg(
             db, [m[0] for m in new_memory_scores],
             extra_filter=repo_filter,
             extra_params=cat_params,
+            tenant_id=tenant_id,
+            include_global=include_global,
             **({"project": project} if project else {}),
         )
         base_rank = min((float(r[5]) for r in results if len(r) > 5), default=0.0)

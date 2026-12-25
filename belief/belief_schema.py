@@ -38,13 +38,10 @@ CREATE TABLE IF NOT EXISTS belief_assertions (
     UNIQUE(fact_id)
 );
 
-CREATE INDEX IF NOT EXISTS idx_belief_assertions_status ON belief_assertions(belief_status);
 CREATE INDEX IF NOT EXISTS idx_belief_assertions_source ON belief_assertions(epistemic_source);
 CREATE INDEX IF NOT EXISTS idx_belief_assertions_certainty ON belief_assertions(certainty_tier);
 CREATE INDEX IF NOT EXISTS idx_belief_assertions_confidence ON belief_assertions(confidence);
 CREATE INDEX IF NOT EXISTS idx_belief_assertions_agent ON belief_assertions(asserting_agent_id);
-CREATE INDEX IF NOT EXISTS idx_belief_assertions_fact ON belief_assertions(fact_id);
-CREATE INDEX IF NOT EXISTS idx_belief_assertions_tenant ON belief_assertions(tenant_id);
 """
 
 

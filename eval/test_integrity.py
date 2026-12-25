@@ -774,6 +774,29 @@ class TestFindKgOrphansM3(unittest.TestCase):
             "(AND semantics: both endpoints must be fact-less)",
         )
 
+    def test_symlinked_db_resolves_md_files_from_real_parent(self) -> None:
+        """P2-1: check_index_integrity resolves symlinked db_path before looking for .md files."""
+        real_dir = self.tmp_dir / "real_data"
+        link_dir = self.tmp_dir / "symlink_dir"
+        notes_dir = real_dir / "lessons"
+        notes_dir.mkdir(parents=True)
+        link_dir.mkdir(parents=True)
+        real_db = real_dir / "memory.db"
+        link_db = link_dir / "memory.db"
+        (notes_dir / "linked.md").write_text("---\nid: lessons/linked\n---\nhello")
+        bootstrap_temp_db_clean(real_db)
+        with sqlite3.connect(str(real_db)) as raw:
+            raw.execute(
+                "INSERT INTO memories (id, content, tags, source_file, created_at, updated_at, observed_at) "
+                "VALUES (?, ?, ?, ?, datetime('now'), datetime('now'), datetime('now'))",
+                ("lessons/linked", "hello", "", "lessons/linked.md"),
+            )
+            raw.commit()
+        link_db.symlink_to(real_db)
+        result = check_index_integrity(link_db)
+        missing_md = [f for f in result["findings"] if f["check"] == "missing_md_file"]
+        self.assertEqual(missing_md, [])
+
 
 if __name__ == "__main__":
     unittest.main()

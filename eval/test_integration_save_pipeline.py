@@ -732,6 +732,8 @@ class TestSaveSubsystemBacklinks(SavePipelineFixture, unittest.TestCase):
     """Wiki-link backlinks."""
 
     def test_backlinks_created(self):
+        # Unresolved red-link target: forward link stored, reverse link skipped
+        # to honor FOREIGN KEY (source_id) REFERENCES memories(id).
         result, slug = self.save(content="See [[other/note]] for details.", tags=["t"])
         note_id = f"lessons/{slug}"
         with open_db(self.db_path) as db:
@@ -742,7 +744,20 @@ class TestSaveSubsystemBacklinks(SavePipelineFixture, unittest.TestCase):
                 db, "backlinks", "source_id=? AND target_id=?", ("other/note", note_id)
             )
         self.assertEqual(fwd, 1, "Forward link should exist")
-        self.assertEqual(rev, 1, "Reverse link should exist")
+        self.assertEqual(rev, 0, "Reverse link must be skipped for unresolved target")
+
+        # Existing target: saving a note that links to it inserts both directions.
+        _, src_slug = self.save(content=f"Follow-up to [[{note_id}]].", tags=["t"])
+        src_id = f"lessons/{src_slug}"
+        with open_db(self.db_path) as db:
+            fwd_existing = _count(
+                db, "backlinks", "source_id=? AND target_id=?", (src_id, note_id)
+            )
+            rev_existing = _count(
+                db, "backlinks", "source_id=? AND target_id=?", (note_id, src_id)
+            )
+        self.assertEqual(fwd_existing, 1, "Forward link to existing note should exist")
+        self.assertEqual(rev_existing, 1, "Reverse link from existing note should exist")
 
     def test_multiple_links(self):
         result, slug = self.save(

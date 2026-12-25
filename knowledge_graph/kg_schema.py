@@ -26,7 +26,6 @@ CREATE TABLE IF NOT EXISTS kg_entities (
 
 CREATE INDEX IF NOT EXISTS idx_kg_entities_name ON kg_entities(name);
 CREATE INDEX IF NOT EXISTS idx_kg_entities_type ON kg_entities(entity_type);
-CREATE INDEX IF NOT EXISTS idx_kg_entities_tenant ON kg_entities(tenant_id);
 
 CREATE TABLE IF NOT EXISTS kg_entity_aliases (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -63,7 +62,6 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_kg_edges_current
     ON kg_edges(tenant_id, source_id, target_id, relation)
     WHERE invalid_at IS NULL;
 
-CREATE INDEX IF NOT EXISTS idx_kg_edges_source ON kg_edges(source_id);
 CREATE INDEX IF NOT EXISTS idx_kg_edges_target ON kg_edges(target_id);
 CREATE INDEX IF NOT EXISTS idx_kg_edges_relation ON kg_edges(relation);
 CREATE INDEX IF NOT EXISTS idx_kg_edges_valid_at ON kg_edges(valid_at);

@@ -83,6 +83,10 @@ def _make_test_db() -> sqlite3.Connection:
             applied_at TEXT DEFAULT (datetime('now'))
         )
     """)
+    conn.execute(
+        "CREATE TEMP VIEW tenant_memories AS "
+        "SELECT * FROM memories WHERE tenant_id = 'default'"
+    )
     return conn
 
 
