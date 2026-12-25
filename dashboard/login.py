@@ -49,7 +49,8 @@ def render_login(base_url: str, *, set_page_config: bool = True) -> None:
         try:
             client.login(token)
         except Exception as exc:  # network / 403 / 503
-            st.error(f"Login failed: {exc}")
+            logger.warning("Dashboard login failed: %s", exc)
+            st.error("Login failed. Check your API token and server connectivity.")
             return
         if not client.authenticated:
             st.error("Login failed: no session returned.")
@@ -72,29 +73,30 @@ def requires_login() -> bool:
 
 def enforce_auth_gate(base_url: str, db_parent: str) -> bool:
     """Enforce the dashboard auth gate. Returns True when rendering may proceed."""
-    if st.session_state.get("authenticated"):
-        return True
-
-    resolved_token = resolve_api_token(db_parent)
     client = st.session_state.get("api_client")
+    if st.session_state.get("authenticated"):
+        if not is_auth_enabled() or (client is not None and client.authenticated):
+            return True
+        st.session_state.authenticated = False
 
-    if not is_auth_enabled():
+    if not requires_login():
+        auth_on = is_auth_enabled()
+        resolved_token = (
+            os.environ.get("MEMORY_API_TOKEN", "").strip()
+            if auth_on
+            else resolve_api_token(db_parent)
+        )
         if resolved_token and client is not None:
             try:
                 client.login(resolved_token)
+                if not auth_on or client.authenticated:
+                    st.session_state.authenticated = True
+                    return True
             except Exception as exc:
-                logger.warning("Dashboard API login skipped: %s", exc)
-        st.session_state.authenticated = True
-        return True
-
-    if resolved_token and client is not None:
-        try:
-            client.login(resolved_token)
-            if client.authenticated:
-                st.session_state.authenticated = True
-                return True
-        except Exception as exc:
-            logger.warning("Dashboard API login failed: %s", exc)
+                logger.warning("Dashboard API login failed: %s", exc)
+        if not auth_on:
+            st.session_state.authenticated = True
+            return True
 
     render_login(base_url, set_page_config=False)
     return False

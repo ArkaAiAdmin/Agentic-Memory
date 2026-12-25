@@ -191,7 +191,7 @@ def memory_compact(dry_run: bool = False, session_id: str = "") -> str:
                     results.append(f"WAL Checkpoint:\n{json.dumps(ckpt, indent=2)}")
     except Exception as e:
         logger.warning("memory_compact failed: %s", e)
-        results.append(f"WAL Checkpoint (error, non-fatal): {e}")
+        results.append("WAL Checkpoint (error, non-fatal): check server logs for details.")
 
     if not results:
         return (

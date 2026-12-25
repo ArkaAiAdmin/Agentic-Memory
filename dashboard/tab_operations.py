@@ -94,14 +94,21 @@ def _render_scheduled_jobs() -> None:
     }
 
     def _derive_known_jobs() -> list[tuple[str, str, str, str, str]]:
+        from background.background_worker import CRON_SCRIPT_MAP as _CRON_SCRIPT_MAP
+
         derived: list[tuple[str, str, str, str, str]] = []
         for job_name, spec in _CRON_JOBS.items():
             args = spec.get("args", [])
             if "--task-type" in args:
                 idx = args.index("--task-type")
-                task_type = args[idx + 1] if idx + 1 < len(args) else job_name
-            else:
+                if idx + 1 >= len(args):
+                    continue
+                task_type = args[idx + 1]
+            elif job_name in _CRON_SCRIPT_MAP:
                 task_type = job_name
+            else:
+                # Direct-script / daemon jobs are not backed by task_queue.
+                continue
             freq = spec.get("freq", "dynamic")
             trigger, _, emoji = _FREQ_META.get(freq, (freq, None, "\U0001f4e6"))
             desc = spec.get("description") or f"{job_name.replace('_', ' ').capitalize()}"

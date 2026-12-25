@@ -18,7 +18,10 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 from urllib.parse import urlparse, parse_qs
 
+from agentic_memory.client import MemoryClient as MemoryClient
+from agentic_memory.exceptions import ValidationError as ValidationError
 from infra.api_token import validate_api_token
+from infra.db_migrations import SCHEMA_VERSION as SCHEMA_VERSION
 
 logger = logging.getLogger(__name__)
 
@@ -1332,6 +1335,7 @@ class APIServer(WebSocketServerMixin, ThreadingHTTPServer):
             self._ws_clients.clear()
             self._ws_client_meta.clear()
             self._ws_sock_deflate.clear()
+            self._ws_sock_bits.clear()
 
         if self._thread:
             self._thread.join(timeout=5.0)

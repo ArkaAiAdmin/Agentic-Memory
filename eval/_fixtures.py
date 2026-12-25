@@ -28,7 +28,7 @@ _TEMPLATE_DB_LOCK = _threading.Lock()
 
 
 def _compute_migrations_hash(migrations_dir: Path | None = None) -> str:
-    """Return a deterministic SHA-256 hex digest covering all migrations/*.sql."""
+    """Return a deterministic SHA-256 hex digest covering migrations/*.sql and fact schema."""
     mig_dir = migrations_dir or _MIGRATIONS_DIR
     hasher = hashlib.sha256()
     sql_files = sorted(mig_dir.glob("*.sql")) if mig_dir.is_dir() else []
@@ -37,6 +37,15 @@ def _compute_migrations_hash(migrations_dir: Path | None = None) -> str:
         hasher.update(b"\0")
         hasher.update(sql_file.read_bytes())
         hasher.update(b"\0")
+    if migrations_dir is None:
+        fact_schema = _REPO_ROOT / "fact" / "fact_schema.py"
+        if not fact_schema.is_file():
+            fact_schema = _REPO_ROOT / "fact" / "__init__.py"
+        if fact_schema.is_file():
+            hasher.update(fact_schema.name.encode("utf-8"))
+            hasher.update(b"\0")
+            hasher.update(fact_schema.read_bytes())
+            hasher.update(b"\0")
     return hasher.hexdigest()
 
 

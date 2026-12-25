@@ -65,7 +65,7 @@ def save_memory_journal(
 
     Two calling conventions (same as ``save_memory``):
 
-    1. **New (preferred):** ``save_memory_journal(_p().SaveRequest(...))``
+    1. **New (preferred):** ``save_memory_journal(SaveRequest(...))``
     2. **Legacy:** ``save_memory_journal(content, category, title_slug, ...)``
 
     Returns:

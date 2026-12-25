@@ -51,6 +51,7 @@ JOBS: dict[str, dict] = {
         # sentinels); 60s killed mid-drain and caused lock contention
         # with the next run ("unable to open database file").
         "timeout": 300,
+        "description": "Drain pending task_queue entries",
     },
     # Journal reconciler: drains the CQRS write-journal in a separate
     # process (was previously an inline thread in the MCP server process,
@@ -61,30 +62,35 @@ JOBS: dict[str, dict] = {
         "script": "-m",
         "args": ["background.journal_reconciler", "--drain", "--max-entries=50"],
         "timeout": 120,
+        "description": "Drain CQRS write journal entries",
     },
     "pipeline_health": {
         "freq": "15m",
         "offset_min": 1,
         "script": "cron/cron_pipeline_health.py",
         "timeout": 60,
+        "description": "Write pipeline health sentinel metrics",
     },
     "health_check": {
         "freq": "15m",
         "script": "cron/enqueue_task.py",
         "args": ["--task-type", "cron_health_check"],
         "timeout": 60,
+        "description": "System health probe",
     },
     "daemon_watchdog": {
         "freq": "15m",
         "offset_min": 3,
         "script": "cron/cron_daemon_watchdog.py",
         "timeout": 30,
+        "description": "Monitor background daemon liveness",
     },
     "reap_stale_tasks": {
         "freq": "15m",
         "offset_min": 5,
         "script": "cron/cron_reap_stale_tasks.py",
         "timeout": 30,
+        "description": "Reap stuck processing task_queue rows",
     },
     "task_queue_monitor": {
         "freq": "15m",
@@ -93,12 +99,14 @@ JOBS: dict[str, dict] = {
         "script": "cron/enqueue_task.py",
         "args": ["--task-type", "cron_monitor_task_queue"],
         "timeout": 60,
+        "description": "Task queue monitor",
     },
     "watchdog": {
         "freq": "30m",
         "offset_min": 25,
         "script": "cron/cron_watchdog.py",
         "timeout": 60,
+        "description": "Check worker and DB watchdog health",
     },
 
     # ── Hourly tier ──────────────────────────────────────────────────
@@ -109,6 +117,7 @@ JOBS: dict[str, dict] = {
         "script": "cron/enqueue_task.py",
         "args": ["--task-type", "cron_sync"],
         "timeout": 60,
+        "description": "Cross-agent sync",
     },
     "crdt_sync": {
         "freq": "1h",
@@ -118,6 +127,7 @@ JOBS: dict[str, dict] = {
         "args": ["--task-type", "cron_crdt_sync"],
         "env": {"MEMORY_MULTI_AGENT": "1", "MEMORY_CRDT_ENABLED": "1"},
         "timeout": 60,
+        "description": "CRDT merge sync",
     },
     "auto_retry_dead_tasks": {
         "freq": "1h",
@@ -125,6 +135,7 @@ JOBS: dict[str, dict] = {
         "script": "cron/enqueue_task.py",
         "args": ["--task-type", "cron_retry_dead_tasks"],
         "timeout": 60,
+        "description": "Retry dead tasks",
     },
     "policy_hash_status": {
         "freq": "1h",
@@ -132,12 +143,14 @@ JOBS: dict[str, dict] = {
         "script": "cron/enqueue_task.py",
         "args": ["--task-type", "cron_policy_hash_status", "--payload", '{"args": ["--alert-stdout"]}'],
         "timeout": 60,
+        "description": "Policy alignment check",
     },
     "sync_usage": {
         "freq": "15m",
         "offset_min": 7,
         "script": "cron/cron_sync_usage.py",
         "timeout": 60,
+        "description": "Sync cloud metering usage counters",
     },
 
     # ── Daily tier ───────────────────────────────────────────────────
@@ -148,6 +161,7 @@ JOBS: dict[str, dict] = {
         "script": "cron/enqueue_task.py",
         "args": ["--task-type", "cron_daily_digest", "--payload", '{"args": ["daily-digest"]}'],
         "timeout": 120,
+        "description": "Daily session digest",
     },
     "promote_drafts": {
         "freq": "6h",
@@ -155,6 +169,7 @@ JOBS: dict[str, dict] = {
         "script": "cron/enqueue_task.py",
         "args": ["--task-type", "cron_promote_drafts"],
         "timeout": 120,
+        "description": "Promote ready draft memories",
     },
     "repair_unindexed": {
         "freq": "6h",
@@ -170,6 +185,7 @@ JOBS: dict[str, dict] = {
         "script": "cron/enqueue_task.py",
         "args": ["--task-type", "cron_purge_auto_saves"],
         "timeout": 120,
+        "description": "Purge stale auto-saves",
     },
     "cleanup_auto_logs": {
         "freq": "1d",
@@ -178,6 +194,7 @@ JOBS: dict[str, dict] = {
         "script": "cron/enqueue_task.py",
         "args": ["--task-type", "cron_cleanup_auto_logs", "--payload", '{"args": ["--max-age-days", "30"]}'],
         "timeout": 120,
+        "description": "Clean old log files",
     },
     "backfill_all": {
         "freq": "1d",
@@ -187,6 +204,7 @@ JOBS: dict[str, dict] = {
         "args": ["--task-type", "cron_backfill_all", "--payload", '{"args": ["--incremental"]}'],
         "env": {"MEMORY_KNOWLEDGE_GRAPH": "1"},
         "timeout": 300,
+        "description": "KG + FTS + embedding backfill",
     },
     "backup": {
         "freq": "1d",
@@ -195,6 +213,7 @@ JOBS: dict[str, dict] = {
         "script": "cron/enqueue_task.py",
         "args": ["--task-type", "cron_backup"],
         "timeout": 300,
+        "description": "Database backup",
     },
     "backup_validate": {
         "freq": "1d",
@@ -203,6 +222,7 @@ JOBS: dict[str, dict] = {
         "script": "cron/enqueue_task.py",
         "args": ["--task-type", "cron_backup_validate"],
         "timeout": 120,
+        "description": "Validate backup integrity",
     },
     "heartbeat": {
         "freq": "1d",
@@ -212,6 +232,7 @@ JOBS: dict[str, dict] = {
         "args": ["--task-type", "cron_heartbeat"],
         "env": {"MEMORY_SELF_DIRECTED": "1", "MEMORY_KNOWLEDGE_GRAPH": "1"},
         "timeout": 300,
+        "description": "Daemon liveness + tier rebalance",
     },
     "kg_backfill_monitor": {
         "freq": "1d",
@@ -220,6 +241,7 @@ JOBS: dict[str, dict] = {
         "script": "cron/enqueue_task.py",
         "args": ["--task-type", "cron_kg_backfill_monitor"],
         "timeout": 120,
+        "description": "KG backfill health monitor",
     },
     # CHANGE 3: graph analytics (PageRank + betweenness + communities + snapshot)
     # moved OFF the save path and onto a scheduled job.  Before this, every
@@ -234,6 +256,7 @@ JOBS: dict[str, dict] = {
         "args": ["--task-type", "cron_kg_analytics"],
         "env": {"MEMORY_KNOWLEDGE_GRAPH": "1"},
         "timeout": 300,
+        "description": "Recompute KG centrality and communities",
     },
     "embedding_recompute": {
         "freq": "1d",
@@ -242,6 +265,7 @@ JOBS: dict[str, dict] = {
         "script": "cron/enqueue_task.py",
         "args": ["--task-type", "cron_embedding_recompute", "--payload", '{"args": ["--once"]}'],
         "timeout": 300,
+        "description": "Embedding refresh",
     },
     "detect_vec_drift": {
         "freq": "1d",
@@ -250,6 +274,7 @@ JOBS: dict[str, dict] = {
         "script": "cron/enqueue_task.py",
         "args": ["--task-type", "cron_detect_vec_drift"],
         "timeout": 120,
+        "description": "Vector index drift detection",
     },
     "config_drift": {
         "freq": "1d",
@@ -260,6 +285,7 @@ JOBS: dict[str, dict] = {
             "--payload", '{"args": ["--severity-floor", "stability", "--reload-policy", "--apply-tier-patches", "--alert-stdout"]}',
         ],
         "timeout": 60,
+        "description": "Config drift detection",
     },
     "resolve_contradictions": {
         "freq": "1d",
@@ -269,6 +295,7 @@ JOBS: dict[str, dict] = {
         "args": ["--task-type", "cron_resolve_contradictions"],
         "env": {"MEMORY_TEMPORAL_KG": "1"},
         "timeout": 300,
+        "description": "Resolve KG contradictions",
     },
     "auto_share": {
         "freq": "1d",
@@ -278,6 +305,7 @@ JOBS: dict[str, dict] = {
         "args": ["--task-type", "cron_auto_share"],
         "env": {"MEMORY_MULTI_AGENT": "1"},
         "timeout": 120,
+        "description": "Auto-share high-value memories",
     },
 
     # ── Weekly tier (Sunday) ─────────────────────────────────────────
@@ -290,6 +318,7 @@ JOBS: dict[str, dict] = {
         "args": ["--task-type", "cron_integrity_check"],
         "env": {"MEMORY_KNOWLEDGE_GRAPH": "1"},
         "timeout": 300,
+        "description": "DB integrity + FTS5 deep check",
     },
     "log_retention": {
         "freq": "1w",
@@ -299,6 +328,7 @@ JOBS: dict[str, dict] = {
         "script": "cron/enqueue_task.py",
         "args": ["--task-type", "cron_log_retention"],
         "timeout": 120,
+        "description": "Archive old logs",
     },
     "tier_migration": {
         "freq": "1w",
@@ -309,6 +339,7 @@ JOBS: dict[str, dict] = {
         "args": ["--task-type", "cron_tier_migration", "--payload", '{"args": ["--once"]}'],
         "env": {"MEMORY_TEMPORAL_TIERS": "1"},
         "timeout": 300,
+        "description": "Memory tier promotion/demotion",
     },
     "kg_backfill": {
         "freq": "1w",
@@ -318,6 +349,7 @@ JOBS: dict[str, dict] = {
         "script": "cron/enqueue_task.py",
         "args": ["--task-type", "cron_kg_backfill", "--payload", '{"args": ["--incremental"]}'],
         "timeout": 600,
+        "description": "Full KG backfill",
     },
     "consolidate": {
         "freq": "1w",
@@ -328,6 +360,7 @@ JOBS: dict[str, dict] = {
         "args": ["--task-type", "cron_consolidate"],
         "env": {"MEMORY_KNOWLEDGE_GRAPH": "1"},
         "timeout": 300,
+        "description": "Memory consolidation",
     },
     "rewrite_links": {
         "freq": "1w",
@@ -338,6 +371,7 @@ JOBS: dict[str, dict] = {
         "args": ["--task-type", "cron_rewrite_links"],
         "env": {"MEMORY_KNOWLEDGE_GRAPH": "1"},
         "timeout": 120,
+        "description": "Rewrite backlinks",
     },
     "pinned_decay": {
         "freq": "1w",
@@ -348,6 +382,7 @@ JOBS: dict[str, dict] = {
         "args": ["--task-type", "cron_pinned_decay"],
         "env": {"MEMORY_KNOWLEDGE_GRAPH": "1"},
         "timeout": 120,
+        "description": "Pinned memory decay",
     },
     "concept_drift": {
         "freq": "1w",
@@ -357,6 +392,7 @@ JOBS: dict[str, dict] = {
         "script": "cron/enqueue_task.py",
         "args": ["--task-type", "cron_concept_drift"],
         "timeout": 300,
+        "description": "Concept drift detection",
     },
     "train_forget_model": {
         "freq": "1w",
@@ -365,6 +401,7 @@ JOBS: dict[str, dict] = {
         "script": "cron/enqueue_task.py",
         "args": ["--task-type", "cron_train_forget_model"],
         "timeout": 60,
+        "description": "Train neural forget model",
     },
     "train_temporal_ssm": {
         "freq": "1w",
@@ -373,6 +410,7 @@ JOBS: dict[str, dict] = {
         "script": "cron/enqueue_task.py",
         "args": ["--task-type", "cron_train_temporal_ssm"],
         "timeout": 60,
+        "description": "Train temporal SSM",
     },
     # ── Weekly orphans (INFRASTRUCTURE_AUDIT G2 — registered in code, never scheduled) ──
     "answer_rerank": {
@@ -381,6 +419,7 @@ JOBS: dict[str, dict] = {
         "offset_min": 390,
         "script": "cron/cron_answer_rerank.py",
         "timeout": 600,
+        "description": "Train answer reranker model",
     },
     "recompute_temporal_priors": {
         "freq": "1w",
@@ -388,6 +427,7 @@ JOBS: dict[str, dict] = {
         "offset_min": 375,
         "script": "cron/cron_recompute_temporal_priors.py",
         "timeout": 120,
+        "description": "Recompute temporal ranking priors",
     },
     "semantic_clusters": {
         "freq": "1w",
@@ -397,6 +437,7 @@ JOBS: dict[str, dict] = {
         "script": "cron/enqueue_task.py",
         "args": ["--task-type", "cron_semantic_clusters"],
         "timeout": 300,
+        "description": "Semantic cluster analysis",
     },
     "skill_decay": {
         "freq": "1w",
@@ -406,6 +447,7 @@ JOBS: dict[str, dict] = {
         "script": "cron/enqueue_task.py",
         "args": ["--task-type", "cron_skill_decay"],
         "timeout": 120,
+        "description": "Skill relevance decay",
     },
     "skill_extraction": {
         "freq": "1w",
@@ -415,6 +457,7 @@ JOBS: dict[str, dict] = {
         "script": "cron/enqueue_task.py",
         "args": ["--task-type", "cron_skill_extraction"],
         "timeout": 300,
+        "description": "Extract reusable skills",
     },
     "cross_session_learn": {
         "freq": "1w",
@@ -424,6 +467,7 @@ JOBS: dict[str, dict] = {
         "script": "cron/enqueue_task.py",
         "args": ["--task-type", "cron_cross_session_learn"],
         "timeout": 300,
+        "description": "Cross-session learning",
     },
     "tune_rewrites": {
         "freq": "1w",
@@ -431,6 +475,7 @@ JOBS: dict[str, dict] = {
         "offset_min": 315,
         "script": "cron/cron_tune_rewrites.py",
         "timeout": 600,
+        "description": "Tune query rewrite weights",
     },
     "quality_filter": {
         "freq": "1w",
@@ -441,6 +486,7 @@ JOBS: dict[str, dict] = {
         "args": ["--task-type", "cron_quality_filter"],
         "env": {"MEMORY_QUALITY_GATES": "1"},
         "timeout": 120,
+        "description": "Memory quality filter",
     },
     "auto_summarize": {
         "freq": "1w",
@@ -451,6 +497,7 @@ JOBS: dict[str, dict] = {
         "args": ["--task-type", "cron_auto_summarize"],
         "env": {"MEMORY_SUMMARIZATION": "1"},
         "timeout": 300,
+        "description": "Auto-summarize long notes",
     },
     "retention_stats": {
         "freq": "1w",
@@ -461,6 +508,7 @@ JOBS: dict[str, dict] = {
         "args": ["--task-type", "cron_retention_stats"],
         "env": {"MEMORY_ADAPTIVE_RETENTION": "1"},
         "timeout": 120,
+        "description": "Retention statistics",
     },
 
     # ── Monthly tier (1st of month) ──────────────────────────────────
@@ -473,6 +521,7 @@ JOBS: dict[str, dict] = {
         "args": ["--task-type", "cron_compact"],
         "env": {"MEMORY_KNOWLEDGE_GRAPH": "1"},
         "timeout": 600,
+        "description": "Compact memory store and indexes",
     },
     "purge_expired": {
         "freq": "1m",
@@ -482,6 +531,7 @@ JOBS: dict[str, dict] = {
         "script": "cron/enqueue_task.py",
         "args": ["--task-type", "cron_purge_expired"],
         "timeout": 120,
+        "description": "Purge expired memories",
     },
     "rebuild_fts": {
         "freq": "1d",
@@ -490,6 +540,7 @@ JOBS: dict[str, dict] = {
         "script": "cron/enqueue_task.py",
         "args": ["--task-type", "cron_rebuild_fts"],
         "timeout": 300,
+        "description": "FTS5 index rebuild",
     },
     "revalidate_entailments": {
         "freq": "1d",
@@ -498,6 +549,7 @@ JOBS: dict[str, dict] = {
         "script": "cron/enqueue_task.py",
         "args": ["--task-type", "cron_revalidate_entailments"],
         "timeout": 300,
+        "description": "Revalidate entailment chains",
     },
     "train_ltr": {
         "freq": "1w",
@@ -506,11 +558,13 @@ JOBS: dict[str, dict] = {
         "script": "cron/enqueue_task.py",
         "args": ["--task-type", "cron_train_ltr"],
         "timeout": 60,
+        "description": "Train LTR ranking model",
     },
     "review_beliefs": {
         "freq": "1d",
         "offset_min": 420,
         "script": "cron/cron_review_beliefs.py",
         "timeout": 300,
+        "description": "Review and reconcile active beliefs",
     },
 }

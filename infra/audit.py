@@ -25,6 +25,7 @@ Design notes:
 from __future__ import annotations
 
 import logging
+from collections import deque
 
 import atexit
 import fcntl
@@ -48,6 +49,7 @@ __all__ = [
     "compress_rotated_audit_sinks",
     "is_audit_thread_alive",
     "audit_queue_size",
+    "reset_audit_state_for_tests",
     "AUDIT_QUEUE_MAXSIZE",
     "AUDIT_FLUSH_INTERVAL_S",
     "AUDIT_BATCH_MAX_ROWS",
@@ -146,7 +148,28 @@ def _resolve_audit_principal_and_tenant(db_path: str | None = None) -> tuple[str
 # until the queue is empty (a row pulled from the queue is still
 # "pending" until its INSERT completes).
 _PENDING = 0
+_AUDIT_GENERATION = 0
 _PENDING_COND = threading.Condition(threading.Lock())
+_RETRY_DEQUE: deque[tuple[float, dict[str, Any]]] = deque()
+_RETRY_LOCK = threading.Lock()
+_AUDIT_RETRY_BACKOFF_S = (0.1, 0.2, 0.4)
+
+
+def reset_audit_state_for_tests() -> None:
+    """Drain queued/retrying rows, clear caches, and bump generation for tests."""
+    while True:
+        try:
+            _AUDIT_QUEUE.get_nowait()
+        except queue.Empty:
+            break
+    with _RETRY_LOCK:
+        _RETRY_DEQUE.clear()
+    _AGENT_PRINCIPAL_CACHE.clear()
+    with _PENDING_COND:
+        global _PENDING, _AUDIT_GENERATION
+        _AUDIT_GENERATION += 1
+        _PENDING = 0
+        _PENDING_COND.notify_all()
 
 
 def _ensure_audit_thread() -> None:
@@ -181,36 +204,56 @@ def _audit_writer_loop() -> None:
     """
     while not _AUDIT_SHUTDOWN.is_set():
         rows: list[Any] = []
+        gen = _AUDIT_GENERATION
         try:
-            rows = _drain_queue(
-                max_rows=AUDIT_BATCH_MAX_ROWS,
-                timeout=AUDIT_FLUSH_INTERVAL_S,
-            )
+            rows = _drain_due_retries(max_rows=AUDIT_BATCH_MAX_ROWS)
+            remaining_cap = AUDIT_BATCH_MAX_ROWS - len(rows)
+            if remaining_cap > 0:
+                rows.extend(
+                    _drain_queue(
+                        max_rows=remaining_cap,
+                        timeout=0.0 if rows else AUDIT_FLUSH_INTERVAL_S,
+                    )
+                )
             if rows:
-                written = _flush_audit_rows(rows)
-                _mark_rows_processed(written)
+                current_rows = [
+                    r for r in rows if r.get("_gen") is None or r.get("_gen") == gen
+                ]
+                if current_rows:
+                    written = _flush_audit_rows(current_rows, generation=gen)
+                    _mark_rows_processed(written, generation=gen)
         except Exception as e:
             logger.exception("audit writer loop caught exception, will retry: %s", e)
             if rows:
-                _mark_rows_processed(len(rows))
+                _mark_rows_processed(len(rows), generation=gen)
     # Final drain on shutdown
     final: list[Any] = []
+    gen = _AUDIT_GENERATION
     try:
-        final = _drain_queue(max_rows=AUDIT_BATCH_MAX_ROWS, timeout=0.0)
+        final = _drain_due_retries(max_rows=AUDIT_BATCH_MAX_ROWS, force=True)
+        remaining_cap = AUDIT_BATCH_MAX_ROWS - len(final)
+        if remaining_cap > 0:
+            final.extend(_drain_queue(max_rows=remaining_cap, timeout=0.0))
         if final:
-            written = _flush_audit_rows(final)
-            _mark_rows_processed(written)
+            current_final = [
+                r for r in final if r.get("_gen") is None or r.get("_gen") == gen
+            ]
+            if current_final:
+                written = _flush_audit_rows(current_final, generation=gen)
+                _mark_rows_processed(written, generation=gen)
     except Exception as e:
         logger.exception("audit final-drain on shutdown failed: %s", e)
         if final:
-            _mark_rows_processed(len(final))
+            _mark_rows_processed(len(final), generation=gen)
 
 
-def _mark_rows_processed(n: int) -> None:
-    """Decrement the pending counter and notify any waiters."""
+def _mark_rows_processed(n: int, generation: int | None = None) -> None:
+    """Decrement the pending counter (clamped >= 0) and notify any waiters."""
     with _PENDING_COND:
         global _PENDING
-        _PENDING -= n
+        if generation is not None and generation != _AUDIT_GENERATION:
+            return
+        _PENDING = max(0, _PENDING - n)
         _PENDING_COND.notify_all()
 
 
@@ -220,23 +263,62 @@ def _mark_rows_processed(n: int) -> None:
 _AUDIT_BACKLOG_MAX_ROWS = 50_000
 
 
-def _requeue_audit_rows(rows: list) -> None:
-    """Re-enqueue failed rows for the next flush attempt (bounded).
+def _drain_due_retries(max_rows: int, *, force: bool = False) -> list[dict[str, Any]]:
+    """Pop up to ``max_rows`` retry entries whose backoff deadline has passed."""
+    if max_rows <= 0:
+        return []
+    now = time.monotonic()
+    ready: list[dict[str, Any]] = []
+    deferred: list[tuple[float, dict[str, Any]]] = []
+    with _RETRY_LOCK:
+        while _RETRY_DEQUE and len(ready) < max_rows:
+            ready_at, row = _RETRY_DEQUE.popleft()
+            if force or ready_at <= now:
+                ready.append(row)
+            else:
+                deferred.append((ready_at, row))
+        for item in reversed(deferred):
+            _RETRY_DEQUE.appendleft(item)
+    return ready
 
-    Re-queued rows are already counted in ``_PENDING``, so only overflow
-    drops adjust the pending counter downward.
+
+def _requeue_audit_rows(rows: list, generation: int | None = None) -> None:
+    """Stage failed rows in a non-blocking retry deque with capped backoff.
+
+    Never calls blocking ``_AUDIT_QUEUE.put()`` from the sole consumer thread,
+    preventing self-deadlock when the bounded queue is full.
     """
+    if not rows:
+        return
     with _PENDING_COND:
         global _PENDING
-        overflow = max(0, _PENDING - _AUDIT_BACKLOG_MAX_ROWS)
-        if overflow:
-            drop_n = min(overflow, len(rows))
-            logger.error("audit backlog overflow: dropping %d oldest rows", drop_n)
-            rows = rows[drop_n:]
-            _PENDING -= drop_n
+        if generation is not None and generation != _AUDIT_GENERATION:
+            return
+        active_rows = [
+            r
+            for r in rows
+            if r.get("_gen") is None or r.get("_gen") == _AUDIT_GENERATION
+        ]
+        if not active_rows:
+            return
+        dropped = 0
+        with _RETRY_LOCK:
+            space = max(0, _AUDIT_BACKLOG_MAX_ROWS - len(_RETRY_DEQUE))
+            overflow = max(0, len(active_rows) - space)
+            if overflow:
+                dropped = overflow
+                logger.error("audit backlog overflow: dropping %d oldest rows", dropped)
+                active_rows = active_rows[overflow:]
+            now = time.monotonic()
+            for row in active_rows:
+                attempts = max(1, int(row.get("_retry_count", 1) or 1))
+                delay = _AUDIT_RETRY_BACKOFF_S[
+                    min(attempts - 1, len(_AUDIT_RETRY_BACKOFF_S) - 1)
+                ]
+                _RETRY_DEQUE.append((now + delay, row))
+        if dropped:
+            _PENDING = max(0, _PENDING - dropped)
             _PENDING_COND.notify_all()
-    for row in rows:
-        _AUDIT_QUEUE.put(row)
 
 
 def _drain_queue(max_rows: int, timeout: float) -> list:
@@ -264,16 +346,18 @@ _PERMANENT_AUDIT_ERRORS = (
     "not a database",
     "permission denied",
     "unable to open database",
+    "unresolved forward-reference",
+    "database disk image is malformed",
 )
 
 
-def _flush_audit_rows(rows: list) -> int:
+def _flush_audit_rows(rows: list, generation: int | None = None) -> int:
     """Group rows by db_path, open one connection per path, write a batch.
 
     Returns the number of rows processed (written or permanently discarded).
-    Rows hitting transient DB/flock errors are re-enqueued (bounded backlog
-    and retry cap) — audit data survives transient failures without ever
-    stranding ``_PENDING`` forever on deleted or schema-less DBs.
+    Rows hitting transient DB/flock errors are staged in the retry deque
+    (bounded backlog, capped backoff, retry cap) — audit data survives
+    transient failures without deadlocking or stranding ``_PENDING`` forever.
     """
     # Local import to avoid circular dependency with memory_common.
     from infra._lazy_imports import open_db
@@ -283,6 +367,7 @@ def _flush_audit_rows(rows: list) -> int:
         by_path.setdefault(row["db_path"], []).append(row)
     written = 0
     failed: list = []
+    succeeded_rows: list[dict[str, Any]] = []
     for db_path, batch in by_path.items():
         if not Path(db_path).exists():
             logger.debug("audit flush discarded for missing db %s (%d rows)", db_path, len(batch))
@@ -313,6 +398,7 @@ def _flush_audit_rows(rows: list) -> int:
                         ],
                     )
             written += len(batch)
+            succeeded_rows.extend(batch)
         except Exception as e:
             err_lower = str(e).lower()
             is_permanent = (
@@ -348,22 +434,51 @@ def _flush_audit_rows(rows: list) -> int:
                         e,
                     )
     if failed:
-        _requeue_audit_rows(failed)
+        _requeue_audit_rows(failed, generation=generation)
 
-    # Phase 5: real-time MCP call metering — increment cloud usage
-    # counters after each successful batch so the SaaS billing plane
-    # has up-to-date call counts without waiting for cron_sync_usage.
-    # Count only rows that represent MCP tool calls (not REST audit rows).
-    mcp_call_count = sum(1 for r in rows if r.get("tool", "").startswith("memory_"))
-    # Resolve deployment_id from the db_path of the first row
-    source_db = rows[0]["db_path"] if rows else None
-    _try_increment_cloud_usage(mcp_call_count, source_db)
+    # Phase 5: real-time MCP call metering — meter ONLY rows that committed
+    # successfully so failed/retried/discarded rows are never double-counted.
+    if succeeded_rows:
+        mcp_by_db: dict[str, int] = {}
+        for r in succeeded_rows:
+            if r.get("tool", "").startswith("memory_"):
+                src = r.get("db_path")
+                if src:
+                    mcp_by_db[src] = mcp_by_db.get(src, 0) + 1
+        for src_db, count in mcp_by_db.items():
+            _try_increment_cloud_usage(count, src_db)
     return written
 
 
+def _is_temp_or_test_db(source_db: str | None) -> bool:
+    """Return True when source_db belongs to a test run or temporary directory."""
+    if not source_db:
+        return True
+    if "PYTEST_CURRENT_TEST" in os.environ:
+        return True
+    try:
+        resolved = str(Path(source_db).resolve())
+    except OSError:
+        return True
+    temp_roots = [tempfile.gettempdir(), "/tmp", "/private/tmp", "/var/folders"]
+    for root in temp_roots:
+        try:
+            resolved_root = str(Path(root).resolve())
+        except OSError:
+            resolved_root = root
+        if resolved.startswith(resolved_root + os.sep) or resolved.startswith(root + os.sep):
+            return True
+    return False
+
+
 def _try_increment_cloud_usage(mcp_calls: int, source_db: str | None = None) -> None:
-    """Best-effort increment of cloud usage. Fire-and-forget, never raises."""
-    if mcp_calls <= 0:
+    """Best-effort increment of cloud usage for the matching deployment only.
+
+    Fire-and-forget, never raises. Never touches live ``memory/cloud_state.db``
+    from temp/test DB paths (Hard Rule 8) and never falls back to broadcasting
+    usage increments across unrelated deployments.
+    """
+    if mcp_calls <= 0 or source_db is None or _is_temp_or_test_db(source_db):
         return
     try:
         from pathlib import Path as _P
@@ -373,21 +488,12 @@ def _try_increment_cloud_usage(mcp_calls: int, source_db: str | None = None) -> 
             return
         from infra_cloud.store import CloudStateStore
         store = CloudStateStore(cloud_db)
-        # Resolve deployment_id by matching source_db against deployments
-        deps = store.list_deployments()
-        matched = False
-        for dep in deps:
+        src_resolved = _P(source_db).resolve()
+        for dep in store.list_deployments():
             dep_db = dep.get("db_path", "")
-            if dep_db and source_db and _P(dep_db).resolve() == _P(source_db).resolve():
+            if dep_db and _P(dep_db).resolve() == src_resolved:
                 store.increment_usage(dep["deployment_id"], mcp_calls=mcp_calls)
-                matched = True
                 break
-        # Fallback: if no deployment matched, increment for all active deployments
-        if not matched:
-            for dep in deps:
-                dep_db = dep.get("db_path", "")
-                if dep_db and _P(dep_db).exists():
-                    store.increment_usage(dep["deployment_id"], mcp_calls=mcp_calls)
     except Exception:
         pass  # metering must never break the audit pipeline
 
@@ -472,12 +578,15 @@ def enqueue_audit(
     }
     global _PENDING
     with _PENDING_COND:
+        gen = _AUDIT_GENERATION
         _PENDING += 1
+    row["_gen"] = gen
     try:
         _AUDIT_QUEUE.put_nowait(row)
     except queue.Full:
         with _PENDING_COND:
-            _PENDING -= 1
+            if gen == _AUDIT_GENERATION:
+                _PENDING = max(0, _PENDING - 1)
             _PENDING_COND.notify_all()
         logger.debug(
             "audit queue full (%d entries), dropping row for %s",

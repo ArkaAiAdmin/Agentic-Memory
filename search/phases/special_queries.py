@@ -141,8 +141,8 @@ def _counting_phase(
                             existing_ids.add(r[0])
                             new_results.append(r)
                     return new_results[:limit]
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("counting ledger lookup failed: %s", exc)
 
         safe_target = target.replace('"', '""')
         try:
@@ -386,8 +386,8 @@ def _temporal_compare(
                             if not any(r[0] == nr[0] for nr in new_res):
                                 new_res.append(r)
                         return new_res[:limit]
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.debug("temporal relative-date lookup failed: %s", exc)
 
     # Detect temporal comparison / ordering / recency patterns
     _TC_ORDERING_PATTERNS = [
@@ -576,8 +576,8 @@ def _temporal_compare(
                             if r[0] != m_row[0]:
                                 new_results.append(r)
                         return new_results[:limit]
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("temporal ledger lookup failed: %s", exc)
 
             safe_target = target.replace('"', '""')
             try:

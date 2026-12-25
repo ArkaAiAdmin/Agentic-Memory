@@ -13,8 +13,6 @@ import threading
 import time
 from typing import TYPE_CHECKING, Any
 
-from agentic_memory.client import MemoryClient
-
 logger = logging.getLogger(__name__)
 
 
@@ -426,7 +424,7 @@ class KGBeliefsMixin:
                         mem_id, mem_meta = mem_to_unpin
                         caller_id = getattr(self, "_principal_id", None) or "ami"
                         with temporary_agent_context(caller_id, principal_id=getattr(self, "_principal_id", None), tenant_id=tenant_id):
-                            MemoryClient(db_path=self.server.db_path).update(
+                            _srv().MemoryClient(db_path=self.server.db_path).update(
                                 mem_id,
                                 pinned=False,
                                 metadata=mem_meta,

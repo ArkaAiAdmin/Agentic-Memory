@@ -547,7 +547,7 @@ _CODE_MODULES = re.compile(
     r"(crdt/|save/|search/|infra/|knowledge_graph/|fact/|cron/|hooks/|background/"
     r"|mcp_[a-z]+\.py|memory_[a-z]+\.py|pipeline\.py|orchestrator\.py"
     r"|migration_runner\.py|rate_limiter\.py"
-    r"|skill_extractor\.py|session_manager\.py|memory_common\.py"
+    r"|skill_extractor\.py|session_manager\.py"
     r"|rebuild_index\.py|rebuild_vec_index\.py|consolidate_facts\.py"
     r"|tier_migration\.py|rewrite_links\.py|spaced_repetition\.py"
     r"|neural_forget\.py|consolidation\.py|context_monitor\.py"

@@ -506,7 +506,7 @@ class TestGetSchemaVersion(unittest.TestCase):
 # =========================================================================
 
 
-class TestLiveHealth(unittest.TestCase):
+class TestRunHealthChecks(unittest.TestCase):
     """``_run_health_checks()`` returns a list of health-check dicts."""
 
     @patch.object(dashboard, "_table_status", return_value=("ok", "1 rows"))
@@ -544,7 +544,7 @@ class TestLiveHealth(unittest.TestCase):
         self.assertEqual(len(kg_checks), 1)
         self.assertIn(kg_checks[0]["status"], ("ok", "warning", "error", "info"))
 
-    def test_includes_drift_alarms_check(self) -> None:
+    def test_includes_core_subsystem_checks(self) -> None:
         """All core subsystem health checks are returned."""
         result = dashboard._run_health_checks()
         check_names = {c["name"] for c in result}

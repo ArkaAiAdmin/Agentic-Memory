@@ -16,6 +16,7 @@ resolved lazily.
 import logging
 logger = logging.getLogger(__name__)
 
+import importlib
 import json
 import os
 import sqlite3
@@ -32,9 +33,6 @@ from mcp_surface.mcp_common import _err, ErrorCode, classify_exception
 _local_tools: dict | None = None
 _domain_tools: dict | None = None
 _maintenance_op_cls = None
-
-
-import importlib
 
 # Declarative lazy-load tables: (module_path, (attr_name, ...))
 # Replaces duplicate manual import + dict boilerplate across local/domain tools.

@@ -16,6 +16,6 @@ if __name__ in sys.modules:
 
 if __name__ == "__main__":
     import runpy
-    _MAIN = str(Path(__file__).resolve().parent / "kg" / "contradiction_detector.py")
+    _MAIN = str(Path(__file__).resolve().parent / "knowledge_graph" / "contradiction_detector.py")
     sys.argv[0] = _MAIN
     runpy.run_path(_MAIN, run_name="__main__")

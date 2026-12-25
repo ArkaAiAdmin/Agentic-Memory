@@ -20,10 +20,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional
 from urllib.parse import parse_qs, unquote, urlparse
 
-from agentic_memory.client import MemoryClient
 from agentic_memory.exceptions import ValidationError
-
-from infra.db_migrations import SCHEMA_VERSION
 
 logger = logging.getLogger(__name__)
 
@@ -182,7 +179,7 @@ def _write_kernel_discovery(port: int, token: str, pid: int) -> Optional[Path]:
             "token": token,
             "pid": pid,
             "package_version": _srv().PACKAGE_VERSION,
-            "schema_version": SCHEMA_VERSION,
+            "schema_version": _srv().SCHEMA_VERSION,
             "started_at": int(time.time()),
         }
 
@@ -240,7 +237,7 @@ class MemoriesMixin:
         journal_pending = 0
         dead_letter = 0
         try:
-            client = MemoryClient(db_path=self.server.db_path)
+            client = _srv().MemoryClient(db_path=self.server.db_path)
             note_count = client.stats(tenant_id="default").memories
         except Exception as _wp_exc:
             logger.warning("_handle_health probe failed: %s", _wp_exc)
@@ -343,7 +340,7 @@ class MemoriesMixin:
             self._write_json({
                 "status": "unhealthy",
                 "package_version": _srv().PACKAGE_VERSION,
-                "schema_version": SCHEMA_VERSION,
+                "schema_version": _srv().SCHEMA_VERSION,
                 "db_ok": False,
                 "db_path": db_path_str,
                 "journal_pending": journal_pending,
@@ -359,7 +356,7 @@ class MemoriesMixin:
             {
                 "status": status,
                 "package_version": _srv().PACKAGE_VERSION,
-                "schema_version": SCHEMA_VERSION,
+                "schema_version": _srv().SCHEMA_VERSION,
                 "db_ok": True,
                 "db_path": db_path_str,
                 "journal_pending": journal_pending,
@@ -400,7 +397,7 @@ class MemoriesMixin:
             category = query_params.get("category", [""])[0] or ""
             project = query_params.get("project", [""])[0] or ""
             tenant_id = self._resolve_tenant_id()
-            client = MemoryClient(db_path=self.server.db_path)
+            client = _srv().MemoryClient(db_path=self.server.db_path)
             fetched = client.list(
                 limit=limit + 1,
                 offset=offset,
@@ -466,7 +463,7 @@ class MemoriesMixin:
             from agent_context import temporary_agent_context
             effective_agent_id = principal_id or os.environ.get("MEMORY_AGENT_ID") or "ami"
             with temporary_agent_context(effective_agent_id, principal_id=principal_id, tenant_id=tenant_id):
-                client = MemoryClient(db_path=self.server.db_path)
+                client = _srv().MemoryClient(db_path=self.server.db_path)
                 results = client.search(
                     query,
                     limit=limit,
@@ -544,7 +541,7 @@ class MemoriesMixin:
             from agent_context import temporary_agent_context
             effective_agent_id = principal_id or os.environ.get("MEMORY_AGENT_ID") or "ami"
             with temporary_agent_context(effective_agent_id, principal_id=principal_id, tenant_id=tenant_id):
-                client = MemoryClient(db_path=self.server.db_path)
+                client = _srv().MemoryClient(db_path=self.server.db_path)
                 results = client.search(
                     query,
                     limit=limit,
@@ -595,7 +592,7 @@ class MemoriesMixin:
             if not self._authorize(principal_id, "read", "memory", str(self.server.db_path), tenant_id=tenant_id):
                 self._error("Forbidden: missing authorization to read stats", 403)
                 return
-            client = MemoryClient(db_path=self.server.db_path)
+            client = _srv().MemoryClient(db_path=self.server.db_path)
             stats = client.stats(tenant_id=tenant_id)
             self._write_json({
                 "memories": stats.memories,
@@ -896,7 +893,7 @@ class MemoriesMixin:
                 return 201, cached
 
         with getattr(self.server, "_db_lock", threading.Lock()):
-            client = MemoryClient(db_path=self.server.db_path)
+            client = _srv().MemoryClient(db_path=self.server.db_path)
             save_extra: dict[str, Any] = {}
             if metadata is not None:
                 save_extra["metadata"] = metadata
@@ -1014,7 +1011,7 @@ class MemoriesMixin:
                 return 200, cached
 
         with getattr(self.server, "_db_lock", threading.Lock()):
-            client = MemoryClient(db_path=self.server.db_path)
+            client = _srv().MemoryClient(db_path=self.server.db_path)
             updated = client.update(
                 note_id,
                 content=content,
@@ -1105,7 +1102,7 @@ class MemoriesMixin:
                 return int(cached.get("_status", 200)), {"success": True}
 
         with temporary_agent_context(principal_id):
-            client = MemoryClient(db_path=self.server.db_path)
+            client = _srv().MemoryClient(db_path=self.server.db_path)
             with getattr(self.server, "_db_lock", threading.Lock()):
                 success = client.delete(note_id, tenant_id=tenant_id)
         if success:
@@ -1291,7 +1288,7 @@ class MemoriesMixin:
             if not self._authorize(principal_id, "admin", "memory", str(self.server.db_path), tenant_id=tenant_id):
                 self._error("Forbidden: clearing memories requires memory:admin", 403)
                 return
-            client = MemoryClient(db_path=self.server.db_path)
+            client = _srv().MemoryClient(db_path=self.server.db_path)
             cleared_count = client.clear(tenant_id=tenant_id)
             self.server.bump_write_epoch()
             self._write_json({"cleared": cleared_count})
@@ -1306,7 +1303,7 @@ class MemoriesMixin:
             if not self._authorize(principal_id, "admin", "ops", str(self.server.db_path), tenant_id=tenant_id):
                 self._error("Forbidden: rebuild requires ops:admin", 403)
                 return
-            client = MemoryClient(db_path=self.server.db_path)
+            client = _srv().MemoryClient(db_path=self.server.db_path)
             client.rebuild(scope="active")
             self.server.bump_write_epoch()
             self._write_json({"success": True})
@@ -1338,7 +1335,7 @@ class MemoriesMixin:
             if not self._authorize(principal_id, "read", "ops", str(self.server.db_path), tenant_id=tenant_id):
                 self._error("Forbidden: integrity check requires ops:read", 403)
                 return
-            client = MemoryClient(db_path=self.server.db_path)
+            client = _srv().MemoryClient(db_path=self.server.db_path)
             report = client.check_integrity(deep=False)
             self._write_json({
                 "success": not report.errors,
@@ -2103,7 +2100,7 @@ class MemoriesMixin:
 
             effective_agent_id = principal_id or os.environ.get("MEMORY_AGENT_ID") or "ami"
             with temporary_agent_context(effective_agent_id, principal_id=principal_id, tenant_id=tenant_id):
-                updated = MemoryClient(db_path=self.server.db_path).update(
+                updated = _srv().MemoryClient(db_path=self.server.db_path).update(
                     note_id,
                     metadata=meta,
                     tenant_id=tenant_id,

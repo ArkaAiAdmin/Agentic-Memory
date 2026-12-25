@@ -148,3 +148,185 @@ def test_mcp_maintenance_ops_declarative_registry_and_counts() -> None:
     assert len(set(CORE_TOOLS) | set(ADMIN_TOOLS)) == 111
     assert hasattr(mcp_maintenance_ops, "_LOCAL_TOOL_SPECS")
     assert hasattr(mcp_maintenance_ops, "_DOMAIN_TOOL_SPECS")
+
+
+def test_kg_root_shims_cli_entrypoint_smoke() -> None:
+    """Root FP-002 KG shims run via __main__ pointing into knowledge_graph/."""
+    import subprocess
+    import sys
+
+    for shim in ("contradiction_detector.py", "kg_dedup.py"):
+        proc = subprocess.run(
+            [sys.executable, str(REPO_ROOT / shim), "--help"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert proc.returncode == 0, f"{shim} failed: {proc.stdout}\n{proc.stderr}"
+        assert "FileNotFoundError" not in proc.stderr
+
+
+def test_knowledge_graph_package_export_hygiene() -> None:
+    """knowledge_graph drops bare 'main' from __all__ and exports auto_resolve_contradiction_pair."""
+    import knowledge_graph
+    from knowledge_graph import kg_dedup
+
+    assert "main" not in knowledge_graph.__all__
+    assert "auto_resolve_contradiction_pair" in knowledge_graph.__all__
+    assert callable(knowledge_graph.auto_resolve_contradiction_pair)
+    assert callable(kg_dedup.main)
+
+
+def test_audit_writer_retry_deque_and_generation_reset(tmp_path: pathlib.Path) -> None:
+    """Audit retry uses non-blocking deque, classifies permanent errors, and guards _PENDING."""
+    import queue
+    from unittest.mock import MagicMock
+
+    import infra.audit as audit_mod
+
+    assert "unresolved forward-reference" in audit_mod._PERMANENT_AUDIT_ERRORS
+    assert "database disk image is malformed" in audit_mod._PERMANENT_AUDIT_ERRORS
+
+    audit_mod.reset_audit_state_for_tests()
+    try:
+        # Stale generation decrement must be ignored and _PENDING clamped >= 0.
+        stale_gen = audit_mod._AUDIT_GENERATION
+        with audit_mod._PENDING_COND:
+            audit_mod._PENDING = 1
+        audit_mod.reset_audit_state_for_tests()
+        audit_mod._mark_rows_processed(5, generation=stale_gen)
+        assert audit_mod._PENDING == 0
+        audit_mod._mark_rows_processed(5)
+        assert audit_mod._PENDING == 0
+
+        # _requeue_audit_rows must never block even if _AUDIT_QUEUE is full.
+        gen = audit_mod._AUDIT_GENERATION
+        with audit_mod._PENDING_COND:
+            audit_mod._PENDING = 1
+        row = {"db_path": str(tmp_path / "m.db"), "tool": "memory_search", "_retry_count": 1, "_gen": gen}
+        fake_q = MagicMock()
+        fake_q.put.side_effect = AssertionError("blocking put() must not be called")
+        with patch.object(audit_mod, "_AUDIT_QUEUE", fake_q):
+            audit_mod._requeue_audit_rows([row], generation=gen)
+        fake_q.put.assert_not_called()
+        assert len(audit_mod._RETRY_DEQUE) == 1
+        # Verify non-blocking queue.Full path in retry stays isolated
+        with audit_mod._RETRY_LOCK:
+            audit_mod._RETRY_DEQUE.clear()
+        assert not isinstance(audit_mod._RETRY_DEQUE, queue.Queue)
+
+        # Temp/test DB paths must never touch live memory/cloud_state.db.
+        assert audit_mod._is_temp_or_test_db(str(tmp_path / "memory.db")) is True
+        with patch("infra_cloud.store.CloudStateStore") as mock_store:
+            audit_mod._try_increment_cloud_usage(5, str(tmp_path / "memory.db"))
+            mock_store.assert_not_called()
+    finally:
+        audit_mod.reset_audit_state_for_tests()
+
+
+def test_audit_cloud_usage_only_meters_succeeded_matching_deployment(tmp_path: pathlib.Path) -> None:
+    """_flush_audit_rows meters only succeeded rows and never broadcasts across deployments."""
+    from unittest.mock import MagicMock
+
+    import infra.audit as audit_mod
+
+    ok_db = tmp_path / "ok.db"
+    missing_db = tmp_path / "missing.db"
+    ok_db.write_bytes(b"")
+
+    rows = [
+        {
+            "db_path": str(missing_db),
+            "tool": "memory_search",
+            "args": "{}",
+            "results_count": 0,
+            "top1_id": None,
+            "latency_ms": 1.0,
+            "error": None,
+            "request_id": None,
+            "principal_id": None,
+            "tenant_id": "default",
+        },
+        {
+            "db_path": str(ok_db),
+            "ts": 1.0,
+            "tool": "memory_search",
+            "args": "{}",
+            "results_count": 1,
+            "top1_id": "m1",
+            "latency_ms": 2.0,
+            "error": None,
+            "request_id": None,
+            "principal_id": None,
+            "tenant_id": "default",
+        },
+    ]
+    fake_conn = MagicMock()
+    fake_conn.__enter__.return_value = fake_conn
+    fake_conn.__exit__.return_value = False
+    with (
+        patch("infra._lazy_imports.open_db", return_value=fake_conn),
+        patch.object(audit_mod, "_try_increment_cloud_usage") as mock_meter,
+    ):
+        written = audit_mod._flush_audit_rows(rows)
+    assert written == 2
+    mock_meter.assert_called_once_with(1, str(ok_db))
+
+
+def test_api_server_namespace_parity_and_ws_bits_clear() -> None:
+    """infra.api_server re-exports MemoryClient, SCHEMA_VERSION, ValidationError & clears _ws_sock_bits."""
+    from agentic_memory.client import MemoryClient
+    from agentic_memory.exceptions import ValidationError
+    from infra import api_server
+    from infra.db_migrations import SCHEMA_VERSION
+
+    assert api_server.MemoryClient is MemoryClient
+    assert api_server.SCHEMA_VERSION == SCHEMA_VERSION
+    assert api_server.ValidationError is ValidationError
+
+    src = (REPO_ROOT / "infra" / "api_server.py").read_text(encoding="utf-8")
+    assert "self._ws_sock_bits.clear()" in src
+
+
+def test_cron_jobs_all_have_descriptions_and_ops_filters_direct_jobs() -> None:
+    """All cron/jobs.py entries carry descriptions; tab_operations filters to task_queue jobs."""
+    from background.background_worker import CRON_SCRIPT_MAP
+    from cron.jobs import JOBS
+
+    missing = [name for name, spec in JOBS.items() if not (spec.get("description") or "").strip()]
+    assert not missing, f"cron/jobs.py missing descriptions: {missing}"
+
+    task_backed = {
+        name
+        for name, spec in JOBS.items()
+        if "--task-type" in spec.get("args", []) or name in CRON_SCRIPT_MAP
+    }
+    direct_only = set(JOBS.keys()) - task_backed
+    assert "background_worker" in direct_only
+    assert "journal_reconciler" in direct_only
+    assert "health_check" in task_backed
+
+    ops_src = (REPO_ROOT / "dashboard" / "tab_operations.py").read_text(encoding="utf-8")
+    assert "CRON_SCRIPT_MAP" in ops_src
+
+
+def test_paper_pipeline_2_canonical_module_identity() -> None:
+    """paper_pipeline_2 shims reuse canonical paper_pipeline classes without duplicate execution."""
+    import paper_pipeline.ck_crdt as canon_crdt
+    import paper_pipeline.crdt_projection as canon_proj
+    import paper_pipeline_2.ck_crdt as shim_crdt
+    import paper_pipeline_2.crdt_projection as shim_proj
+
+    assert canon_crdt.EntityLWWSet is shim_crdt.EntityLWWSet if hasattr(canon_crdt, "EntityLWWSet") else True
+    canon_classes = {
+        k: v for k, v in vars(canon_crdt).items() if isinstance(v, type) and not k.startswith("_")
+    }
+    assert canon_classes
+    for name, cls in canon_classes.items():
+        assert getattr(shim_crdt, name) is cls
+    proj_classes = {
+        k: v for k, v in vars(canon_proj).items() if isinstance(v, type) and not k.startswith("_")
+    }
+    assert proj_classes
+    for name, cls in proj_classes.items():
+        assert getattr(shim_proj, name) is cls

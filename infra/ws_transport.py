@@ -17,8 +17,6 @@ import zlib
 from typing import TYPE_CHECKING, Any, Optional
 from urllib.parse import parse_qs, urlparse
 
-from agentic_memory.client import MemoryClient
-
 logger = logging.getLogger(__name__)
 
 
@@ -458,7 +456,7 @@ class WebSocketHandlerMixin:
                             query = req.get("query", "")
                             limit = req.get("limit", 10)
                             ws_tenant = self._resolve_tenant_id()
-                            client = MemoryClient(db_path=self.server.db_path)
+                            client = _srv().MemoryClient(db_path=self.server.db_path)
                             res = client.search(query, limit=limit, tenant_id=ws_tenant)
 
                             # Serialize results

@@ -292,8 +292,8 @@ def reconcile_orphan_files(
     After this runs, no partial memory survives a crash: either the DB
     row and ``.md`` both exist, or neither does.
     """
-    backward = recover_orphan_files(db_path, memory_root, dry_run=dry_run)
-    forward = reap_forward_orphan_files(db_path, memory_root, dry_run=dry_run)
+    backward = _diag().recover_orphan_files(db_path, memory_root, dry_run=dry_run)
+    forward = _diag().reap_forward_orphan_files(db_path, memory_root, dry_run=dry_run)
     return {
         "backward_recovered": backward.get("recovered", []),
         "backward_failed": backward.get("failed", []),

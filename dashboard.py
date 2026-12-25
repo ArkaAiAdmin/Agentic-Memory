@@ -6,7 +6,13 @@
 #     venv/bin/streamlit run dashboard.py
 import logging
 import os
-os.environ["DASHBOARD_ALLOW_LOCAL_FALLBACK"] = "1"
+
+from dashboard.login import is_auth_enabled
+
+if is_auth_enabled():
+    os.environ.pop("DASHBOARD_ALLOW_LOCAL_FALLBACK", None)
+else:
+    os.environ["DASHBOARD_ALLOW_LOCAL_FALLBACK"] = "1"
 
 import streamlit as st
 

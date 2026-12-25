@@ -1202,12 +1202,12 @@ class _SyncHandler(BaseHTTPRequestHandler):
         if not self._check_request_tenant(query=query):
             return None
 
-        raw_since = query.get("since", [""])[0] or ""
+        raw_since = (query.get("since", [""])[0] or "").strip()
         if require_since and not raw_since:
             self._error("'since' query parameter is required (ISO-8601 or unix epoch)")
             return None
         since: Optional[int] = None
-        if raw_since.strip():
+        if raw_since:
             since = self._parse_since(raw_since)
             if since is None:
                 self._error(
@@ -1281,7 +1281,9 @@ class _SyncHandler(BaseHTTPRequestHandler):
         if parsed is None:
             return
         since_epoch, limit = parsed
-        assert since_epoch is not None
+        if since_epoch is None:
+            self._error("'since' query parameter is required (ISO-8601 or unix epoch)")
+            return
         try:
             _epoch_to_utc_iso(since_epoch)
             since_lower = (

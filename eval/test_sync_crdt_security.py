@@ -710,6 +710,11 @@ def test_b001_crdt_changes_missing_since_returns_400(sync_env: dict) -> None:
     assert status == 400, raw
 
 
+def test_b001_crdt_changes_whitespace_since_returns_400(sync_env: dict) -> None:
+    status, _headers, raw = _http_call(sync_env["port"], "GET", "/crdt/changes?since=%20")
+    assert status == 400, raw
+
+
 # ---------------------------------------------------------------------------
 # (g) SEC-010 (F-019): Cross-tenant pushes return 403
 # ---------------------------------------------------------------------------

@@ -54,6 +54,9 @@ from knowledge_graph.contradiction_detector import (  # noqa: F401
     split_segments,
     split_sentences,
 )
+from knowledge_graph.contradiction_resolver import (
+    auto_resolve_contradiction_pair,
+)
 from knowledge_graph.kg_crdt import (  # noqa: F401
     EdgeOp,
     EntityOp,
@@ -68,7 +71,6 @@ from knowledge_graph.kg_crdt import (  # noqa: F401
 from knowledge_graph.kg_dedup import (  # noqa: F401
     compute_semantic_merge_candidates,
     dedup_entities,
-    main,
     merge_entities,
 )
 from knowledge_graph.kg_traversal import (  # noqa: F401
@@ -111,6 +113,8 @@ __all__ = [
     "split_sentences",
     "significant_words",
     "classify_operation",
+    # contradiction_resolver
+    "auto_resolve_contradiction_pair",
     # kg_crdt
     "EntityOp",
     "EdgeOp",
@@ -125,7 +129,6 @@ __all__ = [
     "dedup_entities",
     "compute_semantic_merge_candidates",
     "merge_entities",
-    "main",
     # kg_traversal
     "find_shortest_path",
     "find_neighbors",
@@ -141,7 +144,7 @@ def __getattr__(name: str):
         if _KG_ENABLED_CACHE is not None:
             return _KG_ENABLED_CACHE
         try:
-            from config import get_config
+            from infra.config import get_config
 
             _KG_ENABLED_CACHE = bool(getattr(get_config(), "knowledge_graph", True))
         except Exception as e:

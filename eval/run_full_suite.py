@@ -25,7 +25,7 @@ import tempfile
 import threading
 import time
 import xml.etree.ElementTree as ET
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -49,9 +49,15 @@ _ISOLATE_PATTERN = re.compile(
 )
 _TIMING_LINE_RE = re.compile(r"^\s*([0-9]+\.[0-9]+)s\s*\|\s*(\S+)\s*\|")
 
-_SHARD_TIMEOUT_S = 180
+_SHARD_TIMEOUT_S = 75
 _ISOLATED_TIMEOUT_S = 180
 _SUITE_DEADLINE_S = 600
+_HEAVY_ISOLATED_FILES = frozenset({
+    "test_multiwriter_reconciler_fleet.py",
+    "test_write_contention_no_spin.py",
+    "test_soft_delete.py",
+    "test_save_pipeline_behavioral.py",
+})
 
 _template_db: Path | None = None
 _template_db_dir: Path | None = None
@@ -120,6 +126,8 @@ def _build_base_env() -> dict[str, str]:
 
 def _needs_isolation(test_file: Path) -> bool:
     """Return True if *test_file* requests native/process isolation."""
+    if test_file.name in _HEAVY_ISOLATED_FILES:
+        return True
     try:
         text = test_file.read_text(encoding="utf-8", errors="ignore")
     except OSError:
@@ -298,35 +306,29 @@ from pathlib import Path
 
 _LAST_MODULE = None
 _MOD_COUNTER = 0
-_BASE_ENV_KEYS = (
-    "AGENTIC_MEMORY_DIR",
-    "MEMORY_CONFIG_DIR",
-    "MEMORY_AUTH_MODE",
-    "MEMORY_ASYNC_AUTOSAVE",
-    "MEMORY_WRITE_QUEUE_IDLE_S",
-    "MEMORY_WRITE_QUEUE_RESP_TIMEOUT_S",
-    "MEMORY_RERANKER_DISABLED",
-    "MEMORY_FAIL_ON_INTEGRITY_DRIFT",
-    "MEMORY_AUTO_SAVE_DISABLED",
-    "MEMORY_DB_FLOCK",
-    "MEMORY_LLM_EXTRACTION",
-    "MEMORY_SYNC_TOKEN",
-    "MEMORY_SYNC_ALLOW_UNAUTHENTICATED_LOOPBACK",
-)
 _BASE_ENV = None
 _WORKER_DIR = Path(os.environ.get("_AMI_SHARD_DIR", "."))
 _TEMPLATE_DB = Path(os.environ.get("_AMI_TEMPLATE_DB", ""))
 
 
-def _capture_base_env() -> dict[str, str | None]:
+def _capture_base_env() -> dict[str, str]:
     global _BASE_ENV
     if _BASE_ENV is None:
-        _BASE_ENV = {k: os.environ.get(k) for k in _BASE_ENV_KEYS}
+        env = dict(os.environ)
+        # Merge eval/conftest.py _TEST_ENV_VARS (applied in a session-scoped
+        # autouse fixture that runs after pytest_sessionstart).
+        for mod_name, mod in list(sys.modules.items()):
+            if mod_name == "conftest" or mod_name.endswith(".conftest"):
+                test_vars = getattr(mod, "_TEST_ENV_VARS", None)
+                if isinstance(test_vars, dict):
+                    for k, v in test_vars.items():
+                        env.setdefault(k, str(v))
+        _BASE_ENV = env
     return _BASE_ENV
 
 
 def pytest_sessionstart(session):
-    # Capture after conftest.py sets suite defaults (e.g. MEMORY_AUTH_MODE=open).
+    # Capture full environment after conftest.py import + _TEST_ENV_VARS.
     _capture_base_env()
 
 
@@ -347,47 +349,100 @@ def _reset_between_modules(mod_path: str) -> None:
             except Exception:
                 pass
 
-    # 1b. Recover stranded infra.audit._PENDING between modules when a prior
-    # module left the audit writer stalled (even while the daemon thread stays
-    # alive), otherwise conftest teardown's flush_audit(timeout=2.0) burns 2.0s
-    # on every subsequent test in the shard. A 0.5s drain window gives all
-    # healthy in-flight audit writes >100x headroom before resetting.
+    # 1b. Drain & generation-reset infra.audit so stalled prior tests never
+    # poison later modules or drive _PENDING negative.
     audit_mod = sys.modules.get("infra.audit")
     if audit_mod is not None:
         flush_fn = getattr(audit_mod, "flush_audit", None)
         if callable(flush_fn):
             try:
-                drained = bool(flush_fn(timeout=0.5))
+                flush_fn(timeout=0.5)
             except Exception:
-                drained = True
-            if not drained:
-                cond = getattr(audit_mod, "_PENDING_COND", None)
-                q = getattr(audit_mod, "_AUDIT_QUEUE", None)
-                if q is not None:
-                    while True:
-                        try:
-                            q.get_nowait()
-                        except Exception:
-                            break
-                if cond is not None:
-                    try:
-                        with cond:
-                            audit_mod._PENDING = 0
-                            cond.notify_all()
-                    except Exception:
-                        pass
-
-    # 2. Restore shard-level env defaults captured after conftest initialization.
-    base_env = _capture_base_env()
-    for key, val in base_env.items():
-        if val is None:
-            os.environ.pop(key, None)
+                pass
+        reset_audit = getattr(audit_mod, "reset_audit_state_for_tests", None)
+        if callable(reset_audit):
+            try:
+                reset_audit()
+            except Exception:
+                pass
         else:
-            os.environ[key] = val
+            cache = getattr(audit_mod, "_AGENT_PRINCIPAL_CACHE", None)
+            if isinstance(cache, dict):
+                cache.clear()
 
-    # 3. Give each test module its own fresh DB cloned from the immutable template.
+    # 1c. Reset cached in-process singletons that leak across sibling modules.
+    cfg_mod = sys.modules.get("infra.config")
+    if cfg_mod is not None:
+        reset_cfg = getattr(cfg_mod, "reset_config", None)
+        if callable(reset_cfg):
+            try:
+                reset_cfg()
+            except Exception:
+                pass
+        toml_cache = getattr(cfg_mod, "_TOML_CACHE", None)
+        if isinstance(toml_cache, dict):
+            toml_cache.clear()
+
+    ctx_mod = sys.modules.get("agent_context")
+    if ctx_mod is not None:
+        clear_agent = getattr(ctx_mod, "clear_agent", None)
+        if callable(clear_agent):
+            try:
+                clear_agent()
+            except Exception:
+                pass
+
+    for up_name in ("user_profile", "search.user_profile"):
+        up_mod = sys.modules.get(up_name)
+        if up_mod is not None:
+            inv_up = getattr(up_mod, "invalidate_user_profile_cache", None)
+            if callable(inv_up):
+                try:
+                    inv_up()
+                except Exception:
+                    pass
+
+    kg_mod = sys.modules.get("knowledge_graph")
+    if kg_mod is not None:
+        for fn_name in ("_clear_kg_enabled_cache", "clear_graph_cache", "clear_extraction_cache"):
+            fn = getattr(kg_mod, fn_name, None)
+            if callable(fn):
+                try:
+                    fn()
+                except Exception:
+                    pass
+
+    orch_mod = sys.modules.get("search.orchestrator")
+    if orch_mod is not None:
+        clear_orch = getattr(orch_mod, "clear_orchestrator_caches", None)
+        if callable(clear_orch):
+            try:
+                clear_orch()
+            except Exception:
+                pass
+
+    # 2. Snapshot-restore the FULL os.environ dict captured after conftest init.
+    base_env = _capture_base_env()
+    current_test = os.environ.get("PYTEST_CURRENT_TEST")
+    for key in list(os.environ.keys()):
+        if key not in base_env and key != "PYTEST_CURRENT_TEST":
+            os.environ.pop(key, None)
+    for key, val in base_env.items():
+        if key == "PYTEST_CURRENT_TEST":
+            continue
+        if os.environ.get(key) != val:
+            os.environ[key] = val
+    if current_test is not None:
+        os.environ["PYTEST_CURRENT_TEST"] = current_test
+
+    # 3. Allocate a fresh per-module directory & template DB clone.
+    mod_dir = _WORKER_DIR / f"mod_{_MOD_COUNTER}"
+    mod_dir.mkdir(parents=True, exist_ok=True)
+    os.environ["AGENTIC_MEMORY_DIR"] = str(mod_dir)
+    os.environ["MEMORY_CONFIG_DIR"] = str(mod_dir)
+    os.environ["TMPDIR"] = str(mod_dir)
     if _TEMPLATE_DB.exists():
-        mod_db = _WORKER_DIR / f"mod_{_MOD_COUNTER}.db"
+        mod_db = mod_dir / "memory.db"
         for suffix in ("-wal", "-shm"):
             Path(f"{mod_db}{suffix}").unlink(missing_ok=True)
         shutil.copyfile(_TEMPLATE_DB, mod_db)
@@ -430,6 +485,7 @@ def _run_pytest_batch(
         plugin_args = ["-p", "_ami_shard_isolation"]
 
     marker_args = [] if include_slow else ["-m", "not slow"]
+    per_test_timeout = 30 if len(files) > 1 else 60
     cmd = [
         str(VENV_PYTHON),
         "-m",
@@ -441,7 +497,7 @@ def _run_pytest_batch(
         "no:faulthandler",
         *plugin_args,
         *marker_args,
-        "--timeout=60",
+        f"--timeout={per_test_timeout}",
         "--timeout-method=thread",
         "--tb=line",
         "-q",
@@ -535,9 +591,9 @@ def main() -> int:
         else:
             shardable_files.append(f)
 
-    # Balance shardable files across persistent worker shards (leaving room
-    # for isolated files when present).
-    num_shards = max_workers
+    # Balance shardable files into smaller work-stealing micro-shards
+    # (~12-15 files/shard) so slow files cannot block an entire 69-file shard.
+    num_shards = min(len(shardable_files), max_workers * 5) if shardable_files else 0
     batches: list[tuple[list[Path], int]] = []
     for shard in _pack_shards(shardable_files, num_shards, prior_timings):
         batches.append((shard, _SHARD_TIMEOUT_S))
@@ -654,22 +710,6 @@ def main() -> int:
                 summary["errors"] += ee
                 print(f"  {lbl} ... {status}", flush=True)
 
-    def _run_batch_with_fallback(files: list[Path], timeout_s: int) -> None:
-        res = _run_pytest_batch(files, base_env, include_slow, timeout_s)
-        # If a multi-file shard crashed with a signal or timed out, rerun files
-        # individually so one crashing file cannot hide sibling results.
-        if len(files) > 1 and (res["is_segfault"] or res["timed_out"]):
-            print(
-                f"  [shard fallback] {len(files)} files exited rc={res['rc']} "
-                f"(segfault={res['is_segfault']}, timeout={res['timed_out']}); retrying individually",
-                flush=True,
-            )
-            for f in files:
-                single_res = _run_pytest_batch([f], base_env, include_slow, _ISOLATED_TIMEOUT_S)
-                _record_single_result(single_res)
-            return
-        _record_single_result(res)
-
     def _suite_watchdog() -> None:
         threading.Event().wait(timeout=_SUITE_DEADLINE_S)
         print(f"\nSUITE WATCHDOG: {_SUITE_DEADLINE_S}s elapsed — terminating", flush=True)
@@ -685,28 +725,61 @@ def main() -> int:
 
     try:
         with ThreadPoolExecutor(max_workers=max_workers) as executor:
-            future_to_batch = {
-                executor.submit(_run_batch_with_fallback, batch_files, timeout_s): batch_files
+            pending = {
+                executor.submit(_run_pytest_batch, batch_files, base_env, include_slow, timeout_s): batch_files
                 for batch_files, timeout_s in batches
             }
-            for future in as_completed(future_to_batch, timeout=_SUITE_DEADLINE_S):
-                batch_files = future_to_batch[future]
-                max_wait = (
-                    _ISOLATED_TIMEOUT_S * len(batch_files) + 60
-                    if len(batch_files) > 1
-                    else _ISOLATED_TIMEOUT_S + 60
-                )
-                try:
-                    future.result(timeout=max_wait)
-                except Exception as exc:
-                    for f in batch_files:
-                        lbl = _label_for(f)
-                        worker_errors.append(f"{lbl}: {exc}")
-                        with lock:
-                            failed_names.append(lbl)
-                            failures.append((lbl, f"WORKER ERROR: {exc}"))
-                            summary["errors"] += 1
-                        print(f"  {lbl} ... WORKER ERROR: {exc}", flush=True)
+            while pending:
+                elapsed = time.time() - wall_start
+                remaining = max(1.0, _SUITE_DEADLINE_S - elapsed)
+                done, _ = wait(pending, timeout=remaining, return_when=FIRST_COMPLETED)
+                if not done:
+                    for fut, batch_files in list(pending.items()):
+                        fut.cancel()
+                        for f in batch_files:
+                            lbl = _label_for(f)
+                            worker_errors.append(f"{lbl}: suite deadline exceeded")
+                            with lock:
+                                failed_names.append(lbl)
+                                failures.append((lbl, "WORKER ERROR: suite deadline exceeded"))
+                                summary["errors"] += 1
+                            print(f"  {lbl} ... WORKER ERROR: suite deadline exceeded", flush=True)
+                    pending.clear()
+                    break
+                for future in done:
+                    batch_files = pending.pop(future)
+                    try:
+                        res = future.result()
+                    except Exception as exc:
+                        for f in batch_files:
+                            lbl = _label_for(f)
+                            worker_errors.append(f"{lbl}: {exc}")
+                            with lock:
+                                failed_names.append(lbl)
+                                failures.append((lbl, f"WORKER ERROR: {exc}"))
+                                summary["errors"] += 1
+                            print(f"  {lbl} ... WORKER ERROR: {exc}", flush=True)
+                        continue
+                    # Re-submit timed-out/crashed shard files back to the pool in
+                    # parallel instead of retrying them sequentially on 1 worker.
+                    if len(batch_files) > 1 and (res["is_segfault"] or res["timed_out"]):
+                        print(
+                            f"  [shard fallback] {len(batch_files)} files exited rc={res['rc']} "
+                            f"(segfault={res['is_segfault']}, timeout={res['timed_out']}); "
+                            "retrying individually in parallel",
+                            flush=True,
+                        )
+                        for f in batch_files:
+                            retry_fut = executor.submit(
+                                _run_pytest_batch,
+                                [f],
+                                base_env,
+                                include_slow,
+                                _ISOLATED_TIMEOUT_S,
+                            )
+                            pending[retry_fut] = [f]
+                        continue
+                    _record_single_result(res)
     finally:
         watchdog_thread.join(timeout=0)
         if _template_db_dir and _template_db_dir.exists():
