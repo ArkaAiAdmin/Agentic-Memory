@@ -237,8 +237,7 @@ class TestPredicateFilter:
 
         from reasoning.compile import infer_entailment_chains
         with open_db(db_path_str, timeout=10.0) as db:
-            result = infer_entailment_chains(db, db_path_str, batch_size=200)
-
+            infer_entailment_chains(db, db_path_str, batch_size=200)
         with open_db(db_path_str, timeout=10.0) as db:
             non_entailment_derived = db.execute(
                 "SELECT ec.id FROM entailment_chains ec "
@@ -326,7 +325,7 @@ class TestConceptNaming:
             result = compile_concept(db, db_path_str, memory_ids=ids)
 
         assert result is not None, "compile_concept should return a concept"
-        concept_name = result.get("concept_id", "")
+        result.get("concept_id", "")
         concept_slug = result.get("slug", "")
         assert "python" in concept_slug.lower(), (
             f"Concept slug should derive from 'is_a' object 'Python'; got '{concept_slug}'"

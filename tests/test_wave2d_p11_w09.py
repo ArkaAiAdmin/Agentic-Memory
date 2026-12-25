@@ -1202,7 +1202,6 @@ class TestWave2DR1Fixes(TestCase):
 
     def test_p1_4_external_fts_trigger_upgrade_and_legacy_callers(self):
         from infra.fts import (
-            _create_fts5_table,
             _is_valid_memories_ad,
             _migrate_ensure_fts_triggers,
             migrate_fts5_external_content,

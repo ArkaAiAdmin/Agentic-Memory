@@ -58,9 +58,8 @@ def main() -> int:
                         "SELECT name FROM sqlite_master WHERE type='table' AND name='memory_audit_log'"
                     ).fetchone()
                     if has_table:
-                        page_count = _conn.execute("PRAGMA page_count").fetchone()[0]
-                        page_size = _conn.execute("PRAGMA page_size").fetchone()[0]
-                        # Approximate: audit log typically ~10-20% of DB
+                        _conn.execute("PRAGMA page_count").fetchone()[0]
+                        _conn.execute("PRAGMA page_size").fetchone()[0]                        # Approximate: audit log typically ~10-20% of DB
                         # Use actual table stats if available
                         try:
                             stats = _conn.execute(

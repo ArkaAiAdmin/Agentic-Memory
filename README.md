@@ -2,7 +2,7 @@
 
 [![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
-[![Tests](https://img.shields.io/badge/tests-6,115\+-brightgreen)](#testing)
+[![Tests](https://img.shields.io/badge/tests-5,962\+-brightgreen)](#testing)
 [![Schema](https://img.shields.io/badge/schema-v83-orange.svg)](docs/reference/schema.md)
 [![MCP Tools](https://img.shields.io/badge/MCP-19%20CORE%20tools-purple.svg)](docs/reference/mcp-tools.md)
 [![CRDT Sync](https://img.shields.io/badge/CRDT-field--level%20LWWES-green.svg)](docs/concepts/multi-agent-sync.md)
@@ -31,7 +31,7 @@ graph TD
     D --> G[CQRS + CRDT Multi-Agent Sync]
     A --> H[19 MCP tools]
     A --> I[55 cron scripts -> 1 scheduler]
-    A --> J[9 hooks]
+    A --> J[7 hooks]
     A --> K[Python SDK + TypeScript SDK + REST API]
 ```
 
@@ -130,11 +130,11 @@ retention = sigmoid(w_acc × access + w_surp × surprise + w_imp × importance +
 
 ### Cron Consolidation
 
-39 crontab entries replaced with **1 consolidated scheduler** that runs every 5 minutes, checks which jobs are due by frequency tier, and runs them sequentially.
+**1 consolidated scheduler** runs every 5 minutes, checks which of the 55 scheduled jobs in `cron/jobs.py` are due by frequency tier, and runs them sequentially.
 
 ### System Health Dashboard
 
-`memory_system_health` MCP tool returns green/yellow/red across 6 dimensions with actionable next steps: database, search, worker, crons, auto-save, disk.
+`memory_health_check` MCP tool returns health diagnostics across database, search, worker, crons, auto-save, and disk with actionable next steps.
 
 ---
 
@@ -171,17 +171,16 @@ agentic-memory/
 ├── crdt/                        # Field-level CRDT merge
 ├── fact/                        # Fact extraction + temporal
 ├── background/                  # Daemon + worker + circuit breaker
-├── cron/                        # 47+ cron jobs + consolidated scheduler
-├── hooks/                       # 6 lifecycle hooks
-├── migrations/                  # 57 reversible migrations
-├── eval/                        # 363 test files, 5,703+ test functions
+├── cron/                        # 55 scheduled jobs (cron/jobs.py) + consolidated scheduler
+├── hooks/                       # 7 lifecycle hooks (+ _log_error.py helper)
+├── migrations/                  # 84 reversible migrations
+├── eval/                        # 409 test files, 5,962+ test functions (6,051 collected)
 ├── ts-sdk/                      # TypeScript SDK
-├── mcp_*.py                     # 31 MCP modules
-├── mcp_health.py                # System health MCP tool
-└── dashboard.py                 # Streamlit observability
+├── mcp_surface/                 # 32 MCP modules (mcp_*.py)
+└── dashboard/                   # Streamlit observability package
 ```
 
-**Production stats:** ~147K LOC, 365 test files, 5,735+ test functions, schema v76, 77 reversible migrations, 25 CORE MCP tools, 1 consolidated scheduler, 7 lifecycle hooks.
+**Production stats:** ~156K prod LOC (~321K total), 409 test files, 5,962+ test functions (6,051 collected tests), schema v83, 84 reversible migrations, 19 CORE MCP tools (111 unique total), 1 consolidated scheduler, 7 lifecycle hooks.
 
 ---
 
@@ -231,17 +230,18 @@ curl -X POST http://localhost:9879/api/v1/memories \
 
 ## MCP Server
 
-17 CORE tools always visible to your agent. 95 ADMIN + 3 DEPRECATED behind `memory_maintenance(operation="...")`.
+19 CORE tools always visible to your agent. 92 ADMIN (3 DEPRECATED subset of ADMIN; 111 unique total) behind `memory_maintenance(operation="...")` / `memory_advanced(operation="...")`.
 
 ### CORE Tools
 
 ```
-memory_search         memory_save           memory_delete
-memory_recall         memory_note           memory_learn
-memory_audit          memory_organize       memory_share
-memory_graph          memory_profile        memory_session_start
-memory_advanced       memory_review_beliefs memory_curate_autosave
-memory_health_check   memory_system_health
+memory_search              memory_save                 memory_note
+memory_audit               memory_organize             memory_share
+memory_graph               memory_profile              memory_session_start
+memory_session_end         memory_list_revisions       memory_advanced
+memory_review_beliefs      memory_curate_autosave      memory_health_check
+memory_recall_context      memory_record_ctr_feedback  memory_coordinate
+memory_skills
 ```
 
 ### Setup
@@ -314,7 +314,7 @@ pip install agentic-memory[all]         # Everything
 | Feature | Agentic Memory | Mem0 | Letta | Zep |
 |---------|---------------|------|-------|-----|
 | **Local-first** | Yes | No | No | No |
-| **MCP-native** | 17 CORE tools | No | No | 1 tool |
+| **MCP-native** | 19 CORE tools | No | No | 1 tool |
 | **14-phase search** | Yes | No | No | No |
 | **Temporal KG** | Yes | Partial | No | Yes |
 | **CRDT sync** | Field-level | No | No | No |
@@ -325,7 +325,7 @@ pip install agentic-memory[all]         # Everything
 | **LangChain** | Yes | Yes | Yes | Yes |
 | **CrewAI** | Yes | Yes | Yes | No |
 | **OKF support** | Yes | No | No | No |
-| **Test coverage** | 5,703+ tests | ~500 | ~2,000 | ~300 |
+| **Test coverage** | 6,051 collected tests | ~500 | ~2,000 | ~300 |
 | **License** | Apache 2.0 | Apache 2.0 | Apache 2.0 | Apache 2.0 |
 
 ---

@@ -4,19 +4,19 @@
   "num_core_tools": 19,
   "num_admin_tools": 92,
   "num_deprecated_tools": 3,
-  "num_total_tools": 114,
-  "num_tests": 4431,
-  "num_test_files": 406,
-  "loc_production": 163745,
-  "loc_test": 164323,
-  "loc_total": 328068,
+  "num_total_tools": 111,
+  "num_tests": 6051,
+  "num_test_files": 409,
+  "loc_production": 155877,
+  "loc_test": 165129,
+  "loc_total": 321006,
   "num_cron_scripts": 55,
   "num_tables_visible": 107,
   "num_hooks": 7,
   "num_agents_ported": 6,
   "last_verified": "2026-12-25",
   "num_mcp_modules": 32,
-  "num_test_functions": 5947,
+  "num_test_functions": 5962,
   "provenance": {
     "hard_rule_4_auto_gen_key": "hard_rule_4",
     "hard_rule_6_auto_gen_key": "hard_rule_6",
@@ -26,6 +26,6 @@
     "truth_rank_2": "AGENTS.md hard-rule spans (via agents_md_generator.py -> gen_doc_meta.py)",
     "truth_rank_3": "docs/MCP_SURFACE.md + docs/architecture.md (manual, cross-check via gen_schema_doc.py)",
     "last_meta_regenerated": "2026-12-25",
-    "num_total_tools_note": "120 = len(CORE_TOOLS) + len(ADMIN_TOOLS) + len(DEPRECATED) = 25 + 92 + 3. DEPRECATED tools are a separate tier, not a subset of ADMIN."
+    "num_total_tools_note": "111 unique = len(set(CORE_TOOLS) | set(ADMIN_TOOLS) | set(DEPRECATED)) = 19 CORE + 92 ADMIN (3 DEPRECATED are a subset of ADMIN)."
   }
 }

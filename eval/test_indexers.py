@@ -148,7 +148,11 @@ class TestIndexChunksWrapper(unittest.TestCase):
         from save.indexers import _index_chunks
 
         _index_chunks(self.conn, "test/m1", "Hello. " * 200)
-        # Should not raise
+        exists = self.conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_chunks'"
+        ).fetchone()
+        self.assertIsNotNone(exists)
+        self.assertGreaterEqual(_count_rows(self.conn, "memory_chunks"), 1)
 
     def test_handles_none_content(self):
         _insert_memory(self.conn, "test/m1", "")
@@ -157,7 +161,7 @@ class TestIndexChunksWrapper(unittest.TestCase):
 
         from typing import cast
         _index_chunks(self.conn, "test/m1", cast("str", None))
-        # Should not raise
+        self.assertEqual(_count_rows(self.conn, "memory_chunks"), 1)
 
 
 # =============================================================================
@@ -231,7 +235,10 @@ class TestIndexEmbeddingWrapper(unittest.TestCase):
         from save.indexers import _index_embedding
 
         _index_embedding(self.conn, "test/m1", "content", "general", [], "test/m1.md")
-        # Should not raise
+        exists = self.conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_embeddings'"
+        ).fetchone()
+        self.assertIsNone(exists)
 
     def test_handles_note_without_memories_row(self):
         from save.indexers import _index_embedding
@@ -239,7 +246,7 @@ class TestIndexEmbeddingWrapper(unittest.TestCase):
         _index_embedding(
             self.conn, "test/no-such-note", "content", "general", [], "test.md"
         )
-        # Should not raise — embedding search handles it gracefully
+        self.assertEqual(_count_rows(self.conn, "memory_embeddings"), 1)
 
 
 # =============================================================================

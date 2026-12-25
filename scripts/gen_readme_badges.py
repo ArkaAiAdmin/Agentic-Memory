@@ -40,9 +40,12 @@ def _get_test_count_from_pytest() -> int | None:
             [sys.executable, "-m", "pytest", "--collect-only", "-q", "--no-header", "eval/"],
             capture_output=True, text=True, timeout=120,
         )
-        m = re.search(r"(\d+)\s+tests?\s+collected", result.stdout)
-        if m:
-            return int(m.group(1))
+        if result.returncode != 0:
+            return None
+        for stream in (result.stdout, result.stderr):
+            m = re.search(r"(\d+)\s+tests?\s+collected", stream)
+            if m:
+                return int(m.group(1))
     except Exception:
         pass
     return None
@@ -115,17 +118,29 @@ def _count_cron_scripts() -> int:
 
 
 def _count_hooks() -> int:
-    """Count hook scripts."""
-    return len(list((ROOT / "hooks").glob("*.py")))
+    """Count concrete lifecycle hook scripts (excluding _-prefixed helpers)."""
+    return len([f for f in (ROOT / "hooks").glob("*.py") if not f.stem.startswith("_")])
+
+
+def _count_search_phases() -> int:
+    """Read search pipeline phase count from search/orchestrator.py docstring."""
+    orch = ROOT / "search" / "orchestrator.py"
+    if not orch.is_file():
+        return 0
+    m = re.search(r'"""(\d+)-phase\s', orch.read_text(encoding="utf-8"))
+    return int(m.group(1)) if m else 0
 
 
 def _count_tables() -> int:
-    """Count visible tables from AGENTS.md auto-gen."""
+    """Read visible table count from docs/_meta.json."""
+    import json
     try:
-        text = (ROOT / "AGENTS.md").read_text()
-        m = re.search(r"num_tables_visible.*?(\d+)", text)
-        if m:
-            return int(m.group(1))
+        meta_path = ROOT / "docs" / "_meta.json"
+        if meta_path.is_file():
+            data = json.loads(meta_path.read_text(encoding="utf-8"))
+            val = data.get("num_tables_visible")
+            if isinstance(val, int):
+                return val
     except Exception:
         pass
     return 0
@@ -180,9 +195,8 @@ def main() -> int:
         content,
     )
 
-    # Update search pipeline phase count in Features section
-    # Count phases in the features table
-    phase_count = len(re.findall(r"^\| \d+", content, re.MULTILINE))
+    # Update search pipeline phase count in Features section from orchestrator.py
+    phase_count = _count_search_phases()
     if phase_count > 0:
         content = re.sub(
             r"### Search — \d+-Phase Hybrid Pipeline",

@@ -1,6 +1,5 @@
 """Targeted regression tests for temporal reasoning and solver safety invariants."""
 
-import pytest
 from search.phases.math_aggregator import extract_and_aggregate_quantities
 from search.phases.sequence_solver import solve_sequence_order, _extract_event_phrase_generic
 

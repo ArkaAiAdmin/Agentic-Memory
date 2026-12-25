@@ -36,7 +36,7 @@ Every row names the command that produces the verdict. Run times refer to local 
 | Dimension | Rule | Checked by | Runs at | Rationale |
 |---|---|---|---|---|
 | Types | 0 mypy errors across configured modules | `./venv/bin/python -m mypy --config-file pyproject.toml` | task end, verify, CI | Catches missing imports, bad signatures, and broken refactors independently of tests. |
-| Lint | 0 ruff errors on configured selector (`E722`, `F821`) | `./venv/bin/python -m ruff check . --config pyproject.toml` | every edit, verify, CI | Prevents silent exception swallowing and undefined names. |
+| Lint | 0 ruff errors on configured selector (`E722`, `F821`, `F401`, `F841`, `B006`) | `./venv/bin/python -m ruff check . --config pyproject.toml` | every edit, verify, CI | Prevents silent exception swallowing, undefined names, unused imports/locals, and mutable default arguments. |
 | Rule guards | Exit 0 (worktrees, TODOs, secrets, `AGENTS.md` contract, read-only doc drift, `_meta.json`, `ts-sdk` drift) | `make verify-rules` | task end, pre-commit, verify, CI | Enforces `AGENTS.md` invariants mechanically before merge. |
 | Rule enforcement (AST) | Exit 0; 0 failures across Rules 1–25 (including AST Rule 1/4 detectors) | `./venv/bin/python -m pytest eval/test_rule_enforcement.py -q --tb=short -p no:cacheprovider --timeout=60` | task end, verify, CI | Blocks raw content-table writes, raw `ALTER TABLE`, and contract regressions. |
 | Doc drift (read-only) | Exit 0 without mutating tracked docs | `./venv/bin/python scripts/doc_drift_check.py` | pre-commit, verify, CI | Compares generated output in a temp dir against tracked docs so drift cannot hide behind self-overwrite. |

@@ -14,12 +14,10 @@ Tests are grouped by:
 
 from __future__ import annotations
 
-import os
 import shutil
 import sys
 import tempfile
 
-import pytest
 
 import unittest
 from pathlib import Path

@@ -18,7 +18,7 @@ import time
 import unicodedata
 from collections import OrderedDict
 from pathlib import Path
-from typing import Any, Optional, TYPE_CHECKING, cast
+from typing import Any, Optional, cast
 
 from infra.memory_config import install_root
 
@@ -494,7 +494,6 @@ class EmbeddingSearch:
                 self._model_id = model_id
                 self.is_transformer = False
             elif backend == "sentence-transformers":
-                from sentence_transformers import SentenceTransformer
                 device = os.environ.get("MEMORY_EMBEDDING_DEVICE")
                 st_kwargs: dict[str, Any] = {"revision": model_revision or None}
                 if device:
@@ -536,7 +535,9 @@ class EmbeddingSearch:
                     self.is_transformer = False
                 else:
                     try:
-                        from sentence_transformers import SentenceTransformer
+                        import importlib
+
+                        importlib.import_module("sentence_transformers")
                         self.model = self._load_sentence_transformer_with_fallback(
                             model_id, {}, _local_only
                         )

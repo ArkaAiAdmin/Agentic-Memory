@@ -46,7 +46,6 @@ from typing import TYPE_CHECKING, Optional
 
 from crdt.vv_utils import (
     vv_dominates as dominates,
-    vv_concurrent as concurrent,
     merge_vectors,
     parse_version_vector,
 )

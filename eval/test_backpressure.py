@@ -70,9 +70,9 @@ class TestRejectOld:
     def test_does_not_evict_higher_priority(self, conn):
         h_id = enqueue_task(conn, "high", {"p": "h"}, priority=10)
         l1 = enqueue_task(conn, "low1", {"p": "l1"}, priority=0)
-        l2 = enqueue_task(conn, "low2", {"p": "l2"}, priority=0)
-        l3 = enqueue_task(conn, "low3", {"p": "l3"}, priority=0)
-        l4 = enqueue_task(conn, "low4", {"p": "l4"}, priority=0)
+        enqueue_task(conn, "low2", {"p": "l2"}, priority=0)
+        enqueue_task(conn, "low3", {"p": "l3"}, priority=0)
+        enqueue_task(conn, "low4", {"p": "l4"}, priority=0)
         r = enqueue_task(conn, "low5", {"p": "l5"}, priority=0, max_queue_size=5, reject_policy="reject_old")
         assert isinstance(r, int)
         row = conn.execute("SELECT id FROM task_queue WHERE status='pending' AND id=?", (h_id,)).fetchone()

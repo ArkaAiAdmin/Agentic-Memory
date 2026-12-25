@@ -110,7 +110,7 @@ class TestKeyManager(unittest.TestCase):
             with mock.patch("infra.authlib_sso._now", side_effect=[
                 "2026-01-01T00:00:00Z", "2026-01-01T00:00:02Z"
             ]):
-                k1 = KeyManager.generate(conn)
+                KeyManager.generate(conn)
                 k2 = KeyManager.generate(conn)
             active = KeyManager.get_active(conn)
             self.assertEqual(active["kid"], k2, "should return most recent")

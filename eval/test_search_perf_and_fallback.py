@@ -1,7 +1,6 @@
 """Integration tests for memory search performance and phrase relaxation."""
 
 import time
-from pathlib import Path
 import pytest
 
 from search.orchestrator import search_memories

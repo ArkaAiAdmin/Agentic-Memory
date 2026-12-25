@@ -221,7 +221,7 @@ class TestFinalScoreWithWeights(unittest.TestCase):
 
         now = time.time()
         old_ts = (now - 86400 * 365)
-        new_ts = (now - 86400)
+        (now - 86400)
         base_score = 0.5
         recent_row = (None, None, None, None, _iso(old_ts), None, base_score, None, None, None)
         old_row = (None, None, None, None, _iso(old_ts - 86400 * 365), None, base_score, None, None, None)

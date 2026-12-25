@@ -1,10 +1,8 @@
 """Test that token is reused from .api_token if already present."""
 
-import os
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
 
 
 class TestTokenReuse(unittest.TestCase):

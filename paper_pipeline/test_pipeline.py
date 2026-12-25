@@ -845,8 +845,7 @@ class TestFingerprintStabilityOnMetadataUpdate:
         )
         n_e, n_ed, redirects = project_crdt_to_entities(db)
         assert n_e == 1
-        entities = _canonical_entities(db)
-        # Fingerprint unchanged (stored at inception)
+        _canonical_entities(db)        # Fingerprint unchanged (stored at inception)
         row = db.execute(
             "SELECT fingerprint FROM kg_entities WHERE entity_id = 42"
         ).fetchone()

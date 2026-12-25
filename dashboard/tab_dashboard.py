@@ -48,8 +48,7 @@ def _render_command_palette():
 def _execute_quick_action(action: str):
     """Execute a quick action from the command palette."""
     db_path = str(dashboard.DB)
-    mem_dir = str(dashboard.MEM_DIR)
-
+    str(dashboard.MEM_DIR)
     if action == "check_integrity":
         with st.spinner("Running integrity check..."):
             try:
@@ -189,8 +188,7 @@ def _render_health_panel():
 def _execute_fix(check_name: str):
     """Execute a fix action for a health check."""
     db_path = str(dashboard.DB)
-    mem_dir = str(dashboard.MEM_DIR)
-
+    str(dashboard.MEM_DIR)
     if check_name == "FTS5 Index":
         with st.spinner("Rebuilding FTS5 index..."):
             try:
@@ -370,7 +368,7 @@ def render_dashboard():
     # ── Key Metrics ──────────────────────────────────────────────────────
     n_mem = try_count("memories")
     n_pin = try_count("memories", "pinned=1")
-    n_emb = try_count("memory_embeddings")
+    try_count("memory_embeddings")
     n_ent = try_count("kg_entities")
     n_facts = try_count("kg_facts")
     n_ops_today = try_count("memory_audit_log", "DATE(ts,'unixepoch') = DATE('now')")

@@ -58,12 +58,31 @@ def count_search_phases() -> tuple[int, list[str], list[str]]:
 
 
 def count_tools() -> dict[str, int]:
-    from tool_registry import CORE_TOOLS, ADMIN_TOOLS
+    from tool_registry import ADMIN_TOOLS, CORE_TOOLS, DEPRECATED
+
+    unique_total = len(set(CORE_TOOLS) | set(ADMIN_TOOLS) | set(DEPRECATED))
     return {
-        "total": len(CORE_TOOLS) + len(ADMIN_TOOLS),
+        "total": unique_total,
         "core": len(CORE_TOOLS),
         "admin": len(ADMIN_TOOLS),
+        "deprecated": len(DEPRECATED),
     }
+
+
+def _count_agentic_memory_files() -> int:
+    pkg = Path("agentic_memory")
+    return len(list(pkg.rglob("*.py"))) if pkg.is_dir() else 0
+
+
+def _count_cli_scripts() -> int:
+    import tomllib
+
+    pyproject = Path("pyproject.toml")
+    if not pyproject.is_file():
+        return 0
+    data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+    scripts = data.get("project", {}).get("scripts", {})
+    return len(scripts) if isinstance(scripts, dict) else 0
 
 
 def count_schema_version() -> int:
@@ -98,27 +117,31 @@ def count_cron_scripts() -> int:
 
 def count_hooks() -> int:
     return len([
-        f for f in Path("hooks").glob("memory-*.py")
-        if f.name != "_log_error.py"
+        f for f in Path("hooks").glob("*.py")
+        if not f.stem.startswith("_")
     ])
 
 
 def count_core_save_steps() -> int:
-    """Count save pipeline steps from save/pipeline.py source, not from existing docs."""
-    pipeline_path = Path("save/pipeline.py")
-    if not pipeline_path.exists():
-        # Fallback: check save_pipeline.py shim
-        pipeline_path = Path("save_pipeline.py")
-    if not pipeline_path.exists():
-        return 13
-    content = pipeline_path.read_text()
-    # Count step markers in the pipeline docstring or inline comments
-    # The canonical pipeline has explicit step numbering in comments
-    steps = re.findall(r'#\s*Step\s+(\d+)', content, re.IGNORECASE)
-    if steps:
-        return max(int(s) for s in steps)
-    # Fallback: count _run_post_save_hooks call sites or explicit index operations
-    return 13
+    """Count the documented canonical save pipeline steps."""
+    return len(_SAVE_PIPELINE_STEPS)
+
+
+_SAVE_PIPELINE_STEPS: tuple[str, ...] = (
+    "Lock acquire",
+    "Compute tier + PRAGMA setup",
+    "Upsert memory row (DB + tier inline)",
+    "CRDT version bump (legacy; gated by `legacy_note_crdt` flag)",
+    "Index backlinks (wiki-style)",
+    "Index chunks",
+    "Index embedding",
+    "Index KG (entities + edges)",
+    "Index facts (SPO triples)",
+    "Auto semantic backlinks (FTS overlap)",
+    "Auto FTS backlinks",
+    "Adaptive retention index",
+    "Enrich context + commit + post-hooks (fitness recalc + background tasks)",
+)
 
 
 # ---------------------------------------------------------------------------
@@ -157,6 +180,8 @@ def generate_doc() -> str:
     n_phases, phase_nums, phase_names = count_search_phases()
 
     save_steps = count_core_save_steps()
+    n_sdk_files = _count_agentic_memory_files()
+    n_cli_scripts = _count_cli_scripts()
 
     # Build phase arrow from actual names if available
     if phase_names:
@@ -217,19 +242,7 @@ runs the following **{n_phases} phases** in order:
 The canonical write path (`save_memory` → `_upsert_memory_row` +
 `_run_post_save_hooks`) runs the following **{save_steps} steps** in order:
 
-1. Lock acquire
-2. Compute tier + PRAGMA setup
-3. Upsert memory row (DB + tier inline)
-4. CRDT version bump (legacy; gated by `legacy_note_crdt` flag)
-5. Index backlinks (wiki-style)
-6. Index chunks
-7. Index embedding
-8. Index KG (entities + edges)
-9. Index facts (SPO triples)
-10. Auto semantic backlinks (FTS overlap)
-11. Auto FTS backlinks
-12. Adaptive retention index
-13. Enrich context + commit + post-hooks (fitness recalc + background tasks)
+{_numbered_list(list(_SAVE_PIPELINE_STEPS))}
 
 ## Module Map
 
@@ -237,10 +250,10 @@ The canonical write path (`save_memory` → `_upsert_memory_row` +
 
 ```
 agentic-memory/                    # Repo root
-├── agentic_memory/                # Python package (pip installable; 2 files)
+├── agentic_memory/                # Python package (pip installable; {n_sdk_files} .py files)
 │   ├── __init__.py                 # Re-exports Memory, AgentMemory, main
 │   └── __main__.py                 # python -m agentic_memory
-├── cli.py                          # 11 CLI entry points
+├── cli.py                          # {n_cli_scripts} CLI entry points (pyproject.toml [project.scripts])
 ├── memory_mcp.py                   # MCP server (thin orchestrator)
 ├── save_pipeline.py                # Write path shim → save/
 ├── save/                           # Write path subpackage
@@ -257,8 +270,7 @@ agentic-memory/                    # Repo root
 │   ├── scoring.py                  # RRF fusion, temporal decay, CTR
 │   ├── synthesis.py                # BB1/BB2 synthesis
 │   ├── chunk_index.py              # Chunk search, Graph-RAG expansion
-│   ├── instrumentation.py          # Timing/log/observability
-│   └── orchestrator.py             # search_memories + {len(phase_names)}-phase search
+│   └── orchestrator.py             # search_memories + {n_phases}-phase search
 ├── backfill_all.py                 # Audit pipeline shim → backfill/
 ├── backfill/                       # Audit pipeline subpackage
 │   ├── __init__.py                 # Public API
@@ -269,7 +281,7 @@ agentic-memory/                    # Repo root
 │   ├── auto_save.py                # Core auto-save logic
 │   ├── background_worker.py        # Task queue worker (flock-protected)
 │   └── ...
-├── knowledge_graph.py              # Entity extraction
+├── knowledge_graph/                # Entity extraction + graph search subpackage
 ├── fact_extraction.py              # SPO triple extraction
 ├── kg_dedup.py                     # Entity deduplication
 ├── contradiction_detector.py       # Conflict detection
@@ -278,7 +290,7 @@ agentic-memory/                    # Repo root
 ├── memory_common.py                # Shared utilities (connection pool, flock)
 ├── db.py                           # Connection pool with tenant routing
 ├── migration_runner.py             # Schema migrations (current v{version})
-└── ... ({_module_count()} modules total)
+└── ... ({_module_count()} root .py modules)
 ```
 
 | Module | Layer | Purpose |
@@ -287,7 +299,7 @@ agentic-memory/                    # Repo root
 | `search_pipeline.py` + `search/` | Read | BM25 + vector + KG hybrid search |
 | `backfill_all.py` + `backfill/` | Maintenance | Audit pipeline for index rebuilds |
 | `auto_save.py` + `background/` | Hook | Async inbox + daemon auto-save |
-| `knowledge_graph.py` | Write | Pattern-based NER, entity storage |
+| `knowledge_graph/` | Write | Pattern-based NER, entity storage |
 | `fact_extraction.py` | Write | Regex-based SPO triple extraction |
 | `kg_dedup.py` | Maintenance | Exact + semantic entity dedup |
 | `contradiction_detector.py` | Quality | Conflicting fact detection |
@@ -299,15 +311,15 @@ agentic-memory/                    # Repo root
 
 ## Surface: MCP tools, cron jobs, hooks
 
-- **{tools["total"]} MCP tools** ({tools["core"]} CORE + {tools["admin"]} ADMIN).
+- **{tools["total"]} unique MCP tools** ({tools["core"]} CORE + {tools["admin"]} ADMIN; {tools["deprecated"]} DEPRECATED are a subset of ADMIN).
   Single source of truth: `tool_registry.py`.
-- **{n_cron} cron scripts** in `cron/` — task queue, FTS rebuild, tier migration,
+- **{n_cron} scheduled cron jobs** in `cron/jobs.py` (`JOBS` registry) — task queue, FTS rebuild, tier migration,
   kg backfill, integrity check, heartbeat, consolidation, etc.
   Cadence: `*/15 min`. Each cron acquires a `flock` before running.
 - **{n_hooks} lifecycle hooks** in `hooks/` — session start/end,
   precompact snapshot, proactive context, recall,
   search-on-demand. See `~/.claude/settings.json` and `opencode.jsonc` for wiring.
-  `_log_error.py` is a log helper, not a lifecycle hook.
+  `hooks/_log_error.py` is a log helper, not a lifecycle hook.
 
 ## Concurrency Model
 

@@ -27,6 +27,8 @@ def _get_pytest_test_count() -> int:
         cwd=REPO_ROOT,
         timeout=120,
     )
+    if result.returncode != 0:
+        return 0
     last_line = result.stderr.strip().splitlines()[-1] if result.stderr.strip() else ""
     # e.g. "4431 tests collected in 5.28s"
     m = re.match(r"(\d+)\s+tests collected", last_line)
@@ -68,9 +70,14 @@ def _get_live_values() -> dict[str, Any]:
     sys.path.insert(0, str(REPO_ROOT / "infra"))
     try:
         from agents_md_generator import get_meta_for_json  # type: ignore[import-untyped]
-        return get_meta_for_json()
+        live = get_meta_for_json()
     except ImportError:
         return _get_live_values_fallback()
+    if live.get("num_tests") is None:
+        collected = _get_pytest_test_count()
+        if collected > 0:
+            live["num_tests"] = collected
+    return live
 
 
 def _get_live_values_fallback() -> dict[str, Any]:
@@ -130,7 +137,9 @@ ALL_FIELDS = [
     "num_total_tools",
     "num_cron_scripts",
     "num_hooks",
+    "num_tests",
     "num_test_files",
+    "num_test_functions",
     "num_tables_visible",
     "loc_production",
     "loc_test",
@@ -148,7 +157,9 @@ MARKDOWN_ROWS = [
     ("num_total_tools", "Total tools"),
     ("num_cron_scripts", "Cron scripts"),
     ("num_hooks", "Hooks"),
+    ("num_tests", "Collected tests"),
     ("num_test_files", "Test files"),
+    ("num_test_functions", "Test functions"),
     ("num_tables_visible", "Tables"),
     ("loc_production", "Prod LOC"),
     ("loc_test", "Test LOC"),

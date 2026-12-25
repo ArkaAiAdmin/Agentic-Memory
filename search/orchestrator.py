@@ -37,7 +37,7 @@ import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 from typing import Any, NamedTuple, Optional, cast
 
@@ -410,7 +410,7 @@ def _rerank_results(
         ) = r[:9]
         last_accessed = r[9] if len(r) > 9 else None
         metadata_json = r[10] if len(r) > 10 else None
-        access_count = r[11] if len(r) > 11 else 1
+        r[11] if len(r) > 11 else 1
         forget_score = r[12] if len(r) > 12 else None
         supersedes = r[13] if len(r) > 13 else None
         # Pre-compute query tokens once for tag matching (Phase 8 optimization)
@@ -913,10 +913,6 @@ def _temporal_compare(
             if target_dt:
                 d_start = (target_dt - timedelta(days=tolerance)).strftime("%Y-%m-%d")
                 d_end = (target_dt + timedelta(days=tolerance)).strftime("%Y-%m-%d")
-                q_keywords = [
-                    w.lower() for w in _re.findall(r"[a-z0-9_\-\$]{3,}", query.lower())
-                    if w.lower() not in {"what", "which", "where", "when", "how", "did", "buy", "bought", "mention", "mentioned", "ago", "days", "weeks", "the", "for"}
-                ]
                 effective_tenant = tenant_id or "default"
                 sql_params: list[Any] = [d_start, d_end, effective_tenant]
                 if include_global and effective_tenant != "default":
@@ -2349,7 +2345,6 @@ def search_memories(
                 _t0_uisi = time.time()
                 try:
                     from knowledge_graph.ui_state_inventory import (
-                        compute_inventory_idf,
                         lookup_ui_state,
                     )
 

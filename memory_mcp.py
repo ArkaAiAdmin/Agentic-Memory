@@ -1,268 +1,282 @@
 #!/usr/bin/env python3
+"""Agentic Memory MCP server entry point with lazy PEP 562 exports.
+
+Heavy subsystems (FastMCP, search_pipeline, save_pipeline, and the 22
+``mcp_surface.mcp_*`` tool-registration modules) are deferred until either
+``memory_mcp.mcp`` / a re-exported attribute is accessed or the module runs
+as ``__main__``. This keeps ``import memory_mcp`` fast and lightweight while
+preserving FP-001 dynamic ``@mcp.tool()`` registration and exact backward-
+compatible attribute identity.
+"""
+
+from __future__ import annotations
+
+import importlib
+import logging
 import os
 import signal
 import sys
 from pathlib import Path
+from typing import Any
 
-import logging
-from mcp_surface.mcp_instance import mcp  # noqa: E402 — shared instance, avoids circular import
-from mcp_surface.mcp_common import _bootstrap_path  # noqa: E402,F401
-from infra.memory_common import (
-    configure_logging,
-)  # noqa: E402
-from infra.infrastructure import (  # noqa: E402
-    resolve_active_memory_dir,
-)
-from search_pipeline import (  # noqa: E402
-    search_memories as _search_pipeline_search_memories,
-)
-import search_pipeline  # noqa: E402
-from save_pipeline import (  # noqa: E402
-    save_memory,
-)
+# The agentic-memory project is special: scripts live at the top level of
+# ~/.config/agentic-memory/, while global memories live one level deeper at
+# ~/.config/agentic-memory/memory/.
+GLOBAL_SCRIPTS_DIR = Path.home() / ".config" / "agentic-memory"
+if str(GLOBAL_SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(GLOBAL_SCRIPTS_DIR))
 
-# Backward-compatible aliases: tests and external code may access
-# memory_mcp._BB2_TURNS, memory_mcp._TEMPORAL_DECAY_MODE, etc.
-#
-# These are snapshot copies (bound at module load time), not live
-# links. If the value in search_pipeline is later reassigned,
-# memory_mcp will still hold the original object.  This is safe in
-# practice because none of these names are reassigned after import,
-# but it is a deliberate tradeoff: deep proxying would add runtime
-# overhead for no observed benefit. (Y4 audit finding, 2026-06-20)
-_BB2_TURNS = search_pipeline._BB2_TURNS
-_TEMPORAL_DECAY_MODE = search_pipeline._TEMPORAL_DECAY_MODE
-_QUERY_TYPE_WEIGHTS = search_pipeline._QUERY_TYPE_WEIGHTS
-_QW5_CHUNK_THRESHOLD = search_pipeline._QW5_CHUNK_THRESHOLD
-_QW5_CHUNK_TARGET_SIZE = search_pipeline._QW5_CHUNK_TARGET_SIZE
-_RRF_K = search_pipeline._RRF_K
-_CROSS_ENCODER_BLEND = search_pipeline._CROSS_ENCODER_BLEND
-_CE_STOPWORDS = search_pipeline._CE_STOPWORDS
-_LATE_INTERACTION_ENABLED = search_pipeline._LATE_INTERACTION_ENABLED
-_LATE_INTERACTION_BLEND = search_pipeline._LATE_INTERACTION_BLEND
-_QUERY_EXPANSIONS = search_pipeline._QUERY_EXPANSIONS
-_QUERY_EXPANSION_REVERSE = search_pipeline._QUERY_EXPANSION_REVERSE
-
-# H1 fix: configure root logging once at module load (idempotent).
-configure_logging()
 logger = logging.getLogger(__name__)
 
 # Default auth mode for network listeners is fail-closed ("closed").
 # Local stdio MCP sets MEMORY_AUTH_MODE="open" solely in the __main__ entrypoint
 # below so importing memory_mcp never poisons in-process network listeners.
 
-# Phase 4: configure per-tool rate limits from memory.toml [rate_limits].
-try:
-    from infra.rate_limiter import configure_rate_limits
-    configure_rate_limits()
-except Exception:
-    logger.info("rate_limits not configured (no [rate_limits] section or import error)")
-# The agentic-memory project is special: scripts live at the top level of
-# ~/.config/agentic-memory/, but the actual global memories live one level
-# deeper at ~/.config/agentic-memory/memory/. Fixing C1.
-GLOBAL_SCRIPTS_DIR = Path.home() / ".config" / "agentic-memory"
-from infra.memory_config import GLOBAL_MEM_DIR, get_memory_paths  # noqa: E402,F401
+_SEARCH_CACHE_QUERY_MAX = 256
+_configured = False
+_tools_registered = False
 
-# H1-b fix: the canonical find_project_root lives in memory_common.py. Import
-# it instead of duplicating the marker list here (the two implementations had
-# drifted).
-sys.path.insert(0, str(GLOBAL_SCRIPTS_DIR))
-
-# --- Cache (imported from cache.py, aliased to old underscore names) ---
-import infra.cache as _cache_mod
-
-_search_cache = _cache_mod._search_cache
-_SEARCH_CACHE_MAX = _cache_mod.SEARCH_CACHE_MAX
-_SEARCH_CACHE_QUERY_MAX = 256  # not imported; only used in make_cache_key
-_SEARCH_CACHE_TTL = _cache_mod.SEARCH_CACHE_TTL
-_SEARCH_CACHE_TTL_ENABLED = _cache_mod.SEARCH_CACHE_TTL_ENABLED
-safety_wiring = _cache_mod.safety_wiring
-_make_cache_key = _cache_mod.make_cache_key  # backward compat alias
-cache_stats = _cache_mod.cache_stats  # backward compat re-export
-
-# Public aliases — tests and external code import these directly from memory_mcp
-#
-# B1 / B2 fix (2026-06-22): these are intentional public-API aliases for
-# backward compatibility, NOT independent re-implementations.
-#
-#   * ``search_memories`` is an alias of ``search_pipeline.search_memories``,
-#     which itself is a re-export of ``search.orchestrator.search_memories``
-#     (the canonical implementation).  ``from memory_mcp import
-#     search_memories`` and ``from search_pipeline import search_memories``
-#     resolve to the same function object, so ``is`` checks pass and
-#     monkey-patches are not silently bypassed.
-#   * ``save_memory`` is the same function object that
-#     ``save_pipeline.save_memory`` exports.  Older callers that did
-#     ``from memory_mcp import save_memory`` (before the 2026-06-20
-#     save_pipeline extraction) keep working.
-#
-# If you find yourself wanting to add a third re-implementation, route it
-# through these aliases instead so identity is preserved.
-search_memories = _search_pipeline_search_memories
-save_memory = save_memory
-
-# Backward-compat re-exports of all MCP tool functions.
-# Tests and external code import tool callables directly from memory_mcp.
-from mcp_surface.mcp_audit import (  # noqa: E402,F401
-    memory_audit,
-    memory_audit_query,
-)
-from mcp_surface.mcp_memory import (  # noqa: E402,F401
-    memory_auto_save_hook,
-    memory_auto_save_status,
-    memory_daily_digest,
-    memory_delete,
-    memory_reinforce,
-    memory_restore,
-    memory_save,
-    memory_save as _mcp_memory_save_alias,
-    memory_supersede,
-    memory_trash,
-)
-from mcp_surface.mcp_maintenance import (  # noqa: E402,F401
-    memory_detect_contradictions,
-    memory_pinned_decay_check,
-    memory_review_schedule,
-)
-from mcp_surface.mcp_search import (  # noqa: E402,F401
-    memory_search,
-)
-from mcp_surface.mcp_rebuild import (  # noqa: E402,F401
-    memory_compact,
-)
-from mcp_surface.mcp_summarization import (  # noqa: E402,F401
-    memory_summarize,
-)
-from mcp_surface.mcp_retention import (  # noqa: E402,F401
-    memory_adaptive_retention,
+# Modules imported for @mcp.tool() registration side effects (FP-001).
+_MCP_TOOL_MODULES: tuple[str, ...] = (
+    "mcp_surface.mcp_verbs",
+    "mcp_surface.mcp_agent",
+    "mcp_surface.mcp_async",
+    "mcp_surface.mcp_crdt",
+    "mcp_surface.mcp_ctr_drift",
+    "mcp_surface.mcp_dashboard",
+    "mcp_surface.mcp_kg",
+    "mcp_surface.mcp_kg_traversal",
+    "mcp_surface.mcp_maintenance",
+    "mcp_surface.mcp_maintenance_ops",
+    "mcp_surface.mcp_metrics",
+    "mcp_surface.mcp_multi_modal",
+    "mcp_surface.mcp_okf",
+    "mcp_surface.mcp_profile",
+    "mcp_surface.mcp_quality",
+    "mcp_surface.mcp_safety",
+    "mcp_surface.mcp_sdk",
+    "mcp_surface.mcp_session",
+    "mcp_surface.mcp_sharing",
+    "mcp_surface.mcp_health",
+    "mcp_surface.mcp_coordination",
 )
 
-# Backward-compat re-exports of internal search helpers.
-# Tests and external code access these directly from memory_mcp.
-from search.query_parser import (  # noqa: E402,F401
-    _did_you_mean,
-    _expand_query,
-    _top_recent_tags,
-    _top_recent_notes,
-    _top_recent_source_files,
-    _build_zero_result_suggestions,
-    _detect_query_type,
-    _weights_for_query_type,
-    _graph_rag_expand,
-)
-from search.synthesis import (  # noqa: E402,F401
-    _bb1_split_sentences,
-    _bb1_synthesize,
-    _BB1_SENT_SPLIT,
-    _BB1_DEFAULT_MAX_SENTENCES,
-    _BB1_CONTEXT_SENTENCES,
-    _bb2_extract_terms,
-    _bb2_is_reference_query,
-    _bb2_resolve,
-    _bb2_record_turn,
-    _bb2_clear_history,
-    _BB2_TURNS,
-    _BB2_LOCK,
-    _BB2_HISTORY_MAX,
-    _BB2_PRONOUNS,
-    _BB2_REF_PHRASES,
-    _BB2_STOPWORDS,
-)
-from search.scoring import (  # noqa: E402,F401
-    _reciprocal_rank_fusion,
-    _RERANK_WEIGHTS,
-    _temporal_decay_factor,
-    _apply_temporal_decay,
-    _apply_jaccard_surprise_penalty,
-    _strong_match_float,
-    _compute_final_score,
-)
-from search.rerankers import (  # noqa: E402,F401
-    _tokenize_for_ce,
-    _cross_encoder_score,
-    _apply_cross_encoder_rerank,
-    _late_interaction_score,
-    _precompute_query_ngrams,
-    _late_interaction_score_batch,
-    _apply_late_interaction_rerank,
-    _CE_STOPWORDS,
-    _CROSS_ENCODER_BLEND,
-    _LATE_INTERACTION_BLEND,
-)
-from search.chunk_index import (  # noqa: E402,F401
-    _qw5_extract_keywords,
-    _qw5_keyword_similarity,
-    _qw5_is_topic_boundary,
-    _qw5_chunk_content,
-    _qw5_ensure_schema,
-    _qw5_index_chunks_for,
-    _QW5_CHUNK_THRESHOLD,
-    _QW5_CHUNK_TARGET_SIZE,
-    _QW5_CHUNK_OVERLAP,
-    _QW5_CHUNK_MAX_SIZE,
-    _QW5_TOPIC_SIMILARITY_THRESHOLD,
-    _QW5_SENT_BOUNDARY,
-    _QW5_STOPWORDS,
-    _QW5_CHUNKS_SCHEMA_SQL,
-    _QW5_CHUNKS_TRIGGERS_SQL,
-)
-from search.orchestrator import (  # noqa: E402,F401
-    _merge_chunk_hits,
-    _fallback_embedding_search,
-)
-from infra.infrastructure import with_audit  # noqa: E402,F401
-from infra.memory_common import safe_close_db  # noqa: E402,F401
+# Map backward-compatible attribute name -> (module_name, attr_name).
+# When attr_name is None, the module itself is returned.
+_LAZY_EXPORTS: dict[str, tuple[str, str | None]] = {
+    # Modules
+    "search_pipeline": ("search_pipeline", None),
+    "tool_registry": ("tool_registry", None),
+    # Core public API aliases (preserve object identity via canonical owners)
+    "search_memories": ("search_pipeline", "search_memories"),
+    "_search_pipeline_search_memories": ("search_pipeline", "search_memories"),
+    "save_memory": ("save_pipeline", "save_memory"),
+    # Shared infrastructure re-exports
+    "_bootstrap_path": ("mcp_surface.mcp_common", "_bootstrap_path"),
+    "configure_logging": ("infra.memory_common", "configure_logging"),
+    "resolve_active_memory_dir": ("infra.infrastructure", "resolve_active_memory_dir"),
+    "with_audit": ("infra.infrastructure", "with_audit"),
+    "safe_close_db": ("infra.memory_common", "safe_close_db"),
+    "GLOBAL_MEM_DIR": ("infra.memory_config", "GLOBAL_MEM_DIR"),
+    "get_memory_paths": ("infra.memory_config", "get_memory_paths"),
+    # Cache re-exports
+    "_search_cache": ("infra.cache", "_search_cache"),
+    "_SEARCH_CACHE_MAX": ("infra.cache", "SEARCH_CACHE_MAX"),
+    "_SEARCH_CACHE_TTL": ("infra.cache", "SEARCH_CACHE_TTL"),
+    "_SEARCH_CACHE_TTL_ENABLED": ("infra.cache", "SEARCH_CACHE_TTL_ENABLED"),
+    "safety_wiring": ("infra.cache", "safety_wiring"),
+    "_make_cache_key": ("infra.cache", "make_cache_key"),
+    "cache_stats": ("infra.cache", "cache_stats"),
+    # Backward-compatible search_pipeline constants
+    "_BB2_TURNS": ("search_pipeline", "_BB2_TURNS"),
+    "_TEMPORAL_DECAY_MODE": ("search_pipeline", "_TEMPORAL_DECAY_MODE"),
+    "_QUERY_TYPE_WEIGHTS": ("search_pipeline", "_QUERY_TYPE_WEIGHTS"),
+    "_QW5_CHUNK_THRESHOLD": ("search_pipeline", "_QW5_CHUNK_THRESHOLD"),
+    "_QW5_CHUNK_TARGET_SIZE": ("search_pipeline", "_QW5_CHUNK_TARGET_SIZE"),
+    "_RRF_K": ("search_pipeline", "_RRF_K"),
+    "_CROSS_ENCODER_BLEND": ("search_pipeline", "_CROSS_ENCODER_BLEND"),
+    "_CE_STOPWORDS": ("search_pipeline", "_CE_STOPWORDS"),
+    "_LATE_INTERACTION_ENABLED": ("search_pipeline", "_LATE_INTERACTION_ENABLED"),
+    "_LATE_INTERACTION_BLEND": ("search_pipeline", "_LATE_INTERACTION_BLEND"),
+    "_QUERY_EXPANSIONS": ("search_pipeline", "_QUERY_EXPANSIONS"),
+    "_QUERY_EXPANSION_REVERSE": ("search_pipeline", "_QUERY_EXPANSION_REVERSE"),
+    # MCP tool callables
+    "memory_audit": ("mcp_surface.mcp_audit", "memory_audit"),
+    "memory_audit_query": ("mcp_surface.mcp_audit", "memory_audit_query"),
+    "memory_auto_save_hook": ("mcp_surface.mcp_memory", "memory_auto_save_hook"),
+    "memory_auto_save_status": ("mcp_surface.mcp_memory", "memory_auto_save_status"),
+    "memory_daily_digest": ("mcp_surface.mcp_memory", "memory_daily_digest"),
+    "memory_delete": ("mcp_surface.mcp_memory", "memory_delete"),
+    "memory_reinforce": ("mcp_surface.mcp_memory", "memory_reinforce"),
+    "memory_restore": ("mcp_surface.mcp_memory", "memory_restore"),
+    "memory_save": ("mcp_surface.mcp_memory", "memory_save"),
+    "_mcp_memory_save_alias": ("mcp_surface.mcp_memory", "memory_save"),
+    "memory_supersede": ("mcp_surface.mcp_memory", "memory_supersede"),
+    "memory_trash": ("mcp_surface.mcp_memory", "memory_trash"),
+    "memory_detect_contradictions": (
+        "mcp_surface.mcp_maintenance",
+        "memory_detect_contradictions",
+    ),
+    "memory_pinned_decay_check": (
+        "mcp_surface.mcp_maintenance",
+        "memory_pinned_decay_check",
+    ),
+    "memory_review_schedule": (
+        "mcp_surface.mcp_maintenance",
+        "memory_review_schedule",
+    ),
+    "memory_search": ("mcp_surface.mcp_search", "memory_search"),
+    "memory_compact": ("mcp_surface.mcp_rebuild", "memory_compact"),
+    "memory_summarize": ("mcp_surface.mcp_summarization", "memory_summarize"),
+    "memory_adaptive_retention": (
+        "mcp_surface.mcp_retention",
+        "memory_adaptive_retention",
+    ),
+    # Async MCP pipeline helpers
+    "async_memory_save": ("mcp_surface.mcp_async", "async_memory_save"),
+    "async_memory_search": ("mcp_surface.mcp_async", "async_memory_search"),
+    "async_memory_save_batch": ("mcp_surface.mcp_async", "async_memory_save_batch"),
+    "async_memory_search_batch": ("mcp_surface.mcp_async", "async_memory_search_batch"),
+    # Internal search helpers: query_parser
+    "_did_you_mean": ("search.query_parser", "_did_you_mean"),
+    "_expand_query": ("search.query_parser", "_expand_query"),
+    "_top_recent_tags": ("search.query_parser", "_top_recent_tags"),
+    "_top_recent_notes": ("search.query_parser", "_top_recent_notes"),
+    "_top_recent_source_files": ("search.query_parser", "_top_recent_source_files"),
+    "_build_zero_result_suggestions": (
+        "search.query_parser",
+        "_build_zero_result_suggestions",
+    ),
+    "_detect_query_type": ("search.query_parser", "_detect_query_type"),
+    "_weights_for_query_type": ("search.query_parser", "_weights_for_query_type"),
+    "_graph_rag_expand": ("search.query_parser", "_graph_rag_expand"),
+    # Internal search helpers: synthesis
+    "_bb1_split_sentences": ("search.synthesis", "_bb1_split_sentences"),
+    "_bb1_synthesize": ("search.synthesis", "_bb1_synthesize"),
+    "_BB1_SENT_SPLIT": ("search.synthesis", "_BB1_SENT_SPLIT"),
+    "_BB1_DEFAULT_MAX_SENTENCES": ("search.synthesis", "_BB1_DEFAULT_MAX_SENTENCES"),
+    "_BB1_CONTEXT_SENTENCES": ("search.synthesis", "_BB1_CONTEXT_SENTENCES"),
+    "_bb2_extract_terms": ("search.synthesis", "_bb2_extract_terms"),
+    "_bb2_is_reference_query": ("search.synthesis", "_bb2_is_reference_query"),
+    "_bb2_resolve": ("search.synthesis", "_bb2_resolve"),
+    "_bb2_record_turn": ("search.synthesis", "_bb2_record_turn"),
+    "_bb2_clear_history": ("search.synthesis", "_bb2_clear_history"),
+    "_BB2_LOCK": ("search.synthesis", "_BB2_LOCK"),
+    "_BB2_HISTORY_MAX": ("search.synthesis", "_BB2_HISTORY_MAX"),
+    "_BB2_PRONOUNS": ("search.synthesis", "_BB2_PRONOUNS"),
+    "_BB2_REF_PHRASES": ("search.synthesis", "_BB2_REF_PHRASES"),
+    "_BB2_STOPWORDS": ("search.synthesis", "_BB2_STOPWORDS"),
+    # Internal search helpers: scoring
+    "_reciprocal_rank_fusion": ("search.scoring", "_reciprocal_rank_fusion"),
+    "_RERANK_WEIGHTS": ("search.scoring", "_RERANK_WEIGHTS"),
+    "_temporal_decay_factor": ("search.scoring", "_temporal_decay_factor"),
+    "_apply_temporal_decay": ("search.scoring", "_apply_temporal_decay"),
+    "_apply_jaccard_surprise_penalty": (
+        "search.scoring",
+        "_apply_jaccard_surprise_penalty",
+    ),
+    "_strong_match_float": ("search.scoring", "_strong_match_float"),
+    "_compute_final_score": ("search.scoring", "_compute_final_score"),
+    # Internal search helpers: rerankers
+    "_tokenize_for_ce": ("search.rerankers", "_tokenize_for_ce"),
+    "_cross_encoder_score": ("search.rerankers", "_cross_encoder_score"),
+    "_apply_cross_encoder_rerank": ("search.rerankers", "_apply_cross_encoder_rerank"),
+    "_late_interaction_score": ("search.rerankers", "_late_interaction_score"),
+    "_precompute_query_ngrams": ("search.rerankers", "_precompute_query_ngrams"),
+    "_late_interaction_score_batch": (
+        "search.rerankers",
+        "_late_interaction_score_batch",
+    ),
+    "_apply_late_interaction_rerank": (
+        "search.rerankers",
+        "_apply_late_interaction_rerank",
+    ),
+    # Internal search helpers: chunk_index
+    "_qw5_extract_keywords": ("search.chunk_index", "_qw5_extract_keywords"),
+    "_qw5_keyword_similarity": ("search.chunk_index", "_qw5_keyword_similarity"),
+    "_qw5_is_topic_boundary": ("search.chunk_index", "_qw5_is_topic_boundary"),
+    "_qw5_chunk_content": ("search.chunk_index", "_qw5_chunk_content"),
+    "_qw5_ensure_schema": ("search.chunk_index", "_qw5_ensure_schema"),
+    "_qw5_index_chunks_for": ("search.chunk_index", "_qw5_index_chunks_for"),
+    "_QW5_CHUNK_OVERLAP": ("search.chunk_index", "_QW5_CHUNK_OVERLAP"),
+    "_QW5_CHUNK_MAX_SIZE": ("search.chunk_index", "_QW5_CHUNK_MAX_SIZE"),
+    "_QW5_TOPIC_SIMILARITY_THRESHOLD": (
+        "search.chunk_index",
+        "_QW5_TOPIC_SIMILARITY_THRESHOLD",
+    ),
+    "_QW5_SENT_BOUNDARY": ("search.chunk_index", "_QW5_SENT_BOUNDARY"),
+    "_QW5_STOPWORDS": ("search.chunk_index", "_QW5_STOPWORDS"),
+    "_QW5_CHUNKS_SCHEMA_SQL": ("search.chunk_index", "_QW5_CHUNKS_SCHEMA_SQL"),
+    "_QW5_CHUNKS_TRIGGERS_SQL": ("search.chunk_index", "_QW5_CHUNKS_TRIGGERS_SQL"),
+    # Internal search helpers: orchestrator
+    "_merge_chunk_hits": ("search.orchestrator", "_merge_chunk_hits"),
+    "_fallback_embedding_search": ("search.orchestrator", "_fallback_embedding_search"),
+}
 
 
-# ---------------------------------------------------------------------
-# Feature D: Async Pipeline (extracted to mcp_async.py)
-# ---------------------------------------------------------------------
-from mcp_surface.mcp_async import (  # noqa: E402,F401
-    async_memory_save,
-    async_memory_search,
-    async_memory_save_batch,
-    async_memory_search_batch,
-)
+def _ensure_server_configured() -> None:
+    """Configure root logging and per-tool rate limits once on demand."""
+    global _configured
+    if _configured:
+        return
+    _configured = True
+    from infra.memory_common import configure_logging
 
-
-# --- Tool Registry Filtering ---
-# Remove admin tools from MCP surface; they're accessible via memory_maintenance.
-import tool_registry  # noqa: E402
-
-# Phase A: explicitly import the verb surface so tool registration is intentional.
-import mcp_surface.mcp_verbs  # noqa: E402, F401
-
-# Import additional MCP modules so their tools are registered before the
-# removal loop below — this prevents orphans appearing/disappearing
-# depending on the entry point.
-import mcp_surface.mcp_agent  # noqa: E402,F401
-import mcp_surface.mcp_async  # noqa: E402,F401
-import mcp_surface.mcp_crdt  # noqa: E402,F401
-import mcp_surface.mcp_ctr_drift  # noqa: E402,F401
-import mcp_surface.mcp_dashboard  # noqa: E402,F401
-import mcp_surface.mcp_kg  # noqa: E402, F401 — graph_insights/evolution (ADMIN_TOOLS)
-import mcp_surface.mcp_kg_traversal  # noqa: E402,F401
-import mcp_surface.mcp_maintenance  # noqa: E402, F401 — memory_maintenance + admin tools
-import mcp_surface.mcp_maintenance_ops  # noqa: E402, F401
-import mcp_surface.mcp_metrics  # noqa: E402,F401
-import mcp_surface.mcp_multi_modal  # noqa: E402,F401
-import mcp_surface.mcp_okf  # noqa: E402,F401
-import mcp_surface.mcp_profile  # noqa: E402,F401
-import mcp_surface.mcp_quality  # noqa: E402,F401
-import mcp_surface.mcp_safety  # noqa: E402,F401
-import mcp_surface.mcp_sdk  # noqa: E402,F401
-import mcp_surface.mcp_session  # noqa: E402,F401
-import mcp_surface.mcp_sharing  # noqa: E402,F401
-import mcp_surface.mcp_health  # noqa: E402,F401
-import mcp_surface.mcp_coordination  # noqa: E402,F401 — task management, file locking, messaging
-
-# Remove deprecated and admin tools from direct MCP surface.
-# Admin tools are accessible via the memory_maintenance router.
-for _admin_name in list(tool_registry.DEPRECATED) + list(tool_registry.ADMIN_TOOLS):
+    configure_logging()
     try:
-        mcp.remove_tool(_admin_name)
-    except Exception as e:
-        logger.debug("skip tool removal: %s (%s)", _admin_name, e)
+        from infra.rate_limiter import configure_rate_limits
+
+        configure_rate_limits()
+    except Exception as exc:
+        logger.info(
+            "rate_limits not configured (no [rate_limits] section or import error): %s",
+            exc,
+        )
+
+
+def _ensure_tools_registered() -> Any:
+    """Lazily initialize FastMCP, register MCP modules (FP-001), and strip ADMIN tools."""
+    global _tools_registered
+    _ensure_server_configured()
+    from mcp_surface.mcp_instance import mcp as _mcp
+
+    if _tools_registered:
+        globals()["mcp"] = _mcp
+        return _mcp
+
+    import tool_registry as _tool_registry
+
+    for mod_name in _MCP_TOOL_MODULES:
+        importlib.import_module(mod_name)
+
+    # Remove deprecated and admin tools from direct MCP surface.
+    # Admin tools remain accessible via the memory_maintenance router.
+    for _admin_name in list(_tool_registry.DEPRECATED) + list(_tool_registry.ADMIN_TOOLS):
+        try:
+            _mcp.remove_tool(_admin_name)
+        except Exception as exc:
+            logger.debug("skip tool removal: %s (%s)", _admin_name, exc)
+
+    _tools_registered = True
+    globals()["mcp"] = _mcp
+    return _mcp
+
+
+def __getattr__(name: str) -> Any:
+    if name == "mcp":
+        return _ensure_tools_registered()
+    spec = _LAZY_EXPORTS.get(name)
+    if spec is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    mod_name, attr_name = spec
+    mod = importlib.import_module(mod_name)
+    value = mod if attr_name is None else getattr(mod, attr_name)
+    globals()[name] = value
+    return value
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_LAZY_EXPORTS) | {"mcp"})
 
 
 if __name__ == "__main__":
@@ -271,21 +285,25 @@ if __name__ == "__main__":
     # Parse --agent-id before singleton guard so the lock file is scoped
     # correctly even if the MCP client does not pass env vars.
     import argparse
+
     _parser = argparse.ArgumentParser()
     _parser.add_argument("--agent-id", default="", help="Set MEMORY_AGENT_ID")
     _args, _ = _parser.parse_known_args()
     if _args.agent_id:
         os.environ["MEMORY_AGENT_ID"] = _args.agent_id
 
+    mcp = _ensure_tools_registered()
+
     # Initialize agent context now that MEMORY_AGENT_ID is set.
     try:
         from agent_context import init_agent
+
         _agent_id = os.environ.get("MEMORY_AGENT_ID", "")
         if _agent_id:
             init_agent(_agent_id)
             logger.info("memory_mcp: initialized agent context for %s", _agent_id)
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning("memory_mcp: failed to initialize agent context: %s", exc)
 
     # Singleton guard: prevent duplicate MCP server instances on the same DB.
     try:
@@ -303,20 +321,19 @@ if __name__ == "__main__":
 
     # Start the optional CRDT sync server as a daemon thread.
     try:
-        from infra.sync_server import start_server_from_config
         from infra.infrastructure import resolve_active_memory_dir
+        from infra.sync_server import start_server_from_config
 
         active_dir = resolve_active_memory_dir()
         start_server_from_config(active_dir / "memory.db")
     except Exception as e:
         logger.info("sync server not started: %s", e)
 
-    # Phase 2: CQRS write-journal reconciler has been moved to a separate
-    # process (background/journal_reconciler.py) to eliminate in-process
-    # competition with MCP tool calls for the SQLiteWriteQueue thread.
-    # The reconciler is driven by a cron job every 5 minutes.
+    # Phase 2: CQRS write-journal reconciler runs as a separate process
+    # (background/journal_reconciler.py) driven by cron every 5 minutes.
     try:
         from config import get_config
+
         _cfg = get_config()
         if getattr(_cfg, "write_journal", False):
             logger.info(
@@ -333,7 +350,9 @@ if __name__ == "__main__":
         mcp.run()
         logger.info("memory_mcp: step3 - mcp.run() returned normally")
     except (BrokenPipeError, OSError, EOFError):
-        logger.info("memory_mcp: mcp.run() exited with pipe/EOF error (expected during restart)")
+        logger.info(
+            "memory_mcp: mcp.run() exited with pipe/EOF error (expected during restart)"
+        )
     except Exception as e:
         logger.error("memory_mcp: mcp.run() failed: %s", e)
     logger.info("memory_mcp: step4 - exiting")

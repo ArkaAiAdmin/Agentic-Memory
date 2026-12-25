@@ -35,7 +35,6 @@ import pytest
 from infra.memory_common import (
     connection_pool,
     open_db,
-    run_db_migrations,
     acquire_flock_with_retry,
     release_flock,
 )

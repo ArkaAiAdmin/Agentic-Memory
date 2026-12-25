@@ -22,7 +22,6 @@ from pathlib import Path
 INSTALL_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(INSTALL_DIR))
 
-from infra.memory_common import connection_pool
 from infra.db import open_db
 from infra.db_migrations import run_schema_setup
 from infra.api_server import APIServer

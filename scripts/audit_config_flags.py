@@ -19,7 +19,7 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from infra.config import get_config, get_feature_flags
+from infra.config import get_feature_flags
 
 
 def generate_inventory() -> str:
@@ -35,8 +35,8 @@ def generate_inventory() -> str:
 
     for flag_name, meta in sorted(flags.items()):
         val = meta.get("value")
-        env_var = meta.get("env_var", "—")
-        toml_key = meta.get("toml_key", "—")
+        env_var = meta.get("env_var") or "—"
+        toml_key = meta.get("toml_path") or "—"
         default_val = meta.get("default", "—")
         status = "Safe / Active" if val else "Disabled / Off"
         if flag_name == "session_memory" and not val:
@@ -46,12 +46,35 @@ def generate_inventory() -> str:
     return "\n".join(lines)
 
 
+def _check_inventory(inventory: str) -> list[str]:
+    errors: list[str] = []
+    for line in inventory.splitlines():
+        if not line.startswith("| `"):
+            continue
+        cols = [c.strip().strip("`") for c in line.strip("|").split("|")]
+        if len(cols) != 6:
+            errors.append(f"Malformed row ({len(cols)} cols): {line}")
+            continue
+        flag_name, _env_var, toml_key, _val, _default, _status = cols
+        if not toml_key or toml_key == "—":
+            errors.append(f"Flag '{flag_name}' is missing toml_path")
+    return errors
+
+
 def main() -> int:
     inventory = generate_inventory()
+    errors = _check_inventory(inventory)
+    if errors:
+        for err in errors:
+            print(f"ERROR: {err}", file=sys.stderr)
+        return 1
+    if "--check" in sys.argv:
+        print(f"OK: {len(get_feature_flags())} config flags verified with non-empty toml_path.")
+        return 0
     print(inventory)
     out_file = _REPO_ROOT / "docs" / "config-flag-inventory.md"
     out_file.parent.mkdir(parents=True, exist_ok=True)
-    out_file.write_text(inventory)
+    out_file.write_text(inventory + "\n", encoding="utf-8")
     print(f"\n[+] Wrote flag inventory to {out_file}")
     return 0
 

@@ -455,7 +455,7 @@ def _run_probe_2(snap_db: Path, n_runs: int = 30, warmup: int = 3) -> dict[str, 
     }
     try:
         for label, sql in hot_queries:
-            tbl = label.split("_")[0]
+            label.split("_")[0]
             try:
                 plan = [r[3] for r in con.execute("EXPLAIN QUERY PLAN " + sql).fetchall()]
             except sqlite3.OperationalError as exc:

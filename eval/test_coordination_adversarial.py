@@ -554,7 +554,7 @@ class TestFuzz(unittest.TestCase):
             payload = "".join(random.choices(string.printable, k=random.randint(0, 1000)))
 
             try:
-                msg_id = send_message(self.conn, from_agent, to_agent, msg_type, payload)
+                send_message(self.conn, from_agent, to_agent, msg_type, payload)
                 read_messages(self.conn, to_agent, mark_delivered=False)
             except Exception:
                 pass  # Should not crash
@@ -677,8 +677,7 @@ class TestDoubleOperations(unittest.TestCase):
         task_id = cursor.lastrowid
 
         # Agent A sends message to Agent B
-        msg_id = send_message(self.conn, "agent-a", "agent-b", "task_assign", json.dumps({"task_id": task_id}))
-
+        send_message(self.conn, "agent-a", "agent-b", "task_assign", json.dumps({"task_id": task_id}))
         # Agent B reads the message
         msgs = read_messages(self.conn, "agent-b")
         self.assertEqual(len(msgs), 1)

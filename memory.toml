@@ -47,17 +47,10 @@ ce_blend = 0.85                       # MEMORY_CE_BLEND — PR1.2 single-CE blen
 ce_chunk_blend = 0.7                   # MEMORY_CE_CHUNK_BLEND — PR1.2 chunk-CE blend (matches PR1.1-validated full pipeline; weak/deep use ce_blend=0.85)
 ce_deep_enabled = false              # MEMORY_CE_DEEP — gate deep (Qwen3) CE on env MEMORY_CE_DEEP=1
 colbert_enabled = true               # MEMORY_COLBERT_ENABLED — enable ColBERT MaxSim reranking (Phase 3)
-colbert_model = ""                   # MEMORY_COLBERT_MODEL — ColBERT model name (default: colbert-ir/colbertv2.0)
-colbert_blend = 0.4                  # MEMORY_COLBERT_BLEND — ColBERT score weight in final blend
-colbert_max_candidates = 30          # MEMORY_COLBERT_MAX_CANDIDATES — skip reranking when candidates exceed this
-colbert_min_query_tokens = 3         # MEMORY_COLBERT_MIN_QUERY_TOKENS — skip reranking for shorter queries
 splade_enabled = true                # MEMORY_SPLADE_ENABLED — enable SPLADE sparse recall (Phase 4)
-splade_model = ""                    # MEMORY_SPLADE_MODEL — SPLADE model name (default: naver/splade-cocondenser-ensembledistil)
 hybrid_splade_weight = 0.6           # MEMORY_HYBRID_SPLADE_WEIGHT — SPLADE weight in RRF fusion
-answer_rerank_blend = 0.3            # MEMORY_ANSWER_RERANK_BLEND — answer snippet score weight in final blend
 answer_rerank_enabled = true         # MEMORY_ANSWER_RERANK_ENABLED — enable answer-level reranking (Phase 5)
 ctr_weight_learning = true           # MEMORY_CTR_WEIGHT_LEARNING — enable per-query-type CTR weight learning (Phase 6)
-ctr_min_interactions = 10            # MEMORY_CTR_MIN_INTERACTIONS — min interactions per query type for learning
 search_compute_budget_ms = 0         # MEMORY_SEARCH_COMPUTE_BUDGET_MS — max ms for search (0=unlimited). <50 skips CE, <100 skips chunk CE, <300 skips ColBERT+answer rerank. Set to 0 for unlimited (full pipeline). Override with env MEMORY_SEARCH_COMPUTE_BUDGET_MS=0 for unlimited.
 
 [features]
@@ -340,7 +333,6 @@ escape_hatch_audit_every_secs = 60 # re-affirm every minute
 # The signing key for locally-minted JWTs is auto-generated (migration 047),
 # stored in idem_token_key, and rotated via memory_rotate_key.
 [memory.auth.sso]
-default_tenant = "default"
 
 # Example IdP entries (uncomment + fill to enable):
 # [memory.auth.sso.idps.google]

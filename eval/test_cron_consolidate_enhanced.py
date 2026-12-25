@@ -2,15 +2,10 @@
 
 import sqlite3
 import os
-import tempfile
-import pytest
-from pathlib import Path
 from cron.cron_consolidate import (
     extract_clean_body,
     compute_content_hash,
-    _find_exact_dups,
     _find_canonical_dups,
-    _keep_id,
     consolidate,
 )
 

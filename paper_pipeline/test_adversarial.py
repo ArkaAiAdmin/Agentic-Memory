@@ -208,8 +208,7 @@ class TestFingerprintCollisionResistance:
         """Names that differ only in unicode normalization (NFC vs NFD) may collide."""
         # \u00e9 (é) vs \u0065\u0301 (e + combining accent)
         a = compute_fingerprint("café", "food", "")
-        b = compute_fingerprint("caf\u0065\u0301", "food", "")
-        # These may or may not be equal depending on canonicalization.
+        compute_fingerprint("caf\u0065\u0301", "food", "")        # These may or may not be equal depending on canonicalization.
         # The key property: the pipeline is deterministic for identical inputs.
         assert compute_fingerprint("café", "food", "") == a
 

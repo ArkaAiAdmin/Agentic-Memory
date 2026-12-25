@@ -56,14 +56,7 @@ def _load_principal_config() -> dict[str, str]:
     since the static config changes rarely.  Clear the cache manually
     via ``_load_principal_config.cache_clear()`` if hot-reload is needed.
     """
-    try:
-        import tomllib
-    except ModuleNotFoundError:
-        try:
-            import tomli as tomllib  # type: ignore[no-redef]
-        except ModuleNotFoundError:
-            logger.debug("tomllib not available — skipping [api.principals]")
-            return {}
+    import tomllib
 
     from pathlib import Path
 

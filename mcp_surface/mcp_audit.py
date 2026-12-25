@@ -15,7 +15,6 @@ from mcp_surface.mcp_common import (
     _err,
     ErrorCode,
     GLOBAL_MEM_DIR,
-    run_db_migrations,
     logger,
     with_audit,
 )

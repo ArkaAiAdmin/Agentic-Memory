@@ -1,6 +1,5 @@
 """Unit test suite for infra.migration_runner resilience, multi-pass resolution, and fail-closed gates."""
 
-import json
 import os
 import sqlite3
 import tempfile
@@ -9,7 +8,6 @@ from pathlib import Path
 
 from infra.migration_runner import (
     SCHEMA_VERSION,
-    _get_checksums,
     _parse_sql_file,
     migrate_down,
     run_migrations,

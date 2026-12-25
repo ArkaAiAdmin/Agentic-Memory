@@ -72,11 +72,27 @@ def test_total_visible():
     assert len(tool_registry.CORE_TOOLS) == 19
 
 
+def test_deprecated_subset_of_admin():
+    """All DEPRECATED tools are members of ADMIN_TOOLS (no double-counting)."""
+    dep_set = set(tool_registry.DEPRECATED)
+    admin_set = set(tool_registry.ADMIN_TOOLS)
+    core_set = set(tool_registry.CORE_TOOLS)
+    assert dep_set.issubset(admin_set), (
+        f"DEPRECATED tools not in ADMIN_TOOLS: {dep_set - admin_set}"
+    )
+    assert not (dep_set & core_set), (
+        f"Overlap between CORE and DEPRECATED: {dep_set & core_set}"
+    )
+
+
 def test_total_tool_count():
-    """Total registered tool names across tiers."""
-    total = len(tool_registry.CORE_TOOLS) + len(tool_registry.ADMIN_TOOLS) + len(tool_registry.DEPRECATED)
-    assert total == 114, (
-        f"Expected 114 total tools (19 CORE + 92 ADMIN + 3 DEPRECATED), got {total}"
+    """Total unique registered tool names across tiers is 111 (19 CORE + 92 ADMIN; 3 DEPRECATED ⊂ ADMIN)."""
+    core_set = set(tool_registry.CORE_TOOLS)
+    admin_set = set(tool_registry.ADMIN_TOOLS)
+    dep_set = set(tool_registry.DEPRECATED)
+    unique_total = len(core_set | admin_set | dep_set)
+    assert unique_total == 111, (
+        f"Expected 111 unique tools (19 CORE + 92 ADMIN; 3 DEPRECATED subset of ADMIN), got {unique_total}"
     )
 
 

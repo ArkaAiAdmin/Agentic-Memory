@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import base64
 import gzip
-import hashlib
 import http.client
 import json
 import os
@@ -241,7 +240,7 @@ class TestWireEfficiency(unittest.TestCase):
                 headers=self._auth_headers({"Content-Type": "application/json"}),
             )
             r2 = conn.getresponse()
-            b2 = r2.read()
+            r2.read()
             self.assertEqual(r2.status, 201)
             self.assertEqual(conn.sock.fileno(), fd1)
 
@@ -517,7 +516,7 @@ class TestWireEfficiency(unittest.TestCase):
             )
             self.assertEqual(st, 201)
 
-        now = time.time()
+        time.time()
         conn = sqlite3.connect(str(self.db_path))
         try:
             for i in range(3):

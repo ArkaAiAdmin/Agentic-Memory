@@ -17,7 +17,6 @@ from mcp_surface.mcp_common import (
     _resolve_memory_dir,
     _run_subprocess_output,
     GLOBAL_SCRIPTS_DIR,
-    GLOBAL_MEM_DIR,
     get_memory_paths,
     logger,
     _err,

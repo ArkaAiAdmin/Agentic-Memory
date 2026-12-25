@@ -128,6 +128,7 @@ Agentic Memory is configured via environment variables or `memory.toml`. (Schema
 |----------|---------|-------------|
 | `AUTO_SAVE_TOOL_ALLOWLIST` | `memory_save` | TOML: `auto_save.allowlist=memory_save,memory_supersede,memory_delete,todowrite,task,question,write,edit,read,filesystem_read_file,filesystem_read_text_file,filesystem_read_multiple_files,glob,grep,search_files,filesystem_search_files,bash,run_command,memory_search,memory_read_graph,memory_graph_search,memory_graph_stats,memory_graph_shortest_path,memory_graph_traverse,memory_temporal_query,memory_temporal_contradictions,memory_create_entities,memory_add_observations,memory_search_nodes,memory_open_nodes,memory_create_relations,memory_delete_relations` |
 | `MEMORY_AUTO_SAVE_ALWAYS_SESSIONS` | `False` | TOML: `auto_save.always_sessions=False` |
+| `MEMORY_ASYNC_AUTOSAVE` | `True` | TOML: `auto_save.async_enabled=True` |
 | `MEMORY_AUTO_SAVE_BACKOFF_BASE_SECONDS` | `1.0` | TOML: `auto_save.backoff_base_seconds=1.0` |
 | `MEMORY_AUTO_SAVE_BACKOFF_CAP_SECONDS` | `300.0` | TOML: `auto_save.backoff_cap_seconds=300.0` |
 | `MEMORY_AUTO_SAVE_BATCH_INTERVAL_SECONDS` | `5.0` | TOML: `auto_save.batch_interval_seconds=5.0` |
@@ -185,6 +186,7 @@ Agentic Memory is configured via environment variables or `memory.toml`. (Schema
 
 | Variable | Default | Description |
 |----------|---------|-------------|
+| `MEMORY_HYBRID_CHUNK_FTS_WEIGHT` | `0.8` | TOML: `hybrid.chunk_fts_weight=0.8` |
 | `MEMORY_HYBRID_FTS_WEIGHT` | `0.5` | TOML: `hybrid.fts_weight=1.0` |
 | `MEMORY_HYBRID_RANK_PROXY_SCALE` | `30.0` | TOML: `hybrid.rank_proxy_scale=30.0` |
 | `MEMORY_HYBRID_RRF_K` | `60` | TOML: `hybrid.rrf_k=30` |
@@ -284,17 +286,10 @@ ce_blend = 0.85                       # MEMORY_CE_BLEND — PR1.2 single-CE blen
 ce_chunk_blend = 0.7                   # MEMORY_CE_CHUNK_BLEND — PR1.2 chunk-CE blend (matches PR1.1-validated full pipeline; weak/deep use ce_blend=0.85)
 ce_deep_enabled = false              # MEMORY_CE_DEEP — gate deep (Qwen3) CE on env MEMORY_CE_DEEP=1
 colbert_enabled = true               # MEMORY_COLBERT_ENABLED — enable ColBERT MaxSim reranking (Phase 3)
-colbert_model = ""                   # MEMORY_COLBERT_MODEL — ColBERT model name (default: colbert-ir/colbertv2.0)
-colbert_blend = 0.4                  # MEMORY_COLBERT_BLEND — ColBERT score weight in final blend
-colbert_max_candidates = 30          # MEMORY_COLBERT_MAX_CANDIDATES — skip reranking when candidates exceed this
-colbert_min_query_tokens = 3         # MEMORY_COLBERT_MIN_QUERY_TOKENS — skip reranking for shorter queries
 splade_enabled = true                # MEMORY_SPLADE_ENABLED — enable SPLADE sparse recall (Phase 4)
-splade_model = ""                    # MEMORY_SPLADE_MODEL — SPLADE model name (default: naver/splade-cocondenser-ensembledistil)
 hybrid_splade_weight = 0.6           # MEMORY_HYBRID_SPLADE_WEIGHT — SPLADE weight in RRF fusion
-answer_rerank_blend = 0.3            # MEMORY_ANSWER_RERANK_BLEND — answer snippet score weight in final blend
 answer_rerank_enabled = true         # MEMORY_ANSWER_RERANK_ENABLED — enable answer-level reranking (Phase 5)
 ctr_weight_learning = true           # MEMORY_CTR_WEIGHT_LEARNING — enable per-query-type CTR weight learning (Phase 6)
-ctr_min_interactions = 10            # MEMORY_CTR_MIN_INTERACTIONS — min interactions per query type for learning
 search_compute_budget_ms = 0         # MEMORY_SEARCH_COMPUTE_BUDGET_MS — max ms for search (0=unlimited). <50 skips CE, <100 skips chunk CE, <300 skips ColBERT+answer rerank. Set to 0 for unlimited (full pipeline). Override with env MEMORY_SEARCH_COMPUTE_BUDGET_MS=0 for unlimited.
 
 [features]
@@ -577,7 +572,6 @@ escape_hatch_audit_every_secs = 60 # re-affirm every minute
 # The signing key for locally-minted JWTs is auto-generated (migration 047),
 # stored in idem_token_key, and rotated via memory_rotate_key.
 [memory.auth.sso]
-default_tenant = "default"
 
 # Example IdP entries (uncomment + fill to enable):
 # [memory.auth.sso.idps.google]

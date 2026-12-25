@@ -6,7 +6,7 @@ import sqlite3
 import pytest
 from pathlib import Path
 
-from consolidation import compact_episodic_traces, detect_duplicates, merge_suggestions
+from consolidation import compact_episodic_traces
 from infra.migration_runner import run_migrations
 
 

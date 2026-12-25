@@ -1,10 +1,7 @@
 #!/usr/bin/env python3
-"""Pre-commit / verify guard: ts-sdk/dist matches ts-sdk/src without drift.
+"""Pre-commit / verify guard: ts-sdk/dist, package versions, and IDE toolNames parity.
 
-Ensures the TypeScript SDK distribution is always built, committed, and in sync
-with ts-sdk/src so consumers never suffer from build, packaging, or port drift.
-
-Mechanism & Hardening:
+Ensures:
 1. Out-of-place compilation: Compiles ts-sdk/src to a temporary directory via
    `tsc --outDir <tmpdir>`. This eliminates side effects (such as half-emitted dist
    on compilation failure) and preserves working tree state.
@@ -16,6 +13,11 @@ Mechanism & Hardening:
    - git staged blobs via `git show :ts-sdk/dist/<path>` (closing staged-only blind spot).
 4. Compiler version verification: Verifies active `tsc` version against the pinned
    dependency in `ts-sdk/package-lock.json`.
+5. Package version parity: Verifies root `package.json` and `ts-sdk/package.json`
+   versions match `pyproject.toml`.
+6. Read-only IDE parity: Reuses `scripts/gen_ide_memory_tools.py` (`check_ide_parity`)
+   to validate `tool_registry.py` against `ide/packages/memory-bridge/src/__generated__/toolNames.ts`
+   (when present) without mutating `ide/`.
 """
 
 from __future__ import annotations
@@ -25,23 +27,76 @@ import json
 import subprocess
 import sys
 import tempfile
+import tomllib
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 TS_SDK_DIR = REPO_ROOT / "ts-sdk"
 DIST_DIR = TS_SDK_DIR / "dist"
 LOCAL_TSC = TS_SDK_DIR / "node_modules" / ".bin" / "tsc"
 LOCK_FILE = TS_SDK_DIR / "package-lock.json"
+PYPROJECT_FILE = REPO_ROOT / "pyproject.toml"
+ROOT_PACKAGE_JSON = REPO_ROOT / "package.json"
+TS_SDK_PACKAGE_JSON = TS_SDK_DIR / "package.json"
 
 
 def get_expected_tsc_version() -> str | None:
     if LOCK_FILE.is_file():
         try:
             data = json.loads(LOCK_FILE.read_text(encoding="utf-8"))
-            return data.get("packages", {}).get("node_modules/typescript", {}).get("version")
-        except Exception:
-            pass
+            ver = data.get("packages", {}).get("node_modules/typescript", {}).get("version")
+            return str(ver) if ver else None
+        except (OSError, json.JSONDecodeError) as exc:
+            print(f"ERROR: Could not parse {LOCK_FILE.name}: {exc}", file=sys.stderr)
     return None
+
+
+def check_package_versions(repo_root: Path = REPO_ROOT) -> tuple[bool, str]:
+    """Verify root package.json and ts-sdk/package.json versions match pyproject.toml."""
+    pyproject_path = repo_root / "pyproject.toml"
+    root_pkg_path = repo_root / "package.json"
+    sdk_pkg_path = repo_root / "ts-sdk" / "package.json"
+
+    try:
+        pyproject_data = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
+        expected_version = str(pyproject_data["project"]["version"])
+    except (OSError, KeyError, tomllib.TOMLDecodeError) as exc:
+        return (False, f"ERROR: Failed to read project version from pyproject.toml: {exc}")
+
+    mismatches: list[str] = []
+    for label, pkg_path in (
+        ("package.json", root_pkg_path),
+        ("ts-sdk/package.json", sdk_pkg_path),
+    ):
+        try:
+            pkg_data = json.loads(pkg_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            mismatches.append(f"{label} unreadable: {exc}")
+            continue
+        actual_version = pkg_data.get("version")
+        if actual_version != expected_version:
+            mismatches.append(
+                f"{label} version {actual_version!r} != pyproject.toml {expected_version!r}"
+            )
+
+    if mismatches:
+        return (
+            False,
+            "ERROR: Node/TS package version drift detected:\n  - " + "\n  - ".join(mismatches),
+        )
+    return (True, f"Package versions match pyproject.toml ({expected_version}).")
+
+
+def check_ide_tool_parity(ts_path: Path | None = None) -> tuple[bool, str]:
+    """Delegate to gen_ide_memory_tools.check_ide_parity (strictly read-only)."""
+    from scripts.gen_ide_memory_tools import check_ide_parity
+
+    try:
+        return check_ide_parity(ts_path=ts_path)
+    except RuntimeError as exc:
+        return (False, f"ERROR: {exc}")
 
 
 def main() -> int:
@@ -168,7 +223,22 @@ def main() -> int:
             print(f"  {line}", file=sys.stderr)
         return 1
 
-    print(f"ts-sdk/dist is clean, fully built, and synchronized (disk, index, and tsc {actual_version} verified).")
+    # 6. Check Node/TS package version parity against pyproject.toml
+    versions_ok, versions_msg = check_package_versions(REPO_ROOT)
+    if not versions_ok:
+        print(versions_msg, file=sys.stderr)
+        return 1
+
+    # 7. Read-only IDE toolNames.ts & tool_registry.py parity check (never mutates ide/)
+    ide_ok, ide_msg = check_ide_tool_parity()
+    if not ide_ok:
+        print(ide_msg, file=sys.stderr)
+        return 1
+
+    print(
+        f"ts-sdk/dist is clean, fully built, and synchronized (disk, index, and tsc {actual_version} verified). "
+        f"{versions_msg} {ide_msg}"
+    )
     return 0
 
 

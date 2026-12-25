@@ -467,7 +467,7 @@ def _render_entity_management(ent: pd.DataFrame, name_map: dict, type_map: dict,
             st.dataframe(merge_df, width="stretch", hide_index=True)
 
             for _, pair in merge_df.iterrows():
-                e1, n1, e2, n2, sim = pair["ID 1"], pair["Name 1"], pair["ID 2"], pair["Name 2"], pair["Similarity"]
+                e1, n1, e2, n2, _ = pair["ID 1"], pair["Name 1"], pair["ID 2"], pair["Name 2"], pair["Similarity"]
                 mc1, mc2, mc3 = st.columns([3, 3, 2])
                 with mc1:
                     st.html(
@@ -602,8 +602,7 @@ def _render_facts():
         display_f["locked"] = display_f["locked"].apply(lambda x: "\U0001f512" if x else "")
         display_f.columns = ["Subject", "Predicate", "Object", "Confidence", "Mentions", "Locked"]
 
-        selected_f = st.dataframe(
-            display_f, use_container_width=True, hide_index=True,
+        st.dataframe(            display_f, use_container_width=True, hide_index=True,
             column_config={
                 "Confidence": st.column_config.ProgressColumn("Confidence", min_value=0, max_value=1, format="%.2f"),
                 "Subject": st.column_config.TextColumn("Subject", width="medium"),

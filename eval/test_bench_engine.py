@@ -6,9 +6,8 @@ import json
 import tempfile
 from pathlib import Path
 
-import pytest
 
-from eval.bench.protocol import BenchmarkQuestion, BenchmarkSession
+from eval.bench.protocol import BenchmarkSession
 from eval.bench.metrics import (
     calculate_latency_stats,
     compute_lafs,
@@ -18,7 +17,7 @@ from eval.bench.metrics import (
 )
 from eval.bench.db_manager import BenchmarkDBManager
 from eval.bench.engine import BenchmarkHarness
-from eval.bench.adapters import AdversarialAdapter, GoldenAdapter, LoCoMoAdapter, BaseBenchmarkAdapter
+from eval.bench.adapters import BaseBenchmarkAdapter
 from eval.run_benchmarks import check_regression
 
 

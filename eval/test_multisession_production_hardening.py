@@ -1,17 +1,13 @@
 """Unit tests for production-grade multi-session search solvers and span metrics."""
 
 from datetime import datetime, timezone
-import pytest
 
 from search.phases.temporal_delta_solver import (
     calculate_temporal_delta,
     parse_natural_or_iso_date,
-    parse_iso_date,
 )
 from search.phases.math_aggregator import (
     extract_and_aggregate_quantities,
-    parse_numeric_val,
-    format_numeric_val,
 )
 from eval.bench.metrics import compute_text_metrics
 

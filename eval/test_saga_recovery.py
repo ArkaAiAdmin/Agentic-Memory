@@ -29,7 +29,7 @@ class TestSagaRecovery(unittest.TestCase):
         with open_db(self.db_path) as conn:
             step1 = SagaStep(name="step_a", do=lambda: "ok_a", undo=lambda: None)
             step2 = SagaStep(name="step_b", do=lambda: "ok_b", undo=lambda: None)
-            with Saga("test_wal", [step1, step2], conn=conn, mode=SagaMode.DEFERRED) as saga:
+            with Saga("test_wal", [step1, step2], conn=conn, mode=SagaMode.DEFERRED):
                 pass
 
             rows = conn.execute("SELECT step_name, status FROM saga_log ORDER BY id").fetchall()

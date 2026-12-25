@@ -40,7 +40,9 @@ class TestVecDriftCheck(unittest.TestCase):
 
         conn = sqlite3.connect(str(self.db_path))
         _check_and_reconcile_vec_drift(conn, self.db_path)
+        count = conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0]
         conn.close()
+        self.assertEqual(count, 0)
 
     def test_no_drift_when_in_sync(self):
         from background_worker import _check_and_reconcile_vec_drift
@@ -52,14 +54,20 @@ class TestVecDriftCheck(unittest.TestCase):
         )
         conn.commit()
         _check_and_reconcile_vec_drift(conn, self.db_path)
+        row = conn.execute("SELECT id FROM memories WHERE id = 'test/a'").fetchone()
         conn.close()
+        self.assertIsNotNone(row)
 
     def test_skips_when_tables_missing(self):
         from background_worker import _check_and_reconcile_vec_drift
 
         conn = sqlite3.connect(":memory:")
         _check_and_reconcile_vec_drift(conn, self.db_path)
+        table_count = conn.execute(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table'"
+        ).fetchone()[0]
         conn.close()
+        self.assertEqual(table_count, 0)
 
     def test_defers_orphan_repair_when_write_session_unavailable(self):
         """Journal-drainer fix: when the saga helpers (which acquire a

@@ -1,23 +1,32 @@
-"""Pre-commit guard: Rule 24 — generated docs must match live code.
+"""Pre-commit guard: Rule 24 — generated kernel docs and IDE tool contract match live code.
 
-Runs `make update-docs` (the full autogen pipeline: update-agents-md ->
-update-architecture -> update-mcp-tools -> update-readme ->
-update-mcp-surface -> update-schema -> update-config -> update-repowiki)
-and fails if regeneration modified any tracked file relative to the
-staged tree. Purely staged changes (`M ` / `A ` / `D `) are the user's
-intended commit and are not drift — only worktree-vs-index deltas
-(` M`, `MM`, `AM`, ...) count, otherwise the guard fails on every
-code-bearing commit, not just stale docs. This enforces that documentation is
-committed in the same change as the code that drove it — including code-only
-changes, because every code change can affect schema/config/tool/LOC counts.
+Runs the kernel-only doc generation targets explicitly (skipping mutating
+`update-ide-tools` so `ide/` is never written during kernel checks), then runs
+`scripts/gen_ide_memory_tools.py --check` read-only to verify IDE toolNames.ts
+parity with `tool_registry.py`.
 
-If docs are stale, it regenerates them and reports the diff so the operator
-can `git add` the refreshed files and re-stage.
+Fails if regeneration modified any tracked kernel file relative to the staged
+tree. Purely staged changes (`M ` / `A ` / `D `) are the user's intended commit
+and are not drift — only worktree-vs-index deltas (` M`, `MM`, `AM`, ...) count.
 """
+
+from __future__ import annotations
 
 import shutil
 import subprocess
 import sys
+from pathlib import Path
+
+KERNEL_DOC_TARGETS = (
+    "update-agents-md",
+    "update-architecture",
+    "update-mcp-tools",
+    "update-readme",
+    "update-mcp-surface",
+    "update-schema",
+    "update-config",
+    "update-repowiki",
+)
 
 
 def main() -> int:
@@ -30,25 +39,39 @@ def main() -> int:
         # Not in a git repo — nothing to guard.
         return 0
     top = repo.stdout.strip()
+    top_path = Path(top)
 
     make = shutil.which("make") or "make"
     regen = subprocess.run(
-        [make, "update-docs"],
+        [make, *KERNEL_DOC_TARGETS],
         cwd=top,
         capture_output=True,
         text=True,
     )
     if regen.returncode != 0:
         print(
-            "ERROR: `make update-docs` failed to run.\n" + regen.stderr,
+            "ERROR: kernel doc regeneration failed.\n" + (regen.stderr or regen.stdout),
             file=sys.stderr,
         )
         return 1
 
-    # Did regeneration change any tracked file? Untracked (`??`) and ignored
-    # (`!!`) files are noise — only tracked modifications count as drift.
+    # Read-only IDE parity guard (replaces mutating `update-ide-tools` target).
+    ide_guard = subprocess.run(
+        [sys.executable, str(top_path / "scripts" / "gen_ide_memory_tools.py"), "--check"],
+        cwd=top,
+        capture_output=True,
+        text=True,
+    )
+    if ide_guard.returncode != 0:
+        print(ide_guard.stderr or ide_guard.stdout, file=sys.stderr)
+        return 1
+
+    # Did regeneration change any tracked kernel file? Untracked (`??`) and ignored
+    # (`!!`) files are noise; `ide` is verified read-only by gen_ide_memory_tools.py --check;
+    # dirty working trees inside external submodules (e.g. eval/longmemeval_v2) are unrelated
+    # to kernel doc generation.
     status = subprocess.run(
-        ["git", "status", "--porcelain"],
+        ["git", "status", "--porcelain", "--ignore-submodules=dirty"],
         cwd=top,
         capture_output=True,
         text=True,
@@ -61,7 +84,7 @@ def main() -> int:
         and ln[1] != " "
         and ln.strip()
         and not ln.startswith(("??", "!!"))
-        and not any(ln.strip().endswith(x) for x in ("ide", "scripts/check_update_docs.py"))
+        and not any(ln.strip().endswith(x) for x in ("ide", "ide/", "scripts/check_update_docs.py"))
     ]
     if not changed:
         return 0

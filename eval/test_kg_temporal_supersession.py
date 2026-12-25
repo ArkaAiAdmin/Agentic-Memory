@@ -8,10 +8,7 @@ from pathlib import Path
 
 from fact.fact_search import facts_search, facts_list
 from fact.fact_temporal import (
-    detect_fact_contradiction,
     supersede_fact,
-    reconcile_fact_supersession,
-    query_facts_at_time,
     query_fact_supersession_chain,
 )
 from fact.fact_schema import ensure_facts_schema

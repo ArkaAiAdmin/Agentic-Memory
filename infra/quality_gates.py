@@ -308,7 +308,6 @@ def filter_results(results: list[dict]) -> tuple[list[dict], dict]:
 
         # 3 + 4. Walk through, dedup exact via hash, dedup near via
         # sliding-window Jaccard over accepted results.
-        deduped: list[dict] = []
         accepted: list[tuple[tuple, int, dict]] = []
         seen_hashes: set[str] = set()
         threshold = _self._MAX_DUPLICATE_SIMILARITY

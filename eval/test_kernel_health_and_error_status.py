@@ -1,10 +1,7 @@
 """Tests for honest health reporting and structured error codes in api_server.py."""
 
 import json
-import os
 import tempfile
-import threading
-import time
 import unittest
 import urllib.request
 from pathlib import Path

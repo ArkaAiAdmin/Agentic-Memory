@@ -34,7 +34,6 @@ def _open_db(path: Path) -> sqlite3.Connection:
 
 
 def _setup_chunks(conn, memory_id: str, content: str) -> list[dict]:
-    now = "2026-07-01T00:00:00"
     conn.execute(
         "INSERT OR IGNORE INTO memories (id, content, created_at, updated_at, observed_at, source_file, tags) "
         "VALUES (?, ?, datetime('now'), datetime('now'), datetime('now'), ?, ?)",

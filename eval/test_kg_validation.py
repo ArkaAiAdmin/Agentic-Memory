@@ -6,7 +6,6 @@ Uses a TEMP DB — never touches production.
 
 import sqlite3
 import sys
-import tempfile
 import time
 import unittest
 from pathlib import Path

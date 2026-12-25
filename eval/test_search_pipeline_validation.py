@@ -18,7 +18,6 @@ Uses a TEMP DB for full isolation.
 """
 import json
 import math
-import sqlite3
 import sys
 import tempfile
 import threading
@@ -37,7 +36,6 @@ from infra.memory_common import (
     run_db_migrations,
     connection_pool,
 )
-from rebuild_index import rebuild_index
 from search_pipeline import (
     search_memories,
     _compute_final_score,

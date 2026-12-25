@@ -1212,7 +1212,7 @@ class _SyncHandler(BaseHTTPRequestHandler):
             )
             return
         try:
-            since_iso = _epoch_to_utc_iso(since_epoch)
+            _epoch_to_utc_iso(since_epoch)
             since_lower = (
                 datetime.fromtimestamp(since_epoch, timezone.utc) - timedelta(days=1)
             ).date().isoformat()

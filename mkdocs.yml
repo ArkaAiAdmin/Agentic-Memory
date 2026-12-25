@@ -11,7 +11,7 @@
 #     Docker: docker run --rm -v $PWD:/docs squidfunk/mkdocs-material build
 
 site_name: Agentic Memory
-site_description: Local-first persistent memory for AI agents — 17 CORE MCP tools, Python/TypeScript SDK, REST API
+site_description: Local-first persistent memory for AI agents — 19 CORE MCP tools, Python/TypeScript SDK, REST API
 site_author: Arka Ai
 
 repo_url: https://github.com/ArkaAiAdmin/agentic-memory-local

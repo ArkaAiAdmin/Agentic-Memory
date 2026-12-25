@@ -21,10 +21,8 @@ from __future__ import annotations
 import ast
 import http.client
 import json
-import os
 import socket
 import sqlite3
-import tempfile
 import threading
 import time
 import urllib.parse

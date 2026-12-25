@@ -110,7 +110,6 @@ class TestReadPathRemediation(unittest.TestCase):
 
             pool = _ConnectionPool(max_size=5)
             # Mock os.stat to return a controllable inode
-            original_stat = os.stat
             inode_val = 12345
 
             def mock_stat(path):

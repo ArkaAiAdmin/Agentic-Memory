@@ -154,7 +154,7 @@ def _render_agents():
                     _c = _api()
                     if _c:
                         # Call durability maintenance
-                        result = _c.health_check()
+                        _c.health_check()
                         st.toast("Stale agents cleaned up", icon="✅")
                         st.rerun()
                 except Exception as e:

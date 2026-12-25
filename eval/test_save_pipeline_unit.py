@@ -133,12 +133,16 @@ def now_iso():
 
 def _hard_delete(db_path: Path, note_id: str) -> None:
     with open_db(db_path) as db:
-        row = db.execute("SELECT rowid FROM memories WHERE id=?", (note_id,)).fetchone()
-        if row:
-            try:
-                db.execute("DELETE FROM memories_fts WHERE rowid=?", (row[0],))
-            except Exception:
-                pass
+        has_ad_trigger = db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='memories_ad'"
+        ).fetchone()
+        if not has_ad_trigger:
+            row = db.execute("SELECT rowid FROM memories WHERE id=?", (note_id,)).fetchone()
+            if row:
+                try:
+                    db.execute("DELETE FROM memories_fts WHERE rowid=?", (row[0],))
+                except Exception:
+                    pass
         db.execute("DELETE FROM memories WHERE id=?", (note_id,))
         db.commit()
     (db_path.parent / f"{note_id}.md").unlink(missing_ok=True)
@@ -626,7 +630,7 @@ class TestAcquireLockReturnValues(_TempDbTestMixin, unittest.TestCase):
         from save_pipeline import _acquire_lock
 
         result = _acquire_lock(self.tmp_db)
-        # Should be either a file object or None, never crash
+        self.assertTrue(result is None or hasattr(result, "close"))
         if result is not None:
             result.close()
 
@@ -634,9 +638,9 @@ class TestAcquireLockReturnValues(_TempDbTestMixin, unittest.TestCase):
         from save_pipeline import _acquire_lock
 
         result = _acquire_lock(self.tmp_db)
-        # Lock should succeed on valid DB path
-        if result is not None:
-            result.close()
+        self.assertIsNotNone(result)
+        self.assertTrue(hasattr(result, "close"))
+        result.close()
 
 
 class TestSaveMemoryValidationReturnNone(unittest.TestCase):

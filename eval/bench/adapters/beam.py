@@ -2,13 +2,8 @@
 
 from __future__ import annotations
 
-import ast
-import json
 import logging
-import os
-from datetime import datetime, timezone, timedelta
 from pathlib import Path
-from typing import Any
 
 from .base import BaseBenchmarkAdapter
 from ..protocol import BenchmarkQuestion, BenchmarkSession

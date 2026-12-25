@@ -563,8 +563,8 @@ def profile_phase3(N: int = 10000):
     t8 = time.perf_counter()
     for _ in range(rounds):
         canonical_ids = set(canonical.keys())
-        filtered = {eid: info for eid, info in merged_edges.items()
-                    if info["source_id"] in canonical_ids and info["target_id"] in canonical_ids}
+        _ = {eid: info for eid, info in merged_edges.items()
+             if info["source_id"] in canonical_ids and info["target_id"] in canonical_ids}
     t9 = time.perf_counter()
 
     phase1_ms = (t1 - t0) / rounds * 1000

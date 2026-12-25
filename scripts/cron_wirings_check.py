@@ -25,6 +25,26 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 PYTHON = str(ROOT / "venv" / "bin" / "python")
 
+# Library modules imported by schedulers/workers (FP-006) — no main() required.
+LIBRARY_CRON_MODULES = frozenset({"cron_runs.py", "monitor_task_queue.py"})
+# Operational CLIs invoked manually or tested via subprocess (FP-007).
+OPERATOR_CLI_MODULES = frozenset({"manage_task_timeouts.py"})
+# Quick-action scripts invoked directly from dashboard/tab_dashboard.py (FP-011).
+QUICK_ACTION_SCRIPTS = frozenset({"cron_rebuild_fts.py", "cron_embedding_recompute.py"})
+
+
+def _extract_subprocess_scripts(arg_node: ast.AST) -> list[str]:
+    """Extract .py script references from string or list/tuple subprocess args."""
+    if isinstance(arg_node, ast.Constant) and isinstance(arg_node.value, str):
+        return [arg_node.value] if arg_node.value.endswith(".py") else []
+    if isinstance(arg_node, (ast.List, ast.Tuple)):
+        found: list[str] = []
+        for elt in arg_node.elts:
+            if isinstance(elt, ast.Constant) and isinstance(elt.value, str) and elt.value.endswith(".py"):
+                found.append(elt.value)
+        return found
+    return []
+
 
 def main() -> int:
     issues: list[str] = []
@@ -65,7 +85,7 @@ def main() -> int:
             and node.test.left.id == "__name__"
             for node in tree.body
         )
-        if not (has_main or has_top_level_call or has_main_block):
+        if cron.name not in LIBRARY_CRON_MODULES and not (has_main or has_top_level_call or has_main_block):
             issues.append(f"{cron.name}: no main() and no top-level dispatch")
 
         # Look for subprocess.run / subprocess.check_output calls
@@ -89,18 +109,15 @@ def main() -> int:
                     continue
                 if func_name not in ("run", "check_output", "call", "Popen"):
                     continue
-                # Extract the first arg (script name)
-                if not node.args or not isinstance(node.args[0], ast.Constant):
+                # Extract script arg(s) from string or list/tuple invocation
+                if not node.args:
                     continue
-                script = str(node.args[0].value)
-                if not script.endswith(".py"):
-                    continue
-                # If the script path is absolute, check it exists
-                script_path = (
-                    Path(script) if script.startswith("/") else (ROOT / script)
-                )
-                if not script_path.exists():
-                    issues.append(f"{cron.name}: calls non-existent script {script}")
+                for script in _extract_subprocess_scripts(node.args[0]):
+                    script_path = (
+                        Path(script) if script.startswith("/") else (ROOT / script)
+                    )
+                    if not script_path.exists() and not (ROOT / "cron" / script).exists():
+                        issues.append(f"{cron.name}: calls non-existent script {script}")
 
         # Look for direct imports of target modules
         for node in ast.walk(tree):
@@ -124,8 +141,10 @@ def main() -> int:
                     if not sp.exists():
                         issues.append(f"{cron.name}: os.system references missing {p}")
 
-    # Specifically check cron_compact.py's chain
-    cron_compact = ROOT / "cron_compact.py"
+    # Specifically check cron/cron_compact.py's chain (fallback to legacy root shim)
+    cron_compact = ROOT / "cron" / "cron_compact.py"
+    if not cron_compact.exists():
+        cron_compact = ROOT / "cron_compact.py"
     if cron_compact.exists():
         src = cron_compact.read_text()
         # Find all scripts it tries to run

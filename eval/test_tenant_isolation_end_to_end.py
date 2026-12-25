@@ -5,7 +5,6 @@ from pathlib import Path
 
 from infra.db import open_db, _setup_tenant_view
 from save_pipeline import save_memory
-from search.phases.retrieve import _search_kg_facts
 from knowledge_graph.kg_db import _upsert_entity, _upsert_edge
 from fact.fact_extract import _upsert_fact
 from memory_delete import soft_delete_note, hard_delete_note, list_trash, purge_expired, is_soft_deleted
@@ -34,8 +33,7 @@ class TestTenantIsolationEndToEnd(unittest.TestCase):
         """Verify soft-delete, hard-delete, trash listing, and purge are strictly tenant-isolated."""
         # Save notes for Tenant A and Tenant B
         id_a = save_memory("Tenant A secret memory content", category="lessons", title_slug="note-a", db_path=str(self.db_path), tenant_id="tenant_A")
-        id_b = save_memory("Tenant B confidential content", category="lessons", title_slug="note-b", db_path=str(self.db_path), tenant_id="tenant_B")
-
+        save_memory("Tenant B confidential content", category="lessons", title_slug="note-b", db_path=str(self.db_path), tenant_id="tenant_B")
         # Soft delete Tenant A's note using Tenant B's context — must fail/not delete Tenant A's note
         soft_delete_note(str(self.db_path), id_a, tenant_id="tenant_B")
         self.assertFalse(is_soft_deleted(str(self.db_path), id_a, tenant_id="tenant_A"))
@@ -79,8 +77,8 @@ class TestTenantIsolationEndToEnd(unittest.TestCase):
             _upsert_entity(conn, "Company", "type", now, tenant_id="tenant_B")
 
             # Upsert facts under tenant_A and tenant_B passing source_memory=None to satisfy FK
-            fa = _upsert_fact(conn, "Alpha", "is_a", "Company", 0.9, now, source_memory=None, tenant_id="tenant_A")
-            fb = _upsert_fact(conn, "Beta", "is_a", "Company", 0.9, now, source_memory=None, tenant_id="tenant_B")
+            _upsert_fact(conn, "Alpha", "is_a", "Company", 0.9, now, source_memory=None, tenant_id="tenant_A")
+            _upsert_fact(conn, "Beta", "is_a", "Company", 0.9, now, source_memory=None, tenant_id="tenant_B")
             conn.commit()
 
         # Direct SQL verification of tenant scoping on kg_facts table
@@ -121,9 +119,8 @@ class TestTenantIsolationEndToEnd(unittest.TestCase):
         id_b = save_memory("Original Tenant B content", category="lessons", title_slug="crdt-b", db_path=str(self.db_path), tenant_id="tenant_B")
 
         with open_db(self.db_path) as conn:
-            updated_a = project_crdt_to_sql(conn, id_a, tenant_id="tenant_A")
-            updated_b = project_crdt_to_sql(conn, id_b, tenant_id="tenant_B")
-            # Projecting with cross tenant_id should affect 0 fields
+            project_crdt_to_sql(conn, id_a, tenant_id="tenant_A")
+            project_crdt_to_sql(conn, id_b, tenant_id="tenant_B")            # Projecting with cross tenant_id should affect 0 fields
             cross_a = project_crdt_to_sql(conn, id_a, tenant_id="tenant_B")
             self.assertEqual(len(cross_a), 0)
 

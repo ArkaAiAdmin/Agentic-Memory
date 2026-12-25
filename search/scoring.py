@@ -33,22 +33,35 @@ import os
 import re
 import threading
 import time
-from datetime import datetime, timezone
+import importlib.util
+from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional, cast
 
 from search.config import get_search_config
 
-HAS_NUMPY = True  # Corrected at runtime if numpy is unavailable.
+HAS_NUMPY = importlib.util.find_spec("numpy") is not None
 
 if TYPE_CHECKING:
-    import numpy as np
-else:
+    import numpy as _np_type
+
+_np_mod: Any = None
+
+
+def _get_numpy() -> Any:
+    """Lazily import numpy only when bandit/SSM scoring actually runs."""
+    global _np_mod, HAS_NUMPY
+    if _np_mod is not None:
+        return _np_mod
+    if not HAS_NUMPY:
+        return None
     try:
-        import numpy as np
+        import numpy as _np
     except ImportError:
-        np = None  # type: ignore[assignment]
         HAS_NUMPY = False
+        return None
+    _np_mod = _np
+    return _np
 
 logger = logging.getLogger(__name__)
 
@@ -714,23 +727,29 @@ def _apply_exploration(cached_stats) -> Optional[dict]:
     mode = _EXPLORATION_MODE
 
     if mode == "thompson":
+        _np = _get_numpy()
+        if _np is None:
+            return cast(dict, expected)
         sampled = {}
         for ch in _RERANK_WEIGHTS:
             a = alphas.get(ch, 1.0)
             b = betas.get(ch, 1.0)
-            sampled[ch] = float(np.random.beta(max(0.1, a), max(0.1, b)))
+            sampled[ch] = float(_np.random.beta(max(0.1, a), max(0.1, b)))
         s = sum(sampled.values())
         if s > 0:
             return {ch: v / s for ch, v in sampled.items()}
         return cast(dict, expected)
 
     elif mode == "epsilon_greedy":
+        _np = _get_numpy()
+        if _np is None:
+            return cast(dict, expected)
         epsilon = float(os.environ.get("MEMORY_CTR_EPSILON", "0.1"))
-        if np.random.random() < epsilon:
-            if np.random.random() < 0.5:
+        if _np.random.random() < epsilon:
+            if _np.random.random() < 0.5:
                 return _RERANK_WEIGHTS
             else:
-                raw_random = {ch: float(np.random.random()) for ch in _RERANK_WEIGHTS}
+                raw_random = {ch: float(_np.random.random()) for ch in _RERANK_WEIGHTS}
                 s = sum(raw_random.values())
                 return {ch: v / s for ch, v in raw_random.items()} if s > 0 else _RERANK_WEIGHTS
         return cast(dict, expected)
@@ -903,16 +922,17 @@ class TemporalAttentionModel:
                 "TemporalAttentionModel disabled (MEMORY_TEMPORAL_SSM_ENABLED=0)"
             )
         self.has_learned_weights = False
-        if not HAS_NUMPY:
+        _np = _get_numpy()
+        if _np is None:
             return
-        self.W_readout = np.zeros(_W_HIDDEN, dtype=np.float64)
-        self.W_input = np.zeros((_W_HIDDEN, _W_INPUT_DIM), dtype=np.float64)
+        self.W_readout = _np.zeros(_W_HIDDEN, dtype=_np.float64)
+        self.W_input = _np.zeros((_W_HIDDEN, _W_INPUT_DIM), dtype=_np.float64)
         self.b_readout = 0.0
         self.b_input = 0.0
-        self._hidden: dict[str, np.ndarray] = {}
+        self._hidden: dict[str, _np_type.ndarray] = {}
         self._last_access_ts: dict[str, float] = {}
         if weights is not None:
-            w = np.asarray(weights, dtype=np.float64)
+            w = _np.asarray(weights, dtype=_np.float64)
             if w.size != _W_TOTAL:
                 raise ValueError(
                     f"TemporalAttentionModel expects {_W_TOTAL} weights, got {w.size}"
@@ -927,20 +947,21 @@ class TemporalAttentionModel:
     def observe(
         self,
         note_id: str,
-        query_emb: np.ndarray,
+        query_emb: _np_type.ndarray,
         clicked: bool = False,
         dismissed: bool = False,
         hours_since_access: float = 0.0,
     ) -> None:
-        if not HAS_NUMPY:
+        _np = _get_numpy()
+        if _np is None:
             return
-        h = np.zeros(_W_HIDDEN, dtype=np.float64)
+        h = _np.zeros(_W_HIDDEN, dtype=_np.float64)
         if self.has_learned_weights:
-            q = np.asarray(query_emb, dtype=np.float64).flatten()
+            q = _np.asarray(query_emb, dtype=_np.float64).flatten()
             if q.shape[0] != _W_INPUT_DIM:
-                q = np.pad(q, (0, max(0, _W_INPUT_DIM - q.shape[0])))[:_W_INPUT_DIM]
+                q = _np.pad(q, (0, max(0, _W_INPUT_DIM - q.shape[0])))[:_W_INPUT_DIM]
             decay = math.exp(-max(0.0, hours_since_access) / 168.0)
-            h = np.tanh(self.W_input @ q + self.b_input) * decay
+            h = _np.tanh(self.W_input @ q + self.b_input) * decay
             if clicked:
                 h += 0.1 * self.W_readout
             elif dismissed:
@@ -949,11 +970,12 @@ class TemporalAttentionModel:
         self._last_access_ts[note_id] = time.time()
 
     def score(self, note_id: str) -> float:
-        if not HAS_NUMPY or not self.has_learned_weights or note_id not in self._hidden:
+        _np = _get_numpy()
+        if _np is None or not self.has_learned_weights or note_id not in self._hidden:
             return 0.5
         h = self._hidden[note_id]
-        raw = float(np.dot(self.W_readout, h)) + self.b_readout
-        return float(np.tanh(raw) * 0.5 + 0.5)
+        raw = float(_np.dot(self.W_readout, h)) + self.b_readout
+        return float(_np.tanh(raw) * 0.5 + 0.5)
 
     def prune(self, older_than_hours: float = 720) -> int:
         cutoff = time.time() - older_than_hours * 3600
@@ -1101,9 +1123,13 @@ def _apply_temporal_ssm_rerank(query, scored_results, as_of=None):
                 union = len(q_tokens | c_tokens)
                 query_surprise = 1.0 - (len(q_tokens & c_tokens) / union if union else 0.0)
 
+        _np = _get_numpy()
+        if _np is None:
+            modified.append(r)
+            continue
         q = _ssm_input_vector(access_count, query_surprise, importance, fitness, recency_penalty)
         try:
-            model.observe(note_id, np.array(q, dtype=float), hours_since_access=recency_days * 24.0)
+            model.observe(note_id, _np.array(q, dtype=float), hours_since_access=recency_days * 24.0)
             nudge = model.score(note_id)
         except Exception as e:
             logger.debug("_apply_temporal_ssm_rerank per-row failed: %s", e)

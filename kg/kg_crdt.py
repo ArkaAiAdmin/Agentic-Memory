@@ -117,8 +117,6 @@ def vv_increment(vv: dict[str, int], agent_id: str) -> dict[str, int]:
 # ---------------------------------------------------------------------------
 from crdt.vv_utils import (
     vv_dominates,
-    vv_concurrent,
-    vv_join as vv_merge,
 )  # noqa: E402
 
 

@@ -50,7 +50,6 @@ from __future__ import annotations
 
 import logging
 import os
-import queue
 import sqlite3
 import sys
 import threading

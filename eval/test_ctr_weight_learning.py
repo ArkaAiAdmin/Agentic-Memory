@@ -237,8 +237,7 @@ class TestTuneWeights:
     def test_dry_run_no_write(self, tmp_path):
         from cron.cron_tune_rewrites import tune_weights
         conn = self._make_db_with_interactions(tmp_path)
-        results = tune_weights(conn, days=30, dry_run=True)
-
+        tune_weights(conn, days=30, dry_run=True)
         # Table should be empty (dry run)
         count = conn.execute("SELECT COUNT(*) FROM memory_query_type_stats").fetchone()[0]
         assert count == 0

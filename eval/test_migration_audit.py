@@ -608,8 +608,7 @@ def test_known_issues():
     
     # Check that migration 018 handles fresh DB gracefully
     path_018 = MIGRATIONS_DIR / "018_fact_temporal.sql"
-    content_018 = path_018.read_text()
-    # 018 does ALTER TABLE kg_facts which fails on fresh DB - this is expected
+    path_018.read_text()    # 018 does ALTER TABLE kg_facts which fails on fresh DB - this is expected
     # The runner's forward-ref handler catches "no such table"
     ok("Migration 018 ALTER TABLE kg_facts: deferred on fresh DB (expected, retried on next startup)")
     
@@ -731,8 +730,7 @@ def test_down_migration_content():
     empty_down_nums: set[int] = set()
 
     for num, path in down_migrations:
-        content = path.read_text()
-        # Check that down migrations don't have empty content
+        path.read_text()        # Check that down migrations don't have empty content
         stmts = _parse_sql_file(path)
         if not stmts:
             empty_down_nums.add(num)

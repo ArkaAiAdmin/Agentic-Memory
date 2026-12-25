@@ -108,7 +108,7 @@ def get_meta_for_json() -> dict[str, Any]:
         "num_core_tools": tc["core"],
         "num_admin_tools": tc["admin"],
         "num_deprecated_tools": tc["deprecated"],
-        "num_total_tools": tc["core"] + tc["admin"] + tc["deprecated"],
+        "num_total_tools": tc["unique_total"],
         "num_cron_scripts": data["cron_job_count"],
         "num_hooks": data["hook_count"],
         "num_test_files": data["test_file_count"],
@@ -135,8 +135,8 @@ def _parse_tool_registry() -> dict[str, Any]:
     text = registry_path.read_text(encoding="utf-8")
     tree = ast.parse(text)
     core_names: list[str] = []
-    admin_count = 0
-    deprecated_count = 0
+    admin_names: list[str] = []
+    deprecated_names: list[str] = []
 
     for node in ast.walk(tree):
         if not isinstance(node, ast.Assign):
@@ -150,15 +150,17 @@ def _parse_tool_registry() -> dict[str, Any]:
         if target.id == "CORE_TOOLS":
             core_names = [_str_from_ast(el) for el in items]
         elif target.id == "ADMIN_TOOLS":
-            admin_count = len(items)
+            admin_names = [_str_from_ast(el) for el in items]
         elif target.id == "DEPRECATED":
-            deprecated_count = len(items)
+            deprecated_names = [_str_from_ast(el) for el in items]
 
+    unique_total = len(set(core_names) | set(admin_names) | set(deprecated_names))
     return {
         "core_count": len(core_names),
         "core_names": core_names,
-        "admin_count": admin_count,
-        "deprecated_count": deprecated_count,
+        "admin_count": len(admin_names),
+        "deprecated_count": len(deprecated_names),
+        "unique_total": unique_total,
         "core_visible": len(core_names) + 1,
     }
 
@@ -222,6 +224,9 @@ _EXCLUDE_DIRS = {
     "paper_pipeline_3",
     "scratch",
     "examples",
+    "ide",
+    "docker",
+    "scripts",
 }
 
 
@@ -278,6 +283,7 @@ def gather() -> dict[str, Any]:
             "core": tools["core_count"],
             "admin": tools["admin_count"],
             "deprecated": tools["deprecated_count"],
+            "unique_total": tools["unique_total"],
             "core_visible": tools["core_visible"],
         },
         "core_tool_names": json.dumps(tools["core_names"][:5]) + " ...",
@@ -307,9 +313,9 @@ def gen_hard_rule_6(data: dict[str, Any]) -> str:
     tc = data["tool_counts"]
     return (
         f"**{tc['core']} CORE tools are user-facing**; "
-        f"{tc['admin']} ADMIN + {tc['deprecated']} DEPRECATED are operations behind the "
-        f"`memory_maintenance` router (agent-facing entry: `memory_advanced`). Don't add CORE tools without checking "
-        f"`docs/MCP_SURFACE.md` first."
+        f"{tc['admin']} ADMIN ({tc['deprecated']} DEPRECATED subset of ADMIN; {tc['unique_total']} unique total) "
+        f"are operations behind the `memory_maintenance` router (agent-facing entry: `memory_advanced`). "
+        f"Don't add CORE tools without checking `docs/MCP_SURFACE.md` first."
     )
 
 

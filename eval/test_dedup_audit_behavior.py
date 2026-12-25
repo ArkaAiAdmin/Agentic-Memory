@@ -115,8 +115,7 @@ class TestAuditRedirectBehavior(TestCase):
         _reset_autosave_state()
 
     def test_audit_slug_writes_to_audits_dir(self) -> None:
-        result = _call_save_memory(
-            content="audit-behavior-test-a",
+        _call_save_memory(            content="audit-behavior-test-a",
             category="lessons",
             title_slug="audit-load-50",
             db_path=self.db_path,
@@ -187,8 +186,8 @@ class TestDedupCacheBehavior(TestCase):
     def test_identical_calls_produce_one_file(self) -> None:
         params = json.dumps({"content": "dedup-a", "category": "lessons"})
         preview = "preview-a"
-        r1 = _call_tool_complete("memory_save", params, preview, self.env)
-        r2 = _call_tool_complete("memory_save", params, preview, self.env)
+        _call_tool_complete("memory_save", params, preview, self.env)
+        _call_tool_complete("memory_save", params, preview, self.env)
         files = list(self._sessions_dir().glob("auto-*-memory_save.md"))
         assert len(files) == 1, (
             f"Expected exactly 1 file for identical calls, got {len(files)}: {files}"

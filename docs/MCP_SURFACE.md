@@ -92,9 +92,9 @@ Local-first, MCP-server-shaped memory layer for AI agents. All data lives at
 - `memory_advanced(operation="...", **kwargs)`: agent-facing escape hatch for all ADMIN/diagnostic tools (passes through to the `memory_maintenance` router).
 - `memory_maintenance`: admin router — CLI-only, not on the agent MCP surface.
 
-> **Important:** 92 ADMIN + 3 DEPRECATED tools are not removed — agents reach them via `memory_advanced`,
+> **Important:** 92 ADMIN (3 DEPRECATED subset of ADMIN; 111 unique total) are not removed — agents reach them via `memory_advanced`,
 > which routes to the `memory_maintenance` router. The 3 DEPRECATED tools
-> are routed via their replacement operations and also tracked for audit.
+> remain accessible via their replacement operations and are also tracked for audit.
 >
 > **Self-editing is wired-and-visible.** The consolidated skill tool `memory_skills` (actions: `list`, `extract`, `compile`)
 > is CORE. Auto skill extraction also runs on every `memory_save` with procedural content; verify with `memory_skills(action="list")`.
@@ -115,17 +115,19 @@ What do you want to do?
 ├─ Search memories?          → memory_search(query, limit, mode, ...)
 ├─ Read one memory?          → memory_note(note_id, action="read")
 ├─ Update/delete a memory?   → memory_note(note_id, action="update|delete|patch|supersede|revert_supersede", ...)
-├─ Recall recent context?    → memory_recall(query, session_id)
+├─ List revisions?           → memory_list_revisions(note_id)
+├─ Recall recent context?    → memory_recall_context(query, session_id)
 ├─ Review beliefs?           → memory_review_beliefs(...)
 ├─ Record CTR feedback?      → memory_record_ctr_feedback(id, query_id, action="clicked|dismissed|returned", ...)
 ├─ Curate auto-saves?        → memory_curate_autosave(action="list|promote|discard", ...)
-├─ Learn a lesson/skill?     → memory_learn(content, as_skill, skill_name, ...)
+├─ Manage/extract skills?    → memory_skills(action="list|extract|compile", ...)
+├─ Coordinate agents?        → memory_coordinate(action="...", ...)
 ├─ Audit recent activity?    → memory_audit(hours, limit, ...)
 ├─ Run maintenance batch?    → memory_organize(target="safe_default|full|compact|dedup", dry_run)
 ├─ Share between agents?     → memory_share(note_id, action="list|share|import|stats", share_with)
 ├─ Explore knowledge graph?  → memory_graph(query, action="explore|traverse|shortest_path|stats", ...)
 ├─ View profile/stats?       → memory_profile(action="stats|user|agents|skills|arc")
-├─ Start a session?          → memory_session_start(query)
+├─ Start/end a session?      → memory_session_start(query) / memory_session_end(summary)
 ├─ Check system health?      → memory_health_check
 └─ Advanced / power user?    → memory_advanced(operation="any_admin_operation", **kwargs)
                               (passes through to the memory_maintenance router, CLI-only)
@@ -145,7 +147,7 @@ Search memories by semantic + FTS5 hybrid search.
 | limit | int | No | 5 | Max results |
 | category | str | No | "" | Filter to category: lessons, decisions, projects, preferences, sessions |
 | include_global | bool | No | True | Include global memories |
-| mode | str | No | "hybrid" | hybrid, semantic, fts, facts, graph |
+| mode | str | No | "fts" | fts (default), hybrid, semantic, facts, graph |
 | belief_status | str | No | null | For facts mode: active, retracted, deprecated, unconfirmed |
 | epistemic_source | str | No | null | For facts mode: agent, auto_save, hook, import, cron |
 | fact_type | str | No | null | For facts mode: observation, agent_inference, external_stated, hypothesis, derived |
@@ -176,26 +178,17 @@ Save a memory note with sensible defaults.
 
 ---
 
-### memory_delete
-Delete a memory note by ID. Soft-delete by default (recoverable for 30 days).
+### memory_recall_context
+Recall context for the current session or a named thread. *(Supersedes removed `memory_recall`.)*
 
 **Args:**
 | Param | Type | Required | Default |
 |-------|------|----------|---------|
-| note_id | str | Yes | — |
-| hard | bool | No | False |
-
----
-
-### memory_recall
-Recall context for the current session or a named thread.
-
-**Args:**
-| Param | Type | Required | Default |
-|-------|------|----------|---------|
-| query | str | No | "" | Empty = recent activity |
+| query | str | No | "" |
 | session_id | str | No | "" |
 | tenant_id | str | No | "default" |
+
+*(Note: `memory_delete` was consolidated into `memory_note(note_id, action="delete", ...)`.)*
 
 ---
 
@@ -246,15 +239,15 @@ Review auto-saved tool invocations and promote or discard them.
 
 ---
 
-### memory_learn
-Save a lesson or compile a skill from content.
+### memory_skills
+List, extract, or compile procedural skills from memories. *(Supersedes removed `memory_learn`.)*
 
 **Args:**
 | Param | Type | Required | Default | Notes |
 |-------|------|----------|---------|-------|
-| content | str | Yes | — | |
-| as_skill | bool | No | False | Compile as skill |
-| skill_name | str | No | "" | Required if as_skill=True |
+| action | str | No | "list" | list, extract, compile |
+| content | str | No | "" | Content to compile/extract |
+| skill_name | str | No | "" | Target skill name when compiling |
 | category | str | No | "lessons" | |
 | tags | list[str] | No | null | |
 
@@ -607,7 +600,7 @@ memory_save(category="sessions", importance=3)  # save session summary
 ### After a bug fix:
 ```
 memory_save(category="lessons", tags=["debugging"], importance=4)
-memory_learn(content="...", as_skill=False)
+memory_skills(action="extract")
 ```
 
 ### After making a decision:
@@ -676,7 +669,7 @@ Current: **v83** (84 migrations, 100% down-migration coverage)
 - `infra/rbac.py` — engine: `Principal`, `Role`, `check_permission(principal, resource, action)`. Evaluation order: ACL overrides → role-binding policies → default **deny**.
 - `infra/authorizer.py` — `mcp_authorize(principal_id, action, resource, db_path)`. Returns `True` when no principal is resolved (unauthenticated/backward-compat mode) or RBAC grants access; fails **closed** on exception.
 - Schema (migrations 045/046): `roles`, `role_bindings`, `policies` (resource/action matrix), `acl_overrides` (explicit grant/deny), `principal_roles_audit`. Default roles seeded: `memory:read` / `memory:write` / `memory:delete` / `memory:admin`, `ops:read` / `ops:admin`.
-- Enforcement points (defense-in-depth): `save_memory` (`_save_memory_core`), `memory_delete` (`soft_delete_note`/`restore_note`/`hard_delete_note`/`purge_expired`), and the mutating MCP verbs (`mcp_memory`, `mcp_verbs`, `mcp_kg`, `mcp_dashboard`). `api_server` REST path enforces via middleware; `sdk` passes principal context.
+- Enforcement points (defense-in-depth): `save_memory` (`_save_memory_core`), `memory_note(action="delete")` (`soft_delete_note`/`restore_note`/`hard_delete_note`/`purge_expired`), and the mutating MCP verbs (`mcp_memory`, `mcp_verbs`, `mcp_kg`, `mcp_dashboard`). `api_server` REST path enforces via middleware; `sdk` passes principal context.
 - Principal resolution (Phase 1, token-based): `resolve_principal` maps a bearer token to a `Principal` via the static `[api.principals]` table in `memory.toml` (`{token} = "kind:id"`), then falls back to the `principal_identities` table. The legacy `MEMORY_API_TOKEN` returns no principal (RBAC not enforced).
 - Denied calls return `ErrorCode.AUTHORIZATION_DENIED`.
 

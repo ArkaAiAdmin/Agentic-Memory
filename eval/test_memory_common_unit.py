@@ -300,12 +300,15 @@ class TestSafeCloseDb(unittest.TestCase):
     def test_closes_open_connection(self):
         conn = sqlite3.connect(":memory:")
         safe_close_db(conn)
-        # Should not raise
+        with self.assertRaises(sqlite3.ProgrammingError):
+            conn.execute("SELECT 1")
 
     def test_idempotent_on_closed(self):
         conn = sqlite3.connect(":memory:")
         safe_close_db(conn)
-        safe_close_db(conn)  # Should not raise
+        safe_close_db(conn)
+        with self.assertRaises(sqlite3.ProgrammingError):
+            conn.execute("SELECT 1")
 
 
 class TestConnectionPoolMore(unittest.TestCase):
@@ -420,14 +423,14 @@ class TestSafeCloseDbMore(unittest.TestCase):
     """Additional tests for safe_close_db."""
 
     def test_handles_none(self):
-        # Should not raise
-        safe_close_db(None)
+        self.assertIsNone(safe_close_db(None))
 
     def test_handles_already_closed(self):
         conn = sqlite3.connect(":memory:")
         conn.close()
-        # Should not raise
         safe_close_db(conn)
+        with self.assertRaises(sqlite3.ProgrammingError):
+            conn.execute("SELECT 1")
 
 
 class TestConnectionPoolGet(unittest.TestCase):

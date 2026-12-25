@@ -325,8 +325,7 @@ class TestWorkerRunScriptHandler(TestCase):
             conn, "run_script",
             payload={"script": unknown_script},
         )
-        result = conn.execute(
-            "SELECT status FROM task_queue WHERE id=?", (task_id,)
+        conn.execute(            "SELECT status FROM task_queue WHERE id=?", (task_id,)
         ).fetchone()
         conn.close()
         # task should be marked failed after processing

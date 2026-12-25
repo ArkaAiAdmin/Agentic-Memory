@@ -102,7 +102,7 @@ for i, tc in enumerate(test_cases, start=1):
     try:
         res = search_memories(query=query, db_path=eval_db, limit=50, hybrid=True, rerank=True, as_of=as_of, light=False)
         retrieved = [r.get("id", "") for r in res.get("results", [])] if isinstance(res, dict) else []
-    except Exception as e:
+    except Exception:
         retrieved = []
     lat = (time.time() - t0) * 1000
     latencies.append(lat)

@@ -169,7 +169,7 @@ class TestCronTaskCreation(unittest.TestCase):
 
     def test_task_has_audit_record(self):
         """Created tasks have an audit record."""
-        task_id = create_coordination_task("test", "Test task", created_by="test-cron", conn=self.conn)
+        create_coordination_task("test", "Test task", created_by="test-cron", conn=self.conn)
         rows = self.conn.execute(
             "SELECT action, agent_id FROM coordination_audit WHERE action='task_created'"
         ).fetchall()

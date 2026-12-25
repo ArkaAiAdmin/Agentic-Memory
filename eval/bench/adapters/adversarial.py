@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from pathlib import Path
-from typing import Any
 
 from .base import BaseBenchmarkAdapter
 from ..protocol import BenchmarkQuestion, BenchmarkSession

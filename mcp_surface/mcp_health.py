@@ -16,7 +16,6 @@ from pathlib import Path
 from typing import Any
 
 from infra.infrastructure import with_audit
-from mcp_surface.mcp_instance import mcp
 
 logger = logging.getLogger(__name__)
 

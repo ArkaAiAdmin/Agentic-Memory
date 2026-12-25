@@ -505,8 +505,8 @@ class RetrievalBenchmark:
                     self._run_case(db_path, case, run_fn, phases[phase_name])
 
                 # Get latest recorded hybrid score & latency
-                h_metrics = phases["hybrid"].to_metrics()
-                h_prec5 = phases["hybrid"].prec_at_5_sum / max(1, phases["hybrid"].total_cases)
+                phases["hybrid"].to_metrics()
+                phases["hybrid"].prec_at_5_sum / max(1, phases["hybrid"].total_cases)
                 h_rec5 = phases["hybrid"].rec_at_5_sum / max(1, phases["hybrid"].total_cases)
                 last_lat = phases["hybrid"].latency_sum_ms / max(1, phases["hybrid"].total_cases)
                 all_hybrid_latencies.append(last_lat)

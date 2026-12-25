@@ -64,7 +64,7 @@ def db_path() -> Generator[Path, None, None]:
 
 def _create_principal(db_path: Path, principal_id: str, tenant_id: str = "default") -> None:
     """Insert a principal directly via SQL."""
-    now = time.time()
+    time.time()
     with sqlite3.connect(str(db_path)) as conn:
         conn.execute(
             "INSERT OR IGNORE INTO principals (id, kind, display_name, tenant_id, created_at, updated_at) "

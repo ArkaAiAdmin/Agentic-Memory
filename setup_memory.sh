@@ -132,9 +132,9 @@ You are REQUIRED to save memories. This is not optional. After ANY of these even
 - You discovered how a library/API works → save the knowledge
 
 ### Save at Session End (before yielding):
-- Run: python3 -m agentic_memory.session_reflect "$LOCAL_DIR"
-- This prompts you to save anything you learned during the session
-- If the script finds unsaved context, YOU MUST save it before finishing
+- Call MCP tool: memory_session_end(summary="<what changed and next steps>")
+- Also save a concise summary with memory_save(category="sessions", ...)
+- If you discovered unsaved lessons/decisions, save them before finishing
 
 ### How to Save:
 Use the MCP tool: memory_save(content, category, title_slug, tags, pinned, is_global)
@@ -148,7 +148,7 @@ Or CLI: agentic-memory-search <query>
 - **Search**: agentic-memory-search <query>
 - **Rebuild index**: agentic-memory-rebuild $LOCAL_DIR $LOCAL_DIR/memory.db
 - **Compact**: agentic-memory-compact
-- **Session reflect**: python3 -m agentic_memory.session_reflect $LOCAL_DIR
+- **Session end**: memory_session_end(summary="...") + memory_save(category="sessions")
 
 ## Cross-Project Knowledge
 - Global memories (in $GLOBAL_DIR) are symlinked at $LOCAL_DIR/global/
@@ -191,9 +191,7 @@ During work — MANDATORY memory saves:
   - Learned a pattern → memory_save(pattern, "lessons", slug, tags, pinned=false, is_global=true)
 
 At session end — REQUIRED reflection:
-  \`\`\`bash
-  python3 -m agentic_memory.session_reflect $LOCAL_DIR
-  \`\`\`
+  Call \`memory_save(category="sessions")\` and \`memory_session_end(summary="...")\`.
   Save any unsaved learnings before yielding.
 
 Maintenance (weekly):

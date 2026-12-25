@@ -6,20 +6,15 @@
 from __future__ import annotations
 
 import html
-import json
 import logging
-import os
 import struct
 import sqlite3
 import sys
-import typing
-from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 
 import pandas as pd
 import plotly.express as px
-import plotly.graph_objects as go
 import streamlit as st
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))

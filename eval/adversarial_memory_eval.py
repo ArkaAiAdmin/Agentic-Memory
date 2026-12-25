@@ -49,8 +49,7 @@ set_benchmark_env()
 
 def generate_adversarial_dataset() -> list[dict]:
     """Generate 20 tough synthetic evaluation cases across 4 hard categories."""
-    dataset = []
-
+    []
     # -----------------------------------------------------------------------
     # Track 1: State Collisions & Preference Drift (50+ updates)
     # -----------------------------------------------------------------------
@@ -378,7 +377,7 @@ def run_adversarial_eval() -> dict:
     # Phase 3: Encoder Warmup
     print_stage_banner(3, "Search Pipeline Warmup", "Pre-warming dense vectors & cross-encoders")
     try:
-        from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
+        from concurrent.futures import ThreadPoolExecutor
         with ThreadPoolExecutor(max_workers=1) as pool:
             _ = pool.submit(
                 search_memories,
@@ -470,8 +469,7 @@ def run_adversarial_eval() -> dict:
 
     wall_time = time.time() - t_start_wall
     overall_acc = sum(r["score"] for r in results) / len(results) if results else 0
-    avg_latency = sum(latencies) / len(latencies) if latencies else 0
-
+    sum(latencies) / len(latencies) if latencies else 0
     # Phase 5: Results Aggregation & Verification
     print_stage_banner(5, "Results Aggregation & Verification", f"{len(results)} questions analyzed")
 

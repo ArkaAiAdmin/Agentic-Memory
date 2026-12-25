@@ -27,7 +27,6 @@ import argparse
 import gc
 import json
 import logging
-import math
 import os
 import re
 import shutil
@@ -35,10 +34,9 @@ import sqlite3
 import sys
 import tempfile
 import time
-from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Sequence
 
 from tqdm import tqdm
 
@@ -90,7 +88,6 @@ from eval.bench.metrics import (  # noqa: E402
     compute_text_metrics,
     compute_token_f1,
 )
-from search.query_parser import _STOP_WORDS  # noqa: E402
 
 init_benchmark_stdout()
 set_benchmark_env()
@@ -1179,8 +1176,7 @@ def evaluate_question(
 
     # Official scoring
     scores: dict[str, float] = {}
-    is_abs = is_abstention_question(q_type)
-
+    is_abstention_question(q_type)
     # Retrieval metrics against true gold trajectories
     if gold_session_ids:
         r_metrics = compute_retrieval_metrics(normalized_retrieved, gold_session_ids, ks=(1, 5, 10, 20))

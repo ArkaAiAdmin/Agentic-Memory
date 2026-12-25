@@ -1,17 +1,20 @@
 {
   "name": "agentic-memory-ide",
-  "version": "0.1.0",
+  "version": "1.2.0",
   "private": true,
   "description": "Memory-First Agent IDE — agentic-memory is the kernel",
   "scripts": {
     "verify": "node scripts/verify.mjs",
     "verify:fast": "node scripts/verify.mjs --fast",
-    "typecheck": "pnpm --dir ide typecheck && ./venv/bin/mypy --config-file pyproject.toml",
-    "lint": "./venv/bin/ruff check . --config pyproject.toml && pnpm --dir ide lint",
-    "test": "make test-quick && pnpm --dir ide test",
+    "typecheck": "./venv/bin/python -m mypy --config-file pyproject.toml",
+    "lint": "./venv/bin/python -m ruff check . --config pyproject.toml",
+    "test": "make test-quick",
+    "test:sdk": "npm --prefix ts-sdk test",
+    "build:sdk": "npm --prefix ts-sdk run build",
+    "check:sdk": "./venv/bin/python scripts/check_ts_sdk_drift.py",
+    "check:ide-contract": "./venv/bin/python scripts/gen_ide_memory_tools.py --check",
     "test:coverage": "node scripts/test-coverage-unified.mjs",
-    "update-docs": "make update-docs",
-    "clean": "pnpm --dir ide clean"
+    "update-docs": "make update-docs"
   },
   "engines": {
     "node": ">=22.0.0",

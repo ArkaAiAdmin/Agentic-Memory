@@ -48,7 +48,6 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from background.background_worker import _start_reconciler  # noqa: E402
 from infra.db_write_queue import sqlite_write_queue  # noqa: E402
 from infra.write_journal import init_journal_db  # noqa: E402
 from save.pipeline import save_memory_journal  # noqa: E402

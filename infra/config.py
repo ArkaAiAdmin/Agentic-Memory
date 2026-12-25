@@ -313,11 +313,7 @@ def _resolve(
 # resolved effective value.
 def _log_llm_extraction_resolution() -> None:
     raw_env = os.environ.get("MEMORY_LLM_EXTRACTION")
-    try:
-        with open(_TOML_PATH, "rb") as fh:
-            toml_data = tomllib.load(fh) if tomllib else {}
-    except (OSError, ValueError, KeyError, TypeError):
-        toml_data = {}
+    toml_data = _read_toml(_TOML_PATH)
     toml_val = None
     try:
         features = toml_data.get("features", {}) if isinstance(toml_data, dict) else {}
@@ -460,6 +456,7 @@ class AutoSaveConfig:
     )
     keyword_routing: bool = True
     always_sessions: bool = False
+    async_enabled: bool = True
 
 
 @dataclass(frozen=True)
@@ -535,6 +532,7 @@ class LLMConfig:
 class HybridSearchConfig:
     fts_weight: float = 0.5
     semantic_weight: float = 0.3
+    chunk_fts_weight: float = 0.8
     rrf_k: int = 60
     semantic_overfetch: int = 50
     rank_proxy_scale: float = 30.0
@@ -818,6 +816,8 @@ class MemoryConfig:
             "auto_save_health_check_minutes": lambda self: self.auto_save.health_check_minutes,
             "auto_save_keyword_routing": lambda self: self.auto_save.keyword_routing,
             "auto_save_always_sessions": lambda self: self.auto_save.always_sessions,
+            "auto_save_async_enabled": lambda self: self.auto_save.async_enabled,
+            "hybrid_chunk_fts_weight": lambda self: self.hybrid.chunk_fts_weight,
             "embedding_backend": lambda self: self.embedding.backend,
             "embedding_model_id": lambda self: self.embedding.model_id,
             "embedding_model_revision": lambda self: self.embedding.model_revision,
@@ -1285,6 +1285,9 @@ def _build_config_from_toml(toml_data: dict) -> MemoryConfig:
         always_sessions=_b(
             "MEMORY_AUTO_SAVE_ALWAYS_SESSIONS", "auto_save.always_sessions", False, bool, toml_data
         ),
+        async_enabled=_b(
+            "MEMORY_ASYNC_AUTOSAVE", "auto_save.async_enabled", True, bool, toml_data
+        ),
     )
 
     # ---- recall ----
@@ -1407,6 +1410,9 @@ def _build_config_from_toml(toml_data: dict) -> MemoryConfig:
         ),
         semantic_weight=_b(
             "MEMORY_HYBRID_SEMANTIC_WEIGHT", "hybrid.semantic_weight", 0.3, float, toml_data
+        ),
+        chunk_fts_weight=_b(
+            "MEMORY_HYBRID_CHUNK_FTS_WEIGHT", "hybrid.chunk_fts_weight", 0.8, float, toml_data
         ),
         rrf_k=_b(
             "MEMORY_HYBRID_RRF_K", "hybrid.rrf_k", 60, int, toml_data

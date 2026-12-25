@@ -17,7 +17,6 @@ import sys
 import tempfile
 import threading
 from pathlib import Path
-from unittest import mock
 
 import pytest
 
@@ -394,8 +393,7 @@ class TestNoDuplicateMemoryShare:
         import inspect
         import mcp_surface.mcp_sharing as sharing_mod
 
-        source = inspect.getsource(sharing_mod.memory_share)
-        # The function source should not contain @mcp.tool() in its decorators
+        inspect.getsource(sharing_mod.memory_share)        # The function source should not contain @mcp.tool() in its decorators
         # Check the module source around the function definition
         mod_source = inspect.getsource(sharing_mod)
         # Find the function definition and look at preceding lines

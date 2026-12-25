@@ -113,8 +113,7 @@ def main(max_questions: int | None) -> None:
         )
         latency_ms = (time.time() - q_start) * 1000
         ids = [r["id"] for r in result.get("results", [])]
-        num_ids = [n for mid in ids for n in [mid.split("/")[2].split("_")[1]]
-                   if mid.split("/")[0] == "locomo"]
+        [n for mid in ids for n in [mid.split("/")[2].split("_")[1]]                   if mid.split("/")[0] == "locomo"]
 
         row = {
             "i": i,

@@ -745,7 +745,7 @@ def save_skill(conn: AnyConnection, skill: dict) -> int:
     ).fetchall()
 
     for row in existing_rows:
-        r_id, r_name, r_topic, r_desc, r_trig_json, r_hash, r_hit, r_src = (
+        r_id, _, r_topic, _, r_trig_json, _, _, r_src = (
             row[0], row[1], row[2], row[3], row[4], row[5], row[6], row[7]
         )
         if r_src and skill.get("source_memory_id") and r_src == skill.get("source_memory_id"):

@@ -4,11 +4,13 @@ Phase A (2026-07-01): 17 CORE tools + escape hatch (memory_advanced).
 Phase B (2026-07-15): +1 CORE tool (memory_record_ctr_feedback) for CTR feedback.
 Phase C (2026-08-24): CORE consolidation: 25 -> 19 tools, with shims for deprecated verbs.
 
+Unique tool surface: 111 tools (19 CORE + 92 ADMIN; 3 DEPRECATED ⊂ ADMIN).
 CORE_TOOLS:    19 tools total — all visible directly on the MCP surface.
-                Everything else is accessible via memory_maintenance(operation="...")
-                or memory_advanced(operation="...").
-ADMIN_TOOLS:    Legacy tools callable via memory_maintenance / memory_advanced.
-DEPRECATED:     Tools superseded by verbs or consolidated (callable via shims).
+               Everything else is accessible via memory_maintenance(operation="...")
+               or memory_advanced(operation="...").
+ADMIN_TOOLS:   92 tools callable via memory_maintenance / memory_advanced
+               (includes the 3 DEPRECATED tools for backwards compatibility).
+DEPRECATED:    3 tools (subset of ADMIN_TOOLS) superseded by newer verbs/ops.
 """
 
 CORE_TOOLS = [

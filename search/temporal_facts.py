@@ -7,7 +7,6 @@ point-in-time facts, temporal intervals, and recency ledgers.
 from __future__ import annotations
 
 import logging
-import re
 from typing import Any, TYPE_CHECKING
 
 if TYPE_CHECKING:

@@ -44,7 +44,7 @@ INSTALL_DIR = Path.home() / ".config" / "agentic-memory"
 sys.path.insert(0, str(INSTALL_DIR))
 
 
-from infra.memory_common import connection_pool, run_db_migrations, safe_close_db
+from infra.memory_common import connection_pool, safe_close_db
 from save_pipeline import save_memory
 from search_pipeline import (
     search_memories,

@@ -6,7 +6,6 @@ graph stats, schema creation.
 
 import os
 import sys
-import importlib
 import sqlite3
 
 import pytest

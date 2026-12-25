@@ -17,7 +17,6 @@ from infra.idempotency import (
     clear_idempotency_cache,
 )
 from mcp_surface.mcp_verbs import memory_save as verb_memory_save
-from mcp_surface.mcp_memory import memory_save as tool_memory_save
 from agent_context import temporary_agent_context
 
 

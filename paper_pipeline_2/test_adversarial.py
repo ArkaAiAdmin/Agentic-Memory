@@ -601,7 +601,7 @@ class TestScaleAndLimits:
         ]
 
         tracemalloc.start()
-        merged = merge_entity_ops(ops)
+        merge_entity_ops(ops)
         current, peak = tracemalloc.get_traced_memory()
         tracemalloc.stop()
 
@@ -653,8 +653,7 @@ class TestNecessityCounterexamples:
 
         o1 = EntityOp(1, "a", "add", {"a": 1}, "alice", "person", "", "", 100.0)
         o2 = EntityOp(2, "b", "add", {"b": 1}, "alice", "person", "", "", 200.0)
-        o3 = EntityOp(3, "c", "add", {"c": 1}, "bob", "person", "", "", 300.0)
-
+        EntityOp(3, "c", "add", {"c": 1}, "bob", "person", "", "", 300.0)
         # Peer A: o1 first (class_a), then o2+o3 (class_b)
         # Partition: {o1} in class_a, {o2, o3} in class_b
         # argmax: o1 from class_a, o3 from class_b → {o1, o3}

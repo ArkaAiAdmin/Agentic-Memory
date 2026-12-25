@@ -87,8 +87,7 @@ def main():
     # The oracle haystack_sessions are indexed by question, not by session_id
     # We need to match them up
     with open(str(HERE / "longmemeval_s" / "longmemeval_s_cleaned.json")) as f:
-        cleaned = json.load(f)
-
+        json.load(f)
     # Build session_id -> content mapping from oracle
     for q in oracle:
         if "haystack_session_ids" in q and "haystack_sessions" in q:
@@ -142,7 +141,7 @@ def main():
 
     print("Warming up CE model...")
     from search.rerankers import _get_ce_chunk_model
-    ce = _get_ce_chunk_model()
+    _get_ce_chunk_model()
     print("  CE model ready")
 
     # Run search with profiling

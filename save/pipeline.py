@@ -2884,13 +2884,13 @@ def memory_supersede_db(
                 if in_txn and not getattr(db, "_cmd_queue", None):
                     try:
                         db.execute("ROLLBACK TO SAVEPOINT sp_supersede; RELEASE SAVEPOINT sp_supersede")
-                    except Exception:
-                        pass
+                    except Exception as _rb_exc:
+                        logger.warning("supersede savepoint rollback failed for %s: %s", old_id, _rb_exc)
                 elif not getattr(db, "_cmd_queue", None):
                     try:
                         db.rollback()
-                    except Exception:
-                        pass
+                    except Exception as _rb_exc:
+                        logger.warning("supersede rollback failed for %s: %s", old_id, _rb_exc)
                 raise sp_exc
         else:
             with open_db(db_path, timeout=30.0, tenant_id=tenant_id) as db:
@@ -2945,8 +2945,8 @@ def memory_supersede_db(
                 except Exception:
                     try:
                         db.execute("ROLLBACK")
-                    except Exception:
-                        pass
+                    except Exception as _rb_exc:
+                        logger.warning("supersede transaction rollback failed for %s: %s", old_id, _rb_exc)
                     raise
                 # Step 4d: clean up CRDT field state for the superseded memory
                 try:

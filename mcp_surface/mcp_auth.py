@@ -28,12 +28,10 @@ from mcp_surface.mcp_instance import mcp
 
 
 def _toml_load(fh) -> Dict[str, Any]:
-    """Load TOML from a binary file handle using stdlib tomllib/tomli."""
-    try:
-        import tomllib as _toml
-    except ModuleNotFoundError:
-        import tomli as _toml  # type: ignore[no-redef]
-    return _toml.load(fh)
+    """Load TOML from a binary file handle using stdlib tomllib (Python 3.11+)."""
+    import tomllib
+
+    return tomllib.load(fh)
 
 
 def _toml_dump(data: Dict[str, Any], fh) -> None:

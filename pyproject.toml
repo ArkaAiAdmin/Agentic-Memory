@@ -10,7 +10,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "agentic-memory"
 version = "1.2.0"
-description = "Local-first persistent memory for AI agents — markdown-native, MCP server with 117 tools (25 CORE + 92 ADMIN, 3 DEPRECATED), temporal KG, CRDT sync, hybrid search. Apache 2.0."
+description = "Local-first persistent memory for AI agents — markdown-native, MCP server with 111 unique tools (19 CORE + 92 ADMIN, 3 DEPRECATED ⊂ ADMIN), temporal KG, CRDT sync, hybrid search. Apache 2.0."
 readme = "README.md"
 requires-python = ">=3.11"
 license = {text = "Apache-2.0"}
@@ -197,7 +197,7 @@ reportMissingImports = "warning"
 # across 28 files. CI now fails on any new mypy error.
 [tool.mypy]
 python_version = "3.13"
-# Run on the 5 core modules covered by the gate.
+# Run across the configured runtime modules covered by the gate.
 files = [
     "adaptive_retention.py",
     "agent_context.py",
@@ -437,7 +437,7 @@ warn_unused_ignores = false
 warn_return_any = false
 ignore_missing_imports = true
 # Exclude tests and the live store from mypy runs.
- exclude = [
+exclude = [
     "eval/.*",
     "memory/.*",
     "venv/.*",
@@ -445,7 +445,7 @@ ignore_missing_imports = true
 ]
 
 [tool.ruff.lint]
-select = ["E722", "F821"]
+select = ["E722", "F821", "F401", "F841", "B006"]
 
 [tool.pytest.ini_options]
 testpaths = ["eval", "tests"]

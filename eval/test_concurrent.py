@@ -36,7 +36,6 @@ import unittest
 
 # Stress tests: dynamically scaled — 3 threads x 3 ops in standard runs (<3s),
 # and 10 threads x 20 ops (~80s) when RUN_SLOW_TESTS=1.
-import pytest
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path

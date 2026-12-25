@@ -1,14 +1,9 @@
 """Test WS auth loopback parity with REST."""
 
-import json
-import os
 import socket
 import tempfile
-import threading
-import time
 import unittest
 from pathlib import Path
-from unittest.mock import patch
 
 from infra.api_server import APIServer
 from infra.db import open_db

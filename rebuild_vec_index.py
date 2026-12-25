@@ -290,7 +290,7 @@ def rebuild_vec_index(db_path, *, force: bool = False, allow_mock: bool = False)
         n_cache_misses = 0
         for i, (_mid, content) in enumerate(memory_rows):
             text = _cache_text(content)
-            chash = _content_hash(text)
+            _content_hash(text)
             entry = cached.get(_mid)
             if entry is not None and entry[1] is not None:
                 try:
@@ -500,7 +500,7 @@ def rebuild_chunk_vec_index(db_path, *, force: bool = False, allow_mock: bool = 
         n_cache_misses = 0
         for i, (chunk_id, parent_id, content) in enumerate(chunk_rows):
             text = _chunk_cache_text(content)
-            chash = _chunk_content_hash(text)
+            _chunk_content_hash(text)
             entry = cached.get(chunk_id)
             if entry is not None and entry[1] is not None:
                 try:

@@ -8,7 +8,6 @@ tests (Sprint 2) and the hook-path integration test (Sprint 3).
 from __future__ import annotations
 
 
-import pytest
 
 from save.decision_extraction import (
     DECISION_CATEGORIES,
@@ -204,7 +203,6 @@ class TestDecisionCategories:
 # Sprint 6: LLM enrichment (opt-in)
 # ---------------------------------------------------------------------------
 
-import os as _os
 
 class TestLLMEnrichment:
     def test_enrich_returns_candidates(self):

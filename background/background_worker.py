@@ -1329,7 +1329,6 @@ def run_worker(
         n_workers: Number of concurrent worker threads (default 1).
             Pass >1 to enable the threaded WorkerPool.
     """
-    import sqlite3 as _worker_sqlite3
 
     def _worker_conn(path):
         """Get a direct DB connection from the pool (bypasses write queue).

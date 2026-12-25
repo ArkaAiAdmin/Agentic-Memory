@@ -940,8 +940,8 @@ def crdt_field_save(
                 # WAL done + commit for multi-process safety
                 try:
                     _log_saga_step(conn, _saga_id, "crdt_field_save", 0, "crdt_write", "done")
-                except Exception:
-                    pass
+                except Exception as _saga_exc:
+                    logger.warning("crdt_field_save: saga step log failed for %s: %s", note_id, _saga_exc)
                 if _started_txn:
                     conn.commit()
                 return result
@@ -978,8 +978,8 @@ def crdt_field_save(
                 )
                 try:
                     _log_saga_step(conn, _saga_id, "crdt_field_save", 0, "crdt_write", "done")
-                except Exception:
-                    pass
+                except Exception as _saga_exc:
+                    logger.warning("crdt_field_save: saga step log failed for %s: %s", note_id, _saga_exc)
                 if _started_txn:
                     conn.commit()
                 return _fb_result
@@ -1002,8 +1002,8 @@ def crdt_field_save(
                 )
                 try:
                     _log_saga_step(conn, _saga_id, "crdt_field_save", 0, "crdt_write", "done")
-                except Exception:
-                    pass
+                except Exception as _saga_exc:
+                    logger.warning("crdt_field_save: saga step log failed for %s: %s", note_id, _saga_exc)
                 if _started_txn:
                     conn.commit()
                 return result
@@ -1020,8 +1020,8 @@ def crdt_field_save(
                 )
                 try:
                     _log_saga_step(conn, _saga_id, "crdt_field_save", 0, "crdt_write", "done")
-                except Exception:
-                    pass
+                except Exception as _saga_exc:
+                    logger.warning("crdt_field_save: saga step log failed for %s: %s", note_id, _saga_exc)
                 if _started_txn:
                     conn.commit()
                 return result
@@ -1043,8 +1043,8 @@ def crdt_field_save(
                 )
             try:
                 _log_saga_step(conn, _saga_id, "crdt_field_save", 0, "crdt_write", "done")
-            except Exception:
-                pass
+            except Exception as _saga_exc:
+                logger.warning("crdt_field_save: saga step log failed for %s: %s", note_id, _saga_exc)
             if _started_txn:
                 conn.commit()
             return result
@@ -1055,13 +1055,13 @@ def crdt_field_save(
             # WAL undone + rollback for multi-process safety
             try:
                 _log_saga_step(conn, _saga_id, "crdt_field_save", 0, "crdt_write", "undone")
-            except Exception:
-                pass
+            except Exception as _saga_exc:
+                logger.warning("crdt_field_save: saga undone log failed for %s: %s", note_id, _saga_exc)
             if _started_txn:
                 try:
                     conn.rollback()
-                except Exception:
-                    pass
+                except Exception as _rb_exc:
+                    logger.warning("crdt_field_save: rollback failed for %s: %s", note_id, _rb_exc)
             raise
 
 

@@ -93,7 +93,7 @@ def main() -> int:
 
     shared_session = False
     if args.dry_run:
-        session_cm = nullcontext(None)
+        nullcontext(None)
         shared_conn = None
     else:
         set_include_global(True)

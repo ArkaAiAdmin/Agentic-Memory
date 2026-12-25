@@ -15,7 +15,6 @@ import os
 import re
 import socket
 import sqlite3
-import struct
 import threading
 import time
 import zlib
@@ -2056,8 +2055,8 @@ class APIRequestHandler(BaseHTTPRequestHandler):
                 results_count=int(resp_payload.get("deleted", 1)) if norm_op == "delete" else 1,
                 principal_id=principal_id,
             )
-        except Exception:
-            pass
+        except Exception as _audit_exc:
+            logger.warning("ami_sync audit enqueue failed for %s/%s: %s", kind, norm_op, _audit_exc)
 
         if bump_epoch:
             self.server.bump_write_epoch()
@@ -2199,8 +2198,8 @@ class APIRequestHandler(BaseHTTPRequestHandler):
                 results_count=1,
                 principal_id=getattr(self, "_principal_id", None),
             )
-        except Exception:
-            pass
+        except Exception as _audit_exc:
+            logger.warning("dashboard_save audit enqueue failed for %s: %s", note_id, _audit_exc)
         resp_payload = {"id": note_id, "status": "success"}
         if idempotency_key:
             set_idempotent_result(idempotency_key, resp_payload, tenant_id=_principal_tenant)
@@ -2309,8 +2308,8 @@ class APIRequestHandler(BaseHTTPRequestHandler):
                 results_count=1,
                 principal_id=getattr(self, "_principal_id", None),
             )
-        except Exception:
-            pass
+        except Exception as _audit_exc:
+            logger.warning("dashboard_update audit enqueue failed for %s: %s", note_id, _audit_exc)
         resp_payload = {"id": note_id, "status": "updated"}
         if idempotency_key:
             set_idempotent_result(idempotency_key, resp_payload, tenant_id=_principal_tenant)
@@ -2353,7 +2352,6 @@ class APIRequestHandler(BaseHTTPRequestHandler):
         idempotency_key: str | None = None,
         bump_epoch: bool = True,
     ) -> tuple[int, dict[str, Any]]:
-        from infra.authorizer import mcp_authorize
         from infra.idempotency import get_idempotent_result, set_idempotent_result
         from agent_context import temporary_agent_context
 
@@ -2391,8 +2389,8 @@ class APIRequestHandler(BaseHTTPRequestHandler):
                     results_count=1,
                     principal_id=principal_id,
                 )
-            except Exception:
-                pass
+            except Exception as _audit_exc:
+                logger.warning("dashboard_delete audit enqueue failed for %s: %s", note_id, _audit_exc)
             if idempotency_key:
                 set_idempotent_result(idempotency_key, {"success": True, "_status": 200}, tenant_id=tenant_id)
             if bump_epoch:
@@ -3414,7 +3412,6 @@ class APIRequestHandler(BaseHTTPRequestHandler):
                 _import_detector_helpers,
                 _make_snippet,
                 _phrase_check_pair,
-                check_contradictions_on_save,
             )
 
             conf_float_map = {"high": 0.9, "medium": 0.7, "low": 0.4}

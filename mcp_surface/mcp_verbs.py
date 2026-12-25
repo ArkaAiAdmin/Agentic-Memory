@@ -25,7 +25,7 @@ import re
 import tempfile
 import time
 from pathlib import Path
-from typing import Any, Optional, cast
+from typing import Any, cast
 
 from mcp_surface.mcp_common import (
     GLOBAL_MEM_DIR,
@@ -70,8 +70,8 @@ def _get_principal_from_context() -> str | None:
         agent_id = getattr(ctx, "agent_id", None)
         if agent_id:
             return str(agent_id).lower()
-    except (ImportError, Exception):
-        pass
+    except Exception as _agent_exc:
+        logger.debug("mcp_verbs: agent_context unavailable: %s", _agent_exc)
     return None
 
 
@@ -147,8 +147,8 @@ def _validate_db_anchor(p: Path, source_label: str = "database path") -> Path:
     try:
         _, local_mem, _ = get_memory_paths()
         _allowed_roots.append(local_mem.resolve())
-    except Exception:
-        pass
+    except Exception as _roots_exc:
+        logger.debug("mcp_verbs: local memory path unavailable for allowed roots: %s", _roots_exc)
     if not any(r == p or r in p.parents for r in _allowed_roots):
         raise ValueError(f"Path escape: {source_label} '{p}' is outside allowed anchors")
     return p
@@ -1412,8 +1412,8 @@ def memory_advanced(operation: str, tenant_id: str | None = None, **kwargs: str)
                     parsed = json.loads(raw_kwargs)
                     if isinstance(parsed, dict):
                         target_kwargs.update(parsed)
-                except Exception:
-                    pass
+                except Exception as _kw_exc:
+                    logger.warning("memory_advanced: invalid JSON kwargs ignored: %s", _kw_exc)
             elif isinstance(raw_kwargs, dict):
                 target_kwargs.update(raw_kwargs)
 

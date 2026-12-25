@@ -1,12 +1,10 @@
 """Unit tests for relative temporal anchor extraction and proximity scoring."""
 
-import math
 import time
 from search.orchestrator import ScoreContext
 from search.scoring import (
     _compute_final_score,
     _extract_relative_time_offset_days,
-    _temporal_decay_factor,
 )
 
 

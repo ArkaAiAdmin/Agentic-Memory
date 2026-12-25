@@ -21,7 +21,7 @@ class TestRetentionCoordinator(unittest.TestCase):
             self.db_path.unlink()
             
         # Initialize a clean DB via open_db to automatically bootstrap full migrations
-        with open_db(self.db_path) as conn:
+        with open_db(self.db_path):
             pass
 
     def tearDown(self):

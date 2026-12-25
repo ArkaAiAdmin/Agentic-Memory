@@ -153,7 +153,7 @@ class TestRBACMultiTenant:
         _create_tenant_role(db_path, "custom:read", "tenant-a")
         _grant_role(db_path, "mt-a-1", "custom:read", tenant_id="tenant-a")
         # mt-a-1 should have policies, mt-b-1 should not
-        policies_a = _get_policies_for_principal(db_path, "mt-a-1")
+        _get_policies_for_principal(db_path, "mt-a-1")
         policies_b = _get_policies_for_principal(db_path, "mt-b-1")
         # mt-b-1 should have no policies (no roles granted)
         assert len(policies_b) == 0, (
@@ -181,8 +181,7 @@ class TestRBACMultiTenant:
         # The grant should succeed (role bindings don't check tenant match)
         # But the effective policies should be empty since the role's policies
         # are in tenant-b's scope
-        policies = _get_policies_for_principal(db_path, "xten-a")
-        # Since the role is in tenant-b, it may or may not have policies
+        _get_policies_for_principal(db_path, "xten-a")        # Since the role is in tenant-b, it may or may not have policies
         # depending on implementation. The key test is that the authorizer
         # should NOT grant cross-tenant access.
         authorizer = _get_authorizer(db_path)

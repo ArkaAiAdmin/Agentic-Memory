@@ -10,8 +10,6 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
-import threading
-import time
 import types
 import unittest
 from pathlib import Path
@@ -24,7 +22,6 @@ from agentic_memory.client import MemoryClient
 from eval._fixtures import bootstrap_temp_db_clean
 from infra.api_server import APIServer
 from infra.authlib_sso import (
-    KeyManager,
     SsoAuthError,
     SsoProviderConfig,
     SsoSession,

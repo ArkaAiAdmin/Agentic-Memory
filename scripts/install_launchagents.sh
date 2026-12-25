@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
-# Install launchd agents so the agentic-memory kernel API server (9876, the
-# Desktop IDE harness bridge) and Streamlit dashboard start at login and
-# restart on crash (reboot-stable).
+# Install launchd agent so the agentic-memory kernel API server (9876, the
+# Desktop IDE harness bridge) starts at login and restarts on crash
+# (reboot-stable).
 #
-#   ./scripts/install_launchagents.sh       # load both
-#   ./scripts/install_launchagents.sh stop  # unload both
+#   ./scripts/install_launchagents.sh       # load agent
+#   ./scripts/install_launchagents.sh stop  # unload agent
+#
+# Note: only com.agentic-memory.kernel-api.plist is shipped in scripts/launchd/.
+# Launch the Streamlit dashboard manually with `agentic-memory-dashboard`.
 #
 # The old com.agentic-memory.rest-api launchd job instance is retired to prevent
 # supervisor contention with the harness kernel for the memory.db flock (this retires
@@ -18,7 +21,6 @@ AGENT_DIR="$HOME/Library/LaunchAgents"
 SRC_DIR="scripts/launchd"
 PLISTS=(
     "com.agentic-memory.kernel-api.plist"
-    "com.agentic-memory.dashboard.plist"
 )
 
 if [[ "${1:-load}" == "stop" ]]; then

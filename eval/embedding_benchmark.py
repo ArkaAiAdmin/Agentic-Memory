@@ -253,7 +253,7 @@ def run_bench(quick: bool = False) -> dict:
         # Measure embedding speed
         texts = [_cache_text(corpora[sizes[0]][i]["content"]) for i in range(min(50, len(corpora[sizes[0]])))]
         t0 = time.time()
-        batch = es.model.encode(texts)
+        es.model.encode(texts)
         batch_s = time.time() - t0
         embed_speed = {
             "batch_vec_per_s": round(len(texts) / batch_s, 2) if batch_s > 0 else 0,

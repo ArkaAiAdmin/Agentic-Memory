@@ -10,7 +10,6 @@ Covers the ownership-gating fixes for the spawn/idle-exit thrash loop:
      by a successor daemon) must survive an unrelated caller's removal.
 """
 
-import fcntl
 import os
 import subprocess
 import sys

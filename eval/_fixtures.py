@@ -345,13 +345,6 @@ def populate_eval_memory_indexes_batch(
         logger.warning("Tenant sync error in batch indexer: %s", err, exc_info=True)
 
 
-from eval.bench.observability import (
-    init_benchmark_stdout,
-    print_stage_banner,
-    format_query_progress,
-    write_live_progress,
-    print_summary_report,
-)
 
 
 

@@ -147,20 +147,13 @@ def _find_memory_config_fields(text: str) -> list[dict[str, Any]]:
 
 def _parse_toml_basic(path: Path) -> dict[str, Any]:
     """Read and parse memory.toml, returning section: {key: value}."""
+    import tomllib  # Python 3.11+
+
     try:
-        import tomllib  # Python 3.11+
         data = tomllib.loads(path.read_text(encoding="utf-8"))
         return data if isinstance(data, dict) else {}
-    except (ImportError, Exception):
-        pass
-    try:
-        import tomli
-        data = tomli.loads(path.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except (ImportError, Exception):
-        pass
-    # Fallback: simple line-based parser
-    return _parse_toml_simple(path)
+    except Exception:
+        return _parse_toml_simple(path)
 
 
 def _parse_toml_simple(path: Path) -> dict[str, Any]:

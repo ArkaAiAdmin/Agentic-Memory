@@ -60,7 +60,7 @@ runs the following **14 phases** in order:
 ## Save Pipeline
 
 The canonical write path (`save_memory` → `_upsert_memory_row` +
-`_run_post_save_hooks`) runs the following **4 steps** in order:
+`_run_post_save_hooks`) runs the following **13 steps** in order:
 
 1. Lock acquire
 2. Compute tier + PRAGMA setup
@@ -82,10 +82,10 @@ The canonical write path (`save_memory` → `_upsert_memory_row` +
 
 ```
 agentic-memory/                    # Repo root
-├── agentic_memory/                # Python package (pip installable; 2 files)
+├── agentic_memory/                # Python package (pip installable; 21 .py files)
 │   ├── __init__.py                 # Re-exports Memory, AgentMemory, main
 │   └── __main__.py                 # python -m agentic_memory
-├── cli.py                          # 11 CLI entry points
+├── cli.py                          # 19 CLI entry points (pyproject.toml [project.scripts])
 ├── memory_mcp.py                   # MCP server (thin orchestrator)
 ├── save_pipeline.py                # Write path shim → save/
 ├── save/                           # Write path subpackage
@@ -102,7 +102,6 @@ agentic-memory/                    # Repo root
 │   ├── scoring.py                  # RRF fusion, temporal decay, CTR
 │   ├── synthesis.py                # BB1/BB2 synthesis
 │   ├── chunk_index.py              # Chunk search, Graph-RAG expansion
-│   ├── instrumentation.py          # Timing/log/observability
 │   └── orchestrator.py             # search_memories + 14-phase search
 ├── backfill_all.py                 # Audit pipeline shim → backfill/
 ├── backfill/                       # Audit pipeline subpackage
@@ -114,7 +113,7 @@ agentic-memory/                    # Repo root
 │   ├── auto_save.py                # Core auto-save logic
 │   ├── background_worker.py        # Task queue worker (flock-protected)
 │   └── ...
-├── knowledge_graph.py              # Entity extraction
+├── knowledge_graph/                # Entity extraction + graph search subpackage
 ├── fact_extraction.py              # SPO triple extraction
 ├── kg_dedup.py                     # Entity deduplication
 ├── contradiction_detector.py       # Conflict detection
@@ -123,7 +122,7 @@ agentic-memory/                    # Repo root
 ├── memory_common.py                # Shared utilities (connection pool, flock)
 ├── db.py                           # Connection pool with tenant routing
 ├── migration_runner.py             # Schema migrations (current v83)
-└── ... (93 modules total)
+└── ... (93 root .py modules)
 ```
 
 | Module | Layer | Purpose |
@@ -132,7 +131,7 @@ agentic-memory/                    # Repo root
 | `search_pipeline.py` + `search/` | Read | BM25 + vector + KG hybrid search |
 | `backfill_all.py` + `backfill/` | Maintenance | Audit pipeline for index rebuilds |
 | `auto_save.py` + `background/` | Hook | Async inbox + daemon auto-save |
-| `knowledge_graph.py` | Write | Pattern-based NER, entity storage |
+| `knowledge_graph/` | Write | Pattern-based NER, entity storage |
 | `fact_extraction.py` | Write | Regex-based SPO triple extraction |
 | `kg_dedup.py` | Maintenance | Exact + semantic entity dedup |
 | `contradiction_detector.py` | Quality | Conflicting fact detection |
@@ -144,15 +143,15 @@ agentic-memory/                    # Repo root
 
 ## Surface: MCP tools, cron jobs, hooks
 
-- **111 MCP tools** (19 CORE + 92 ADMIN).
+- **111 unique MCP tools** (19 CORE + 92 ADMIN; 3 DEPRECATED are a subset of ADMIN).
   Single source of truth: `tool_registry.py`.
-- **55 cron scripts** in `cron/` — task queue, FTS rebuild, tier migration,
+- **55 scheduled cron jobs** in `cron/jobs.py` (`JOBS` registry) — task queue, FTS rebuild, tier migration,
   kg backfill, integrity check, heartbeat, consolidation, etc.
   Cadence: `*/15 min`. Each cron acquires a `flock` before running.
 - **7 lifecycle hooks** in `hooks/` — session start/end,
   precompact snapshot, proactive context, recall,
   search-on-demand. See `~/.claude/settings.json` and `opencode.jsonc` for wiring.
-  `_log_error.py` is a log helper, not a lifecycle hook.
+  `hooks/_log_error.py` is a log helper, not a lifecycle hook.
 
 ## Concurrency Model
 

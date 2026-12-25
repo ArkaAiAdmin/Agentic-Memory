@@ -104,7 +104,6 @@ def index_memory_colbert_batch(
     Returns the total number of token rows inserted.
     """
     from infra.colbert_encoder import encode_tokens_batch, _get_colbert_model
-    from search.chunk_index import _qw5_chunk_content
 
     _cm, _ct, _cp = _get_colbert_model()
     if _cm is None:

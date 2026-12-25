@@ -30,11 +30,6 @@ AGENTIC = THIS_DIR.parent
 sys.path.insert(0, str(AGENTIC))
 
 import memory_mcp
-from infra.memory_common import configure_logging
-try:
-    from eval._fixtures import bootstrap_temp_db_clean
-except ImportError:
-    from _fixtures import bootstrap_temp_db_clean
 
 
 class TestCrossEncoderBasics(unittest.TestCase):

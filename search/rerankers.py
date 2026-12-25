@@ -31,8 +31,6 @@ from typing import Any
 
 from search.config import get_search_config
 
-import numpy as _np
-
 # 2026-06-23: Removed top-level search_pipeline import to resolve circular import.
 # _LATE_INTERACTION_ENABLED is resolved directly via get_config() to keep configuration clean.
 
@@ -531,6 +529,21 @@ def _get_ce_score_cache() -> dict[str, tuple[float, list[float]]]:
     return _ce_score_cache
 
 
+def _percentile_linear(values: list[float], q: float) -> float:
+    """Compute linear-interpolated percentile matching numpy.percentile without importing numpy."""
+    if not values:
+        return 0.0
+    ordered = sorted(values)
+    n = len(ordered)
+    if n == 1:
+        return float(ordered[0])
+    pos = (n - 1) * (q / 100.0)
+    lo = int(pos)
+    hi = min(lo + 1, n - 1)
+    frac = pos - lo
+    return float(ordered[lo] + (ordered[hi] - ordered[lo]) * frac)
+
+
 def _apply_ce_chunk_rerank(
     query: str,
     scored_results: list,
@@ -579,7 +592,7 @@ def _apply_ce_chunk_rerank(
     # well and doesn't need CE reranking. This cuts the CE candidate pool ~5x.
     fts_scores = [float(r[6]) if r[6] is not None else 0.0 for r in head]
     if fts_scores:
-        p80 = _np.percentile(fts_scores, 80) if len(fts_scores) >= 5 else 0.0
+        p80 = _percentile_linear(fts_scores, 80.0) if len(fts_scores) >= 5 else 0.0
     else:
         p80 = 0.0
     # Only rerank sessions below the 80th percentile (need CE help)
@@ -998,7 +1011,7 @@ def _apply_combined_ce_rerank(
 
     head_r6 = w6[:chunk_k]
     try:
-        p80 = float(_np.percentile(head_r6, 80)) if len(head_r6) >= 5 else 0.0
+        p80 = _percentile_linear(head_r6, 80.0) if len(head_r6) >= 5 else 0.0
     except Exception:
         p80 = 0.0
     ce_candidates = [

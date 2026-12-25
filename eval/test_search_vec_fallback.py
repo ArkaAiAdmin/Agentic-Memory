@@ -101,7 +101,6 @@ class TestVecFallback(unittest.TestCase):
 
         from infra import embedding_search as es_mod
 
-        original_search = es_mod.EmbeddingSearch.search
 
         def _exploding_search(self_obj, query, db_path, limit=5, category="", tags=None, source_file=""):
             raise RuntimeError("Simulated usearch load failure — this is a test")

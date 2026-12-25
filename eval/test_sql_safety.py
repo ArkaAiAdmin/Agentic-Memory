@@ -11,14 +11,12 @@ import sys
 import tempfile
 from pathlib import Path
 
-import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import memory_mcp
 import save_pipeline
 from infra.db import open_db
-from rebuild_index import rebuild_index
 from search.orchestrator import search_memories
 
 

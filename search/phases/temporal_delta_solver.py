@@ -316,7 +316,6 @@ def _extract_event_delta(query: str, candidates: list, as_of_dt: datetime | None
         m_prec = re.search(r"which\s+(?:one\s+)?(?:did\s+i|happened)\s+(?:first|earlier)[,\s]+(.*)\s+or\s+(.*)\??$", query, re.IGNORECASE)
 
     # 4. Inter-event interval queries
-    m = None
     event_a_phrase = ""
     event_b_phrase = ""
 
@@ -337,7 +336,6 @@ def _extract_event_delta(query: str, candidates: list, as_of_dt: datetime | None
             if m_cand:
                 event_a_phrase = m_cand.group(1).strip().rstrip("?")
                 event_b_phrase = m_cand.group(2).strip().rstrip("?")
-                m = m_cand
                 break
 
     if not event_a_phrase or not event_b_phrase:

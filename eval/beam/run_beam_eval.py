@@ -701,7 +701,7 @@ def run_beam_evaluation(scale: str = "100K", seed: int = 42) -> dict[str, Any]:
             f"✓ Vector index built: {stats.get('n_indexed')} items ({stats.get('serialized_bytes')} bytes) in {stats.get('elapsed_s', 0.0):.2f}s",
             flush=True,
         )
-    except Exception as exc:
+    except Exception:
         pass
     print(f"✓ Ingested {len(sessions)} sessions in {time.time() - t_ingest:.2f}s", flush=True)
 

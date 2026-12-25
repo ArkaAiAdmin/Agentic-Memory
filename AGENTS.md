@@ -27,7 +27,7 @@ Markers: 🔍 CI test (`eval/test_rule_enforcement.py`) · ⚙️ pre-commit hoo
 <!--AUTO-GEN:END key="hard_rule_4"-->). Never `ALTER TABLE` in Python (`test_rule4_no_raw_alter_table_in_python`).
 5. **Default search: `include_global=True`** 🔍 with blended RRF (`test_rule5_search_default_includes_global`). Pass `include_global=False` only when caller explicitly scopes locally.
 6. **<!--AUTO-GEN:START key="hard_rule_6"-->
-**19 CORE tools are user-facing**; 92 ADMIN + 3 DEPRECATED are operations behind the `memory_maintenance` router (agent-facing entry: `memory_advanced`). Don't add CORE tools without checking `docs/MCP_SURFACE.md` first.
+**19 CORE tools are user-facing**; 92 ADMIN (3 DEPRECATED subset of ADMIN; 111 unique total) are operations behind the `memory_maintenance` router (agent-facing entry: `memory_advanced`). Don't add CORE tools without checking `docs/MCP_SURFACE.md` first.
 <!--AUTO-GEN:END key="hard_rule_6"--> 🔍 (`test_rule6_mcp_tool_surface_contract`)
 7. **Backfill requires explicit mode.** 🔍🔧 Use `venv/bin/python backfill_all.py` with `--incremental`, `--full`, `--health`, `--auto`, or `--db <path>`. Bare args exit 2 (`backfill/orchestrator.py::main`, `test_rule7_backfill_*`).
 8. **Prod DB tests must use `_ProdDBGuarded`.** 🔍 (`eval/test_safety_wiring.py:60-109`, `test_rule8_proddb_safety_in_eval_tests`).
