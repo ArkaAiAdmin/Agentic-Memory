@@ -206,6 +206,24 @@ class ProxyConnection:
         self._in_txn = True
         return self
 
+    def create_function(
+        self,
+        name: str,
+        num_params: int,
+        func: Optional[Callable[..., Any]],
+        *,
+        deterministic: bool = False,
+    ) -> None:
+        self._check_dead()
+        self._cmd_queue.put(("create_function", (name, num_params, func, deterministic)))
+        timeout = float(os.environ.get("MEMORY_WRITE_QUEUE_RESP_TIMEOUT_S", "30.0"))
+        try:
+            status, res = self._resp_queue.get(timeout=timeout)
+        except queue.Empty:
+            raise sqlite3.OperationalError("Write queue response timeout")
+        if status == "error":
+            raise res
+
     def commit(self) -> None:
         if self._closed:
             return
@@ -451,9 +469,11 @@ class SQLiteWriteQueue:
                     with db_path_flock(db_path):
                         conn = self._get_or_create_session_conn(session_id, db_path)
                     try:
-                        future.set_result(True)
+                        if not future.done():
+                            future.set_result(True)
                     except Exception as e:
-                        future.set_exception(e)
+                        if not future.done():
+                            future.set_exception(e)
                         self._session_cmd_queues.pop(session_id, None)
                         continue
 
@@ -469,6 +489,10 @@ class SQLiteWriteQueue:
                                         pass
                                 self._close_session(session_id)
                             self._session_cmd_queues.pop(session_id, None)
+                            try:
+                                resp_queue.put_nowait(("error", sqlite3.OperationalError("Write queue shutting down")))
+                            except Exception:
+                                pass
                             break
                         remaining = idle_deadline - time.time()
                         if remaining <= 0:
@@ -553,6 +577,15 @@ class SQLiteWriteQueue:
                                     sql_script = act_payload
                                     conn.executescript(sql_script)
                                     resp_queue.put(("success", (None, None, [], None)))
+                                elif action == "create_function":
+                                    fn_name, num_params, fn_cb, deterministic = act_payload
+                                    conn.create_function(
+                                        fn_name,
+                                        num_params,
+                                        fn_cb,
+                                        deterministic=deterministic,
+                                    )
+                                    resp_queue.put(("success", None))
                                 elif action == "commit":
                                     if conn.in_transaction:
                                         conn.commit()
@@ -594,7 +627,8 @@ class SQLiteWriteQueue:
                                 last_rowid = cursor.lastrowid
                                 rowcount = cursor.rowcount
                                 conn.commit()
-                                future.set_result((last_rowid, rowcount))
+                                if not future.done():
+                                    future.set_result((last_rowid, rowcount))
 
                             elif task_type == "callback":
                                 callback = payload
@@ -602,7 +636,8 @@ class SQLiteWriteQueue:
                                 try:
                                     result = callback(conn)
                                     conn.commit()
-                                    future.set_result(result)
+                                    if not future.done():
+                                        future.set_result(result)
                                 except Exception as cb_exc:
                                     try:
                                         conn.rollback()

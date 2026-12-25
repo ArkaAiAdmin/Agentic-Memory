@@ -191,7 +191,12 @@ class AgentMemory:
             try:
                 conn.execute("PRAGMA foreign_keys=ON")
                 from save.cleanup import delete_memories_by_source_prefix
-                n = delete_memories_by_source_prefix(conn, (f"{prefix}%",))
+                n = delete_memories_by_source_prefix(
+                    conn,
+                    (f"{prefix}%",),
+                    tenant_id=getattr(ctx, "tenant_id", None),
+                    tenant_scoped=True,
+                )
                 conn.commit()
                 return int(n) if n is not None else 0
             finally:

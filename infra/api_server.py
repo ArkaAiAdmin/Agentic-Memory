@@ -44,7 +44,7 @@ API_AUTH_TOKEN = os.environ.get("MEMORY_API_TOKEN", "")
 API_CORS_ORIGINS = frozenset(
     o.strip()
     for o in os.environ.get("MEMORY_API_CORS_ORIGINS", "").split(",")
-    if o.strip()
+    if o.strip() and o.strip() not in ("*", "null")
 )
 _ALLOWED_LOCAL_CORS_HOSTS = frozenset({"localhost", "127.0.0.1", "::1", "tauri.localhost"})
 _TENANT_ID_RE = re.compile(r"\A[a-zA-Z0-9_\-]+\Z")
@@ -82,15 +82,22 @@ def _atomic_write_private(path: Path, text: str) -> None:
 
 def _is_allowed_cors_origin(origin: str) -> bool:
     """Validate CORS origin with exact scheme/hostname boundaries (no prefix bypass)."""
-    if not origin:
+    if not origin or origin in ("*", "null"):
+        return False
+    if any(ch in origin for ch in ("\r", "\n", " ", "\t", "@")):
         return False
     if API_CORS_ORIGINS and origin in API_CORS_ORIGINS:
         return True
     try:
         parsed = urlparse(origin)
+        port = parsed.port
     except ValueError:
         return False
+    if port is not None and not (1 <= port <= 65535):
+        return False
     if parsed.username is not None or parsed.password is not None:
+        return False
+    if parsed.path or parsed.params or parsed.query or parsed.fragment:
         return False
     host = (parsed.hostname or "").lower()
     if parsed.scheme in ("http", "https") and host in _ALLOWED_LOCAL_CORS_HOSTS:
@@ -516,8 +523,11 @@ class APIRequestHandler(BaseHTTPRequestHandler):
 
     def _cookie_security_attr(self) -> str:
         """Append Secure flag when served over HTTPS or a non-loopback listener."""
-        hdrs = getattr(self, "headers", None)
-        proto = (hdrs.get("X-Forwarded-Proto", "") if hdrs else "").split(",")[0].strip().lower()
+        trust_proxy = bool(getattr(self.server, "trust_proxy", False))
+        proto = ""
+        if trust_proxy:
+            hdrs = getattr(self, "headers", None)
+            proto = (hdrs.get("X-Forwarded-Proto", "") if hdrs else "").split(",")[0].strip().lower()
         host = getattr(self.server, "host", "127.0.0.1")
         is_secure = (
             proto == "https"
@@ -582,7 +592,7 @@ class APIRequestHandler(BaseHTTPRequestHandler):
         return False
 
     def _is_global_rbac_admin(self, conn: sqlite3.Connection, principal_id: str | None) -> bool:
-        """True only if *principal_id* holds a global/default-tenant admin role."""
+        """True only if *principal_id* holds an explicit global/platform ops:admin role."""
         if not principal_id:
             return False
         try:
@@ -590,7 +600,7 @@ class APIRequestHandler(BaseHTTPRequestHandler):
                 "SELECT 1 FROM role_bindings rb "
                 "JOIN roles r ON r.id = rb.role_id "
                 "WHERE rb.principal_id = ? "
-                "  AND r.name IN ('memory:admin', 'ops:admin') "
+                "  AND r.name = 'ops:admin' "
                 "  AND r.tenant_id IN ('default', 'global') "
                 "LIMIT 1",
                 (principal_id,),
@@ -599,6 +609,73 @@ class APIRequestHandler(BaseHTTPRequestHandler):
         except Exception as exc:
             logger.debug("_is_global_rbac_admin failed: %s", exc)
             return False
+
+    def _effective_auth_mode(self) -> str:
+        """Return this server instance's auth mode (defaults to fail-closed)."""
+        raw = getattr(self.server, "auth_mode", None) or os.environ.get("MEMORY_AUTH_MODE") or DEFAULT_NETWORK_AUTH_MODE
+        return str(raw).strip().lower() or DEFAULT_NETWORK_AUTH_MODE
+
+    def _authorize(
+        self,
+        principal_id: str | None,
+        action: str,
+        resource: str = "memory",
+        db_path: str | None = None,
+        *,
+        tenant_id: str | None = None,
+    ) -> bool:
+        """Authorize a request honoring APIServer.auth_mode per server instance."""
+        from infra.authorizer import (
+            _is_cross_tenant_admin,
+            _normalize_action,
+            _normalize_resource,
+            _principal_tenant,
+            mcp_authorize,
+        )
+
+        target_db = db_path if db_path is not None else str(self.server.db_path)
+        effective_mode = self._effective_auth_mode()
+        env_mode = os.environ.get("MEMORY_AUTH_MODE", "closed").strip().lower() or "closed"
+        if effective_mode == env_mode:
+            return mcp_authorize(
+                principal_id=principal_id,
+                action=action,
+                resource=resource,
+                db_path=target_db,
+                tenant_id=tenant_id,
+            )
+
+        open_mode = effective_mode == "open"
+        norm_action = _normalize_action(action)
+        norm_resource = _normalize_resource(resource)
+        if principal_id is None:
+            return open_mode
+        if not principal_id:
+            return False
+        pid = str(principal_id).lower()
+        if not target_db:
+            return open_mode
+        try:
+            from infra.db import ProxyConnection, open_db
+            from infra.rbac import check_permission
+
+            from typing import cast
+
+            with open_db(Path(target_db), timeout=5.0, write=False) as conn:
+                if isinstance(conn, ProxyConnection):
+                    allowed = check_permission(cast(sqlite3.Connection, conn), pid, norm_resource, norm_action)
+                else:
+                    allowed = check_permission(conn, pid, norm_resource, norm_action)
+                if not allowed:
+                    return open_mode
+                if tenant_id is not None:
+                    p_tenant = _principal_tenant(conn, pid)
+                    if p_tenant != tenant_id and not _is_cross_tenant_admin(conn, pid):
+                        return False
+                return True
+        except Exception as exc:
+            logger.warning("_authorize failed (fail-%s): %s", "open" if open_mode else "closed", exc)
+            return open_mode
 
     def _bind_and_validate_tenant_header(
         self,
@@ -669,9 +746,13 @@ class APIRequestHandler(BaseHTTPRequestHandler):
                 return ("ok", False, legacy_id, None, "default")
             if not sub or not provider:
                 return ("unresolved", False, None, None, "default")
-            pid = resolve_principal_by_external_sub(conn, provider, sub)
-            if not pid:
-                return ("unresolved", False, None, None, "default")
+            pid: str | None
+            if claims.get("auth_kind") == "dashboard_principal" and provider == "dashboard":
+                pid = sub
+            else:
+                pid = resolve_principal_by_external_sub(conn, provider, sub)
+                if not pid:
+                    return ("unresolved", False, None, None, "default")
             p_row = conn.execute(
                 "SELECT kind, tenant_id, display_name FROM principals WHERE id = ? LIMIT 1",
                 (pid,),
@@ -839,6 +920,20 @@ class APIRequestHandler(BaseHTTPRequestHandler):
                         allow_cross_tenant_admin=self._principal is not None,
                         principal_id=self._principal_id,
                     )
+                if candidate.count(".") == 2:
+                    status, allow_cross, pid, principal, bound_tenant = self._verify_jwt_principal(candidate)
+                    if status == "ok" and pid is not None:
+                        self._principal_id = pid
+                        self._principal = principal
+                        self._ws_subprotocol = candidate
+                        return self._bind_and_validate_tenant_header(
+                            bound_tenant,
+                            allow_cross_tenant_admin=allow_cross,
+                            principal_id=pid,
+                        )
+                    if status == "unresolved":
+                        self._error("Unauthorized: principal not resolved", 401)
+                        return False
             self._error("Unauthorized: Sec-WebSocket-Protocol token mismatch", 401)
             return False
         self._error(
@@ -849,24 +944,23 @@ class APIRequestHandler(BaseHTTPRequestHandler):
 
     def _resolve_ws_principal(self, raw_token: str) -> None:
         """Resolve principal from a WS bearer token and store on self."""
-        from infra.authorizer import timing_safe_compare
-        server_token = getattr(self.server, "token", "") or os.environ.get("MEMORY_API_TOKEN", "")
-        if server_token and timing_safe_compare(raw_token, server_token):
-            self._principal_id = "legacy"
-            self._principal = None
-            self._tenant_id = "default"
-            return
+        from infra.authorizer import resolve_principal, timing_safe_compare
         try:
-            from infra.authorizer import resolve_principal
             principal = resolve_principal(
                 db_path=str(self.server.db_path), token=raw_token,
             )
-            if principal:
+            if principal is not None:
                 self._principal_id = principal.id
                 self._principal = principal
                 self._tenant_id = getattr(principal, "tenant_id", None) or "default"
+                return
         except Exception as exc:
             logger.debug("_resolve_ws_principal failed: %s", exc)
+        server_token = getattr(self.server, "token", "") or os.environ.get("MEMORY_API_TOKEN", "")
+        if server_token and timing_safe_compare(raw_token, server_token):
+            self._principal_id = getattr(self.server, "agent_id", "") or os.environ.get("MEMORY_AGENT_ID", "ami")
+            self._principal = None
+            self._tenant_id = "default"
 
     def do_OPTIONS(self) -> None:
         """CORS preflight handling."""
@@ -1131,9 +1225,9 @@ class APIRequestHandler(BaseHTTPRequestHandler):
             rest = path[len("/api/v1/beliefs/"):]
             if "/" in rest:
                 raw_id, action = rest.rsplit("/", 1)
-                belief_id = unquote(raw_id)
-                if not belief_id:
-                    self._error("Not found", 404)
+                belief_id = _decode_and_validate_note_id(raw_id)
+                if belief_id is None:
+                    self._error("Invalid belief id", 400)
                 elif action == "confirm":
                     self._handle_confirm_belief(belief_id)
                 elif action == "pin":
@@ -1257,7 +1351,7 @@ class APIRequestHandler(BaseHTTPRequestHandler):
         dead_letter = 0
         try:
             client = MemoryClient(db_path=self.server.db_path)
-            note_count = client.stats().memories
+            note_count = client.stats(tenant_id="default").memories
         except Exception as _wp_exc:
             logger.warning("_handle_health probe failed: %s", _wp_exc)
             db_ok = False
@@ -1415,8 +1509,15 @@ class APIRequestHandler(BaseHTTPRequestHandler):
             fields = _parse_fields_param(query_params.get("fields"))
             category = query_params.get("category", [""])[0] or ""
             project = query_params.get("project", [""])[0] or ""
+            tenant_id = self._resolve_tenant_id()
             client = MemoryClient(db_path=self.server.db_path)
-            fetched = client.list(limit=limit + 1, offset=offset, category=category, project=project)
+            fetched = client.list(
+                limit=limit + 1,
+                offset=offset,
+                category=category,
+                project=project,
+                tenant_id=tenant_id,
+            )
             has_more = len(fetched) > limit
             memories = fetched[:limit]
             # Serialize MemoryResult dataclasses
@@ -1457,8 +1558,7 @@ class APIRequestHandler(BaseHTTPRequestHandler):
                 return
             principal_id = getattr(self, "_principal_id", None)
             tenant_id = self._resolve_tenant_id()
-            from infra.authorizer import mcp_authorize
-            if not mcp_authorize(principal_id, "read", "memory", str(self.server.db_path), tenant_id=tenant_id):
+            if not self._authorize(principal_id, "read", "memory", str(self.server.db_path), tenant_id=tenant_id):
                 self._error("Forbidden: missing authorization to search memories", 403)
                 return
             rerank = query_params.get("rerank", ["false"])[0].lower() == "true"
@@ -1537,8 +1637,7 @@ class APIRequestHandler(BaseHTTPRequestHandler):
                 return
             principal_id = getattr(self, "_principal_id", None)
             tenant_id = self._resolve_tenant_id()
-            from infra.authorizer import mcp_authorize
-            if not mcp_authorize(principal_id, "read", "memory", str(self.server.db_path), tenant_id=tenant_id):
+            if not self._authorize(principal_id, "read", "memory", str(self.server.db_path), tenant_id=tenant_id):
                 self._error("Forbidden: missing authorization to search memories", 403)
                 return
             rerank = req.get("rerank", False)
@@ -1601,8 +1700,13 @@ class APIRequestHandler(BaseHTTPRequestHandler):
 
     def _handle_stats(self) -> None:
         try:
+            principal_id = getattr(self, "_principal_id", None)
+            tenant_id = self._resolve_tenant_id()
+            if not self._authorize(principal_id, "read", "memory", str(self.server.db_path), tenant_id=tenant_id):
+                self._error("Forbidden: missing authorization to read stats", 403)
+                return
             client = MemoryClient(db_path=self.server.db_path)
-            stats = client.stats()
+            stats = client.stats(tenant_id=tenant_id)
             self._write_json({
                 "memories": stats.memories,
                 "vector_keys": stats.vector_keys,
@@ -1617,10 +1721,14 @@ class APIRequestHandler(BaseHTTPRequestHandler):
 
     def _handle_get_memory(self, note_id: str) -> None:
         try:
+            principal_id = getattr(self, "_principal_id", None)
+            _principal_tenant = self._resolve_tenant_id()
+            if not self._authorize(principal_id, "read", "memory", str(self.server.db_path), tenant_id=_principal_tenant):
+                self._error("Forbidden: missing authorization to read memory", 403)
+                return
             from infra._lazy_imports import connection_pool, safe_close_db
             conn = connection_pool.get(str(self.server.db_path), timeout=5.0)
             try:
-                _principal_tenant = self._resolve_tenant_id()
                 row = conn.execute(
                     "SELECT id, content, tags, category, created_at, updated_at, deleted_at, importance, metadata "
                     "FROM memories WHERE id = ? AND tenant_id = ?",
@@ -1802,7 +1910,7 @@ class APIRequestHandler(BaseHTTPRequestHandler):
             jwt_claims: dict[str, Any] = (
                 {"sub": "legacy", "provider": "dashboard", "auth_kind": "legacy", "tenant_id": "default"}
                 if is_legacy_tok
-                else {"sub": principal_id, "provider": "dashboard"}
+                else {"sub": principal_id, "provider": "dashboard", "auth_kind": "dashboard_principal"}
             )
             _conn = connection_pool.get(str(self.server.db_path), timeout=5.0)
             try:
@@ -1870,9 +1978,7 @@ class APIRequestHandler(BaseHTTPRequestHandler):
         action = "delete" if norm_op == "delete" else "write"
         resource = f"memory/{kind}"
         try:
-            from infra.authorizer import mcp_authorize
-
-            if not mcp_authorize(
+            if not self._authorize(
                 principal_id=principal_id,
                 action=action,
                 resource=resource,
@@ -2263,7 +2369,7 @@ class APIRequestHandler(BaseHTTPRequestHandler):
             )
         )
         tenant_id = self._resolve_tenant_id()
-        if not mcp_authorize(principal_id, "delete", "memory", str(self.server.db_path), tenant_id=tenant_id):
+        if not self._authorize(principal_id, "delete", "memory", str(self.server.db_path), tenant_id=tenant_id):
             return 403, {"error": "Access denied: missing authorization to delete memory"}
 
         if idempotency_key:
@@ -2453,10 +2559,9 @@ class APIRequestHandler(BaseHTTPRequestHandler):
 
     def _handle_clear_memories(self) -> None:
         try:
-            from infra.authorizer import mcp_authorize
             principal_id = getattr(self, "_principal_id", None)
             tenant_id = self._resolve_tenant_id()
-            if not mcp_authorize(principal_id, "admin", "memory", str(self.server.db_path), tenant_id=tenant_id):
+            if not self._authorize(principal_id, "admin", "memory", str(self.server.db_path), tenant_id=tenant_id):
                 self._error("Forbidden: clearing memories requires memory:admin", 403)
                 return
             client = MemoryClient(db_path=self.server.db_path)
@@ -2469,10 +2574,9 @@ class APIRequestHandler(BaseHTTPRequestHandler):
 
     def _handle_rebuild(self) -> None:
         try:
-            from infra.authorizer import mcp_authorize
             principal_id = getattr(self, "_principal_id", None)
             tenant_id = self._resolve_tenant_id()
-            if not mcp_authorize(principal_id, "admin", "ops", str(self.server.db_path), tenant_id=tenant_id):
+            if not self._authorize(principal_id, "admin", "ops", str(self.server.db_path), tenant_id=tenant_id):
                 self._error("Forbidden: rebuild requires ops:admin", 403)
                 return
             client = MemoryClient(db_path=self.server.db_path)
@@ -2485,10 +2589,9 @@ class APIRequestHandler(BaseHTTPRequestHandler):
 
     def _handle_compact(self) -> None:
         try:
-            from infra.authorizer import mcp_authorize
             principal_id = getattr(self, "_principal_id", None)
             tenant_id = self._resolve_tenant_id()
-            if not mcp_authorize(principal_id, "admin", "ops", str(self.server.db_path), tenant_id=tenant_id):
+            if not self._authorize(principal_id, "admin", "ops", str(self.server.db_path), tenant_id=tenant_id):
                 self._error("Forbidden: compaction requires ops:admin", 403)
                 return
             from agentic_memory.maintenance import Maintenance
@@ -2503,10 +2606,9 @@ class APIRequestHandler(BaseHTTPRequestHandler):
 
     def _handle_integrity(self) -> None:
         try:
-            from infra.authorizer import mcp_authorize
             principal_id = getattr(self, "_principal_id", None)
             tenant_id = self._resolve_tenant_id()
-            if not mcp_authorize(principal_id, "read", "ops", str(self.server.db_path), tenant_id=tenant_id):
+            if not self._authorize(principal_id, "read", "ops", str(self.server.db_path), tenant_id=tenant_id):
                 self._error("Forbidden: integrity check requires ops:read", 403)
                 return
             client = MemoryClient(db_path=self.server.db_path)
@@ -2546,11 +2648,13 @@ class APIRequestHandler(BaseHTTPRequestHandler):
             tenant_id = principal.tenant_id if principal else "default"
 
             # RBAC gate: compliance:gdpr-erase (tenant-scoped).
-            allowed = mcp_authorize(
+            auth_db = str(self.server.db_path) if hasattr(self.server, "db_path") else None
+            auth_fn = self._authorize if hasattr(self, "_authorize") else mcp_authorize
+            allowed = auth_fn(
                 principal_id=getattr(self, "_principal_id", None),
                 action="compliance",
                 resource="gdpr-erase",
-                db_path=str(self.server.db_path) if hasattr(self.server, "db_path") else None,
+                db_path=auth_db,
                 tenant_id=tenant_id,
             )
             if not allowed:
@@ -2578,8 +2682,20 @@ class APIRequestHandler(BaseHTTPRequestHandler):
     def _handle_query(self) -> None:
         """POST /api/v1/query — run a read-only SQL query.
 
-        Security: only SELECT statements are allowed.
+        Security: only SELECT statements are allowed, authorized via RBAC and
+        scoped by a strict allowlist authorizer over tenant TEMP VIEWs.
         """
+        principal_id = getattr(self, "_principal_id", None)
+        tenant_id_auth = self._resolve_tenant_id()
+        if not self._authorize(
+            principal_id,
+            "read",
+            "memory",
+            str(self.server.db_path),
+            tenant_id=tenant_id_auth,
+        ):
+            self._error("Forbidden: missing authorization to query memories", 403)
+            return
         try:
             req = self._read_json_body()
         except ValueError as e:
@@ -2674,8 +2790,16 @@ class APIRequestHandler(BaseHTTPRequestHandler):
                     "kg_entities", "kg_edges", "kg_facts", "facts",
                     "sessions", "decision_threads", "thread_events",
                     "belief_assertions", "entailment_chains", "memory_skills",
-                    "shared_memories", "shared_tasks", "agent_messages",
+                    "shared_memories", "agent_messages",
                 }
+                _BLOCKED_FUNCTIONS = frozenset({
+                    "load_extension", "fts3_tokenizer", "fts5_source_id",
+                    "sqlite_version", "sqlite_source_id",
+                    "sqlite_compileoption_used", "sqlite_compileoption_get",
+                    "readfile", "writefile", "edit",
+                    "sqlar_compress", "sqlar_uncompress",
+                    "randomblob", "zeroblob",
+                })
 
                 # High-severity defense: pre-drop any stale temporary views on pooled connection
                 # to prevent cross-tenant view leaks across pooled connection reuse
@@ -2685,6 +2809,7 @@ class APIRequestHandler(BaseHTTPRequestHandler):
                     except Exception as drop_err:
                         logger.warning("Failed to drop pre-existing temp view %s: %s", tbl, drop_err)
 
+                scoped_tables: set[str] = set()
                 if not is_admin:
                     tenant_id = self._resolve_tenant_id()
                     if not _TENANT_ID_RE.fullmatch(tenant_id):
@@ -2701,28 +2826,46 @@ class APIRequestHandler(BaseHTTPRequestHandler):
                     }
                     for tbl in _TENANT_TABLES:
                         if tbl in existing_tables:
-                            conn.execute(
-                                f"CREATE TEMP VIEW {tbl} AS "
-                                f"SELECT * FROM main.{tbl} "
-                                "WHERE tenant_id = (SELECT tenant_id FROM temp._api_query_ctx LIMIT 1)"
-                            )
-                            created_views.append(tbl)
+                            cols = {
+                                r[1].lower()
+                                for r in conn.execute(f"PRAGMA table_info({tbl})").fetchall()
+                            }
+                            if "tenant_id" in cols:
+                                conn.execute(
+                                    f"CREATE TEMP VIEW {tbl} AS "
+                                    f"SELECT * FROM main.{tbl} "
+                                    "WHERE tenant_id = (SELECT tenant_id FROM temp._api_query_ctx LIMIT 1)"
+                                )
+                                created_views.append(tbl)
+                                scoped_tables.add(tbl)
 
                 def _query_authorizer(action, arg1, arg2, dbname, source):
                     if action not in (sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ, sqlite3.SQLITE_FUNCTION):
                         return sqlite3.SQLITE_DENY
+                    if action == sqlite3.SQLITE_FUNCTION:
+                        fn_name = (arg2 or "").lower()
+                        if not fn_name or fn_name.startswith("pragma_") or fn_name in _BLOCKED_FUNCTIONS:
+                            return sqlite3.SQLITE_DENY
+                        return sqlite3.SQLITE_OK
                     # Block PRAGMA table-valued and scalar functions
                     if (arg1 and isinstance(arg1, str) and arg1.lower().startswith("pragma_")) or \
                        (arg2 and isinstance(arg2, str) and arg2.lower().startswith("pragma_")):
                         return sqlite3.SQLITE_DENY
-                    if action == sqlite3.SQLITE_READ and isinstance(arg1, str) and arg1.lower() in _blocked_tables:
-                        if arg1.lower() == "_api_query_ctx" and isinstance(source, str) and source.lower() in _TENANT_TABLES:
-                            return sqlite3.SQLITE_OK
-                        return sqlite3.SQLITE_DENY
-                    # Case-insensitive tenant-table check to defeat case variations (e.g. main.MEMORIES, MAIN.memories)
-                    if not is_admin and action == sqlite3.SQLITE_READ and isinstance(dbname, str) and dbname.lower() == "main" and isinstance(arg1, str) and arg1.lower() in _TENANT_TABLES:
-                        if not isinstance(source, str) or source.lower() != arg1.lower():
+                    if action == sqlite3.SQLITE_READ:
+                        tbl = arg1.lower() if isinstance(arg1, str) else ""
+                        db_n = dbname.lower() if isinstance(dbname, str) else ""
+                        src = source.lower() if isinstance(source, str) else ""
+                        if not is_admin:
+                            if db_n == "main" and tbl in scoped_tables and src == tbl:
+                                return sqlite3.SQLITE_OK
+                            if db_n == "temp" and tbl == "_api_query_ctx" and src in scoped_tables:
+                                return sqlite3.SQLITE_OK
+                            if db_n == "temp" and tbl in scoped_tables:
+                                return sqlite3.SQLITE_OK
                             return sqlite3.SQLITE_DENY
+                        if tbl in _blocked_tables or tbl.startswith("sqlite_"):
+                            return sqlite3.SQLITE_DENY
+                        return sqlite3.SQLITE_OK
                     return sqlite3.SQLITE_OK
 
                 conn.set_authorizer(_query_authorizer)
@@ -2748,6 +2891,18 @@ class APIRequestHandler(BaseHTTPRequestHandler):
                     except Exception as drop_err:
                         logger.warning("Failed to drop temp._api_query_ctx in cleanup: %s", drop_err)
                 safe_close_db(conn)
+        except sqlite3.DatabaseError as e:
+            logger.warning("_handle_query rejected/failed: %s", e)
+            msg = str(e).lower()
+            if (
+                "not authorized" in msg
+                or "authorization denied" in msg
+                or "vtable constructor failed" in msg
+                or "is prohibited" in msg
+            ):
+                self._error("Query forbidden", 403)
+            else:
+                self._error("Query execution failed", 400)
         except Exception as e:
             logger.warning("_handle_query failed: %s", e)
             self._error("Query execution failed", 500)
@@ -2782,8 +2937,6 @@ class APIRequestHandler(BaseHTTPRequestHandler):
         principal_id = getattr(self, "_principal_id", None)
         tenant_id = self._resolve_tenant_id() if hasattr(self, "_resolve_tenant_id") else "default"
         try:
-            from infra.authorizer import mcp_authorize
-
             # Authorize against the server's own DB (where RBAC tables live),
             # not the local memory dir — in tests and multi-DB deployments the
             # two can differ.
@@ -2792,9 +2945,9 @@ class APIRequestHandler(BaseHTTPRequestHandler):
             # either the memory or operational super-admin role is permitted
             # (the default seed provides ``memory:admin`` and ``ops:admin``,
             # both of which carry the ``admin`` action on their resource).
-            _allowed = mcp_authorize(
+            _allowed = self._authorize(
                 principal_id, "admin", "memory", auth_db, tenant_id=tenant_id
-            ) or mcp_authorize(
+            ) or self._authorize(
                 principal_id, "admin", "ops", auth_db, tenant_id=tenant_id
             )
             if not _allowed:
@@ -2967,11 +3120,18 @@ class APIRequestHandler(BaseHTTPRequestHandler):
             conn = connection_pool.get(str(self.server.db_path), timeout=5.0)
             try:
                 p_row = conn.execute("SELECT tenant_id FROM principals WHERE id = ? LIMIT 1", (principal_id,)).fetchone()
-                r_row = conn.execute("SELECT tenant_id FROM roles WHERE id = ? LIMIT 1", (role_id,)).fetchone()
+                r_row = conn.execute("SELECT tenant_id, name FROM roles WHERE id = ? LIMIT 1", (role_id,)).fetchone()
                 if p_row is None or r_row is None:
                     self._error("Principal or role not found", 404)
                     return
-                if not self._can_mutate_rbac_tenant(conn, str(p_row[0] or "default")) or not self._can_mutate_rbac_tenant(conn, str(r_row[0] or "default")):
+                p_tenant = str(p_row[0] or "default")
+                r_tenant = str(r_row[0] or "default")
+                r_name = str(r_row[1] or "")
+                can_bind_role = (
+                    self._can_mutate_rbac_tenant(conn, r_tenant)
+                    or (r_tenant in ("default", "global") and r_name != "ops:admin")
+                )
+                if not self._can_mutate_rbac_tenant(conn, p_tenant) or not can_bind_role:
                     self._error("Forbidden: cross-tenant role binding denied", 403)
                     return
                 conn.execute(
@@ -3380,13 +3540,17 @@ class APIRequestHandler(BaseHTTPRequestHandler):
             self._error("Failed to check belief conflicts", 500)
 
     def _handle_confirm_belief(self, belief_id: str) -> None:
+        principal_id = getattr(self, "_principal_id", None)
+        tenant_id = self._resolve_tenant_id()
+        if not self._authorize(principal_id, "write", "memory", str(self.server.db_path), tenant_id=tenant_id):
+            self._error("Forbidden: missing authorization to confirm belief", 403)
+            return
         try:
             self._read_optional_json_body()
         except ValueError as e:
             self._error(str(e), 400)
             return
         try:
-            tenant_id = self._resolve_tenant_id()
             from infra._lazy_imports import connection_pool, safe_close_db
             from belief.belief_lifecycle import confirm_belief_record
 
@@ -3407,6 +3571,11 @@ class APIRequestHandler(BaseHTTPRequestHandler):
             self._error("Failed to confirm belief", 500)
 
     def _handle_pin_belief(self, belief_id: str) -> None:
+        principal_id = getattr(self, "_principal_id", None)
+        tenant_id = self._resolve_tenant_id()
+        if not self._authorize(principal_id, "write", "memory", str(self.server.db_path), tenant_id=tenant_id):
+            self._error("Forbidden: missing authorization to update belief pin state", 403)
+            return
         try:
             req = self._read_optional_json_body()
         except ValueError as e:
@@ -3417,7 +3586,6 @@ class APIRequestHandler(BaseHTTPRequestHandler):
             self._error("pinned must be a boolean", 400)
             return
         try:
-            tenant_id = self._resolve_tenant_id()
             from infra._lazy_imports import connection_pool, safe_close_db
             from belief.belief_lifecycle import (
                 _format_belief_assertion_record,
@@ -3438,6 +3606,7 @@ class APIRequestHandler(BaseHTTPRequestHandler):
                         safe_close_db(conn)
             else:
                 updated = None
+                ba_target: int | None = None
                 mem_to_unpin: tuple[str, dict[str, Any]] | None = None
                 with getattr(self.server, "_db_lock", threading.Lock()):
                     conn = connection_pool.get(str(self.server.db_path), timeout=5.0, tenant_id=tenant_id)
@@ -3456,6 +3625,7 @@ class APIRequestHandler(BaseHTTPRequestHandler):
                             if row is None:
                                 self._error(f"Belief not found: {belief_id}", 404)
                                 return
+                            ba_target = int(target)
                             with conn:
                                 conn.execute(
                                     "UPDATE belief_assertions SET pinned = 0, updated_at = ? "
@@ -3471,7 +3641,6 @@ class APIRequestHandler(BaseHTTPRequestHandler):
                                     meta = _parse_json_dict(mrow[0])
                                     meta["pinned"] = False
                                     mem_to_unpin = (str(row[0]), meta)
-                            updated = _format_belief_assertion_record(conn, target, tenant_id)
                         else:
                             mrow = conn.execute(
                                 "SELECT metadata FROM memories WHERE id = ? AND tenant_id = ? AND deleted_at IS NULL",
@@ -3488,27 +3657,30 @@ class APIRequestHandler(BaseHTTPRequestHandler):
                     if mem_to_unpin is not None:
                         from agent_context import temporary_agent_context
                         mem_id, mem_meta = mem_to_unpin
-                        principal_id = getattr(self, "_principal_id", None) or "ami"
-                        with temporary_agent_context(principal_id, principal_id=getattr(self, "_principal_id", None), tenant_id=tenant_id):
+                        caller_id = getattr(self, "_principal_id", None) or "ami"
+                        with temporary_agent_context(caller_id, principal_id=getattr(self, "_principal_id", None), tenant_id=tenant_id):
                             MemoryClient(db_path=self.server.db_path).update(
                                 mem_id,
                                 pinned=False,
                                 metadata=mem_meta,
                                 tenant_id=tenant_id,
                             )
-                        if updated is None:
-                            conn2 = connection_pool.get(str(self.server.db_path), timeout=5.0, tenant_id=tenant_id)
-                            try:
-                                refreshed = conn2.execute(
-                                    "SELECT id, content, pinned, score, superseded_by, created_at, updated_at, "
-                                    "source_file, access_count, metadata FROM memories "
-                                    "WHERE id = ? AND tenant_id = ?",
-                                    (mem_id, tenant_id),
-                                ).fetchone()
-                                if refreshed is not None:
-                                    updated = _memory_row_to_belief_dict(refreshed)
-                            finally:
-                                safe_close_db(conn2)
+                    conn2 = connection_pool.get(str(self.server.db_path), timeout=5.0, tenant_id=tenant_id)
+                    try:
+                        if ba_target is not None:
+                            updated = _format_belief_assertion_record(conn2, ba_target, tenant_id)
+                        elif mem_to_unpin is not None:
+                            mem_id = mem_to_unpin[0]
+                            refreshed = conn2.execute(
+                                "SELECT id, content, pinned, score, superseded_by, created_at, updated_at, "
+                                "source_file, access_count, metadata FROM memories "
+                                "WHERE id = ? AND tenant_id = ?",
+                                (mem_id, tenant_id),
+                            ).fetchone()
+                            if refreshed is not None:
+                                updated = _memory_row_to_belief_dict(refreshed)
+                    finally:
+                        safe_close_db(conn2)
             if updated is None:
                 self._error(f"Belief not found: {belief_id}", 404)
                 return
@@ -3519,6 +3691,11 @@ class APIRequestHandler(BaseHTTPRequestHandler):
             self._error("Failed to update belief pin state", 500)
 
     def _handle_supersede_belief(self, belief_id: str) -> None:
+        principal_id = getattr(self, "_principal_id", None)
+        tenant_id = self._resolve_tenant_id()
+        if not self._authorize(principal_id, "write", "memory", str(self.server.db_path), tenant_id=tenant_id):
+            self._error("Forbidden: missing authorization to supersede belief", 403)
+            return
         try:
             req = self._read_json_body()
         except ValueError as e:
@@ -3567,6 +3744,11 @@ class APIRequestHandler(BaseHTTPRequestHandler):
             self._error("Failed to supersede belief", 500)
 
     def _handle_retract_belief(self, belief_id: str) -> None:
+        principal_id = getattr(self, "_principal_id", None)
+        tenant_id = self._resolve_tenant_id()
+        if not self._authorize(principal_id, "write", "memory", str(self.server.db_path), tenant_id=tenant_id):
+            self._error("Forbidden: missing authorization to retract belief", 403)
+            return
         try:
             req = self._read_optional_json_body()
         except ValueError as e:
@@ -3973,6 +4155,11 @@ class APIRequestHandler(BaseHTTPRequestHandler):
             self._error("Failed to merge KG entities", 500)
 
     def _handle_archive_stale(self) -> None:
+        principal_id = getattr(self, "_principal_id", None)
+        tenant_id = self._resolve_tenant_id()
+        if not self._authorize(principal_id, "admin", "memory", str(self.server.db_path), tenant_id=tenant_id):
+            self._error("Forbidden: missing authorization to archive stale memories", 403)
+            return
         try:
             body = self._read_json_body() or {}
             min_fitness = float(body.get("min_fitness", 0.3))
@@ -3987,13 +4174,17 @@ class APIRequestHandler(BaseHTTPRequestHandler):
                 conn.execute(f"CREATE TABLE IF NOT EXISTS memory_archive ({col_defs})")
                 stale = conn.execute(
                     "SELECT id FROM memories "
-                    "WHERE COALESCE(fitness_score, 0.5) < ? "
+                    "WHERE tenant_id = ? "
+                    "AND COALESCE(fitness_score, 0.5) < ? "
                     "AND created_at < datetime('now', ?)",
-                    (min_fitness, f"-{min_age_days} days"),
+                    (tenant_id, min_fitness, f"-{min_age_days} days"),
                 ).fetchall()
                 archived = 0
                 for (mid,) in stale:
-                    row = conn.execute("SELECT * FROM memories WHERE id=?", (mid,)).fetchone()
+                    row = conn.execute(
+                        "SELECT * FROM memories WHERE id=? AND tenant_id=?",
+                        (mid, tenant_id),
+                    ).fetchone()
                     if row:
                         # Clean dependent rows (kg_facts/backlinks) the saga way
                         # before removing the memory, so the KG stays consistent.
@@ -4150,19 +4341,9 @@ class APIRequestHandler(BaseHTTPRequestHandler):
     def _handle_ws_handshake(self) -> None:
         """RFC 6455 WebSocket Handshake and protocol upgrade."""
         origin = self.headers.get("Origin", "")
-        if origin:
-            is_local = (
-                origin.startswith("http://localhost")
-                or origin.startswith("http://127.0.0.1")
-                or origin.startswith("http://[::1]")
-                or origin.startswith("tauri://")
-                or origin.startswith("http://tauri.localhost")
-                or origin.startswith("https://tauri.localhost")
-                or origin.startswith("asset://")
-            )
-            if not is_local and (not API_CORS_ORIGINS or origin not in API_CORS_ORIGINS):
-                self._error("Cross-origin WebSocket connections rejected", 403)
-                return
+        if origin and not _is_allowed_cors_origin(origin):
+            self._error("Cross-origin WebSocket connections rejected", 403)
+            return
         if not self._require_auth_ws():
             return
         key = self.headers.get("Sec-WebSocket-Key")
@@ -4372,8 +4553,9 @@ class APIRequestHandler(BaseHTTPRequestHandler):
                         elif action == "search":
                             query = req.get("query", "")
                             limit = req.get("limit", 10)
+                            ws_tenant = self._resolve_tenant_id()
                             client = MemoryClient(db_path=self.server.db_path)
-                            res = client.search(query, limit=limit)
+                            res = client.search(query, limit=limit, tenant_id=ws_tenant)
 
                             # Serialize results
                             results_list = [
@@ -4435,15 +4617,41 @@ class APIRequestHandler(BaseHTTPRequestHandler):
         from infra_cloud.gateway import GatewayRouter
         from infra.ssrf import _ssrf_validate_url
 
+        principal_id = getattr(self, "_principal_id", None)
+        tenant_id = self._resolve_tenant_id()
+        gw_action = "write" if method.upper() in ("POST", "PUT", "PATCH", "DELETE") else "read"
+        if not self._authorize(principal_id, gw_action, "ops", str(self.server.db_path), tenant_id=tenant_id):
+            self._error("Forbidden: missing authorization for gateway proxy", 403)
+            return
+
         parts = deployment_subpath.split("/", 1)
         deployment_id = parts[0]
-        sub_path = parts[1] if len(parts) > 1 else ""
-        if ".." in sub_path.split("/") or sub_path.startswith("//"):
-            self._error("Invalid gateway path", 400)
-            return
+        raw_sub_path = parts[1] if len(parts) > 1 else ""
+        sub_path = unquote(raw_sub_path)
+        decoded_twice = unquote(sub_path)
+        for candidate in (raw_sub_path, sub_path, decoded_twice):
+            if (
+                "\x00" in candidate
+                or "\\" in candidate
+                or candidate.startswith("//")
+                or candidate.startswith("/")
+                or ".." in candidate.split("/")
+            ):
+                self._error("Invalid gateway path", 400)
+                return
 
         dep = self.cloud_store.get_deployment(deployment_id)
         if dep is not None:
+            if dep.get("customer_id") not in (principal_id, tenant_id):
+                from infra._lazy_imports import connection_pool, safe_close_db
+                conn = connection_pool.get(str(self.server.db_path), timeout=5.0)
+                try:
+                    is_global = self._is_global_rbac_admin(conn, principal_id)
+                finally:
+                    safe_close_db(conn)
+                if not is_global:
+                    self._error("Forbidden: deployment belongs to another customer", 403)
+                    return
             api_base = dep.get("api_base")
             if api_base:
                 try:
@@ -4497,10 +4705,9 @@ class APIRequestHandler(BaseHTTPRequestHandler):
 
     def _handle_cloud_list_deployments(self, query_params: dict) -> None:
         try:
-            from infra.authorizer import mcp_authorize
             principal_id = getattr(self, "_principal_id", None)
             tenant_id = self._resolve_tenant_id()
-            if not mcp_authorize(principal_id, "read", "ops", str(self.server.db_path), tenant_id=tenant_id):
+            if not self._authorize(principal_id, "read", "ops", str(self.server.db_path), tenant_id=tenant_id):
                 self._error("Forbidden: missing authorization to list deployments", 403)
                 return
             cust_ids = query_params.get("customer_id")
@@ -4523,10 +4730,9 @@ class APIRequestHandler(BaseHTTPRequestHandler):
 
     def _handle_cloud_get_usage(self, query_params: dict) -> None:
         try:
-            from infra.authorizer import mcp_authorize
             principal_id = getattr(self, "_principal_id", None)
             tenant_id = self._resolve_tenant_id()
-            if not mcp_authorize(principal_id, "read", "ops", str(self.server.db_path), tenant_id=tenant_id):
+            if not self._authorize(principal_id, "read", "ops", str(self.server.db_path), tenant_id=tenant_id):
                 self._error("Forbidden: missing authorization to read usage", 403)
                 return
             dep_ids = query_params.get("deployment_id")
@@ -4844,12 +5050,11 @@ class APIRequestHandler(BaseHTTPRequestHandler):
         Params: hours (default 24, 1..720), tool (filter), errors_only, limit (default 200, 1..1000)
         """
         try:
-            from infra.authorizer import mcp_authorize
             from infra._lazy_imports import connection_pool, safe_close_db
 
             principal_id = getattr(self, "_principal_id", None)
             tenant_id = self._resolve_tenant_id()
-            if not mcp_authorize(principal_id, "read", "ops", str(self.server.db_path), tenant_id=tenant_id):
+            if not self._authorize(principal_id, "read", "ops", str(self.server.db_path), tenant_id=tenant_id):
                 self._error("Forbidden: audit logs require ops:read", 403)
                 return
 
@@ -5107,17 +5312,27 @@ class APIRequestHandler(BaseHTTPRequestHandler):
             if "tenant_id" in sig.parameters or has_var_keyword:
                 valid_args["tenant_id"] = tenant_id
 
-            from infra.authorizer import mcp_authorize, log_authorization_decision
-            if is_ide_admin:
+            from infra.authorizer import log_authorization_decision
+            if tool_name in ("memory_maintenance", "memory_compact", "memory_advanced"):
                 action = "admin"
                 resource = "ops"
-                allowed = mcp_authorize(
+                allowed = self._authorize(
                     principal_id=principal_id,
                     action="admin",
                     resource="ops",
                     db_path=str(self.server.db_path),
                     tenant_id=tenant_id,
-                ) or mcp_authorize(
+                )
+            elif is_ide_admin:
+                action = "admin"
+                resource = "ops"
+                allowed = self._authorize(
+                    principal_id=principal_id,
+                    action="admin",
+                    resource="ops",
+                    db_path=str(self.server.db_path),
+                    tenant_id=tenant_id,
+                ) or self._authorize(
                     principal_id=principal_id,
                     action="admin",
                     resource="memory",
@@ -5127,7 +5342,7 @@ class APIRequestHandler(BaseHTTPRequestHandler):
             else:
                 action = self._classify_tool_action(tool_name, valid_args)
                 resource = "memory"
-                allowed = mcp_authorize(
+                allowed = self._authorize(
                     principal_id=principal_id,
                     action=action,
                     resource="memory",
@@ -5240,12 +5455,11 @@ class APIRequestHandler(BaseHTTPRequestHandler):
             return
         try:
             from agent_context import temporary_agent_context
-            from infra.authorizer import mcp_authorize
             from mcp_surface.mcp_tools import memory_session_end
 
             principal_id = getattr(self, "_principal_id", None)
             tenant_id = self._resolve_tenant_id()
-            if not mcp_authorize(principal_id, "write", "memory", str(self.server.db_path), tenant_id=tenant_id):
+            if not self._authorize(principal_id, "write", "memory", str(self.server.db_path), tenant_id=tenant_id):
                 self._error("Forbidden: session end requires write authorization", 403)
                 return
             effective_agent_id = principal_id or os.environ.get("MEMORY_AGENT_ID") or "ami"
@@ -5272,12 +5486,11 @@ class APIRequestHandler(BaseHTTPRequestHandler):
             return
         try:
             from agent_context import temporary_agent_context
-            from infra.authorizer import mcp_authorize
             from mcp_surface.mcp_tools import memory_note
 
             principal_id = getattr(self, "_principal_id", None)
             tenant_id = self._resolve_tenant_id()
-            if not mcp_authorize(principal_id, "write", "memory", str(self.server.db_path), tenant_id=tenant_id):
+            if not self._authorize(principal_id, "write", "memory", str(self.server.db_path), tenant_id=tenant_id):
                 self._error("Forbidden: supersede requires write authorization", 403)
                 return
 
@@ -5319,12 +5532,11 @@ class APIRequestHandler(BaseHTTPRequestHandler):
             return
         try:
             from agent_context import temporary_agent_context
-            from infra.authorizer import mcp_authorize
             from mcp_surface.mcp_tools import memory_note
 
             principal_id = getattr(self, "_principal_id", None)
             tenant_id = self._resolve_tenant_id()
-            if not mcp_authorize(principal_id, "write", "memory", str(self.server.db_path), tenant_id=tenant_id):
+            if not self._authorize(principal_id, "write", "memory", str(self.server.db_path), tenant_id=tenant_id):
                 self._error("Forbidden: restore requires write authorization", 403)
                 return
 
@@ -5361,11 +5573,10 @@ class APIRequestHandler(BaseHTTPRequestHandler):
         try:
             from agent_context import temporary_agent_context
             from infra._lazy_imports import connection_pool, safe_close_db
-            from infra.authorizer import mcp_authorize
 
             principal_id = getattr(self, "_principal_id", None)
             tenant_id = self._resolve_tenant_id()
-            if not mcp_authorize(principal_id, "write", "memory", str(self.server.db_path), tenant_id=tenant_id):
+            if not self._authorize(principal_id, "write", "memory", str(self.server.db_path), tenant_id=tenant_id):
                 self._error("Forbidden: marking outdated requires write authorization", 403)
                 return
 
@@ -5472,6 +5683,7 @@ class APIServer(ThreadingHTTPServer):
         token: str = "",
         insecure_loopback: bool = False,
         auth_mode: str | None = None,
+        trust_proxy: bool | None = None,
     ):
         self.db_path = Path(db_path)
         self.agent_id = agent_id
@@ -5482,6 +5694,12 @@ class APIServer(ThreadingHTTPServer):
         self.auth_mode = (
             auth_mode or os.environ.get("MEMORY_AUTH_MODE") or DEFAULT_NETWORK_AUTH_MODE
         ).strip().lower()
+        if trust_proxy is None:
+            self.trust_proxy = os.environ.get("MEMORY_API_TRUST_PROXY", "").strip().lower() in (
+                "1", "true", "yes", "on"
+            )
+        else:
+            self.trust_proxy = bool(trust_proxy)
         self._discovery_file: Optional[Path] = None
         self._ba_schema_cache: dict[tuple[str, int], tuple[bool, bool]] = {}
 

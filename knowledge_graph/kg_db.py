@@ -23,27 +23,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-def _resolve_tenant_id(conn: AnyConnection | None, tenant_id: str | None) -> str:
-    """Resolve effective tenant ID for KG DB operations, failing closed to 'default'."""
-    if tenant_id:
-        return str(tenant_id)
-    try:
-        from agent_context import get_agent
-
-        ctx = get_agent()
-        ctx_tenant = getattr(ctx, "tenant_id", None) or getattr(ctx, "agent_id", None)
-        if ctx_tenant and ctx_tenant != "default":
-            return str(ctx_tenant)
-    except Exception:
-        pass
-    if conn is not None:
-        try:
-            row = conn.execute("SELECT tenant_id()").fetchone()
-            if row and row[0]:
-                return str(row[0])
-        except Exception:
-            pass
-    return "default"
+from infra.tenant_query import resolve_tenant_id as _resolve_tenant_id
 
 
 def _get_edge_weight_params() -> tuple[float, float]:
@@ -229,6 +209,7 @@ def _upsert_edge(
     """
     from kg.kg_crdt import resolve_entity_id
 
+    tenant_id = _resolve_tenant_id(conn, tenant_id)
     source_id = resolve_entity_id(conn, source_id)
     target_id = resolve_entity_id(conn, target_id)
     for label, eid in (("source", source_id), ("target", target_id)):

@@ -34,6 +34,8 @@ writing to this note, typically 1-3).
 
 from __future__ import annotations
 
+import sqlite3
+
 import logging
 import os
 import threading
@@ -269,8 +271,29 @@ def crdt_save(
                     "archived_id": None,
                     "conflict_id": None,
                 }
+    except sqlite3.OperationalError as _owner_exc:
+        if "no such table" in str(_owner_exc).lower():
+            logger.debug("crdt_save: memories table absent, skipping owner check: %s", _owner_exc)
+        else:
+            logger.warning("crdt_save: failing closed on owner tenant check error for %s: %s", note_id, _owner_exc)
+            return {
+                "applied": False,
+                "rejected": True,
+                "conflict": False,
+                "policy_used": None,
+                "archived_id": None,
+                "conflict_id": None,
+            }
     except Exception as _owner_exc:
-        logger.debug("crdt_save: owner tenant check skipped: %s", _owner_exc)
+        logger.warning("crdt_save: failing closed on unexpected owner tenant check error for %s: %s", note_id, _owner_exc)
+        return {
+            "applied": False,
+            "rejected": True,
+            "conflict": False,
+            "policy_used": None,
+            "archived_id": None,
+            "conflict_id": None,
+        }
 
     # P0-1 fix (2026-07-03): scan remote content for prompt injection
     # before any DB mutation. This closes the CRDT injection bypass where
@@ -390,20 +413,21 @@ def crdt_save(
         # (e.g. disk full between the replace-policy archive INSERT
         # and the main UPDATE), the undo restores the row(s).
         pre_existing_main = _capture_pre_state_main(conn, note_id)
-        pre_existing_conflict = _capture_pre_state_main(
-            conn, f"{note_id}__conflict_{remote_agent_id}"
-        )
+        conflict_note_id = f"{note_id}__conflict_{remote_agent_id[:8]}"
+        pre_existing_conflict = _capture_pre_state_main(conn, conflict_note_id)
         pre_md_source = (
             str(pre_existing_main["source_file"])
             if pre_existing_main and pre_existing_main.get("source_file")
             else effective_source
         )
         pre_existing_md = _snapshot_markdown_content(db_path.parent, pre_md_source)
-        pre_existing_conflict_md = _snapshot_markdown_content(
-            db_path.parent,
-            str(pre_existing_conflict["source_file"])
+        pre_existing_conflict_md = (
+            _snapshot_markdown_content(
+                db_path.parent,
+                str(pre_existing_conflict["source_file"]),
+            )
             if pre_existing_conflict and pre_existing_conflict.get("source_file")
-            else effective_source,
+            else ""
         )
 
         from infra.saga import Saga, SagaStep, SagaError
@@ -447,6 +471,7 @@ def crdt_save(
                     category=category,
                     pinned=False,
                     tier="warm",
+                    tenant_id=mem_tenant_id,
                 )
                 conn.execute(
                     "UPDATE memories SET version_vector=?, logical_clock=? WHERE id=? AND tenant_id=?",
@@ -534,6 +559,15 @@ def crdt_save(
                         ).fetchone()
                         if _existing is None:
                             _rv = json.dumps(incoming_vv)
+                            _base_src = source_file or note_id
+                            _safe_agent = "".join(
+                                ch if (ch.isalnum() or ch in ("_", "-")) else "_"
+                                for ch in remote_agent_id[:8]
+                            )
+                            if _base_src.endswith(".md"):
+                                _conflict_source_file = f"{_base_src[:-3]}__conflict_{_safe_agent}.md"
+                            else:
+                                _conflict_source_file = f"{_base_src}__conflict_{_safe_agent}.md"
                             conn.execute(
                                 """INSERT INTO memories
                                    (id, content, source_file, tags, created_at, updated_at, observed_at,
@@ -543,7 +577,7 @@ def crdt_save(
                                 (
                                     conflict_id,
                                     content,
-                                    source_file or note_id,
+                                    _conflict_source_file,
                                     now_iso,
                                     now_iso,
                                     now_iso,
@@ -646,15 +680,8 @@ def crdt_save(
             # CRDT merge, the local edit is preserved as
             # ``<path>.conflict-<pid>-<ts>``.
             if applied and not rejected:
-                _write_note_markdown_file(
-                    db_path=db_path,
-                    note_id=note_id,
-                    content=content,
-                    conn=conn,
-                    expected_existing=pre_existing_md,
-                )
                 if conflict_id:
-                    # Coexist branch: also write the conflict .md.
+                    # Coexist branch: note_id was NOT modified; only write conflict_id's .md.
                     _row = conn.execute(
                         "SELECT content FROM tenant_memories WHERE id=?",
                         (conflict_id,),
@@ -667,6 +694,14 @@ def crdt_save(
                             conn=conn,
                             expected_existing=pre_existing_conflict_md,
                         )
+                else:
+                    _write_note_markdown_file(
+                        db_path=db_path,
+                        note_id=note_id,
+                        content=content,
+                        conn=conn,
+                        expected_existing=pre_existing_md,
+                    )
             return {
                 "applied": applied,
                 "conflict": conflict,

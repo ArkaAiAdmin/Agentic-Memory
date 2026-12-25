@@ -116,43 +116,47 @@ _PHASE1_RATCHET_RULE1: dict[str, int] = {}
 # Architectural lifecycle/write engines that own dedicated atomic invariants
 # (delete saga, GDPR erasure, CRDT merge, belief state machine, compiled
 # reasoning store, full index rebuilder, integrity repair, one-off split-brain
-# migration script). Each is verified by invariant tests below.
-_LIFECYCLE_WRITE_ENGINES = {
-    "_scripts/backfill_split_brain.py",
-    "belief/belief_lifecycle.py",
-    "crdt/crdt_merge.py",
-    "infra/gdpr.py",
-    "memory_delete.py",
-    "reasoning/compile.py",
-    "rebuild_index.py",
+# migration script). Exact per-file counts are ratcheted so no new raw writes
+# can slip in silently.
+_LIFECYCLE_WRITE_ENGINES: dict[str, int] = {
+    "_scripts/backfill_split_brain.py": 1,
+    "belief/belief_lifecycle.py": 19,
+    "crdt/crdt_merge.py": 11,
+    "infra/gdpr.py": 6,
+    "memory_delete.py": 17,
+    "reasoning/compile.py": 6,
+    "rebuild_index.py": 2,
 }
 
 # Pure KG / backlink / derived-table modules (and AGENTS.md Rule 1 operational
-# KG endpoints in infra/api_server.py). Strictly verified to contain ZERO raw
-# INSERT/UPDATE/DELETE statements against the `memories` table!
-_KG_DERIVED_TABLE_MODULES = {
-    "backfill/backfill_orphans.py",
-    "backfill/kg_backfills.py",
-    "cron/cron_kg_analytics.py",
-    "fact/fact_extract.py",
-    "fact/fact_temporal.py",
-    "infra/ami_sync_router.py",
-    "infra/api_server.py",
-    "kg/graph_analytics.py",
-    "kg/graph_communities.py",
-    "kg/kg_crdt.py",
-    "kg/kg_dedup.py",
-    "kg/temporal_resolver.py",
-    "knowledge_graph/kg_db.py",
-    "memory_integrity.py",
-    "paper_pipeline/ck_crdt.py",
-    "paper_pipeline/crdt_projection.py",
-    "paper_pipeline_2/ck_crdt.py",
-    "paper_pipeline_2/crdt_projection.py",
+# KG endpoints in infra/api_server.py). Exact per-file counts are ratcheted AND
+# strictly verified to contain ZERO raw INSERT/UPDATE/DELETE statements against
+# the `memories` table (including schema-prefixed and quoted identifiers).
+_KG_DERIVED_TABLE_MODULES: dict[str, int] = {
+    "backfill/backfill_orphans.py": 3,
+    "backfill/kg_backfills.py": 3,
+    "cron/cron_kg_analytics.py": 1,
+    "fact/fact_extract.py": 10,
+    "fact/fact_temporal.py": 7,
+    "infra/ami_sync_router.py": 16,
+    "infra/api_server.py": 19,
+    "kg/graph_analytics.py": 2,
+    "kg/graph_communities.py": 1,
+    "kg/kg_crdt.py": 2,
+    "kg/kg_dedup.py": 9,
+    "kg/temporal_resolver.py": 1,
+    "knowledge_graph/kg_db.py": 12,
+    "memory_integrity.py": 3,
+    "paper_pipeline/ck_crdt.py": 4,
+    "paper_pipeline/crdt_projection.py": 4,
+    "paper_pipeline_2/ck_crdt.py": 4,
+    "paper_pipeline_2/crdt_projection.py": 4,
 }
 
 _MEMORIES_WRITE_RE = re.compile(
-    r"\b(insert\s+(?:or\s+\w+\s+)?into|update(?:\s+or\s+\w+)?|delete\s+from|replace\s+into)\s+memories\b",
+    r"\b(insert\s+(?:or\s+\w+\s+)?into|update(?:\s+or\s+\w+)?|delete\s+from|replace\s+into)\s+"
+    r"(?:(?:[a-zA-Z_]\w*|\"[^\"]+\"|\[[^\]]+\]|`[^`]+`)\.)?"
+    r"(?:memories|\"memories\"|\[memories\]|`memories`)(?=\s|$|[(;,])",
     re.IGNORECASE,
 )
 
@@ -408,15 +412,25 @@ def test_rule1_core_writes_route_through_saga(mod: str):
 
 
 def test_rule1_repo_wide_ast_ratchet():
-    """Whole-repo AST scan: zero raw content-table writes outside saga/architectural engines."""
+    """Whole-repo AST scan: exact ratchets for lifecycle/KG engines and zero outside."""
     actual: dict[str, list[str]] = {}
+    lifecycle_actual: dict[str, list[str]] = {}
+    kg_actual: dict[str, list[str]] = {}
     for py_file, rel in _iter_prod_py_files():
-        if rel in _SAGA_INTERNALS or rel in _LIFECYCLE_WRITE_ENGINES or rel in _KG_DERIVED_TABLE_MODULES:
+        if rel in _SAGA_INTERNALS:
             continue
         offenders = _find_content_table_writes_ast(_read(py_file))
-        if offenders:
+        if not offenders:
+            continue
+        if rel in _LIFECYCLE_WRITE_ENGINES:
+            lifecycle_actual[rel] = offenders
+        elif rel in _KG_DERIVED_TABLE_MODULES:
+            kg_actual[rel] = offenders
+        else:
             actual[rel] = offenders
     _assert_ratchet_matches("Rule 1 (AST repo-wide)", actual, _PHASE1_RATCHET_RULE1)
+    _assert_ratchet_matches("Rule 1 (lifecycle write engines)", lifecycle_actual, _LIFECYCLE_WRITE_ENGINES)
+    _assert_ratchet_matches("Rule 1 (KG/derived modules)", kg_actual, _KG_DERIVED_TABLE_MODULES)
 
 
 def test_rule1_kg_derived_modules_never_write_memories():

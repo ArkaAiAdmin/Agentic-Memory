@@ -415,9 +415,32 @@ _ALLOWED_SCRIPT_ENV_KEYS: frozenset[str] = frozenset({
     "LOG_LEVEL",
     "MEMORY_BATCH_SIZE",
     "MEMORY_CRON_LIMIT",
+})
+_TENANT_SCRIPT_ENV_KEYS: frozenset[str] = frozenset({
     "MEMORY_TENANT_ID",
     "MEMORY_CRON_TENANT_ID",
 })
+_DEFAULT_ALLOWED_SCRIPT_FLAGS: frozenset[str] = frozenset({
+    "--dry-run",
+    "--limit",
+    "--date",
+    "--days",
+    "--verbose",
+    "--quiet",
+    "--json",
+    "--check",
+})
+_ALLOWED_SCRIPT_FLAGS: dict[str, frozenset[str]] = {
+    "backfill_all.py": _DEFAULT_ALLOWED_SCRIPT_FLAGS | {"--incremental", "--full", "--health", "--auto"},
+    "cron/cron_consolidate.py": _DEFAULT_ALLOWED_SCRIPT_FLAGS | {"--since"},
+    "cron/cron_purge_expired.py": _DEFAULT_ALLOWED_SCRIPT_FLAGS,
+    "cron/cron_purge_auto_saves.py": _DEFAULT_ALLOWED_SCRIPT_FLAGS,
+    "cron/cron_backup.py": _DEFAULT_ALLOWED_SCRIPT_FLAGS,
+    "cron/cron_backup_validate.py": _DEFAULT_ALLOWED_SCRIPT_FLAGS,
+    "cron/cron_integrity_check.py": _DEFAULT_ALLOWED_SCRIPT_FLAGS,
+    "cron/cron_compact.py": _DEFAULT_ALLOWED_SCRIPT_FLAGS,
+}
+_FLAGS_WITH_VALUE: frozenset[str] = frozenset({"--limit", "--date", "--days", "--since"})
 _MAX_SCRIPT_ARGS = 64
 _MAX_SCRIPT_ARG_LEN = 4096
 _MAX_SCRIPT_TIMEOUT_S = 3600
@@ -467,11 +490,28 @@ def handle_run_script(
         raise ValueError("script 'args' must be a list of strings")
     if len(raw_args) > _MAX_SCRIPT_ARGS:
         raise ValueError(f"too many script args (max {_MAX_SCRIPT_ARGS})")
+    allowed_flags = _ALLOWED_SCRIPT_FLAGS.get(normalized_rel, _DEFAULT_ALLOWED_SCRIPT_FLAGS)
     extra_args: list[str] = []
+    expect_value_for: str | None = None
     for arg in raw_args:
         if not isinstance(arg, str) or "\x00" in arg or len(arg) > _MAX_SCRIPT_ARG_LEN:
             raise ValueError("invalid script argument")
+        if expect_value_for is not None:
+            if arg.startswith("-"):
+                raise ValueError(f"expected value for flag {expect_value_for!r}, got {arg!r}")
+            extra_args.append(arg)
+            expect_value_for = None
+            continue
+        if not arg.startswith("-"):
+            raise ValueError(f"disallowed positional script argument: {arg!r}")
+        flag_name = arg.split("=", 1)[0]
+        if flag_name not in allowed_flags:
+            raise ValueError(f"disallowed script flag for {normalized_rel}: {flag_name!r}")
         extra_args.append(arg)
+        if "=" not in arg and flag_name in _FLAGS_WITH_VALUE:
+            expect_value_for = flag_name
+    if expect_value_for is not None:
+        raise ValueError(f"missing value for flag {expect_value_for!r}")
 
     raw_timeout = payload.get("timeout", 300)
     if isinstance(raw_timeout, bool):
@@ -489,11 +529,18 @@ def handle_run_script(
     if not isinstance(raw_env, dict):
         raise ValueError("script 'env' must be a dict")
     env = os.environ.copy()
+    authorized_tenant = payload.get("authorized_tenant_id")
+    is_admin_enqueuer = bool(payload.get("authorized_cross_tenant_admin"))
     for key, val in raw_env.items():
-        if not isinstance(key, str) or key not in _ALLOWED_SCRIPT_ENV_KEYS:
+        if not isinstance(key, str):
             raise ValueError(f"disallowed env override key: {key!r}")
         if not isinstance(val, str) or "\x00" in val:
             raise ValueError(f"invalid env value for key: {key!r}")
+        if key in _TENANT_SCRIPT_ENV_KEYS:
+            if not is_admin_enqueuer and (not authorized_tenant or val != str(authorized_tenant)):
+                raise ValueError(f"unauthorized tenant env override key: {key!r}")
+        elif key not in _ALLOWED_SCRIPT_ENV_KEYS:
+            raise ValueError(f"disallowed env override key: {key!r}")
         env[key] = val
     env["MEMORY_DB_PATH"] = str(db_path)
 

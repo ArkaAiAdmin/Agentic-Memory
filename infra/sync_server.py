@@ -30,7 +30,7 @@ The server runs in a daemon thread managed by ``SyncServer``. Call
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import logging
 import os
@@ -160,7 +160,7 @@ def _is_allowed_origin(origin: str) -> bool:
 
 
 # SEC-002 constants for /api/v1/query validation and SQLite authorizer.
-_TENANT_ID_RE = re.compile(r"^[a-zA-Z0-9_\-]+$")
+_TENANT_ID_RE = re.compile(r"\A[a-zA-Z0-9_\-]+\Z")
 _MAX_QUERY_SQL_LEN = 4096
 _MAX_QUERY_PARAMS = 50
 _QUERY_TIMEOUT_S = 2.0
@@ -267,7 +267,8 @@ _QUERY_DISALLOWED_KEYWORDS = frozenset(
 )
 
 _TENANT_ALIAS_AS_RE = re.compile(
-    r"\bAS\s+[\"'`\[]?tenant_id[\"'`\]]?\b", re.IGNORECASE
+    r"(?:'__STR__'|\b\d+(?:\.\d+)?)\s+AS\s+[\"'`\[]?tenant_id[\"'`\]]?\b",
+    re.IGNORECASE,
 )
 _TENANT_ALIAS_IMPLICIT_RE = re.compile(
     r"(?:'__STR__'|\b\d+(?:\.\d+)?)\s+[\"'`\[]?tenant_id[\"'`\]]?\b",
@@ -305,6 +306,46 @@ def _strip_sql_comments_and_mask_literals(sql: str) -> tuple[str | None, str | N
                 i += 1
             if not closed:
                 return None, "Invalid SQL: unterminated string literal"
+        elif ch == '"':
+            stripped_parts.append('"')
+            masked_parts.append('"')
+            i += 1
+            closed = False
+            while i < n:
+                c = sql[i]
+                stripped_parts.append(c)
+                if c == '"':
+                    if i + 1 < n and sql[i + 1] == '"':
+                        stripped_parts.append('"')
+                        masked_parts.append('""')
+                        i += 2
+                        continue
+                    masked_parts.append('"')
+                    closed = True
+                    i += 1
+                    break
+                if c == ";":
+                    masked_parts.append(" ")
+                elif c == "-" and i + 1 < n and sql[i + 1] == "-":
+                    stripped_parts.append("-")
+                    masked_parts.append("  ")
+                    i += 2
+                    continue
+                elif c == "/" and i + 1 < n and sql[i + 1] == "*":
+                    stripped_parts.append("*")
+                    masked_parts.append("  ")
+                    i += 2
+                    continue
+                elif c == "*" and i + 1 < n and sql[i + 1] == "/":
+                    stripped_parts.append("/")
+                    masked_parts.append("  ")
+                    i += 2
+                    continue
+                else:
+                    masked_parts.append(c)
+                i += 1
+            if not closed:
+                return None, "Invalid SQL: unterminated quoted identifier"
         elif ch == "-" and nxt == "-":
             i += 2
             while i < n and sql[i] != "\n":
@@ -412,21 +453,23 @@ def _build_query_authorizer(
 
         if action == sqlite3.SQLITE_READ:
             table_name = (arg1 or "").lower()
+            db_name = (dbname or "").lower()
+            src_name = (source or "").lower()
             if (
                 table_name.startswith("pragma_")
                 or table_name.startswith("sqlite_")
-                or table_name in _QUERY_BLOCKED_TABLES
                 or table_name in unmapped_tenant_tables
             ):
                 return sqlite3.SQLITE_DENY
-            if (
-                isinstance(dbname, str)
-                and dbname.lower() == "main"
-                and table_name in tenant_tables
-            ):
-                if not isinstance(source, str) or source.lower() != table_name:
-                    return sqlite3.SQLITE_DENY
-            return sqlite3.SQLITE_OK
+            # Strict allowlist: permit only tenant-scoped TEMP VIEWs and their
+            # backing main table reads (plus temp._sync_query_ctx read by those views).
+            if db_name == "main" and table_name in tenant_tables and src_name == table_name:
+                return sqlite3.SQLITE_OK
+            if db_name == "temp" and table_name == "_sync_query_ctx" and src_name in tenant_tables:
+                return sqlite3.SQLITE_OK
+            if db_name == "temp" and table_name in tenant_tables:
+                return sqlite3.SQLITE_OK
+            return sqlite3.SQLITE_DENY
 
         return sqlite3.SQLITE_OK
 
@@ -445,6 +488,28 @@ class _BodyReadError(Exception):
 def _epoch_to_utc_iso(epoch: int) -> str:
     """Format a unix epoch integer as canonical UTC ISO-8601."""
     return datetime.fromtimestamp(epoch, timezone.utc).isoformat(timespec="seconds")
+
+
+def _parse_ts_utc(value: object) -> Optional[float]:
+    """Parse SQLite datetime('now') or ISO-8601 timestamps to UTC epoch seconds."""
+    if value is None:
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    text = str(value).strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    elif len(text) > 10 and text[10] == " ":
+        text = text[:10] + "T" + text[11:]
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc).timestamp()
 
 # Y2 fix: optional HMAC secret for payload integrity.  When set, every
 # mutating request must include X-Sync-Signature: sha256=<hex>.  The HMAC
@@ -707,14 +772,16 @@ class _SyncHandler(BaseHTTPRequestHandler):
         into via MEMORY_SYNC_ALLOW_UNAUTHENTICATED_LOOPBACK=1.
         """
         peer = getattr(self, "host", None) or getattr(self, "client_address", ("127.0.0.1",))[0]
+        auth_mode = _sync_auth_mode()
         effective_token = _effective_sync_token()
         allow_unauth = _effective_allow_unauth_loopback()
         if not effective_token:
             if not (_is_loopback(peer) and allow_unauth):
                 logger.warning(
-                    "sync_server: auth rejected (no token configured, peer=%s): "
+                    "sync_server: auth rejected (no token configured, peer=%s, mode=%s): "
                     "401",
                     peer,
+                    auth_mode,
                 )
                 self._error(
                     "Auth required: set MEMORY_SYNC_TOKEN or MEMORY_API_TOKEN",
@@ -1045,6 +1112,12 @@ class _SyncHandler(BaseHTTPRequestHandler):
         try:
             db_uri = f"file:{quote(str(db.resolve()), safe='/:')}?mode=ro"
             conn = sqlite3.connect(db_uri, uri=True, timeout=10.0)
+            conn.execute("DROP TABLE IF EXISTS temp._sync_query_ctx")
+            conn.execute("CREATE TEMP TABLE _sync_query_ctx (tenant_id TEXT NOT NULL)")
+            conn.execute(
+                "INSERT INTO temp._sync_query_ctx (tenant_id) VALUES (?)",
+                (self.server_tenant_id,),
+            )
             existing_tables = {
                 r[0].lower()
                 for r in conn.execute(
@@ -1061,7 +1134,8 @@ class _SyncHandler(BaseHTTPRequestHandler):
                 if "tenant_id" in cols:
                     conn.execute(
                         f"CREATE TEMP VIEW {tbl} AS "
-                        f"SELECT * FROM main.{tbl} WHERE tenant_id = '{self.server_tenant_id}'"
+                        f"SELECT * FROM main.{tbl} "
+                        "WHERE tenant_id = (SELECT tenant_id FROM temp._sync_query_ctx LIMIT 1)"
                     )
                     scoped_tables.add(tbl)
                 else:
@@ -1139,6 +1213,9 @@ class _SyncHandler(BaseHTTPRequestHandler):
             return
         try:
             since_iso = _epoch_to_utc_iso(since_epoch)
+            since_lower = (
+                datetime.fromtimestamp(since_epoch, timezone.utc) - timedelta(days=1)
+            ).date().isoformat()
         except (OSError, OverflowError, ValueError):
             self._error(
                 "Invalid 'since' parameter. Use ISO-8601 or unix epoch integer."
@@ -1154,19 +1231,27 @@ class _SyncHandler(BaseHTTPRequestHandler):
             conn = sqlite3.connect(str(db), timeout=10)
             conn.execute("PRAGMA foreign_keys=ON")
             try:
-                # SEC fix & P-019: query base memories table with explicit
-                # tenant_id filter and index-friendly UTC ISO-8601 predicate.
-                rows = conn.execute(
+                # Use an index-friendly date floor covering all timestamp formats
+                # (space vs 'T', '.fffZ', non-UTC offsets), then filter strictly
+                # by canonical UTC epoch so same-day rows never drop and
+                # exact-second rows never loop re-syncs.
+                candidate_rows = conn.execute(
                     """SELECT id, content, source_file, logical_clock,
                               version_vector, updated_at, tenant_id
                        FROM memories
                        WHERE deleted_at IS NULL
                          AND tenant_id = ?
-                         AND updated_at > ?
-                       ORDER BY updated_at ASC
-                       LIMIT ?""",
-                    (self.server_tenant_id, since_iso, limit),
+                         AND updated_at >= ?
+                       ORDER BY updated_at ASC""",
+                    (self.server_tenant_id, since_lower),
                 ).fetchall()
+                dated_rows: list[tuple[float, tuple]] = []
+                for r in candidate_rows:
+                    row_ts = _parse_ts_utc(r[5])
+                    if row_ts is not None and row_ts > since_epoch:
+                        dated_rows.append((row_ts, r))
+                dated_rows.sort(key=lambda item: (item[0], str(item[1][0])))
+                rows = [item[1] for item in dated_rows[:limit]]
                 note_ids = [r[0] for r in rows]
 
                 # 2026-06-20 (v13): also pull the per-field CRDT
@@ -1177,14 +1262,17 @@ class _SyncHandler(BaseHTTPRequestHandler):
                     field_rows = conn.execute(
                         f"""SELECT memory_id, field_name, value,
                                    version_vector, logical_clock,
-                                   last_writer_agent, is_deleted
+                                   last_writer_agent, is_deleted, updated_at
                             FROM memory_field_crdt
                             WHERE memory_id IN ({placeholders})
                               AND tenant_id = ?
-                              AND updated_at > ?""",
-                        (*note_ids, self.server_tenant_id, since_iso),
+                              AND updated_at >= ?""",
+                        (*note_ids, self.server_tenant_id, since_lower),
                     ).fetchall()
                     for fr in field_rows:
+                        fr_ts = _parse_ts_utc(fr[7])
+                        if fr_ts is None or fr_ts <= since_epoch:
+                            continue
                         field_crdt.setdefault(fr[0], []).append(
                             {
                                 "field": fr[1],
@@ -1335,7 +1423,16 @@ class _SyncHandler(BaseHTTPRequestHandler):
                     self._error("Cross-tenant push forbidden", 403)
                     return
             except sqlite3.OperationalError as _texc:
-                logger.debug("sync_server: tenant ownership check skipped: %s", _texc)
+                if "no such table" in str(_texc).lower():
+                    logger.debug("sync_server: memories table absent, skipping tenant check: %s", _texc)
+                else:
+                    logger.warning("sync_server: failing closed on tenant ownership check error: %s", _texc)
+                    self._error("Tenant ownership check unavailable", 503)
+                    return
+            except Exception as _texc:
+                logger.warning("sync_server: failing closed on unexpected tenant ownership check error: %s", _texc)
+                self._error("Tenant ownership check unavailable", 503)
+                return
 
         try:
             from crdt.crdt_merge import crdt_sync_all
@@ -1673,7 +1770,9 @@ class _SyncHandler(BaseHTTPRequestHandler):
                 try:
                     from kg.kg_crdt import project_crdt_to_entities
 
-                    n_e, n_g, _ = project_crdt_to_entities(conn)
+                    n_e, n_g, _ = project_crdt_to_entities(
+                        conn, tenant_id=self.server_tenant_id
+                    )
                     projected = {"entities": n_e, "edges": n_g}
                 except Exception as proj_exc:
                     logger.warning("sync_server: kg push projection failed: %s", proj_exc)
@@ -2018,6 +2117,22 @@ class _SyncHandler(BaseHTTPRequestHandler):
 
             conn = _open_server_db(self.db_path, tenant_id=self.server_tenant_id)
             try:
+                # SEC-010: reject PK collisions with another tenant before any write.
+                agent_ids = [
+                    entry.get("agent_id", "")
+                    for entry in raw_agents
+                    if entry.get("agent_id", "")
+                ]
+                if agent_ids:
+                    placeholders = ",".join("?" for _ in agent_ids)
+                    conflict = conn.execute(
+                        f"SELECT 1 FROM agent_registry_crdt WHERE agent_id IN ({placeholders}) AND tenant_id != ? LIMIT 1",
+                        (*agent_ids, self.server_tenant_id),
+                    ).fetchone()
+                    if conflict is not None:
+                        self._error("Cross-tenant push forbidden", 403)
+                        return
+
                 applied = 0
                 skipped = 0
                 for entry in raw_agents:

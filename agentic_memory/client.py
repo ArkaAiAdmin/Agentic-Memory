@@ -331,22 +331,91 @@ class MemoryClient:
         if metadata is not None and not isinstance(metadata, dict):
             raise ValidationError("Metadata must be a JSON object")
 
-        fields: dict[str, Any] = {}
+        if content is not None and not content.strip():
+            raise ValidationError("Content must be non-empty")
 
-        if content is not None:
-            if not content.strip():
-                raise ValidationError("Content must be non-empty")
-            fields["content"] = content
+        # Content or category changes MUST route through save_memory(..., safety_wiring=True)
+        # so .md files stay synced (Rule 11), injection scans run, and the saga executes (Rule 1).
+        if content is not None or category is not None:
+            conn = get_db_connection(self._db_path, tenant_id=tenant_id)
+            try:
+                existing_row = conn.execute(
+                    "SELECT content, category, tags, pinned, importance, metadata, source_file "
+                    "FROM memories WHERE id = ? AND tenant_id = ? AND deleted_at IS NULL",
+                    (note_id, tenant_id),
+                ).fetchone()
+            finally:
+                safe_close_db(conn)
+            if existing_row is None:
+                return False
+
+            ex_content, ex_cat, ex_tags_raw, ex_pinned, ex_imp, ex_meta_raw, ex_source = existing_row
+            existing_meta: dict[str, Any] = {}
+            if ex_meta_raw:
+                try:
+                    parsed_existing = json.loads(ex_meta_raw) if isinstance(ex_meta_raw, str) else ex_meta_raw
+                    if isinstance(parsed_existing, dict):
+                        existing_meta = parsed_existing
+                except (json.JSONDecodeError, TypeError):
+                    existing_meta = {}
+            merged_meta = {**existing_meta, **(metadata or {})}
+            if project is not None:
+                merged_meta["project"] = project
+
+            existing_tags: list[str] = []
+            if ex_tags_raw:
+                try:
+                    parsed_tags = json.loads(ex_tags_raw) if isinstance(ex_tags_raw, str) else ex_tags_raw
+                    if isinstance(parsed_tags, list):
+                        existing_tags = [str(t) for t in parsed_tags]
+                except (json.JSONDecodeError, TypeError):
+                    existing_tags = []
+
+            target_cat = category.strip() if category is not None else (
+                ex_cat or (note_id.split("/", 1)[0] if "/" in note_id else "lessons")
+            )
+            slug = note_id.split("/", 1)[1] if "/" in note_id else note_id
+            raw_content = content if content is not None else (ex_content or "")
+            fm_match = re.match(r"^---\r?\n.*?\r?\n---\r?\n", raw_content, flags=re.DOTALL)
+            body_to_save = raw_content[fm_match.end():] if fm_match else raw_content
+            inferred_global = bool(
+                (ex_source and str(ex_source).startswith("global/"))
+                or note_id.startswith("global/")
+            )
+
+            from save_pipeline import save_memory, SaveValidationError
+
+            try:
+                saved = save_memory(
+                    content=body_to_save,
+                    category=target_cat,
+                    title_slug=slug,
+                    tags=list(tags) if tags is not None else existing_tags,
+                    pinned=bool(pinned) if pinned is not None else bool(ex_pinned),
+                    importance=int(importance) if importance is not None else int(ex_imp or 3),
+                    is_global=inferred_global,
+                    safety_wiring=True,
+                    db_path=str(self._db_path),
+                    note_id=note_id,
+                    defer_expensive=True,
+                    tenant_id=tenant_id,
+                    metadata=merged_meta,
+                )
+            except SaveValidationError as exc:
+                raise ValidationError(str(exc)) from exc
+            if isinstance(saved, str) and '"error"' in saved:
+                raise ValidationError(saved)
+            return True
+
+        fields: dict[str, Any] = {}
         if tags is not None:
             fields["tags"] = json.dumps(tags) if isinstance(tags, list) else str(tags)
         if pinned is not None:
             fields["pinned"] = 1 if pinned else 0
         if importance is not None:
             fields["importance"] = int(importance)
-        if category is not None:
-            fields["category"] = category.strip()
         if not fields and metadata is None and project is None:
-            conn = get_db_connection(self._db_path)
+            conn = get_db_connection(self._db_path, tenant_id=tenant_id)
             try:
                 row = conn.execute(
                     "SELECT 1 FROM memories WHERE id = ? AND tenant_id = ? AND deleted_at IS NULL",
@@ -356,7 +425,7 @@ class MemoryClient:
             finally:
                 safe_close_db(conn)
 
-        conn = get_db_connection(self._db_path)
+        conn = get_db_connection(self._db_path, tenant_id=tenant_id)
         try:
             if not getattr(conn, "in_transaction", False):
                 conn.execute("BEGIN IMMEDIATE")
@@ -368,18 +437,18 @@ class MemoryClient:
                 if existing_row is None:
                     conn.rollback()
                     return False
-                existing_meta: dict[str, Any] = {}
+                curr_meta: dict[str, Any] = {}
                 if existing_row[0]:
                     try:
                         parsed_existing = json.loads(existing_row[0]) if isinstance(existing_row[0], str) else existing_row[0]
                         if isinstance(parsed_existing, dict):
-                            existing_meta = parsed_existing
+                            curr_meta = parsed_existing
                     except (json.JSONDecodeError, TypeError):
-                        existing_meta = {}
+                        curr_meta = {}
                 if metadata is not None:
-                    merged_meta = {**existing_meta, **metadata}
+                    merged_meta = {**curr_meta, **metadata}
                 else:
-                    merged_meta = dict(existing_meta)
+                    merged_meta = dict(curr_meta)
                 if project is not None:
                     merged_meta["project"] = project
                 fields["metadata"] = json.dumps(merged_meta)
@@ -404,7 +473,7 @@ class MemoryClient:
 
     def get(self, note_id: str, *, tenant_id: str = "default") -> MemoryResult | None:
         """Retrieve a single memory by note ID, scoped to a tenant."""
-        conn = get_db_connection(self._db_path)
+        conn = get_db_connection(self._db_path, tenant_id=tenant_id)
         try:
             row = conn.execute(
                 "SELECT id, content, tags, category, created_at, "
@@ -451,7 +520,7 @@ class MemoryClient:
         """
         if tenant_id is None:
             tenant_id = _resolve_tenant()
-        conn = get_db_connection(self._db_path)
+        conn = get_db_connection(self._db_path, tenant_id=tenant_id)
         try:
             where_clauses = ["deleted_at IS NULL", "tenant_id = ?"]
             sql_params: list[Any] = [tenant_id]
@@ -503,7 +572,7 @@ class MemoryClient:
         """
         if hard and not confirm:
             raise ValueError("hard clear requires confirm=True")
-        conn = get_db_connection(self._db_path)
+        conn = get_db_connection(self._db_path, tenant_id=tenant_id)
         try:
             conn.execute("PRAGMA foreign_keys=ON")
             if hard:
@@ -542,7 +611,7 @@ class MemoryClient:
         """
         if tenant_id is None:
             tenant_id = _resolve_tenant()
-        conn = get_db_connection(self._db_path)
+        conn = get_db_connection(self._db_path, tenant_id=tenant_id)
         try:
             memories = conn.execute(
                 "SELECT COUNT(*) FROM memories WHERE deleted_at IS NULL AND tenant_id = ?",
@@ -888,15 +957,10 @@ class MemoryClient:
 
 
 def _resolve_tenant() -> str:
-    """Resolve tenant_id from agent context, falling back to 'default'."""
-    try:
-        from agent_context import get_agent
-        ctx = get_agent()
-        if ctx and ctx.agent_id:
-            return ctx.agent_id
-    except Exception:
-        pass
-    return "default"
+    """Resolve tenant_id from agent context (never conflating agent_id with tenant_id)."""
+    from infra.tenant_query import resolve_tenant_id
+
+    return resolve_tenant_id(None, None)
 
 
 def _auto_slug(content: str) -> str:

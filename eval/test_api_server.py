@@ -414,14 +414,14 @@ class TestAPIServer(unittest.TestCase):
         status, data = self._http_request("/api/v1/query", "POST", {
             "sql": "SELECT * FROM main.MEMORIES",
         })
-        self.assertEqual(status, 500)
-        self.assertEqual(data.get("error"), "Query execution failed")
+        self.assertEqual(status, 403)
+        self.assertEqual(data.get("error"), "Query forbidden")
 
         status, data = self._http_request("/api/v1/query", "POST", {
             "sql": "SELECT * FROM MAIN.memories",
         })
-        self.assertEqual(status, 500)
-        self.assertEqual(data.get("error"), "Query execution failed")
+        self.assertEqual(status, 403)
+        self.assertEqual(data.get("error"), "Query forbidden")
 
     def test_query_stacked_statements_blocked(self):
         status, data = self._http_request("/api/v1/query", "POST", {
@@ -442,7 +442,7 @@ class TestAPIServer(unittest.TestCase):
         status, data = self._http_request("/api/v1/query", "POST", {
             "sql": "SELECT * FROM non_existent_table_12345",
         })
-        self.assertEqual(status, 500)
+        self.assertEqual(status, 400)
         self.assertEqual(data.get("error"), "Query execution failed")
 
     def test_query_pragma_table_info_function_blocked(self):
@@ -1026,7 +1026,7 @@ class TestAPIServer(unittest.TestCase):
         admin_hdrs_42 = self._mint_principal_headers(
             "tools-global-admin",
             "default",
-            roles=(("999", "memory:admin", "default", [("memory", "read"), ("memory", "write"), ("memory", "admin")]),),
+            roles=(("999", "ops:admin", "default", [("ops", "admin"), ("memory", "read"), ("memory", "write"), ("memory", "admin")]),),
             x_tenant_id="authenticated-tenant-42",
         )
         admin_hdrs_blank = dict(admin_hdrs_42)

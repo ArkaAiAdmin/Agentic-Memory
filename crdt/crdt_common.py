@@ -100,6 +100,11 @@ def _write_note_markdown_file(
 
         effective_expected = expected_existing
         if effective_expected is None:
+            logger.warning(
+                "crdt: _write_note_markdown_file called for %s without pre-merge expected_existing snapshot; "
+                "falling back to immediate read (narrower conflict window)",
+                note_id,
+            )
             if md_path.exists():
                 try:
                     effective_expected = md_path.read_text(encoding="utf-8")

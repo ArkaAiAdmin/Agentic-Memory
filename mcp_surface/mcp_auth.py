@@ -174,16 +174,32 @@ def memory_callback(
     try:
         cfg = _build_provider_config(provider)
         session = SsoSession(cfg)
+        cert = getattr(cfg, "signing_cert_pem", None) or cfg.__dict__.get("signing_cert_pem") or None
+        metadata_xml = None
+        if cfg.kind == "saml" and saml_response and not cert:
+            from infra.authlib_sso import IdPMetadataCache
+
+            with open_db(Path(resolved_db), write=False) as _meta_conn:
+                metadata_xml = IdPMetadataCache.get(_meta_conn, provider)
+            if metadata_xml:
+                cert = IdPMetadataCache.parse_saml_signing_cert(metadata_xml)
         identity = session.parse_callback(
-            code=code or None, id_token=id_token or None, saml_response=saml_response or None,
+            code=code or None,
+            id_token=id_token or None,
+            saml_response=saml_response or None,
+            cert_pem=cert,
+            metadata_xml=metadata_xml,
         )
         if cfg.kind == "saml" and saml_response:
             # Cryptographic signature verification is required and fails
             # closed when pyxmlsec is unavailable (no silent acceptance).
             from infra.authlib_sso import verify_saml_signature
 
-            cert = cfg.__dict__.get("signing_cert_pem")
-            verify_saml_signature(saml_response, cert_pem=cert)
+            verify_saml_signature(
+                saml_response,
+                cert_pem=cert,
+                expected_audience=cfg.entity_id or None,
+            )
         with open_db(Path(resolved_db)) as conn:
             principal_id = resolve_or_create_principal(
                 conn, identity, tenant_id=cfg.tenant_id or "default"

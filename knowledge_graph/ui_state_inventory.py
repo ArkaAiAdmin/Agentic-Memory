@@ -27,27 +27,7 @@ _DROPDOWN_RE = re.compile(r"\[(\w+)\] Step (\d+) Dropdown / Menu / Values:\s*(.+
 _OBSERVATION_RE = re.compile(r"\[(\w+)\] Step (\d+) Observation:\s*(.+)")
 
 
-def _resolve_tenant_id(db: Any, tenant_id: str | None) -> str:
-    """Resolve effective tenant ID, failing closed to ``'default'``."""
-    if tenant_id:
-        return str(tenant_id)
-    try:
-        from agent_context import get_agent
-
-        ctx = get_agent()
-        ctx_tenant = getattr(ctx, "tenant_id", None) or getattr(ctx, "agent_id", None)
-        if ctx_tenant and ctx_tenant != "default":
-            return str(ctx_tenant)
-    except Exception:
-        pass
-    if db is not None:
-        try:
-            row = db.execute("SELECT tenant_id()").fetchone()
-            if row and row[0]:
-                return str(row[0])
-        except Exception:
-            pass
-    return "default"
+from infra.tenant_query import resolve_tenant_id as _resolve_tenant_id
 
 
 def build_ui_state_inventory(db, tenant_id: str | None = None) -> int:

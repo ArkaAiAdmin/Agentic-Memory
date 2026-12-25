@@ -89,7 +89,7 @@ def memory_save(
     RETURNS:
     A status string indicating whether the write succeeded and the path of the saved memory file.
     """
-    if kwargs.get("safety_wiring") is False:
+    if "safety_wiring" in kwargs and not kwargs["safety_wiring"]:
         return _err(
             ErrorCode.AUTHORIZATION_DENIED,
             "safety_wiring cannot be disabled via memory_save",
@@ -153,7 +153,11 @@ def memory_save(
     except Exception:
         _coord_lock_path = None
 
-    effective_tenant = tenant_id or "default"
+    from mcp_surface.mcp_verbs import _resolve_tenant_for_verb
+
+    effective_tenant, tenant_err = _resolve_tenant_for_verb(tenant_id)
+    if tenant_err or effective_tenant is None:
+        return tenant_err or _err(ErrorCode.AUTHORIZATION_DENIED, "Unable to verify tenant_id")
     if idempotency_key:
         try:
             from infra.idempotency import get_idempotent_result
@@ -646,7 +650,7 @@ def memory_delete(note_id: str, hard: bool = False) -> str:
 
 @mcp.tool()
 @with_audit("memory_restore")
-def memory_restore(note_id: str) -> str:
+def memory_restore(note_id: str, tenant_id: Optional[str] = None) -> str:
     """Restore a soft-deleted memory note from the trash.
 
     USE THIS TOOL WHEN:
@@ -699,8 +703,13 @@ def memory_restore(note_id: str) -> str:
                 ErrorCode.DB_ERROR,
                 f"memory.db not found at {db_path} -- run memory_rebuild first.",
             )
+        from mcp_surface.mcp_verbs import _resolve_tenant_for_verb
+
+        resolved_tenant, tenant_err = _resolve_tenant_for_verb(tenant_id)
+        if tenant_err or resolved_tenant is None:
+            return tenant_err or _err(ErrorCode.AUTHORIZATION_DENIED, "Unable to verify tenant_id")
         # NOTE: No outer db_path_flock — write queue serializes internally.
-        ok = restore_note(db_path, note_id)
+        ok = restore_note(db_path, note_id, tenant_id=resolved_tenant)
         return (
             f"Restored {note_id}"
             if ok

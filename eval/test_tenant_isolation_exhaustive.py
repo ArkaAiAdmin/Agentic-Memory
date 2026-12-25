@@ -647,7 +647,7 @@ class TestRESTApiIsolation:
         _set_agent("agent-a")
         try:
             c = MemoryClient(db_path=str(db_path))
-            results = c.list(limit=10)
+            results = c.list(limit=10, tenant_id="agent-a")
             assert isinstance(results, list)
             assert len(results) >= 1
         finally:
@@ -684,8 +684,7 @@ class TestKGIsolation:
 
     def test_kg_fact_insert_scoped(self, db_path: Path):
         cols = _col_set(db_path, "kg_facts")
-        if "tenant_id" not in cols:
-            pytest.skip("no tenant_id in kg_facts")
+        assert "tenant_id" in cols, "no tenant_id in kg_facts"
         with sqlite3.connect(str(db_path)) as conn:
             conn.execute(
                 "INSERT INTO kg_facts (subject,predicate,object,tenant_id) "
@@ -699,8 +698,7 @@ class TestKGIsolation:
 
     def test_kg_search_scoped(self, db_path: Path):
         cols = _col_set(db_path, "kg_facts")
-        if "tenant_id" not in cols:
-            pytest.skip("no tenant_id in kg_facts")
+        assert "tenant_id" in cols, "no tenant_id in kg_facts"
         now = time.time()
         with sqlite3.connect(str(db_path)) as conn:
             conn.execute(
@@ -733,8 +731,7 @@ class TestKGIsolation:
 
     def test_kg_edges_has_tenant(self, db_path: Path):
         tables = _table_names(db_path)
-        if "kg_edges" not in tables:
-            pytest.skip("no kg_edges table")
+        assert "kg_edges" in tables, "no kg_edges table"
         cols = _col_set(db_path, "kg_edges")
         assert "tenant_id" in cols, "kg_edges table is missing tenant_id column"
         assert "idx_kg_edges_tenant_id" in _index_names(db_path), (
@@ -780,42 +777,35 @@ class TestVectorIsolation:
         from infra.db import connection_pool
         _insert(db_path, "lessons/va", "VA", tenant_id="agent-a")
         _insert(db_path, "lessons/vb", "VB", tenant_id="agent-b")
+        conn = connection_pool.get(str(db_path), timeout=5.0, tenant_id="agent-a")
         try:
-            conn = connection_pool.get(str(db_path), timeout=5.0, tenant_id="agent-a")
-            try:
-                ids = {r[0] for r in conn.execute(
-                    "SELECT id FROM tenant_memories WHERE deleted_at IS NULL").fetchall()}
-                assert "lessons/va" in ids
-                assert "lessons/vb" not in ids
-                # Also check tenant_id column
-                rows = conn.execute(
-                    "SELECT tenant_id FROM tenant_memories WHERE deleted_at IS NULL"
-                ).fetchall()
-                assert all(r[0] == "agent-a" for r in rows)
-            finally:
-                connection_pool.put(conn)
-        except Exception as e:
-            pytest.skip(f"pool not available: {e}")
+            ids = {r[0] for r in conn.execute(
+                "SELECT id FROM tenant_memories WHERE deleted_at IS NULL").fetchall()}
+            assert "lessons/va" in ids
+            assert "lessons/vb" not in ids
+            rows = conn.execute(
+                "SELECT tenant_id FROM tenant_memories WHERE deleted_at IS NULL"
+            ).fetchall()
+            assert all(r[0] == "agent-a" for r in rows)
+        finally:
+            connection_pool.put(conn)
 
     def test_tenant_view_b_sees_only_b(self, db_path: Path):
         from infra.db import connection_pool
         _insert(db_path, "lessons/vba", "VBA", tenant_id="agent-a")
         _insert(db_path, "lessons/vbb", "VBB", tenant_id="agent-b")
+        conn = connection_pool.get(str(db_path), timeout=5.0, tenant_id="agent-b")
         try:
-            conn = connection_pool.get(str(db_path), timeout=5.0, tenant_id="agent-b")
-            try:
-                ids = {r[0] for r in conn.execute(
-                    "SELECT id FROM tenant_memories WHERE deleted_at IS NULL").fetchall()}
-                assert "lessons/vbb" in ids
-                assert "lessons/vba" not in ids
-                rows = conn.execute(
-                    "SELECT tenant_id FROM tenant_memories WHERE deleted_at IS NULL"
-                ).fetchall()
-                assert all(r[0] == "agent-b" for r in rows)
-            finally:
-                connection_pool.put(conn)
-        except Exception as e:
-            pytest.skip(f"pool not available: {e}")
+            ids = {r[0] for r in conn.execute(
+                "SELECT id FROM tenant_memories WHERE deleted_at IS NULL").fetchall()}
+            assert "lessons/vbb" in ids
+            assert "lessons/vba" not in ids
+            rows = conn.execute(
+                "SELECT tenant_id FROM tenant_memories WHERE deleted_at IS NULL"
+            ).fetchall()
+            assert all(r[0] == "agent-b" for r in rows)
+        finally:
+            connection_pool.put(conn)
 
     def test_vec_no_mix(self, db_path: Path):
         _insert(db_path, "lessons/vxa", "VXA", tenant_id="agent-a")
@@ -954,9 +944,7 @@ class TestAuditLogTenant:
                     "SELECT tenant_id, tool, latency_ms FROM memory_audit_log "
                     "WHERE tool='memory_search' ORDER BY ts DESC LIMIT 1"
                 ).fetchone()
-            if row is None:
-                pytest.skip("no audit row")
-            assert row is not None
+            assert row is not None, "no audit row written for memory_search"
             assert row[0] == "agent-a"
             assert row[1] == "memory_search"
             assert row[2] > 0
@@ -974,8 +962,7 @@ class TestAuditLogTenant:
             rows = conn.execute(
                 "SELECT tenant_id FROM memory_audit_log WHERE tool='memory_save'"
             ).fetchall()
-        if not rows:
-            pytest.skip("no audit rows")
+        assert rows, "no audit rows written for memory_save"
         tids = {r[0] for r in rows}
         assert "default" not in tids or len(tids) > 1, (
             "All audit rows show tenant_id='default'; principal context was not propagated"
@@ -1012,9 +999,7 @@ class TestAuditLogTenant:
                     "SELECT tenant_id FROM memory_audit_log "
                     "WHERE tool='memory_save' ORDER BY ts DESC LIMIT 1"
                 ).fetchone()
-            if row is None:
-                pytest.skip("no audit row")
-            assert row is not None
+            assert row is not None, "no audit row written for memory_save"
             # tenant_id should not be None (could be 'default' if not populated)
             assert row[0] is not None
         finally:
@@ -1065,8 +1050,7 @@ class TestCRDTIsolation:
 
     def test_field_crdt_has_agent(self, db_path: Path):
         tables = _table_names(db_path)
-        if "memory_field_crdt" not in tables:
-            pytest.skip("no field CRDT table")
+        assert "memory_field_crdt" in tables, "no field CRDT table"
         cols = _col_set(db_path, "memory_field_crdt")
         assert "tenant_id" in cols, (
             "memory_field_crdt is missing tenant_id column (field CRDT gap)"
@@ -1161,13 +1145,9 @@ class TestSyncIsolation:
     """Sync respects tenant boundaries."""
 
     def test_sync_server_tenant(self, db_path: Path):
-        try:
-            from infra.sync_server import SyncServer
-            import inspect
-            has = "tenant_id" in inspect.getsource(SyncServer)
-        except (ImportError, Exception):
-            pytest.skip("SyncServer not importable")
-            return
+        from infra.sync_server import SyncServer
+        import inspect
+        has = "tenant_id" in inspect.getsource(SyncServer)
         assert has, "SyncServer must reference tenant_id for tenant isolation"
 
     def test_sync_client_tenant(self, db_path: Path):
@@ -1196,40 +1176,33 @@ class TestSyncIsolation:
             connection_pool.put(conn)
 
     def test_pooled_connections_isolated(self, db_path: Path):
-        import threading
+        """Concurrent same-thread checkouts for distinct tenants must remain isolated."""
         from infra.db import connection_pool
         _insert(db_path, "lessons/pa", "Pool A", tenant_id="agent-a")
         _insert(db_path, "lessons/pb", "Pool B", tenant_id="agent-b")
-        results: dict[str, set[str]] = {}
-        errors: list[BaseException] = []
-        barrier = threading.Barrier(2)
-
-        def _query(tid: str) -> None:
-            try:
-                conn = connection_pool.get(str(db_path), timeout=5.0, tenant_id=tid)
-                try:
-                    barrier.wait(timeout=5.0)
-                    results[tid] = {
-                        r[0] for r in conn.execute(
-                            "SELECT id FROM tenant_memories WHERE deleted_at IS NULL"
-                        ).fetchall()
-                    }
-                finally:
-                    connection_pool.put(conn)
-            except BaseException as exc:
-                errors.append(exc)
-
-        t1 = threading.Thread(target=_query, args=("agent-a",))
-        t2 = threading.Thread(target=_query, args=("agent-b",))
-        t1.start()
-        t2.start()
-        t1.join(timeout=10.0)
-        t2.join(timeout=10.0)
-        assert not errors, f"pooled isolation threads failed: {errors}"
-        assert "lessons/pa" in results["agent-a"]
-        assert "lessons/pb" not in results["agent-a"]
-        assert "lessons/pb" in results["agent-b"]
-        assert "lessons/pa" not in results["agent-b"]
+        conn_a = connection_pool.get(str(db_path), timeout=5.0, tenant_id="agent-a")
+        conn_b = connection_pool.get(str(db_path), timeout=5.0, tenant_id="agent-b")
+        try:
+            assert conn_a is not conn_b, (
+                "Same-thread cross-tenant checkouts must return separate connections"
+            )
+            ids_a = {
+                r[0] for r in conn_a.execute(
+                    "SELECT id FROM tenant_memories WHERE deleted_at IS NULL"
+                ).fetchall()
+            }
+            ids_b = {
+                r[0] for r in conn_b.execute(
+                    "SELECT id FROM tenant_memories WHERE deleted_at IS NULL"
+                ).fetchall()
+            }
+            assert "lessons/pa" in ids_a
+            assert "lessons/pb" not in ids_a
+            assert "lessons/pb" in ids_b
+            assert "lessons/pa" not in ids_b
+        finally:
+            connection_pool.put(conn_b)
+            connection_pool.put(conn_a)
 
     def test_memories_has_tenant_col(self, db_path: Path):
         cols = _col_set(db_path, "memories")
@@ -1285,20 +1258,18 @@ class TestSyncIsolation:
             connection_pool.put(conn)
 
     def test_connection_pool_returns_different_views(self, db_path: Path):
-        """Different tenant_ids on connection pool should yield different views."""
+        """Simultaneous same-thread checkouts for different tenant_ids yield different views."""
         from infra.db import connection_pool
         _insert(db_path, "lessons/cpv", "CPV", tenant_id="agent-a",
                 source_file="agents/agent-a/lessons/cpv")
         ca = connection_pool.get(str(db_path), timeout=5.0, tenant_id="agent-a")
-        try:
-            ra = {r[0] for r in ca.execute("SELECT id FROM tenant_memories").fetchall()}
-        finally:
-            connection_pool.put(ca)
         cb = connection_pool.get(str(db_path), timeout=5.0, tenant_id="agent-b")
         try:
+            ra = {r[0] for r in ca.execute("SELECT id FROM tenant_memories").fetchall()}
             rb = {r[0] for r in cb.execute("SELECT id FROM tenant_memories").fetchall()}
         finally:
             connection_pool.put(cb)
+            connection_pool.put(ca)
         assert "lessons/cpv" in ra
         assert "lessons/cpv" not in rb
         assert ra != rb, "Different tenants should see different views"

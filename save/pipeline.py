@@ -2616,8 +2616,8 @@ def _save_memory_core(
                 for _sib in _category_dir.glob(f"{_part_base}-part-*.md"):
                     try:
                         _pre_hook_disk[_sib.resolve()] = _sib.read_text(encoding="utf-8")
-                    except OSError:
-                        pass
+                    except OSError as _read_exc:
+                        logger.debug("save_memory: could not snapshot %s: %s", _sib, _read_exc)
             deferred_writes = _run_post_save_hooks(
                 target_base,
                 db_path_obj,
@@ -2674,7 +2674,21 @@ def _save_memory_core(
                         filepath, filecontent, expected = _dw
                     else:
                         filepath, filecontent = _dw
-                        expected = _pre_hook_disk.get(Path(filepath).resolve())
+                        resolved_fp = Path(filepath).resolve()
+                        expected = _pre_hook_disk.get(resolved_fp)
+                        if expected is None and resolved_fp.exists():
+                            try:
+                                expected = resolved_fp.read_text(encoding="utf-8")
+                            except OSError as _snap_exc:
+                                logger.debug(
+                                    "save_memory: could not snapshot deferred write %s: %s",
+                                    resolved_fp,
+                                    _snap_exc,
+                                )
+                        logger.debug(
+                            "save_memory: normalized 2-tuple deferred write for %s to 3-tuple",
+                            filepath,
+                        )
                     try:
                         safe_atomic_write(
                             Path(filepath),
@@ -2720,6 +2734,7 @@ def memory_supersede_db(
     db_path: Path, old_id: str, new_id: str, valid_to: Optional[str] = None,
     rationale: str = "",
     conn: Optional[AnyConnection] = None,
+    tenant_id: Optional[str] = None,
 ) -> tuple[bool, Optional[str]]:
     """Mark a memory as superseded by another memory.
 
@@ -2834,7 +2849,7 @@ def memory_supersede_db(
                         pass
                 raise sp_exc
         else:
-            with open_db(db_path, timeout=30.0) as db:
+            with open_db(db_path, timeout=30.0, tenant_id=tenant_id) as db:
                 features = _detect_schema_features(db_path, conn=db)
                 if not features["has_temporal"]:
                     return (False, "memory schema does not have temporal columns")
@@ -2957,38 +2972,62 @@ def patch_memory(
     """
     if not additions and not deletions:
         return _err(ErrorCode.INVALID_PARAMS, "At least one of additions or deletions is required")
+    if tenant_id is None or not str(tenant_id).strip():
+        return _err(ErrorCode.AUTHORIZATION_DENIED, "tenant_id is required for patch_memory")
+    effective_tenant = str(tenant_id).strip()
     source_path = None
     new_content = None
+    disk_expected_existing: str | None = None
     try:
         from infra.db import open_db
         from infra.memory_common import safe_atomic_write
 
-        with open_db(db_path, timeout=30.0, tenant_id=tenant_id) as db:
-            if tenant_id is not None:
-                row = db.execute(
-                    "SELECT content, metadata, source_file FROM memories "
-                    "WHERE id = ? AND tenant_id = ? AND deleted_at IS NULL",
-                    (note_id, tenant_id),
-                ).fetchone()
-            else:
-                row = db.execute(
-                    "SELECT content, metadata, source_file FROM memories "
-                    "WHERE id = ? AND deleted_at IS NULL",
-                    (note_id,),
-                ).fetchone()
+        with open_db(db_path, timeout=30.0, tenant_id=effective_tenant) as db:
+            row = db.execute(
+                "SELECT content, metadata, source_file FROM memories "
+                "WHERE id = ? AND tenant_id = ? AND deleted_at IS NULL",
+                (note_id, effective_tenant),
+            ).fetchone()
             if row is None:
                 return _err(ErrorCode.NOT_FOUND, f"note '{note_id}' not found or deleted")
             content, metadata_json, source_file = row
             source_path = db_path.parent / source_file if source_file else None
+            if source_path and source_path.exists():
+                try:
+                    disk_expected_existing = source_path.read_text(encoding="utf-8")
+                except OSError as _disk_exc:
+                    logger.debug("patch_memory: failed to snapshot disk file %s: %s", source_path, _disk_exc)
 
-            # Parse frontmatter boundary: split on ---
-            body = content
-            frontmatter = ""
-            if content.startswith("---"):
-                parts = content.split("---", 2)
-                if len(parts) >= 3:
-                    frontmatter = parts[0] + "---" + parts[1] + "---"
-                    body = parts[2]
+            # Parse newline-delimited YAML frontmatter boundary (avoid bare --- rules).
+            fm_re = re.compile(r"^---\r?\n.*?\r?\n---\r?\n", flags=re.DOTALL)
+            fm_match = fm_re.match(content or "")
+            if fm_match:
+                frontmatter = content[:fm_match.end()]
+                body = content[fm_match.end():]
+            else:
+                frontmatter = ""
+                body = content or ""
+                if disk_expected_existing:
+                    disk_fm = fm_re.match(disk_expected_existing)
+                    if disk_fm:
+                        frontmatter = disk_expected_existing[:disk_fm.end()]
+
+            # Determine safe expected_existing baseline for Rule 10:
+            # - If disk body matches DB body (e.g. disk only differs by YAML frontmatter),
+            #   pass disk_expected_existing so we preserve frontmatter with no false conflict.
+            # - If disk body diverged from DB body, pass DB content so safe_atomic_write
+            #   preserves the concurrent external edit in a .conflict-* file.
+            write_expected_existing: str = content or ""
+            if disk_expected_existing is not None:
+                disk_fm_m = fm_re.match(disk_expected_existing)
+                disk_body = (
+                    disk_expected_existing[disk_fm_m.end():]
+                    if disk_fm_m
+                    else disk_expected_existing
+                )
+                db_body = content[fm_match.end():] if fm_match else (content or "")
+                if disk_body == db_body:
+                    write_expected_existing = disk_expected_existing
 
             # Apply deletions: remove each segment from body
             deletions = deletions or []
@@ -3034,18 +3073,11 @@ def patch_memory(
 
             # M4: Update content and metadata in ONE statement to avoid double FTS trigger re-index
             now_iso = datetime.now(timezone.utc).isoformat()
-            if tenant_id is not None:
-                cur = db.execute(
-                    "UPDATE memories SET content = ?, metadata = ?, updated_at = ? "
-                    "WHERE id = ? AND tenant_id = ? AND deleted_at IS NULL",
-                    (new_content, json.dumps(meta), now_iso, note_id, tenant_id),
-                )
-            else:
-                cur = db.execute(
-                    "UPDATE memories SET content = ?, metadata = ?, updated_at = ? "
-                    "WHERE id = ? AND deleted_at IS NULL",
-                    (new_content, json.dumps(meta), now_iso, note_id),
-                )
+            cur = db.execute(
+                "UPDATE memories SET content = ?, metadata = ?, updated_at = ? "
+                "WHERE id = ? AND tenant_id = ? AND deleted_at IS NULL",
+                (new_content, json.dumps(meta), now_iso, note_id, effective_tenant),
+            )
             if cur.rowcount == 0:
                 return _err(ErrorCode.NOT_FOUND, f"note '{note_id}' vanished during patch")
 
@@ -3063,7 +3095,7 @@ def patch_memory(
                     source_path,
                     new_content,
                     encoding="utf-8",
-                    expected_existing=content,
+                    expected_existing=write_expected_existing,
                 )
             except Exception as file_exc:
                 logger.warning(
@@ -3083,6 +3115,7 @@ def revert_supersede(
     note_id: str,
     target_note_id: str | None = None,
     rationale: str = "",
+    tenant_id: str | None = None,
 ) -> str:
     """Reverse a prior supersession on ``note_id``.
 
@@ -3096,7 +3129,7 @@ def revert_supersede(
     try:
         from infra.db import open_db
 
-        with open_db(db_path, timeout=30.0) as db:
+        with open_db(db_path, timeout=30.0, tenant_id=tenant_id) as db:
             row = db.execute(
                 "SELECT valid_to, superseded_by FROM tenant_memories WHERE id = ? AND deleted_at IS NULL",
                 (note_id,),
@@ -3135,8 +3168,6 @@ def revert_supersede(
 # ── Centralized Rule-1 Column / Telemetry Mutation Helpers ──────────────────
 
 _UPDATABLE_MEMORY_COLUMNS = frozenset({
-    "content",
-    "category",
     "metadata",
     "tags",
     "pinned",

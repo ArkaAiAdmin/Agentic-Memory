@@ -858,7 +858,10 @@ def crdt_field_save(
             "SELECT tenant_id FROM memories WHERE id = ?", (note_id,)
         ).fetchone()
         _note_tenant_id = _tid_row[0] if _tid_row else "default"
-        _pre_state = _capture_crdt_pre_state(conn, note_id, db_path_obj)
+        _pre_state = _capture_crdt_pre_state(conn, note_id, db_path_obj, source_file=source_file)
+        _pre_expected_md = (
+            _pre_state.md_content if _pre_state.md_content is not None else ""
+        )
 
         # Backfill on first read: if the note exists in memories but
         # not in memory_field_crdt, seed the field table from the
@@ -927,7 +930,13 @@ def crdt_field_save(
                 applied = apply_field_updates_to_db(conn, field_updates, tenant_id=_note_tenant_id)
                 result["applied"] = True
                 result["fields_applied"] = [u.field_name for u in applied]
-                _write_note_markdown_file(db_path_obj, note_id, content, conn)
+                _write_note_markdown_file(
+                    db_path_obj,
+                    note_id,
+                    content,
+                    conn,
+                    expected_existing=_pre_expected_md,
+                )
                 # WAL done + commit for multi-process safety
                 try:
                     _log_saga_step(conn, _saga_id, "crdt_field_save", 0, "crdt_write", "done")
@@ -984,7 +993,13 @@ def crdt_field_save(
                 _write_note_level_vv(conn, note_id, new_vv, new_clock)
                 result["applied"] = True
                 result["fields_applied"] = [u.field_name for u in applied]
-                _write_note_markdown_file(db_path_obj, note_id, content, conn)
+                _write_note_markdown_file(
+                    db_path_obj,
+                    note_id,
+                    content,
+                    conn,
+                    expected_existing=_pre_expected_md,
+                )
                 try:
                     _log_saga_step(conn, _saga_id, "crdt_field_save", 0, "crdt_write", "done")
                 except Exception:
@@ -1019,7 +1034,13 @@ def crdt_field_save(
             result["applied"] = bool(applied)
             result["fields_applied"] = [u.field_name for u in applied]
             if result["applied"]:
-                _write_note_markdown_file(db_path_obj, note_id, content, conn)
+                _write_note_markdown_file(
+                    db_path_obj,
+                    note_id,
+                    content,
+                    conn,
+                    expected_existing=_pre_expected_md,
+                )
             try:
                 _log_saga_step(conn, _saga_id, "crdt_field_save", 0, "crdt_write", "done")
             except Exception:
@@ -1123,7 +1144,11 @@ class _CrdtPreState:
 
 
 def _capture_crdt_pre_state(
-    conn: AnyConnection, note_id: str, db_path_obj: Path | None
+    conn: AnyConnection,
+    note_id: str,
+    db_path_obj: Path | None,
+    *,
+    source_file: str | None = None,
 ) -> _CrdtPreState:
     memories_row = conn.execute(
         "SELECT content, tags, category, version_vector, logical_clock, "
@@ -1152,8 +1177,8 @@ def _capture_crdt_pre_state(
             row = conn.execute(
                 "SELECT source_file FROM tenant_memories WHERE id=?", (note_id,)
             ).fetchone()
-            if row and row[0]:
-                src = row[0]
+            src = (row[0] if row and row[0] else None) or source_file
+            if src:
                 if not src.endswith(".md"):
                     src += ".md"
                 resolved_path = Path(db_path_obj).parent / src

@@ -189,27 +189,7 @@ def _get_memories_table(db: Any) -> str:
     return "memories"
 
 
-def _resolve_tenant_id(db: Any, tenant_id: str | None) -> str:
-    """Resolve effective tenant ID for vector queries, failing closed to 'default'."""
-    if tenant_id:
-        return str(tenant_id)
-    try:
-        from agent_context import get_agent
-
-        ctx = get_agent()
-        ctx_tenant = getattr(ctx, "tenant_id", None) or getattr(ctx, "agent_id", None)
-        if ctx_tenant and ctx_tenant != "default":
-            return str(ctx_tenant)
-    except Exception:
-        pass
-    if db is not None:
-        try:
-            row = db.execute("SELECT tenant_id()").fetchone()
-            if row and row[0]:
-                return str(row[0])
-        except Exception:
-            pass
-    return "default"
+from infra.tenant_query import resolve_tenant_id as _resolve_tenant_id
 
 
 def _tenant_where_clause(
@@ -1042,14 +1022,13 @@ class EmbeddingSearch:
         # hasn't been followed by a rebuild, the new row exists in
         # `memories` but not in `memory_vec_keys` — without this merge
         # step it would be invisible to search.
-        tbl = _get_memories_table(db)
         effective_tenant = _resolve_tenant_id(db, tenant_id)
         unindexed_clause, unindexed_tparams = _tenant_where_clause(
             "m", effective_tenant, include_global
         )
         try:
             unindexed = db.execute(
-                f"SELECT m.id FROM {tbl} m "
+                f"SELECT m.id FROM memories m "
                 f"WHERE m.deleted_at IS NULL{unindexed_clause} "
                 f"AND NOT EXISTS "
                 f"  (SELECT 1 FROM memory_vec_keys k WHERE k.memory_id = m.id) "
@@ -1083,7 +1062,7 @@ class EmbeddingSearch:
         )
         try:
             mem_rows = db.execute(
-                f"SELECT id, content, source_file, tags FROM {tbl} "
+                f"SELECT id, content, source_file, tags FROM memories "
                 f"WHERE id IN ({placeholders}) AND deleted_at IS NULL{tenant_filter}",
                 (*candidate_mids, *fetch_tparams),
             ).fetchall()
@@ -1235,13 +1214,15 @@ class EmbeddingSearch:
         if not self._ensure_model():
             return "Embedding model not loaded."
         # Get all memories (the candidate set) scoped to the resolved tenant.
-        tbl = _get_memories_table(db)
+        # Query base `memories` directly because _tenant_where_clause enforces
+        # explicit parameterized tenant + include_global filtering without
+        # conflicting with the thread-local tenant_memories view.
         effective_tenant = _resolve_tenant_id(db, tenant_id)
         tenant_clause, tenant_params = _tenant_where_clause(
             "", effective_tenant, include_global
         )
         rows = db.execute(
-            f"SELECT id, content, source_file, tags FROM {tbl} "
+            f"SELECT id, content, source_file, tags FROM memories "
             f"WHERE deleted_at IS NULL{tenant_clause}",
             tenant_params,
         ).fetchall()
@@ -1416,13 +1397,12 @@ class EmbeddingSearch:
                         candidate_mids.append(mid)
 
                 if candidate_mids:
-                    tbl = _get_memories_table(db)
                     placeholders = ",".join("?" for _ in candidate_mids)
                     tenant_filter, fetch_tparams = _tenant_where_clause(
                         "", effective_tenant, include_global
                     )
                     mem_rows = db.execute(
-                        f"SELECT id, content, source_file, tags FROM {tbl} "
+                        f"SELECT id, content, source_file, tags FROM memories "
                         f"WHERE id IN ({placeholders}) AND deleted_at IS NULL{tenant_filter}",
                         (*candidate_mids, *fetch_tparams),
                     ).fetchall()
@@ -1499,7 +1479,6 @@ class EmbeddingSearch:
         include_global: bool = False,
     ) -> list[dict]:
         """Fallback: scan tenant-scoped memory_embeddings and compute cosine similarity."""
-        tbl = _get_memories_table(db)
         effective_tenant = _resolve_tenant_id(db, tenant_id)
         tenant_clause, tenant_params = _tenant_where_clause(
             "m", effective_tenant, include_global
@@ -1508,7 +1487,7 @@ class EmbeddingSearch:
             rows = db.execute(
                 f"SELECT me.memory_id, me.embedding "
                 f"FROM memory_embeddings me "
-                f"JOIN {tbl} m ON m.id = me.memory_id "
+                f"JOIN memories m ON m.id = me.memory_id "
                 f"WHERE m.deleted_at IS NULL{tenant_clause} "
                 f"LIMIT 500",
                 tenant_params,
@@ -1554,11 +1533,12 @@ class EmbeddingSearch:
 
         from infra.memory_common import connection_pool
 
+        tags_tuple = tuple(tags or [])
         if tenant_id is not None:
             effective_tenant = _resolve_tenant_id(None, tenant_id)
             _cache_extras = (
                 category,
-                tuple(tags or []),
+                tags_tuple,
                 source_file,
                 effective_tenant,
                 bool(include_global),
@@ -1572,22 +1552,23 @@ class EmbeddingSearch:
             # When tenant_id is omitted, check out db first so SELECT tenant_id()
             # on a nested same-thread connection informs the cache key.
             db = connection_pool.get(str(db_path), timeout=30.0, tenant_id=None)
-            effective_tenant = _resolve_tenant_id(db, None)
-            _cache_extras = (
-                category,
-                tuple(tags or []),
-                source_file,
-                effective_tenant,
-                bool(include_global),
-            )
-            cache_key = (str(db_path), query, limit, _cache_extras)
 
         try:
+            if tenant_id is None:
+                effective_tenant = _resolve_tenant_id(db, None)
+                _cache_extras = (
+                    category,
+                    tags_tuple,
+                    source_file,
+                    effective_tenant,
+                    bool(include_global),
+                )
+                cache_key = (str(db_path), query, limit, _cache_extras)
+                cached = _vec_cache_get(cache_key)
+                if cached is not None:
+                    return cached
             db.execute("PRAGMA busy_timeout = 30000;")
             db.execute("PRAGMA journal_mode = WAL;")
-            cached = _vec_cache_get(cache_key)
-            if cached is not None:
-                return cached
             # Try the indexed path first. Any failure inside
             # _search_via_index returns None, which we treat as
             # "fall back to full scan".
@@ -1789,7 +1770,6 @@ class EmbeddingSearch:
         candidate_keys = [int(k) for k in matches.keys.tolist()]
         if not candidate_keys:
             return []
-        tbl = _get_memories_table(db)
         effective_tenant = _resolve_tenant_id(db, tenant_id)
         tenant_clause, tenant_params = _tenant_where_clause(
             "m", effective_tenant, include_global
@@ -1799,7 +1779,7 @@ class EmbeddingSearch:
             rows = db.execute(
                 f"SELECT k.key, k.chunk_id, k.parent_id "
                 f"FROM memory_chunk_vec_keys k "
-                f"JOIN {tbl} m ON m.id = k.parent_id "
+                f"JOIN memories m ON m.id = k.parent_id "
                 f"WHERE k.key IN ({placeholders}) AND m.deleted_at IS NULL{tenant_clause}",
                 (*candidate_keys, *tenant_params),
             ).fetchall()
@@ -1832,7 +1812,6 @@ class EmbeddingSearch:
     ) -> list[dict]:
         if not self._ensure_model():
             return []
-        tbl = _get_memories_table(db)
         effective_tenant = _resolve_tenant_id(db, tenant_id)
         tenant_clause, tenant_params = _tenant_where_clause(
             "m", effective_tenant, include_global
@@ -1842,7 +1821,7 @@ class EmbeddingSearch:
                 f"SELECT mc.chunk_id, mc.parent_id, mc.embedding "
                 f"FROM memory_chunk_embeddings mc "
                 f"JOIN memory_chunks ck ON ck.id = mc.chunk_id "
-                f"JOIN {tbl} m ON m.id = mc.parent_id "
+                f"JOIN memories m ON m.id = mc.parent_id "
                 f"WHERE m.deleted_at IS NULL{tenant_clause}",
                 tenant_params,
             ).fetchall()

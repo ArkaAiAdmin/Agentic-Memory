@@ -1018,3 +1018,338 @@ def test_memory_coordination_pool_atomic_lock_and_agent_id_validation(
         mod.main()
     parsed = json.loads(buf.getvalue())
     assert "error" in parsed
+
+
+# ---------------------------------------------------------------------------
+# Phase 1 R1 Slice 2 Regression Tests (P0-1..4, P1-1..7, P2-1..8, Nit-1)
+# ---------------------------------------------------------------------------
+
+
+def test_r1_p0_1_resolve_tenant_for_verb_denies_cross_tenant_spoof(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agent_context import clear_agent, init_agent
+    from mcp_surface import mcp_verbs
+
+    db_path = tmp_path / "memory.db"
+    _bootstrap_db(db_path)
+    monkeypatch.setenv("MEMORY_DB_PATH", str(db_path))
+    monkeypatch.setenv("MEMORY_AUTH_MODE", "closed")
+    init_agent("agent-a", tenant_id="tenant-a", db_path=db_path)
+    try:
+        with mock.patch.object(mcp_verbs, "_is_caller_cross_tenant_admin", return_value=False):
+            t, err = mcp_verbs._resolve_tenant_for_verb("tenant-b")
+            assert t is None
+            assert err is not None and "denied" in err.lower()
+            t_ok, err_ok = mcp_verbs._resolve_tenant_for_verb("tenant-a")
+            assert err_ok is None and t_ok == "tenant-a"
+        with mock.patch.object(mcp_verbs, "_is_caller_cross_tenant_admin", return_value=True):
+            t_adm, err_adm = mcp_verbs._resolve_tenant_for_verb("tenant-b")
+            assert err_adm is None and t_adm == "tenant-b"
+    finally:
+        clear_agent()
+
+
+def test_r1_p0_2_mcp_memory_save_falsy_safety_and_closed_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agent_context import clear_agent
+    from mcp_surface import mcp_memory
+
+    db_path = tmp_path / "memory.db"
+    _bootstrap_db(db_path)
+    monkeypatch.setenv("MEMORY_DB_PATH", str(db_path))
+    monkeypatch.setenv("MEMORY_AUTH_MODE", "closed")
+    monkeypatch.delenv("MEMORY_TENANT_ID", raising=False)
+    monkeypatch.delenv("MEMORY_CRON_TENANT_ID", raising=False)
+    clear_agent()
+
+    out_falsy = mcp_memory.memory_save("hello", category="lessons", title_slug="falsy", safety_wiring=0)
+    assert "safety_wiring" in out_falsy.lower()
+
+    with mock.patch("infra.authorizer.mcp_authorize", return_value=True):
+        out_closed = mcp_memory.memory_save("hello", category="lessons", title_slug="closed-t")
+    assert "tenant" in out_closed.lower() or "denied" in out_closed.lower()
+
+
+def test_r1_p0_3_update_memory_columns_blocks_content_and_client_uses_saga(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agentic_memory.client import MemoryClient
+    from save.pipeline import update_memory_columns
+
+    db_path = tmp_path / "memory.db"
+    _bootstrap_db(db_path)
+    md_path = _seed_memory_row(db_path, "lessons/client-upd", "old body", tenant_id="default")
+
+    conn = sqlite3.connect(str(db_path))
+    try:
+        with pytest.raises(ValueError):
+            update_memory_columns(conn, "lessons/client-upd", {"content": "bypass"})
+        with pytest.raises(ValueError):
+            update_memory_columns(conn, "lessons/client-upd", {"category": "decisions"})
+    finally:
+        conn.close()
+
+    monkeypatch.setenv("MEMORY_DB_PATH", str(db_path))
+    monkeypatch.setenv("MEMORY_WRITE_JOURNAL_ENABLED", "0")
+    client = MemoryClient(db_path=db_path)
+    assert client.update("lessons/client-upd", content="new safe body", tenant_id="default") is True
+    assert "new safe body" in md_path.read_text(encoding="utf-8")
+
+
+def test_r1_p0_4_coordination_uses_open_db_and_no_install_tenant_context() -> None:
+    src = (REPO_ROOT / "hooks" / "memory-coordination.py").read_text(encoding="utf-8")
+    assert "install_tenant_context" not in src
+    assert "with open_db(" in src
+    assert "conn.close()" not in src
+
+
+def test_r1_p1_1_embedding_full_scan_respects_include_global(tmp_path: Path) -> None:
+    import numpy as np
+    from infra.db import connection_pool, set_include_global
+    from infra.embedding_search import EmbeddingSearch
+
+    db_path = tmp_path / "memory.db"
+    _bootstrap_db(db_path)
+    _seed_memory_row(db_path, "lessons/global-1", "global fact", tenant_id="default")
+    _seed_memory_row(db_path, "lessons/ta-1", "tenant a fact", tenant_id="tenant-a")
+    _seed_memory_row(db_path, "lessons/tb-1", "tenant b secret", tenant_id="tenant-b")
+
+    es = EmbeddingSearch.__new__(EmbeddingSearch)
+    es.np = np
+    es.model = mock.MagicMock()
+    es._QUERY_CACHE_ENABLED = False
+    es._ensure_model = lambda: True
+    es.model.encode = lambda texts, **kw: np.ones((len(texts), 4), dtype=np.float32)
+
+    set_include_global(False)
+    conn = connection_pool.get(str(db_path), timeout=5.0, tenant_id="tenant-a")
+    try:
+        hits = es._search_full_scan(conn, "fact", limit=10, tenant_id="tenant-a", include_global=True)
+        assert isinstance(hits, list)
+        hit_ids = {h["id"] for h in hits}
+        assert "lessons/ta-1" in hit_ids
+        assert "lessons/global-1" in hit_ids
+        assert "lessons/tb-1" not in hit_ids
+    finally:
+        connection_pool.put(conn)
+
+
+def test_r1_p1_2_central_resolve_tenant_id_ignores_agent_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agent_context import clear_agent, init_agent
+    from infra.db import connection_pool
+    from infra.tenant_query import resolve_tenant_id
+
+    db_path = tmp_path / "memory.db"
+    _bootstrap_db(db_path)
+    monkeypatch.setenv("MEMORY_AUTH_MODE", "open")
+    init_agent("worker-99", tenant_id=None, db_path=db_path)
+    try:
+        assert resolve_tenant_id(None, None) == "default"
+        conn = connection_pool.get(str(db_path), timeout=5.0, tenant_id="bound-t")
+        try:
+            assert resolve_tenant_id(conn, None) == "bound-t"
+        finally:
+            connection_pool.put(conn)
+        monkeypatch.setenv("MEMORY_AUTH_MODE", "closed")
+        with pytest.raises(PermissionError):
+            resolve_tenant_id(None, None)
+    finally:
+        clear_agent()
+
+
+def test_r1_p1_3_pool_evicts_on_view_failure(tmp_path: Path) -> None:
+    from infra.db import connection_pool
+
+    db_path = tmp_path / "memory.db"
+    _bootstrap_db(db_path)
+    conn = connection_pool.get(str(db_path), timeout=5.0, tenant_id="tenant-a")
+    with mock.patch("infra.db._setup_tenant_view", side_effect=RuntimeError("boom")):
+        connection_pool.put(conn)
+    assert connection_pool.get_depth(conn) == 0
+
+
+def test_r1_p1_5_cleanup_selective_and_orphan_preservation(tmp_path: Path) -> None:
+    from save.cleanup import (
+        cleanup_orphaned_kg_rows,
+        delete_memory_row,
+        remove_kg_facts_selective,
+    )
+
+    db_path = tmp_path / "memory.db"
+    _bootstrap_db(db_path)
+    _seed_memory_row(db_path, "lessons/keep-note", "keep", tenant_id="tenant-a")
+    conn = sqlite3.connect(str(db_path))
+    try:
+        conn.execute(
+            "INSERT INTO kg_entities (name, entity_type, tenant_id) VALUES ('lessons/keep-note', 'memory', 'tenant-a')"
+        )
+        conn.execute(
+            "INSERT INTO kg_entities (name, entity_type, tenant_id) VALUES ('ObjOnly', 'concept', 'tenant-a')"
+        )
+        conn.execute(
+            "INSERT INTO kg_facts (subject, predicate, object, source_memory, tenant_id) "
+            "VALUES ('Subj', 'rel', 'ObjOnly', 'lessons/keep-note', 'tenant-a')"
+        )
+        keep_fact_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+        conn.execute(
+            "INSERT INTO kg_facts (subject, predicate, object, source_memory, tenant_id) "
+            "VALUES ('Subj', 'new_rel', 'NewObj', 'lessons/keep-note', 'tenant-a')"
+        )
+        conn.execute(
+            "INSERT INTO backlinks (source_id, target_id) VALUES ('lessons/keep-note', 'lessons/other')"
+        )
+        conn.commit()
+
+        remove_kg_facts_selective(conn, "lessons/keep-note", {keep_fact_id}, tenant_id="tenant-a")
+        assert conn.execute(
+            "SELECT 1 FROM kg_entities WHERE name = 'lessons/keep-note' AND tenant_id = 'tenant-a'"
+        ).fetchone() is not None
+        assert conn.execute(
+            "SELECT 1 FROM backlinks WHERE source_id = 'lessons/keep-note'"
+        ).fetchone() is not None
+
+        cleanup_orphaned_kg_rows(conn, tenant_id="tenant-a")
+        assert conn.execute(
+            "SELECT 1 FROM kg_entities WHERE name = 'ObjOnly' AND tenant_id = 'tenant-a'"
+        ).fetchone() is not None
+
+        delete_memory_row(conn, "lessons/keep-note", tenant_id="tenant-a")
+        assert conn.execute(
+            "SELECT 1 FROM memories WHERE id = 'lessons/keep-note'"
+        ).fetchone() is None
+        assert conn.execute(
+            "SELECT 1 FROM backlinks WHERE source_id = 'lessons/keep-note'"
+        ).fetchone() is None
+    finally:
+        conn.close()
+
+
+def test_r1_p1_6_patch_conflicts_frontmatter_and_closed_tenant(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from mcp_surface import mcp_verbs
+    from save.pipeline import patch_memory
+
+    db_path = tmp_path / "memory.db"
+    _bootstrap_db(db_path)
+    md_path = _seed_memory_row(db_path, "lessons/fm-note", "body line", tenant_id="tenant-a")
+    md_path.write_text("---\ntitle: FM\n---\nbody line", encoding="utf-8")
+
+    # Missing tenant_id must fail closed
+    assert "denied" in patch_memory(db_path, "lessons/fm-note", additions=["x"], rationale="r", tenant_id=None).lower()
+
+    # Disk frontmatter only difference -> preserves frontmatter with no false conflict file
+    res = patch_memory(db_path, "lessons/fm-note", additions=["added"], rationale="r", tenant_id="tenant-a")
+    assert res == "lessons/fm-note"
+    updated_disk = md_path.read_text(encoding="utf-8")
+    assert updated_disk.startswith("---\ntitle: FM\n---\n")
+    assert "added" in updated_disk
+    assert list(md_path.parent.glob("fm-note.md.conflict-*")) == []
+
+    # Conflicting content + additions rejected
+    monkeypatch.setenv("MEMORY_DB_PATH", str(db_path))
+    monkeypatch.setenv("MEMORY_AUTH_MODE", "open")
+    with mock.patch.object(mcp_verbs, "_check_authorization", return_value=None):
+        bad = mcp_verbs.memory_note(
+            note_id="lessons/fm-note",
+            action="patch",
+            content="replace",
+            additions=["append"],
+            rationale="r",
+            tenant_id="tenant-a",
+        )
+    assert "invalid" in bad.lower() or "cannot combine" in bad.lower()
+
+
+def test_r1_p1_7_kg_traversal_blocks_foreign_entity_hop(tmp_path: Path) -> None:
+    from kg.kg_traversal import find_cross_session_graph_walk, find_neighbors
+    from knowledge_graph.kg_db import _upsert_edge
+
+    db_path = tmp_path / "memory.db"
+    _bootstrap_db(db_path)
+    conn = sqlite3.connect(str(db_path))
+    try:
+        conn.execute("INSERT INTO kg_entities (name, entity_type, tenant_id) VALUES ('start', 'concept', 'tenant-a')")
+        s_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+        conn.execute("INSERT INTO kg_entities (name, entity_type, tenant_id) VALUES ('foreign', 'concept', 'tenant-b')")
+        f_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+        conn.execute(
+            "INSERT INTO kg_edges (source_id, target_id, relation, tenant_id) VALUES (?, ?, 'links', 'tenant-a')",
+            (s_id, f_id),
+        )
+        conn.commit()
+        assert find_neighbors(conn, "start", tenant_id="tenant-a") == []
+        assert find_cross_session_graph_walk(conn, ["start"], tenant_id="tenant-a") == []
+
+        # _upsert_edge normalizes tenant_id=None safely without false error
+        conn.execute("INSERT INTO kg_entities (name, entity_type, tenant_id) VALUES ('d1', 'concept', 'default')")
+        d1 = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+        conn.execute("INSERT INTO kg_entities (name, entity_type, tenant_id) VALUES ('d2', 'concept', 'default')")
+        d2 = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+        _upsert_edge(conn, d1, d2, "rel", 1.0, tenant_id=cast(Any, None))
+    finally:
+        conn.close()
+
+
+def test_r1_p2_and_nits_worker_safety_frontmatter_and_db_path_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from background.background_worker import handle_run_script
+    from infra.config import resolve_canonical_db_path
+    from infra.db import connection_pool
+    from infra.tenant_query import _replace_from_memories_select
+    from mcp_surface.mcp_safety import memory_check_contradictions
+    from mcp_surface.mcp_verbs import _strip_leading_frontmatter
+    from session_manager import _resolve_session_db_path
+
+    # P2-1: disallow --db and unauthorized MEMORY_TENANT_ID override
+    db_path = tmp_path / "memory.db"
+    conn = sqlite3.connect(str(db_path))
+    try:
+        with mock.patch("background.background_worker.subprocess.run") as mock_run:
+            with pytest.raises(ValueError):
+                handle_run_script({"script": "cron/cron_consolidate.py", "args": ["--db=/tmp/x.db"]}, conn, db_path)
+            with pytest.raises(ValueError):
+                handle_run_script(
+                    {"script": "cron/cron_consolidate.py", "env": {"MEMORY_TENANT_ID": "tenant-b"}},
+                    conn,
+                    db_path,
+                )
+            assert not mock_run.called
+    finally:
+        conn.close()
+
+    # P2-4: schema prefix, quoted ident, skip literals
+    sql = _replace_from_memories_select("SELECT 'FROM memories' FROM main.\"memories\" WHERE id = 1")
+    assert "'FROM memories'" in sql
+    assert "FROM tenant_memories" in sql
+    assert "FROM tenant_memories" in _replace_from_memories_select("SELECT * FROM [memories] WHERE id = 1")
+    assert "FROM tenant_memories" in _replace_from_memories_select("SELECT * FROM `memories` WHERE id = 1")
+    assert "FROM memories_fts" in _replace_from_memories_select("SELECT * FROM memories_fts")
+
+    # P2-5: invalid db_path rejected before sqlite3.connect
+    with pytest.raises(ValueError):
+        connection_pool.get(cast(Any, None))
+    with pytest.raises(ValueError):
+        connection_pool.get("None")
+
+    # P2-6: canonical db path consistency
+    monkeypatch.setenv("MEMORY_DB_PATH", str(db_path))
+    assert str(resolve_canonical_db_path()) == _resolve_session_db_path()
+
+    # P2-8: empty content short-circuit & no raw path leak
+    assert memory_check_contradictions("") == "No contradictions found."
+    missing_dir = tmp_path / "missing_mem"
+    with mock.patch("mcp_surface.mcp_safety._resolve_memory_dir", return_value=missing_dir):
+        err = memory_check_contradictions("something")
+        assert str(missing_dir) not in err
+
+    # Nit-1: horizontal rule Markdown is NOT truncated
+    hr_md = "---\n\nHello world\n"
+    assert _strip_leading_frontmatter(hr_md) == hr_md
+    fm_md = "---\ntitle: X\n---\nHello world\n"
+    assert _strip_leading_frontmatter(fm_md) == "Hello world\n"

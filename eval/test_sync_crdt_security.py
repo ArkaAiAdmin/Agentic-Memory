@@ -966,3 +966,162 @@ def test_f036_masked_errors_and_security_headers(sync_env: dict) -> None:
         sync_env["server"].db_path = orig_db
         sync_env["server"].start()
         _wait_for_port("127.0.0.1", sync_env["port"])
+
+
+# ---------------------------------------------------------------------------
+# (j) Phase 1 R1 fixes: F1, F6, F7, F8, F12
+# ---------------------------------------------------------------------------
+
+
+def test_p1_r1_f1_sync_query_authorizer_strict_allowlist(sync_env: dict) -> None:
+    auth = sync_server._build_query_authorizer(frozenset({"memories"}))
+    assert auth(sqlite3.SQLITE_READ, "memories", "content", "main", "memories") == sqlite3.SQLITE_OK
+    assert auth(sqlite3.SQLITE_READ, "_sync_query_ctx", "tenant_id", "temp", "memories") == sqlite3.SQLITE_OK
+    for denied_tbl in (
+        "memories_fts",
+        "kg_facts_fts",
+        "memory_revision_log",
+        "backlinks",
+        "gdpr_requests",
+        "user_access_log",
+        "memory_archive",
+    ):
+        assert auth(sqlite3.SQLITE_READ, denied_tbl, "id", "main", denied_tbl) == sqlite3.SQLITE_DENY
+
+
+def test_p1_r1_f6_changes_mixed_timestamp_formats(sync_env: dict) -> None:
+    db_path = sync_env["db_path"]
+    _seed_memory(db_path, "lessons/space-same-day", "space fmt", "tenant-a", "2026-12-25 11:15:00")
+    _seed_memory(db_path, "lessons/exact-dotz", "dotz exact", "tenant-a", "2026-12-25T10:30:00.000Z")
+    _seed_memory(db_path, "lessons/offset-earlier", "offset earlier", "tenant-a", "2026-12-25T18:00:00+08:00")
+
+    since_param = urllib.parse.quote("2026-12-25T10:30:00+00:00", safe="")
+    status, _h, raw = _http_call(sync_env["port"], "GET", f"/crdt/changes?since={since_param}")
+    assert status == 200, raw
+    ids = [c["id"] for c in json.loads(raw)["changes"]]
+    assert "lessons/space-same-day" in ids
+    assert "lessons/exact-dotz" not in ids
+    assert "lessons/offset-earlier" not in ids
+
+
+def test_p1_r1_f7_crdt_coexist_distinct_source_and_no_main_overwrite(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    mem_root = tmp_path / "mem"
+    mem_root.mkdir()
+    db_path = mem_root / "memory.db"
+    connection_pool.clear()
+    _init_sync_db(db_path)
+    _seed_memory(
+        db_path,
+        "lessons/coex",
+        "local content",
+        "default",
+        "2026-12-25T10:00:00+00:00",
+        source_file="lessons/coex.md",
+    )
+    conn = sqlite3.connect(str(db_path), timeout=5.0)
+    conn.execute(
+        "UPDATE memories SET version_vector = '{\"local\": 2}', logical_clock = 2, conflict_policy = 'coexist' "
+        "WHERE id = 'lessons/coex'"
+    )
+    conn.commit()
+    conn.close()
+
+    main_md = mem_root / "lessons" / "coex.md"
+    main_md.parent.mkdir(parents=True)
+    main_md.write_text("local disk content", encoding="utf-8")
+
+    monkeypatch.setattr(crdt_merge, "_has_field_crdt_table", lambda *_a, **_kw: False)
+    res = crdt_merge.crdt_save(
+        db_path,
+        note_id="lessons/coex",
+        content="remote content",
+        remote_agent_id="peer-long-agent-id",
+        local_agent_id="local",
+        source_file="lessons/coex.md",
+        remote_vv_str='{"peer-long-agent-id": 2}',
+        remote_logical_clock=2,
+        conflict_policy="coexist",
+        tenant_id="default",
+    )
+    assert res["applied"] is True
+    assert res["conflict"] is True
+    conflict_id = res["conflict_id"]
+    assert conflict_id == "lessons/coex__conflict_peer-lon"
+    assert main_md.read_text(encoding="utf-8") == "local disk content"
+    spurious_conflicts = list(main_md.parent.glob("coex.md.conflict-*"))
+    assert spurious_conflicts == []
+
+    conn = sqlite3.connect(str(db_path), timeout=5.0)
+    try:
+        crow = conn.execute("SELECT source_file, tenant_id FROM memories WHERE id = ?", (conflict_id,)).fetchone()
+    finally:
+        conn.close()
+    assert crow is not None
+    assert crow[0] != "lessons/coex.md"
+    assert crow[1] == "default"
+
+
+def test_p1_r1_f8_agent_push_pk_collision_and_fail_closed(sync_env: dict, monkeypatch: pytest.MonkeyPatch) -> None:
+    db_path = sync_env["db_path"]
+    conn = sqlite3.connect(str(db_path), timeout=5.0)
+    try:
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS agent_registry_crdt (
+                agent_id TEXT PRIMARY KEY,
+                display_name TEXT,
+                parent_agent TEXT,
+                namespace TEXT,
+                logical_clock INTEGER DEFAULT 0,
+                version_vector TEXT DEFAULT '{}',
+                last_seen REAL DEFAULT 0,
+                is_deleted INTEGER DEFAULT 0,
+                tenant_id TEXT DEFAULT 'default'
+            )"""
+        )
+        conn.execute(
+            "INSERT OR REPLACE INTO agent_registry_crdt (agent_id, display_name, last_seen, tenant_id) "
+            "VALUES ('agent-b', 'B', 0, 'tenant-b')"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    status, _h, _raw = _http_call(
+        sync_env["port"],
+        "POST",
+        "/agents/push",
+        body={"agents": [{"agent_id": "agent-b", "display_name": "hijack"}]},
+        headers={"Content-Type": "application/json"},
+    )
+    assert status == 403
+
+    # Fail closed on non-missing-table OperationalError in crdt_save SEC-010 check.
+    def _boom_connect(*_a, **_kw):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr("infra.db.open_db", _boom_connect)
+    monkeypatch.setattr("infra._lazy_imports.open_db", _boom_connect)
+    res = crdt_merge.crdt_save(
+        db_path,
+        note_id="lessons/locked",
+        content="locked",
+        remote_agent_id="peer-a",
+        local_agent_id="local",
+        source_file="lessons/locked.md",
+        tenant_id="default",
+    )
+    assert res["rejected"] is True
+    assert res["applied"] is False
+
+
+def test_p1_r1_f12_query_regex_and_quoted_identifiers() -> None:
+    assert sync_server._TENANT_ID_RE.match("tenant-a\n") is None
+    clean, err, status = sync_server._validate_readonly_query(
+        'SELECT m.tenant_id AS tenant_id, "col; -- not comment" FROM memories m'
+    )
+    assert status == 200, err
+    assert clean is not None
+    _c2, _e2, st_spoof = sync_server._validate_readonly_query(
+        "SELECT id, 'tenant-a' AS tenant_id FROM memories"
+    )
+    assert st_spoof == 403

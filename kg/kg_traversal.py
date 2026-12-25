@@ -18,27 +18,7 @@ if TYPE_CHECKING:
 _ENTITY_MIN_OCCURRENCES = 2
 
 
-def _resolve_tenant_id(conn: Any, tenant_id: str | None) -> str:
-    """Resolve effective tenant ID for KG traversal, failing closed to 'default'."""
-    if tenant_id:
-        return str(tenant_id)
-    try:
-        from agent_context import get_agent
-
-        ctx = get_agent()
-        ctx_tenant = getattr(ctx, "tenant_id", None) or getattr(ctx, "agent_id", None)
-        if ctx_tenant and ctx_tenant != "default":
-            return str(ctx_tenant)
-    except Exception:
-        pass
-    if conn is not None:
-        try:
-            row = conn.execute("SELECT tenant_id()").fetchone()
-            if row and row[0]:
-                return str(row[0])
-        except Exception:
-            pass
-    return "default"
+from infra.tenant_query import resolve_tenant_id as _resolve_tenant_id
 
 
 def find_shortest_path(
@@ -242,6 +222,13 @@ def find_neighbors(
             (:direction = 'in' AND e.target_id = n.entity_id) OR
             (:direction = 'both' AND (e.source_id = n.entity_id OR e.target_id = n.entity_id))
         )
+        JOIN kg_entities nxt ON nxt.id = (
+            CASE
+                WHEN :direction = 'out' THEN e.target_id
+                WHEN :direction = 'in' THEN e.source_id
+                ELSE (CASE WHEN n.entity_id = e.source_id THEN e.target_id ELSE e.source_id END)
+            END
+        ) AND nxt.tenant_id = :tenant_id
         WHERE n.depth < :max_depth
           AND (e.invalid_at IS NULL OR e.invalid_at = '')
           AND e.tenant_id = :tenant_id
@@ -457,6 +444,9 @@ def find_cross_session_graph_walk(
             w.weight_prod * COALESCE(e.weight, 1.0)
         FROM walk w
         JOIN kg_edges e ON (e.source_id = w.current_id OR e.target_id = w.current_id)
+        JOIN kg_entities nxt ON nxt.id = (
+            CASE WHEN w.current_id = e.source_id THEN e.target_id ELSE e.source_id END
+        ) AND nxt.tenant_id = ?
         WHERE w.depth < ?
           AND e.tenant_id = ?
           AND (e.invalid_at IS NULL OR e.invalid_at = '')
@@ -470,7 +460,7 @@ def find_cross_session_graph_walk(
 
     rows = conn.execute(
         query,
-        [*seed_id_list, resolved_tenant, max_hops, resolved_tenant],
+        [*seed_id_list, resolved_tenant, resolved_tenant, max_hops, resolved_tenant],
     ).fetchall()
     if not rows:
         return []

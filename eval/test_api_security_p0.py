@@ -394,6 +394,25 @@ class TestLane1A2ApiSecurityP0(unittest.TestCase):
                 roles=(
                     (
                         "r-global-adm",
+                        "ops:admin",
+                        "default",
+                        [
+                            ("ops", "admin", "allow"),
+                            ("memory", "read", "allow"),
+                            ("memory", "write", "allow"),
+                            ("memory", "delete", "allow"),
+                            ("memory", "admin", "allow"),
+                        ],
+                    ),
+                ),
+            )
+            sub_mem_adm = _seed_principal(
+                conn,
+                "default-mem-adm",
+                "default",
+                roles=(
+                    (
+                        "r-mem-adm",
                         "memory:admin",
                         "default",
                         [
@@ -413,6 +432,11 @@ class TestLane1A2ApiSecurityP0(unittest.TestCase):
         self.assertEqual(st_spoof, 403)
         st_match, _ = self._req("GET", "/api/v1/memories", token=jwt_a, headers={"X-Tenant-ID": "tenant-a"})
         self.assertEqual(st_match, 200)
+
+        # F9: default-tenant memory:admin must NOT get cross-tenant superadmin access.
+        jwt_mem_adm = _mint_jwt(self.db_path, {"sub": sub_mem_adm, "provider": "oidc", "tenant_id": "default"})
+        st_mem_adm, _ = self._req("GET", "/api/v1/memories", token=jwt_mem_adm, headers={"X-Tenant-ID": "tenant-b"})
+        self.assertEqual(st_mem_adm, 403)
 
         jwt_adm = _mint_jwt(self.db_path, {"sub": sub_adm, "provider": "oidc", "tenant_id": "default"})
         st_adm, _ = self._req("GET", "/api/v1/memories", token=jwt_adm, headers={"X-Tenant-ID": "tenant-b"})
@@ -448,8 +472,16 @@ class TestLane1A2ApiSecurityP0(unittest.TestCase):
             parse_saml_response(_b64(wrong_aud_xml), expected_audience="https://our-sp.example")
 
         session = SsoSession(SsoProviderConfig(name="okta", kind="saml", entity_id="https://our-sp.example"))
-        with self.assertRaises(SsoAuthError):
+        with self.assertRaises(SsoSignatureUnverified):
             session.parse_callback(saml_response=_b64(wrong_aud_xml))
+        with patch("infra.authlib_sso.verify_saml_signature") as mock_verify:
+            with self.assertRaises(SsoAuthError):
+                session.parse_callback(saml_response=_b64(wrong_aud_xml), cert_pem="CERT")
+        mock_verify.assert_called_once_with(
+            _b64(wrong_aud_xml),
+            cert_pem="CERT",
+            expected_audience="https://our-sp.example",
+        )
 
         # Test XSW, XXE, and Audience enforcement inside verify_saml_signature with stubbed lxml/xmlsec.
         stub_mods = _make_stub_xml_modules()
@@ -747,6 +779,275 @@ class TestLane1A2ApiSecurityP0(unittest.TestCase):
             token=jwt_ta,
         )
         self.assertEqual(st_eff, 400)
+
+    def test_p1_r1_f1_query_allowlist_and_rbac(self) -> None:
+        conn = sqlite3.connect(str(self.db_path))
+        try:
+            sub_zero = _seed_principal(conn, "q-zero", "tenant-a")
+            sub_reader = _seed_principal(
+                conn,
+                "q-reader",
+                "tenant-a",
+                roles=(("r-q-read", "memory:read", "tenant-a", [("memory", "read", "allow")]),),
+            )
+            conn.execute(
+                "INSERT INTO memories (id, content, category, tenant_id, tags, metadata, created_at, updated_at) "
+                "VALUES ('lessons/ta', 'alpha secret', 'lessons', 'tenant-a', '[]', '{}', datetime('now'), datetime('now'))"
+            )
+            conn.execute(
+                "INSERT INTO memories (id, content, category, tenant_id, tags, metadata, created_at, updated_at) "
+                "VALUES ('lessons/tb', 'bravo secret', 'lessons', 'tenant-b', '[]', '{}', datetime('now'), datetime('now'))"
+            )
+            conn.execute(
+                "INSERT INTO memories_fts (id, content, tags, category) VALUES ('lessons/tb', 'bravo secret', '', 'lessons')"
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        jwt_zero = _mint_jwt(self.db_path, {"sub": sub_zero, "provider": "oidc"})
+        st_zero, _ = self._req("POST", "/api/v1/query", {"sql": "SELECT id FROM memories"}, token=jwt_zero)
+        self.assertEqual(st_zero, 403)
+
+        jwt_reader = _mint_jwt(self.db_path, {"sub": sub_reader, "provider": "oidc"})
+        st_ok, data_ok = self._req("POST", "/api/v1/query", {"sql": "SELECT id, content FROM memories"}, token=jwt_reader)
+        self.assertEqual(st_ok, 200, data_ok)
+        self.assertEqual([r["id"] for r in data_ok["results"]], ["lessons/ta"])
+
+        for leak_sql in (
+            "SELECT id, content FROM memories_fts",
+            "SELECT * FROM memory_revision_log",
+            "SELECT * FROM backlinks",
+            "SELECT * FROM gdpr_requests",
+            "SELECT * FROM user_access_log",
+            "SELECT * FROM memory_field_crdt",
+            "SELECT * FROM shared_tasks",
+        ):
+            st_leak, data_leak = self._req("POST", "/api/v1/query", {"sql": leak_sql}, token=jwt_reader)
+            self.assertIn(st_leak, (400, 403), f"expected block for {leak_sql}, got {st_leak}: {data_leak}")
+            self.assertNotIn("bravo secret", json.dumps(data_leak))
+
+    def test_p1_r1_f2_gateway_proxy_authz_ownership_and_traversal(self) -> None:
+        from infra_cloud.store import CloudStateStore
+
+        cloud_db = Path(self.tmp_dir) / "cloud_state.db"
+        store = CloudStateStore(cloud_db)
+        store.create_customer("victim-cust", "v@example.com")
+        store.create_deployment(
+            deployment_id="dep-victim",
+            customer_id="victim-cust",
+            tenant_id="tenant-b",
+            api_base="https://example.com/api",
+        )
+        conn = sqlite3.connect(str(self.db_path))
+        try:
+            sub_ops_a = _seed_principal(
+                conn,
+                "gw-ops-a",
+                "tenant-a",
+                roles=(("r-gw-ops-a", "ops:reader", "tenant-a", [("ops", "read", "allow")]),),
+            )
+            sub_zero = _seed_principal(conn, "gw-zero", "tenant-a")
+        finally:
+            conn.close()
+
+        jwt_zero = _mint_jwt(self.db_path, {"sub": sub_zero, "provider": "oidc"})
+        st_unauth, _ = self._req("GET", "/gateway/dep-victim/api/v1/memories", token=jwt_zero)
+        self.assertEqual(st_unauth, 403)
+
+        jwt_ops_a = _mint_jwt(self.db_path, {"sub": sub_ops_a, "provider": "oidc"})
+        st_cross, _ = self._req("GET", "/gateway/dep-victim/api/v1/memories", token=jwt_ops_a)
+        self.assertEqual(st_cross, 403)
+
+        for bad in ("/gateway/dep-victim/%2e%2e/secret", "/gateway/dep-victim/a%5cb", "/gateway/dep-victim/a%00b"):
+            st_bad, _ = self._req("GET", bad, token=jwt_ops_a)
+            self.assertEqual(st_bad, 400, f"expected 400 for {bad}, got {st_bad}")
+
+    def test_p1_r1_f4_f5_f9_f13_f14_f15_f16_auth_and_rbac_hardening(self) -> None:
+        from infra.api_server import _is_allowed_cors_origin
+
+        conn = sqlite3.connect(str(self.db_path))
+        try:
+            _seed_principal(
+                conn,
+                "dash-user",
+                "tenant-a",
+                roles=(("r-du", "memory:read", "tenant-a", [("memory", "read", "allow")]),),
+            )
+            sub_zero = _seed_principal(conn, "zero-user", "tenant-a")
+            sub_ta_adm = _seed_principal(
+                conn,
+                "ta-adm2",
+                "tenant-a",
+                roles=(
+                    (
+                        "r-ta-adm2",
+                        "memory:admin",
+                        "tenant-a",
+                        [("memory", "admin", "allow"), ("memory", "read", "allow"), ("memory", "write", "allow")],
+                    ),
+                ),
+            )
+            _seed_principal(conn, "ta-member", "tenant-a")
+            conn.execute(
+                "INSERT OR IGNORE INTO roles (id, name, tenant_id, description) "
+                "VALUES ('builtin-reader', 'memory:reader', 'default', '')"
+            )
+            conn.execute(
+                "INSERT OR IGNORE INTO roles (id, name, tenant_id, description) "
+                "VALUES ('builtin-ops-admin', 'ops:admin', 'default', '')"
+            )
+            conn.execute(
+                "INSERT INTO memories (id, content, category, tenant_id, tags, metadata, created_at, updated_at) "
+                "VALUES ('belief/b1', 'test belief', 'belief', 'tenant-a', '[]', '{}', datetime('now'), datetime('now'))"
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        # F4: dashboard_principal JWT resolves against principals.id directly.
+        dash_jwt = _mint_jwt(
+            self.db_path,
+            {"sub": "dash-user", "provider": "dashboard", "auth_kind": "dashboard_principal"},
+        )
+        st_dash, _ = self._req("GET", "/api/v1/memories/stats", token=dash_jwt)
+        self.assertEqual(st_dash, 200)
+        ghost_jwt = _mint_jwt(
+            self.db_path,
+            {"sub": "does-not-exist", "provider": "dashboard", "auth_kind": "dashboard_principal"},
+        )
+        st_ghost, _ = self._req("GET", "/api/v1/memories/stats", token=ghost_jwt)
+        self.assertEqual(st_ghost, 401)
+
+        # F5: zero-role principal denied on stats, get, belief mutations, archive-stale.
+        jwt_zero = _mint_jwt(self.db_path, {"sub": sub_zero, "provider": "oidc"})
+        for method, path, body in (
+            ("GET", "/api/v1/memories/stats", None),
+            ("GET", "/api/v1/memories/belief%2Fb1", None),
+            ("POST", "/api/v1/beliefs/belief%2Fb1/pin", {"pinned": True}),
+            ("POST", "/api/v1/beliefs/belief%2Fb1/confirm", {}),
+            ("POST", "/api/v1/beliefs/belief%2Fb1/supersede", {"content": "new"}),
+            ("POST", "/api/v1/beliefs/belief%2Fb1/retract", {"reason": "old"}),
+            ("POST", "/api/v1/memories/archive-stale", {"min_fitness": 0.9, "min_age_days": 0}),
+        ):
+            st, _ = self._req(method, path, body, token=jwt_zero)
+            self.assertEqual(st, 403, f"expected 403 for {method} {path}, got {st}")
+
+        # F15: invalid belief id returns 400.
+        st_bad_bid, _ = self._req("POST", "/api/v1/beliefs/..%2Fsecret/pin", {"pinned": True}, token=dash_jwt)
+        self.assertEqual(st_bad_bid, 400)
+
+        # F9: tenant admin can bind built-in non-admin role to own tenant principal, NOT ops:admin.
+        jwt_ta_adm = _mint_jwt(self.db_path, {"sub": sub_ta_adm, "provider": "oidc"})
+        st_grant_ok, _ = self._req(
+            "POST",
+            "/api/v1/rbac/bindings",
+            {"principal_id": "ta-member", "role_id": "builtin-reader"},
+            token=jwt_ta_adm,
+        )
+        self.assertEqual(st_grant_ok, 200)
+        st_grant_ops, _ = self._req(
+            "POST",
+            "/api/v1/rbac/bindings",
+            {"principal_id": "ta-member", "role_id": "builtin-ops-admin"},
+            token=jwt_ta_adm,
+        )
+        self.assertEqual(st_grant_ops, 403)
+        for ops_tool in ("memory_maintenance", "memory_compact", "memory_advanced"):
+            st_ops, _ = self._req("POST", "/api/v1/tools/call", {"tool": ops_tool, "args": {}}, token=jwt_ta_adm)
+            self.assertEqual(st_ops, 403, f"expected 403 for memory:admin calling {ops_tool}")
+
+        # F13: CORS rejects wildcard, null, path/query/fragment, invalid port.
+        for evil in ("*", "null", "http://localhost/evil", "http://localhost:99999", "http://localhost?x=1"):
+            self.assertFalse(_is_allowed_cors_origin(evil), f"expected False for {evil}")
+
+        # F14: server auth_mode="closed" wins even when env MEMORY_AUTH_MODE="open".
+        with patch.dict(os.environ, {"MEMORY_AUTH_MODE": "open"}):
+            closed_srv = APIServer(
+                db_path=self.db_path,
+                agent_id="static-svc",
+                host="127.0.0.1",
+                port=0,
+                token=self.static_token,
+                auth_mode="closed",
+            )
+            try:
+                st_closed, _ = closed_srv.handle_request_direct(
+                    method="GET",
+                    path="/api/v1/memories/stats",
+                    headers={"Authorization": f"Bearer {jwt_zero}"},
+                )
+                self.assertEqual(st_closed, 403)
+            finally:
+                closed_srv.server_close()
+
+        # F16: Sec-WebSocket-Protocol accepts valid JWT.
+        st_ws, _ = self._req(
+            "GET",
+            "/ws",
+            headers={
+                "Upgrade": "websocket",
+                "Connection": "Upgrade",
+                "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ==",
+                "Sec-WebSocket-Version": "13",
+                "Sec-WebSocket-Protocol": dash_jwt,
+            },
+        )
+        self.assertNotEqual(st_ws, 401)
+
+    def test_p1_r1_f10_saml_utf32_time_and_ssrf_redirects(self) -> None:
+        from infra.authlib_sso import (
+            IdPMetadataCache,
+            SsoProviderConfig,
+            SsoSession,
+            _parse_saml_time,
+            _reject_dtd_or_entity,
+        )
+
+        # UTF-32-LE BOM XXE must be rejected.
+        xxe_utf32_le = '<?xml version="1.0"?><!DOCTYPE foo [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><r/>'.encode("utf-32-le")
+        with self.assertRaises(SsoAuthError):
+            _reject_dtd_or_entity(b"\xff\xfe\x00\x00" + xxe_utf32_le)
+
+        # _parse_saml_time must handle explicit timezone offsets accurately (no local-TZ skew).
+        self.assertAlmostEqual(_parse_saml_time("2026-01-01T00:00:00Z"), 1767225600.0, places=2)
+        self.assertAlmostEqual(_parse_saml_time("2026-01-01T05:30:00+05:30"), 1767225600.0, places=2)
+
+        # IdPMetadataCache.fetch must disable redirects.
+        conn = sqlite3.connect(":memory:")
+        try:
+            fake_resp = types.SimpleNamespace(text="<EntityDescriptor/>", raise_for_status=lambda: None)
+            with (
+                patch("infra.authlib_sso._ssrf_validate_url") as mock_ssrf,
+                patch("infra.authlib_sso.requests.get", return_value=fake_resp) as mock_get,
+            ):
+                IdPMetadataCache.fetch(conn, "idp1", "https://idp.example.com/meta")
+            mock_ssrf.assert_called_once_with("https://idp.example.com/meta")
+            self.assertIs(mock_get.call_args.kwargs.get("allow_redirects"), False)
+        finally:
+            conn.close()
+
+        # _oidc_exchange_code must validate token_url via _ssrf_validate_url and disable redirects.
+        cfg = SsoProviderConfig(
+            name="oidc-test",
+            kind="oidc",
+            client_id="cid",
+            client_secret="csec",
+            token_url="https://idp.example.com/token",
+        )
+        session = SsoSession(cfg)
+        fake_post_resp = types.SimpleNamespace(
+            json=lambda: {"id_token": "hdr.pay.sig"},
+            raise_for_status=lambda: None,
+        )
+        with (
+            patch("infra.authlib_sso._ssrf_validate_url") as mock_ssrf,
+            patch("infra.authlib_sso.requests.post", return_value=fake_post_resp) as mock_post,
+        ):
+            tok = session._oidc_exchange_code("code-123")
+        self.assertEqual(tok, "hdr.pay.sig")
+        mock_ssrf.assert_called_once_with("https://idp.example.com/token")
+        self.assertIs(mock_post.call_args.kwargs.get("allow_redirects"), False)
 
 
 if __name__ == "__main__":

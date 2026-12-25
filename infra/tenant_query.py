@@ -62,16 +62,72 @@ def tenant_filtered_query(conn, base_sql: str, params: tuple = ()) -> tuple[str,
     return rewritten, params
 
 
-def _replace_from_memories_select(sql: str) -> str:
-    """Replace ``FROM memories`` and ``JOIN memories`` with ``tenant_memories``.
+def resolve_tenant_id(conn=None, explicit_tenant: str | None = None) -> str:
+    """Centralized tenant resolver shared across search, embedding, and KG modules.
 
-    Uses word-boundary matching to avoid false positives on ``memories_fts``,
+    Resolution order:
+      1. ``explicit_tenant`` (when provided and non-empty)
+      2. Bound ``tenant_id()`` SQLite UDF on ``conn`` (when ``conn`` is not None)
+      3. ``agent_context.get_agent().tenant_id`` ONLY (never ``ctx.agent_id``)
+      4. In ``MEMORY_AUTH_MODE=closed``, raise ``PermissionError``; otherwise ``"default"``.
+    """
+    import os
+
+    if explicit_tenant is not None and str(explicit_tenant).strip():
+        return str(explicit_tenant).strip()
+
+    if conn is not None:
+        try:
+            row = conn.execute("SELECT tenant_id()").fetchone()
+            if row and row[0] and str(row[0]).strip():
+                return str(row[0]).strip()
+        except Exception as exc:
+            logger.debug("resolve_tenant_id: SELECT tenant_id() failed on %s: %s", type(conn).__name__, exc)
+
+    try:
+        from agent_context import get_agent
+
+        ctx = get_agent()
+        ctx_tenant = getattr(ctx, "tenant_id", None)
+        if ctx_tenant and str(ctx_tenant).strip():
+            return str(ctx_tenant).strip()
+    except Exception as exc:
+        logger.warning("resolve_tenant_id: failed reading agent_context: %s", exc)
+
+    if os.environ.get("MEMORY_AUTH_MODE", "").strip().lower() == "closed":
+        raise PermissionError("Unable to verify tenant_id in closed auth mode")
+
+    return "default"
+
+
+_resolve_tenant_id = resolve_tenant_id
+
+
+def _replace_from_memories_select(sql: str) -> str:
+    """Replace ``FROM memories``, ``JOIN memories``, and comma-joined ``memories``.
+
+    Handles optional schema prefix (``main.memories``) and quoted identifiers
+    (``"memories"``, ``[memories]``, `` `memories` ``), while skipping single-quoted
+    SQL string literals and avoiding false positives on ``memories_fts``,
     ``memory_chunks``, ``UPDATE memories``, or ``INSERT INTO memories``.
     """
     import re
 
-    pattern = r'\b(FROM|JOIN)\s+memories\b(?!\s*_)'
-    return re.sub(pattern, r'\1 tenant_memories', sql, flags=re.IGNORECASE)
+    literal_or_ident = re.compile(
+        r"('(?:''|[^'])*')"
+        r"|(\b(?:FROM|JOIN)\s+)(?:(?:main|temp)\.)?(?:memories|\"memories\"|\[memories\]|`memories`)(?=\s|$|[(;,)])"
+        r"|(\bFROM\s+[^;()]+?,\s*)(?:(?:main|temp)\.)?(?:memories|\"memories\"|\[memories\]|`memories`)(?=\s|$|[(;,)])",
+        flags=re.IGNORECASE,
+    )
+
+    def _sub(match: re.Match[str]) -> str:
+        if match.group(1) is not None:
+            return match.group(1)
+        if match.group(2) is not None:
+            return f"{match.group(2)}tenant_memories"
+        return f"{match.group(3)}tenant_memories"
+
+    return literal_or_ident.sub(_sub, sql)
 
 
 def tenant_memories_for(conn) -> str:
@@ -136,12 +192,9 @@ def install_tenant_context(conn, tenant_id: str | None = None) -> str:
 
     closed_mode = os.environ.get("MEMORY_AUTH_MODE", "").lower() == "closed"
     try:
-        conn.create_function("tenant_id", 0, lambda: resolved)
-        conn.execute("DROP VIEW IF EXISTS tenant_memories")
-        conn.execute(
-            "CREATE TEMP VIEW tenant_memories AS "
-            "SELECT * FROM memories WHERE tenant_id = tenant_id()"
-        )
+        from infra.db import _setup_tenant_view
+
+        _setup_tenant_view(conn, resolved, fail_closed=closed_mode)
     except Exception as e:
         if closed_mode:
             logger.error(

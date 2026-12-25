@@ -109,6 +109,7 @@ class SsoProviderConfig:
     metadata_url: str = ""      # where to fetch IdP SAML metadata
     sso_url: str = ""          # IdP SSO endpoint (overrides metadata)
     entity_id: str = ""        # our SP entity id / audience
+    signing_cert_pem: str = "" # IdP X.509 signing certificate (PEM)
     # shared
     tenant_id: str = "default"
 
@@ -394,9 +395,11 @@ def _reject_dtd_or_entity(xml_bytes: bytes) -> None:
     """Reject DOCTYPE/ENTITY declarations across UTF-8, UTF-16, and UTF-32 inputs."""
     candidates = [xml_bytes]
     try:
-        if xml_bytes.startswith((b"\xff\xfe", b"\xfe\xff")):
+        if xml_bytes.startswith((b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")):
+            candidates.append(xml_bytes.decode("utf-32", "ignore").encode("utf-8"))
+        elif xml_bytes.startswith((b"\xff\xfe", b"\xfe\xff")):
             candidates.append(xml_bytes.decode("utf-16", "ignore").encode("utf-8"))
-        elif b"\x00" in xml_bytes:
+        if b"\x00" in xml_bytes:
             candidates.append(xml_bytes.replace(b"\x00", b""))
     except Exception as exc:
         raise SsoAuthError(f"Refusing to parse malformed XML encoding: {exc}") from exc
@@ -645,16 +648,10 @@ def _iter_local(element: ET.Element, local: str):
 
 
 def _parse_saml_time(value: str) -> float:
-    v = value.strip().replace("Z", "+00:00")
-    has_tz = "+" in v[10:] or "-" in v[10:]  # check offset after date portion
-    if has_tz:
-        try:
-            return time.mktime(time.strptime(v, "%Y-%m-%dT%H:%M:%S%z"))
-        except Exception:  # noqa: BLE001
-            pass
-    try:
-        from datetime import datetime, timezone
+    from datetime import datetime, timezone
 
+    v = value.strip().replace("Z", "+00:00")
+    try:
         dt = datetime.fromisoformat(v)
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
@@ -715,11 +712,23 @@ class IdPMetadataCache:
             if cached:
                 return cached
         _ssrf_validate_url(metadata_url)
-        resp = requests.get(metadata_url, timeout=timeout)
+        resp = requests.get(metadata_url, timeout=timeout, allow_redirects=False)
         resp.raise_for_status()
         xml_text = resp.text
         cls.put(conn, idp_id, xml_text)
         return xml_text
+
+    @staticmethod
+    def parse_saml_signing_cert(metadata_xml: str) -> Optional[str]:
+        """Extract the first IdP X.509 signing certificate as PEM from SAML metadata."""
+        root = _safe_parse(metadata_xml.encode("utf-8"))
+        for el in root.iter():
+            cert_text = el.text or ""
+            if _local(el.tag) == "X509Certificate" and cert_text.strip():
+                b64 = "".join(cert_text.split())
+                wrapped = "\n".join(b64[i:i + 64] for i in range(0, len(b64), 64))
+                return f"-----BEGIN CERTIFICATE-----\n{wrapped}\n-----END CERTIFICATE-----\n"
+        return None
 
     @staticmethod
     def parse_saml_sso_url(metadata_xml: str) -> str:
@@ -784,6 +793,8 @@ class SsoSession:
         id_token: Optional[str] = None,
         saml_response: Optional[str] = None,
         jwks: Optional[Dict[str, Any]] = None,
+        cert_pem: Optional[str] = None,
+        metadata_xml: Optional[str] = None,
     ) -> SsoIdentity:
         """Turn a provider callback into a normalised :class:`SsoIdentity`."""
         cfg = self.config
@@ -812,6 +823,17 @@ class SsoSession:
         if cfg.kind == "saml":
             if saml_response is None:
                 raise SsoAuthError("SAML callback requires 'saml_response'")
+            resolved_cert = (
+                cert_pem
+                or getattr(cfg, "signing_cert_pem", "")
+                or (IdPMetadataCache.parse_saml_signing_cert(metadata_xml) if metadata_xml else None)
+                or None
+            )
+            verify_saml_signature(
+                saml_response,
+                cert_pem=resolved_cert,
+                expected_audience=cfg.entity_id or None,
+            )
             identity = parse_saml_response(
                 saml_response,
                 expected_audience=cfg.entity_id or None,
@@ -824,6 +846,7 @@ class SsoSession:
         cfg = self.config
         if not cfg.token_url:
             raise SsoConfigError("OIDC provider missing token_url")
+        _ssrf_validate_url(cfg.token_url)
         resp = requests.post(
             cfg.token_url,
             data={
@@ -834,6 +857,7 @@ class SsoSession:
                 "redirect_uri": self._redirect_uri or "",
             },
             timeout=10.0,
+            allow_redirects=False,
         )
         resp.raise_for_status()
         data = resp.json()

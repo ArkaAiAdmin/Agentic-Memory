@@ -94,6 +94,8 @@ def memory_check_contradictions(
     ``memory_check_contradictions`` (phrase) on the same content —
     there is no pre-save semantic contradiction check today.
     """
+    if not content or not content.strip():
+        return "No contradictions found."
     try:
         from memory_contradiction_save import check_contradictions_on_save
 
@@ -108,7 +110,7 @@ def memory_check_contradictions(
         if not db_path.exists():
             return _err(
                 ErrorCode.DB_ERROR,
-                f"memory.db not found at {db_path} -- run memory_rebuild first.",
+                "memory.db not found -- run memory_rebuild first.",
             )
         findings = check_contradictions_on_save(db_path, content, note_id, top_n=top_n)
         if not findings:

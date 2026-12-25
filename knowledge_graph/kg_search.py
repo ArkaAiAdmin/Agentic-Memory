@@ -93,27 +93,7 @@ def clear_graph_cache() -> None:
         _graph_cache.clear()
 
 
-def _resolve_tenant_id(conn: Any, tenant_id: str | None) -> str:
-    """Resolve effective tenant ID for KG reads, failing closed to 'default'."""
-    if tenant_id:
-        return str(tenant_id)
-    try:
-        from agent_context import get_agent
-
-        ctx = get_agent()
-        ctx_tenant = getattr(ctx, "tenant_id", None) or getattr(ctx, "agent_id", None)
-        if ctx_tenant and ctx_tenant != "default":
-            return str(ctx_tenant)
-    except Exception:
-        pass
-    if conn is not None:
-        try:
-            row = conn.execute("SELECT tenant_id()").fetchone()
-            if row and row[0]:
-                return str(row[0])
-        except Exception:
-            pass
-    return "default"
+from infra.tenant_query import resolve_tenant_id as _resolve_tenant_id
 
 
 def _match_query_entities(conn, query_lower: str, limit: int, tenant_id: str | None = None) -> list:

@@ -253,8 +253,9 @@ class TestSsoSessionOIDC(unittest.TestCase):
         self.assertIn("scope=openid+email+profile", url)
         self.assertIn("nonce=random-state-abc", url)
 
+    @patch("infra.authlib_sso._ssrf_validate_url")
     @patch("infra.authlib_sso.requests.post")
-    def test_parse_callback_with_code_exchange(self, mock_post):
+    def test_parse_callback_with_code_exchange(self, mock_post, _mock_ssrf):
         """OIDC callback with 'code' triggers token exchange."""
         from infra.authlib_sso import SsoSession
 
@@ -311,8 +312,9 @@ class TestSsoSessionOIDC(unittest.TestCase):
         self.assertEqual(identity.email, "user@example.com")
         self.assertEqual(identity.display_name, "Jane Doe")
 
+    @patch("infra.authlib_sso._ssrf_validate_url")
     @patch("infra.authlib_sso.requests.post")
-    def test_parse_callback_code_exchange_no_id_token(self, mock_post):
+    def test_parse_callback_code_exchange_no_id_token(self, mock_post, _mock_ssrf):
         """OIDC callback where token endpoint omits id_token."""
         from infra.authlib_sso import SsoSession, SsoAuthError
 
@@ -413,7 +415,13 @@ class TestSsoSessionSAML(unittest.TestCase):
         from infra.authlib_sso import SsoSession
 
         session = SsoSession(self.config)
-        identity = session.parse_callback(saml_response=_B64_SAML)
+        with patch("infra.authlib_sso.verify_saml_signature") as mock_verify:
+            identity = session.parse_callback(saml_response=_B64_SAML, cert_pem="CERT")
+        mock_verify.assert_called_once_with(
+            _B64_SAML,
+            cert_pem="CERT",
+            expected_audience="https://sp.example.com",
+        )
         self.assertEqual(identity.provider, "test-saml")
         self.assertEqual(identity.external_sub, "user@example.com")
         self.assertEqual(identity.email, "user@example.com")

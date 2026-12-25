@@ -923,7 +923,10 @@ class TestWireEfficiency(unittest.TestCase):
             )
             conn.execute(
                 "INSERT OR IGNORE INTO roles (id, name, tenant_id, description) "
-                "VALUES ('role-kern1-admin', 'memory:admin', 'default', '')"
+                "VALUES ('role-kern1-admin', 'ops:admin', 'default', '')"
+            )
+            conn.execute(
+                "INSERT INTO policies (role_id, resource, action) VALUES ('role-kern1-admin', 'ops', 'admin')"
             )
             conn.execute(
                 "INSERT INTO policies (role_id, resource, action) VALUES ('role-kern1-admin', 'memory', 'read')"

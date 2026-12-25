@@ -109,6 +109,31 @@ _TOML_PATH = _resolve_toml_path()
 # ---------------------------------------------------------------------------
 
 
+def resolve_canonical_db_path(explicit: str | Path | None = None) -> Path:
+    """Resolve the canonical memory DB path with consistent precedence.
+
+    Precedence:
+      1. ``explicit`` argument (when provided)
+      2. ``MEMORY_DB_PATH`` env var
+      3. ``AGENTIC_MEMORY_BASE`` env var (``<base>/memory.db``)
+      4. ``GLOBAL_MEM_DIR`` or ``MEMORY_HOME`` env var (``get_global_memory_dir()/memory.db``)
+      5. Canonical App Support path (``get_memory_home()/data/memory.db``)
+    """
+    if explicit is not None and str(explicit).strip():
+        return Path(explicit).expanduser().resolve()
+    env_db = os.environ.get("MEMORY_DB_PATH")
+    if env_db and env_db.strip():
+        return Path(env_db).expanduser().resolve()
+    base_override = os.environ.get("AGENTIC_MEMORY_BASE")
+    if base_override and base_override.strip():
+        return (Path(base_override).expanduser() / "memory.db").resolve()
+    if os.environ.get("GLOBAL_MEM_DIR") or os.environ.get("MEMORY_HOME"):
+        return (get_global_memory_dir() / "memory.db").resolve()
+    # Prefer canonical App Support data/memory.db instead of creating a
+    # split-brain repo-local memory/memory.db (F-030 / BS-010).
+    return (get_memory_home() / "data" / "memory.db").resolve()
+
+
 def _abs_db_path(raw: str) -> str:
     """Anchor a relative db_path at MEMORY_HOME/data or the package root.
 
@@ -124,14 +149,7 @@ def _abs_db_path(raw: str) -> str:
     if p.is_absolute():
         return str(p)
     if raw in ("memory/memory.db", "memory.db"):
-        base_override = os.environ.get("AGENTIC_MEMORY_BASE")
-        if base_override:
-            return str((Path(base_override).expanduser() / "memory.db").resolve())
-        if os.environ.get("GLOBAL_MEM_DIR") or os.environ.get("MEMORY_HOME"):
-            return str((get_global_memory_dir() / "memory.db").resolve())
-        # Prefer canonical App Support data/memory.db instead of creating a
-        # split-brain repo-local memory/memory.db (F-030 / BS-010).
-        return str((get_memory_home() / "data" / "memory.db").resolve())
+        return str(resolve_canonical_db_path())
     return str((_CONFIG_DIR / p).resolve())
 
 

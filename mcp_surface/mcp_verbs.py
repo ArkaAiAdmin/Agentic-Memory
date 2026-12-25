@@ -21,6 +21,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import tempfile
 import time
 from pathlib import Path
@@ -353,47 +354,72 @@ def _supplement_with_pending(db_path: Path, query: str, limit: int) -> list[dict
         return []
 
 
+def _is_caller_cross_tenant_admin() -> bool:
+    """Return True only when the authenticated principal holds a cross-tenant admin role."""
+    try:
+        principal_id = _get_principal_from_context()
+        if not principal_id:
+            return False
+        auth_db = _resolve_auth_db_path()
+        if not auth_db:
+            return False
+        from infra.authorizer import _is_cross_tenant_admin
+        from infra.db import open_db
+
+        with open_db(Path(auth_db), timeout=5.0, write=False) as conn:
+            return bool(_is_cross_tenant_admin(conn, principal_id))
+    except Exception as exc:
+        logger.debug("_is_caller_cross_tenant_admin check failed: %s", exc)
+        return False
+
+
 def _resolve_tenant_for_verb(explicit_tenant: str | None = None) -> tuple[str | None, str | None]:
-    """Resolve tenant_id for MCP verbs; fail closed when MEMORY_AUTH_MODE=closed.
+    """Resolve authenticated tenant_id FIRST; reject mismatched explicit_tenant unless admin.
 
     Returns ``(tenant_id, error_str)``. When ``error_str`` is non-None the
     caller must return it immediately without running any DB query.
     """
-    resolved: str | None = None
-    if explicit_tenant and explicit_tenant != "default":
-        resolved = explicit_tenant
-    if not resolved:
-        try:
-            from agent_context import get_agent
+    auth_tenant: str | None = None
+    try:
+        from agent_context import get_agent
 
-            _ctx = get_agent()
-            ctx_tenant = getattr(_ctx, "tenant_id", None)
-            if ctx_tenant:
-                resolved = str(ctx_tenant)
-        except Exception as ctx_exc:
-            logger.warning("mcp_verbs: failed to read agent tenant context: %s", ctx_exc)
-    if not resolved:
+        _ctx = get_agent()
+        ctx_tenant = getattr(_ctx, "tenant_id", None)
+        if ctx_tenant and str(ctx_tenant).strip():
+            auth_tenant = str(ctx_tenant).strip()
+    except Exception as ctx_exc:
+        logger.warning("mcp_verbs: failed to read agent tenant context: %s", ctx_exc)
+    if not auth_tenant:
         env_tenant = os.environ.get("MEMORY_TENANT_ID") or os.environ.get("MEMORY_CRON_TENANT_ID")
-        if env_tenant:
-            resolved = env_tenant
-    if not resolved:
-        auth_mode = os.environ.get("MEMORY_AUTH_MODE", "").strip().lower()
-        if auth_mode == "closed":
-            return None, _err(
-                ErrorCode.AUTHORIZATION_DENIED,
-                "Unable to verify tenant_id in closed auth mode",
-            )
-        resolved = explicit_tenant or "default"
-    return resolved, None
+        if env_tenant and env_tenant.strip():
+            auth_tenant = env_tenant.strip()
+
+    clean_explicit = explicit_tenant.strip() if isinstance(explicit_tenant, str) and explicit_tenant.strip() else None
+
+    if auth_tenant:
+        if clean_explicit and clean_explicit != auth_tenant:
+            if not _is_caller_cross_tenant_admin():
+                return None, _err(
+                    ErrorCode.AUTHORIZATION_DENIED,
+                    f"Cross-tenant access denied: authenticated tenant '{auth_tenant}' cannot access '{clean_explicit}'",
+                )
+            return clean_explicit, None
+        return auth_tenant, None
+
+    auth_mode = os.environ.get("MEMORY_AUTH_MODE", "").strip().lower()
+    if auth_mode == "closed":
+        return None, _err(
+            ErrorCode.AUTHORIZATION_DENIED,
+            "Unable to verify tenant_id in closed auth mode",
+        )
+    return clean_explicit or "default", None
 
 
 def _strip_leading_frontmatter(text: str) -> str:
-    """Remove leading YAML frontmatter block so save_memory doesn't double-wrap it."""
-    if not text.startswith("---"):
-        return text
-    parts = text.split("---", 2)
-    if len(parts) >= 3 and parts[0] == "":
-        return parts[2].lstrip("\r\n")
+    """Remove a leading newline-delimited YAML frontmatter block only."""
+    match = re.match(r"^---\r?\n.*?\r?\n---\r?\n", text, flags=re.DOTALL)
+    if match:
+        return text[match.end():]
     return text
 
 
@@ -830,7 +856,7 @@ def memory_note(
         elif action == "restore":
             from mcp_surface.mcp_memory import memory_restore
 
-            result = memory_restore(note_id)
+            result = memory_restore(note_id, tenant_id=resolved_tenant)
             return str(result)
         elif action == "update":
             if not content or not content.strip():
@@ -868,88 +894,105 @@ def memory_note(
                     old_id=note_id,
                     new_id=new_note_id,
                     rationale=rationale,
+                    tenant_id=resolved_tenant,
                 )
             return str(ok) if ok else str(err)
         elif action == "patch":
             metadata_to_patch = kwargs.get("metadata")
             has_meta_patch = isinstance(metadata_to_patch, dict) and bool(metadata_to_patch)
             has_content_patch = isinstance(content, str) and bool(content.strip())
-            if (has_meta_patch or has_content_patch) and not additions and not deletions:
+            has_diff_patch = bool(additions or deletions)
+            if (has_meta_patch or has_content_patch) and has_diff_patch:
+                return _err(
+                    ErrorCode.INVALID_PARAMS,
+                    "Cannot combine content/metadata patch with additions/deletions in a single call",
+                )
+            if has_meta_patch or has_content_patch:
                 from infra.db import open_db
-                from infra.db_path_flock import db_path_flock
                 from save_pipeline import save_memory, _record_revision_log, SaveValidationError
 
                 db_path = _resolve_db_path()
-                with db_path_flock(db_path):
-                    with open_db(db_path, timeout=10.0, write=False, tenant_id=resolved_tenant) as db:
-                        row = db.execute(
-                            "SELECT content, category, tags, pinned, importance, metadata "
-                            "FROM memories WHERE id = ? AND tenant_id = ? AND deleted_at IS NULL",
-                            (note_id, resolved_tenant),
-                        ).fetchone()
-                    if not row:
-                        return _err(ErrorCode.NOT_FOUND, f"note '{note_id}' not found or deleted")
-                    existing_content, existing_cat, existing_tags_raw, existing_pinned, existing_imp, existing_meta_raw = row
-                    curr_meta: dict[str, Any] = {}
-                    if existing_meta_raw:
-                        try:
-                            parsed_meta = json.loads(existing_meta_raw)
-                            if isinstance(parsed_meta, dict):
-                                curr_meta = parsed_meta
-                        except (json.JSONDecodeError, TypeError):
-                            curr_meta = {}
-                    if has_meta_patch and isinstance(metadata_to_patch, dict):
-                        curr_meta.update(metadata_to_patch)
-                    existing_tags: list[str] = []
-                    if existing_tags_raw:
-                        try:
-                            parsed_tags = json.loads(existing_tags_raw)
-                            if isinstance(parsed_tags, list):
-                                existing_tags = [str(t) for t in parsed_tags]
-                        except (json.JSONDecodeError, TypeError):
-                            existing_tags = []
-                    if has_content_patch:
-                        body_to_save = _strip_leading_frontmatter(content)
-                    else:
-                        body_to_save = _strip_leading_frontmatter(existing_content or "")
-                    save_cat = category or existing_cat or (note_id.split("/", 1)[0] if "/" in note_id else "lessons")
-                    save_slug = title_slug or (note_id.split("/", 1)[1] if "/" in note_id else note_id)
+                with open_db(db_path, timeout=10.0, write=False, tenant_id=resolved_tenant) as db:
+                    row = db.execute(
+                        "SELECT content, category, tags, pinned, importance, metadata, source_file "
+                        "FROM memories WHERE id = ? AND tenant_id = ? AND deleted_at IS NULL",
+                        (note_id, resolved_tenant),
+                    ).fetchone()
+                if not row:
+                    return _err(ErrorCode.NOT_FOUND, f"note '{note_id}' not found or deleted")
+                (
+                    existing_content,
+                    existing_cat,
+                    existing_tags_raw,
+                    existing_pinned,
+                    existing_imp,
+                    existing_meta_raw,
+                    existing_source_file,
+                ) = row
+                curr_meta: dict[str, Any] = {}
+                if existing_meta_raw:
                     try:
-                        saved_id = save_memory(
-                            content=body_to_save,
-                            category=save_cat,
-                            title_slug=save_slug,
-                            tags=tags if tags is not None else existing_tags,
-                            pinned=bool(existing_pinned),
-                            importance=int(existing_imp or importance or 3),
-                            is_global=False,
-                            safety_wiring=True,
-                            db_path=str(db_path),
-                            note_id=note_id,
-                            defer_expensive=True,
-                            tenant_id=resolved_tenant,
-                            metadata=curr_meta,
-                        )
-                    except SaveValidationError as sve:
-                        return _err(ErrorCode.INVALID_PARAMS, str(sve))
-                    if isinstance(saved_id, str) and '"error"' in saved_id:
-                        return saved_id
-                    if rationale:
-                        try:
-                            with open_db(db_path, timeout=10.0, write=True, tenant_id=resolved_tenant) as rdb:
-                                _record_revision_log(
-                                    rdb,
-                                    note_id,
-                                    "patch",
-                                    rationale=rationale,
-                                    old_content=existing_content,
-                                    new_content=body_to_save,
-                                    metadata_json=json.dumps({"metadata_patch": metadata_to_patch}) if has_meta_patch else None,
-                                )
-                                rdb.commit()
-                        except Exception as rev_exc:
-                            logger.warning("memory_note patch revision log failed for %s: %s", note_id, rev_exc)
-                    return json.dumps({"ok": True, "note_id": note_id, "metadata": curr_meta})
+                        parsed_meta = json.loads(existing_meta_raw)
+                        if isinstance(parsed_meta, dict):
+                            curr_meta = parsed_meta
+                    except (json.JSONDecodeError, TypeError):
+                        curr_meta = {}
+                if has_meta_patch and isinstance(metadata_to_patch, dict):
+                    curr_meta.update(metadata_to_patch)
+                existing_tags: list[str] = []
+                if existing_tags_raw:
+                    try:
+                        parsed_tags = json.loads(existing_tags_raw)
+                        if isinstance(parsed_tags, list):
+                            existing_tags = [str(t) for t in parsed_tags]
+                    except (json.JSONDecodeError, TypeError):
+                        existing_tags = []
+                if has_content_patch:
+                    body_to_save = _strip_leading_frontmatter(content)
+                else:
+                    body_to_save = _strip_leading_frontmatter(existing_content or "")
+                save_cat = category or existing_cat or (note_id.split("/", 1)[0] if "/" in note_id else "lessons")
+                save_slug = title_slug or (note_id.split("/", 1)[1] if "/" in note_id else note_id)
+                inferred_is_global = bool(
+                    (existing_source_file and str(existing_source_file).startswith("global/"))
+                    or note_id.startswith("global/")
+                )
+                try:
+                    saved_id = save_memory(
+                        content=body_to_save,
+                        category=save_cat,
+                        title_slug=save_slug,
+                        tags=tags if tags is not None else existing_tags,
+                        pinned=bool(existing_pinned),
+                        importance=int(existing_imp or importance or 3),
+                        is_global=inferred_is_global,
+                        safety_wiring=True,
+                        db_path=str(db_path),
+                        note_id=note_id,
+                        defer_expensive=True,
+                        tenant_id=resolved_tenant,
+                        metadata=curr_meta,
+                    )
+                except SaveValidationError as sve:
+                    return _err(ErrorCode.INVALID_PARAMS, str(sve))
+                if isinstance(saved_id, str) and '"error"' in saved_id:
+                    return saved_id
+                if rationale:
+                    try:
+                        with open_db(db_path, timeout=10.0, write=True, tenant_id=resolved_tenant) as rdb:
+                            _record_revision_log(
+                                rdb,
+                                note_id,
+                                "patch",
+                                rationale=rationale,
+                                old_content=existing_content,
+                                new_content=body_to_save,
+                                metadata_json=json.dumps({"metadata_patch": metadata_to_patch}) if has_meta_patch else None,
+                            )
+                            rdb.commit()
+                    except Exception as rev_exc:
+                        logger.warning("memory_note patch revision log failed for %s: %s", note_id, rev_exc)
+                return json.dumps({"ok": True, "note_id": note_id, "metadata": curr_meta})
 
             if not rationale:
                 return _err(ErrorCode.INVALID_PARAMS, "rationale is required for patch")
@@ -976,6 +1019,7 @@ def memory_note(
                     note_id=note_id,
                     target_note_id=title_slug or None,
                     rationale=rationale,
+                    tenant_id=resolved_tenant,
                 )
             return str(revert_result)
         else:

@@ -255,20 +255,35 @@ def merge_entity_ops(ops: Iterable[EntityOp]) -> dict[int, dict[str, Any]]:
     return result
 
 
-def compute_entity_crdt_state(conn: AnyConnection) -> dict[int, dict[str, Any]]:
+def compute_entity_crdt_state(
+    conn: AnyConnection,
+    *,
+    tenant_id: Optional[str] = None,
+) -> dict[int, dict[str, Any]]:
     """Read all entity CRDT ops from the DB and merge them.
 
     This is the canonical state of the entity set after merging all
     known ops. Used by the sync protocol to send the current state
     to a peer.
     """
-    rows = conn.execute(
-        """
-        SELECT entity_id, agent_id, op, version_vector, name,
-               entity_type, description, fingerprint, timestamp
-        FROM kg_entity_crdt_append
-        """
-    ).fetchall()
+    if tenant_id is not None:
+        rows = conn.execute(
+            """
+            SELECT entity_id, agent_id, op, version_vector, name,
+                   entity_type, description, fingerprint, timestamp
+            FROM kg_entity_crdt_append
+            WHERE tenant_id = ?
+            """,
+            (tenant_id,),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            """
+            SELECT entity_id, agent_id, op, version_vector, name,
+                   entity_type, description, fingerprint, timestamp
+            FROM kg_entity_crdt_append
+            """
+        ).fetchall()
     ops = [
         EntityOp(
             entity_id=row[0],
@@ -409,15 +424,30 @@ def merge_edge_ops(ops: Iterable[EdgeOp]) -> dict[int, dict[str, Any]]:
     return result
 
 
-def compute_edge_crdt_state(conn: AnyConnection) -> dict[int, dict[str, Any]]:
+def compute_edge_crdt_state(
+    conn: AnyConnection,
+    *,
+    tenant_id: Optional[str] = None,
+) -> dict[int, dict[str, Any]]:
     """Read all edge CRDT ops from the DB and merge them."""
-    rows = conn.execute(
-        """
-        SELECT edge_id, source_id, target_id, relation, weight,
-               valid_at, agent_id, version_vector, timestamp
-        FROM kg_edge_crdt_append
-        """
-    ).fetchall()
+    if tenant_id is not None:
+        rows = conn.execute(
+            """
+            SELECT edge_id, source_id, target_id, relation, weight,
+                   valid_at, agent_id, version_vector, timestamp
+            FROM kg_edge_crdt_append
+            WHERE tenant_id = ?
+            """,
+            (tenant_id,),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            """
+            SELECT edge_id, source_id, target_id, relation, weight,
+                   valid_at, agent_id, version_vector, timestamp
+            FROM kg_edge_crdt_append
+            """
+        ).fetchall()
     ops = [
         EdgeOp(
             edge_id=row[0],
@@ -942,34 +972,36 @@ def verify_crdt_consistency(conn: AnyConnection) -> bool:
 
 def project_crdt_to_entities(
     conn: AnyConnection,
+    *,
+    tenant_id: Optional[str] = None,
 ) -> tuple[int, int, dict[int, int]]:
     """Project the merged CRDT state into the kg_entities table.
 
     Steps:
-      1. Read all entity ops, merge to canonical state.
+      1. Read all entity ops (scoped by *tenant_id* when provided), merge to canonical state.
       2. Resolve name-collisions (S2.7).
       3. Apply to kg_entities.
-      4. Read all edge ops, redirect edge IDs through the
+      4. Read all edge ops (scoped by *tenant_id* when provided), redirect edge IDs through the
          collision-resolution map, merge, apply to kg_edges.
 
     Returns:
       (entities_written, edges_written, redirects_map)
     """
-    entity_state = compute_entity_crdt_state(conn)
+    entity_state = compute_entity_crdt_state(conn, tenant_id=tenant_id)
     dedup = entity_dedup_via_crdt(entity_state)
     merged_entities = dedup["merged_state"]
     redirects = dedup["redirects"]
 
     n_entities = apply_entity_crdt_to_db(conn, merged_entities)
 
-    edge_state = compute_edge_crdt_state(conn)
+    edge_state = compute_edge_crdt_state(conn, tenant_id=tenant_id)
     if redirects:
         edge_state = redirect_edge_ids(edge_state, redirects)
 
     # Sprint 2.4: persist the redirect map durably so loser->winner
     # resolution survives across projection runs (and outside the
     # projection path, e.g. external edge lookups).
-    persist_entity_redirects(conn, redirects)
+    persist_entity_redirects(conn, redirects, tenant_id=tenant_id or "")
     n_edges = apply_edge_crdt_to_db(conn, edge_state)
 
     # No-orphan invariant: every projected edge endpoint must resolve to a

@@ -801,6 +801,14 @@ def reset_auto_save_state():
         reset_auto_save_state._daemon_ever_started = True
     except Exception:
         pass
+    # Flush pending audit rows before restarting the write queue so the
+    # background audit writer never gets stranded waiting on a dead session.
+    try:
+        from infra.audit import flush_audit
+
+        flush_audit(timeout=2.0)
+    except Exception:
+        pass
     # Drain the write-queue singleton so a background-thread session
     # from one test does not block the next test's open_db(write=True).
     # The write queue's daemon thread holds session connections and

@@ -283,8 +283,9 @@ class TestCallbackPrincipalIntegration(unittest.TestCase):
         import shutil
         shutil.rmtree(self.tmpdir, ignore_errors=True)
 
+    @patch("infra.authlib_sso._ssrf_validate_url")
     @patch("infra.authlib_sso.requests.post")
-    def test_callback_creates_principal_and_mints_token(self, mock_post):
+    def test_callback_creates_principal_and_mints_token(self, mock_post, _mock_ssrf):
         """Full flow: OIDC callback -> identity -> principal -> JWT -> audit."""
         from joserfc.jwk import import_key
         from joserfc import jwt as jose_jwt
@@ -408,7 +409,13 @@ class TestCallbackPrincipalIntegration(unittest.TestCase):
             entity_id="https://sp.example.com",
         )
         session = SsoSession(cfg)
-        identity = session.parse_callback(saml_response=saml_b64)
+        with unittest.mock.patch("infra.authlib_sso.verify_saml_signature") as mock_verify:
+            identity = session.parse_callback(saml_response=saml_b64, cert_pem="CERT")
+        mock_verify.assert_called_once_with(
+            saml_b64,
+            cert_pem="CERT",
+            expected_audience="https://sp.example.com",
+        )
 
         conn = sqlite3.connect(str(self.db_path))
         try:

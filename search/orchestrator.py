@@ -96,18 +96,32 @@ _UI_STATE_QUERY_RE = re.compile(
     r"\b(dropdown|field picker|field-picker|personalize|list column|form|"
     r"field|fields|options|values|menu|dialog|record|page|tab|section)\b"
 )
-_UISI_IDF_CACHE: dict[str, dict[str, float]] = {}
+_UISI_IDF_CACHE: dict[tuple[str, int, str, bool], dict[str, float]] = {}
 
 
-def _get_uisi_idf(db, db_path, tenant_id: str = "default") -> dict[str, float]:
-    """Per-process cached IDF over the UI-state inventory for this DB and tenant."""
+def _get_uisi_idf(
+    db,
+    db_path,
+    tenant_id: str = "default",
+    include_global: bool = False,
+) -> dict[str, float]:
+    """Per-process cached IDF over the UI-state inventory for this DB inode, tenant, and global flag."""
     effective_tenant = tenant_id or "default"
-    key = f"{db_path}::{effective_tenant}"
+    try:
+        inode = os.stat(str(db_path)).st_ino
+    except OSError:
+        inode = 0
+    key = (str(db_path), inode, effective_tenant, bool(include_global))
     if key not in _UISI_IDF_CACHE:
         try:
             from knowledge_graph.ui_state_inventory import compute_inventory_idf
-            _UISI_IDF_CACHE[key] = compute_inventory_idf(db, tenant_id=effective_tenant)
-        except Exception:
+            _UISI_IDF_CACHE[key] = compute_inventory_idf(
+                db,
+                tenant_id=effective_tenant,
+                include_global=bool(include_global),
+            )
+        except Exception as exc:
+            logger.debug("_get_uisi_idf failed for %s: %s", key, exc)
             _UISI_IDF_CACHE[key] = {}
     return _UISI_IDF_CACHE[key]
 
@@ -583,6 +597,7 @@ def _counting_phase(
     repo_filter: str = "",
     tenant_id: str | None = None,
     project: str | None = None,
+    include_global: bool = False,
 ) -> list:
     """Counting phase: for 'how many times/how often/how many distinct' queries,
     count distinct values across matching sessions and return both the aggregate
@@ -658,10 +673,14 @@ def _counting_phase(
                     new_results: list[tuple] = [synthetic]
                     existing_ids = {synthetic[0]}
                     effective_tenant = tenant_id or "default"
+                    if include_global and effective_tenant != "default":
+                        t_sql = "(tenant_id = ? OR tenant_id = 'default')"
+                    else:
+                        t_sql = "tenant_id = ?"
                     for mem_id in ledger_state.get("source_memories", []):
                         m_row = db.execute(
                             "SELECT id, content, source_file, tags, created_at, observed_at, metadata "
-                            "FROM memories WHERE id = ? AND tenant_id = ?",
+                            f"FROM memories WHERE id = ? AND {t_sql}",
                             (mem_id, effective_tenant),
                         ).fetchone()
                         if m_row and m_row[0] not in existing_ids:
@@ -681,7 +700,10 @@ def _counting_phase(
         safe_target = target.replace('"', '""')
         try:
             effective_tenant = tenant_id or "default"
-            clause = " AND m.tenant_id = ?"
+            if include_global and effective_tenant != "default":
+                clause = " AND (m.tenant_id = ? OR m.tenant_id = 'default')"
+            else:
+                clause = " AND m.tenant_id = ?"
             params_list: list[Any] = [f'"{safe_target}"', effective_tenant]
             if project:
                 clause += " AND json_extract(m.metadata, '$.project') = ?"
@@ -827,6 +849,7 @@ def _temporal_compare(
     as_of: float | str | None = None,
     tenant_id: str | None = None,
     project: str | None = None,
+    include_global: bool = False,
 ) -> list:
     """Phase 10.5: Temporal comparison for ordering, recency, and conflicting queries.
 
@@ -891,7 +914,10 @@ def _temporal_compare(
                 ]
                 effective_tenant = tenant_id or "default"
                 sql_params: list[Any] = [d_start, d_end, effective_tenant]
-                tenant_clause = "AND m.tenant_id = ? "
+                if include_global and effective_tenant != "default":
+                    tenant_clause = "AND (m.tenant_id = ? OR m.tenant_id = 'default') "
+                else:
+                    tenant_clause = "AND m.tenant_id = ? "
                 project_clause = ""
                 if project:
                     project_clause = "AND json_extract(m.metadata, '$.project') = ? "
@@ -1001,7 +1027,10 @@ def _temporal_compare(
             safe_cand = cand.replace('"', '""')
             try:
                 effective_tenant = tenant_id or "default"
-                clause = " AND m.tenant_id = ?"
+                if include_global and effective_tenant != "default":
+                    clause = " AND (m.tenant_id = ? OR m.tenant_id = 'default')"
+                else:
+                    clause = " AND m.tenant_id = ?"
                 ord_params: list[Any] = [f'"{safe_cand}"', effective_tenant]
                 if project:
                     clause += " AND json_extract(m.metadata, '$.project') = ?"
@@ -1083,7 +1112,10 @@ def _temporal_compare(
                 ledger_fact = query_latest_fact_from_ledger(db, target, tenant_id=tenant_id or "default")
                 if ledger_fact and ledger_fact.get("source_memory"):
                     effective_tenant = tenant_id or "default"
-                    m_clause = " AND tenant_id = ?"
+                    if include_global and effective_tenant != "default":
+                        m_clause = " AND (tenant_id = ? OR tenant_id = 'default')"
+                    else:
+                        m_clause = " AND tenant_id = ?"
                     m_params_list: list[Any] = [ledger_fact["source_memory"], effective_tenant]
                     if project:
                         m_clause += " AND json_extract(metadata, '$.project') = ?"
@@ -1107,7 +1139,10 @@ def _temporal_compare(
             safe_target = target.replace('"', '""')
             try:
                 effective_tenant = tenant_id or "default"
-                rec_clause = " AND m.tenant_id = ?"
+                if include_global and effective_tenant != "default":
+                    rec_clause = " AND (m.tenant_id = ? OR m.tenant_id = 'default')"
+                else:
+                    rec_clause = " AND m.tenant_id = ?"
                 rec_params: list[Any] = [f'"{safe_target}"', effective_tenant]
                 if project:
                     rec_clause += " AND json_extract(m.metadata, '$.project') = ?"
@@ -1156,6 +1191,7 @@ def _conjoint_entity_phase(
     limit: int,
     tenant_id: str | None = None,
     project: str | None = None,
+    include_global: bool = False,
 ) -> list:
     """Phase 11.4: Conjoint Entity Retrieval for compound multi-entity queries.
 
@@ -1266,7 +1302,11 @@ def _conjoint_entity_phase(
         safe_conj = clean_conj.replace('"', '""')
         try:
             effective_tenant = tenant_id or "default"
-            where_sql = "memories_fts MATCH ? AND m.deleted_at IS NULL AND m.tenant_id = ?"
+            if include_global and effective_tenant != "default":
+                t_where = "(m.tenant_id = ? OR m.tenant_id = 'default')"
+            else:
+                t_where = "m.tenant_id = ?"
+            where_sql = f"memories_fts MATCH ? AND m.deleted_at IS NULL AND {t_where}"
             params: list[Any] = [f'"{safe_conj}"', effective_tenant]
             if project:
                 where_sql += " AND json_extract(m.metadata, '$.project') = ?"
@@ -1285,7 +1325,7 @@ def _conjoint_entity_phase(
             else:
                 kw_terms = [f'"{w}"' for w in clean_conj.split() if w.lower() not in _STOP_WORDS and len(w) >= 3]
                 if kw_terms:
-                    kw_where = "memories_fts MATCH ? AND m.deleted_at IS NULL AND m.tenant_id = ?"
+                    kw_where = f"memories_fts MATCH ? AND m.deleted_at IS NULL AND {t_where}"
                     kw_params: list[Any] = [" AND ".join(kw_terms), effective_tenant]
                     if project:
                         kw_where += " AND json_extract(m.metadata, '$.project') = ?"
@@ -1335,9 +1375,10 @@ def _conjoint_entity_phase(
 
 
 def clear_orchestrator_caches() -> None:
-    """Clear orchestrator db columns cache."""
+    """Clear orchestrator db columns and UI-state IDF caches."""
     with _db_columns_cache_lock:
         _db_columns_cache.clear()
+    _UISI_IDF_CACHE.clear()
 
 
 def _cache_store_result(cache_key: str, result: dict, db_path: Path | str | None = None) -> None:
@@ -1378,6 +1419,7 @@ def _check_crdt_staleness(
     db: AnyConnection,
     result_items: list,
     tenant_id: str | None = None,
+    include_global: bool = False,
 ) -> None:
     """Best-effort check: log when memories.content is stale vs memory_field_crdt.
 
@@ -1402,11 +1444,15 @@ def _check_crdt_staleness(
         if "memory_field_crdt" not in tables:
             return
         effective_tenant = tenant_id or "default"
+        if include_global and effective_tenant != "default":
+            t_clause = "(m.tenant_id = ? OR m.tenant_id = 'default')"
+        else:
+            t_clause = "m.tenant_id = ?"
         rows = db.execute(
             f"SELECT m.id, m.content, c.value "
             f"FROM memories m "
             f"JOIN memory_field_crdt c ON c.memory_id = m.id AND c.field_name = 'content' "
-            f"WHERE m.id IN ({placeholders}) AND m.tenant_id = ? AND c.is_deleted = 0",
+            f"WHERE m.id IN ({placeholders}) AND {t_clause} AND c.is_deleted = 0",
             [*note_ids, effective_tenant],
         ).fetchall()
         stale_count = sum(1 for r in rows if (r[1] or "") != (r[2] or ""))
@@ -1565,7 +1611,9 @@ def search_memories(
         _phase_latencies.clear()
     _phase_reset()
 
-    effective_tenant = tenant_id or "default"
+    from infra.tenant_query import resolve_tenant_id
+
+    effective_tenant = resolve_tenant_id(None, tenant_id)
     db = None
     _entered_pipeline = False
     try:
@@ -1705,8 +1753,8 @@ def search_memories(
                 _ns = _ctx_cache.namespace
             if _ctx_cache.agent_id:
                 _agent_id = _ctx_cache.agent_id
-        except (ImportError, AttributeError):
-            pass
+        except (ImportError, AttributeError) as ctx_exc:
+            logger.debug("search_memories: agent_context unavailable for cache key: %s", ctx_exc)
         cache_key = (
             make_cache_key(
                 db_path,
@@ -1993,9 +2041,10 @@ def search_memories(
             if _search_parallel and include_facts:
                 def _fts_worker() -> list:
                     from infra.db import set_include_global
-                    set_include_global(include_global)
-                    conn = connection_pool.get(str(db_path), timeout=10.0, tenant_id=effective_tenant)
+                    conn = None
                     try:
+                        set_include_global(include_global)
+                        conn = connection_pool.get(str(db_path), timeout=10.0, tenant_id=effective_tenant)
                         return _fts_search(
                             conn, fts_query,
                             _retrieval_limit * 10 if _effective_rerank else max(_retrieval_limit * 5, 50),
@@ -2013,13 +2062,15 @@ def search_memories(
                         return []
                     finally:
                         set_include_global(False)
-                        connection_pool.put(conn)
+                        if conn is not None:
+                            connection_pool.put(conn)
 
                 def _kg_worker() -> list:
                     from infra.db import set_include_global
-                    set_include_global(include_global)
-                    conn = connection_pool.get(str(db_path), timeout=10.0, tenant_id=effective_tenant)
+                    conn = None
                     try:
+                        set_include_global(include_global)
+                        conn = connection_pool.get(str(db_path), timeout=10.0, tenant_id=effective_tenant)
                         return _search_kg_facts(
                             conn, fts_query, fact_limit, include_invalid,
                             as_of=as_of,
@@ -2034,7 +2085,8 @@ def search_memories(
                         return []
                     finally:
                         set_include_global(False)
-                        connection_pool.put(conn)
+                        if conn is not None:
+                            connection_pool.put(conn)
 
                 fts_future = _EXECUTOR.submit(_fts_worker)
                 kg_future = _EXECUTOR.submit(_kg_worker)
@@ -2215,11 +2267,21 @@ def search_memories(
                         lookup_ui_state,
                     )
 
-                    _idf = _get_uisi_idf(db, db_path, tenant_id=effective_tenant)
+                    _idf = _get_uisi_idf(
+                        db,
+                        db_path,
+                        tenant_id=effective_tenant,
+                        include_global=include_global,
+                    )
                     _qtoks = [t.lower() for t in re.findall(r"[A-Za-z]{4,}", normalized_query)]
                     if _UI_STATE_QUERY_RE.search(normalized_query.lower()) and _qtoks:
                         _uisi_hits = lookup_ui_state(
-                            db, _qtoks, limit=3, idf=_idf, tenant_id=effective_tenant
+                            db,
+                            _qtoks,
+                            limit=3,
+                            idf=_idf,
+                            tenant_id=effective_tenant,
+                            include_global=include_global,
                         )
                         for _h in reversed(_uisi_hits):
                             _uid = f"uistate_{_h['traj_id']}_{_h['step']}"
@@ -2384,7 +2446,8 @@ def search_memories(
             try:
                 results_to_display = _temporal_compare(
                     db, results_to_display, query, _retrieval_limit,
-                    repo_filter=repo_filter, as_of=as_of, tenant_id=tenant_id, project=_project_filter,
+                    repo_filter=repo_filter, as_of=as_of, tenant_id=effective_tenant,
+                    project=_project_filter, include_global=include_global,
                 )
             except Exception as _tc_exc:
                 _phase_inc("search.temporal_compare", _tc_exc)
@@ -2397,7 +2460,8 @@ def search_memories(
         try:
             results_to_display = _counting_phase(
                 db, results_to_display, query, _retrieval_limit,
-                repo_filter=repo_filter, tenant_id=tenant_id, project=_project_filter,
+                repo_filter=repo_filter, tenant_id=effective_tenant,
+                project=_project_filter, include_global=include_global,
             )
         except Exception as _cnt_exc:
             _phase_inc("search.counting", _cnt_exc)
@@ -2410,7 +2474,8 @@ def search_memories(
         try:
             results_to_display = _conjoint_entity_phase(
                 db, results_to_display, query, _retrieval_limit,
-                tenant_id=tenant_id, project=_project_filter,
+                tenant_id=effective_tenant, project=_project_filter,
+                include_global=include_global,
             )
         except Exception as _conj_exc:
             _phase_inc("search.conjoint_entity", _conj_exc)
@@ -2668,7 +2733,12 @@ def search_memories(
         try:
             from infra._lazy_imports import get_config as _crdt_chk_cfg
             if getattr(_crdt_chk_cfg(), "crdt_enabled", False) and result_items:
-                _check_crdt_staleness(db, result_items[:5], tenant_id=effective_tenant)
+                _check_crdt_staleness(
+                    db,
+                    result_items[:5],
+                    tenant_id=effective_tenant,
+                    include_global=include_global,
+                )
         except Exception as _crdt_chk_exc:
             logger.debug("CRDT staleness check skipped: %s", _crdt_chk_exc)
 

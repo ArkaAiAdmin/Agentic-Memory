@@ -80,10 +80,7 @@ class TestWave2DSecurityAndIdeContract(unittest.TestCase):
                 "VALUES (?, ?, ?, ?, '[]', '{}', datetime('now'), datetime('now'), 0)",
                 (note_id, content, category, tenant_id),
             )
-            conn.execute(
-                "INSERT INTO memories_fts (id, content, tags, category) VALUES (?, ?, '', ?)",
-                (note_id, content, category),
-            )
+            # memories_ai trigger automatically indexes the inserted row into memories_fts.
             conn.commit()
         finally:
             conn.close()
@@ -150,6 +147,10 @@ class TestWave2DSecurityAndIdeContract(unittest.TestCase):
     def test_ide009_belief_pin_honors_false(self) -> None:
         self._seed_note("belief/pinned-test", "testing unpin", category="belief")
 
+        st_403, _ = self._req("POST", "/api/v1/beliefs/belief%2Fpinned-test/pin", {"pinned": True})
+        self.assertEqual(st_403, 403)
+
+        self._grant_agent_admin()
         st_on, data_on = self._req("POST", "/api/v1/beliefs/belief%2Fpinned-test/pin", {"pinned": True})
         self.assertEqual(st_on, 200, data_on)
         self.assertTrue(data_on.get("pinned"))
@@ -162,6 +163,7 @@ class TestWave2DSecurityAndIdeContract(unittest.TestCase):
         self.assertEqual(st_bad, 400)
 
     def test_f026_read_search_does_not_block_on_db_lock_and_skips_jwt_on_static(self) -> None:
+        self._grant_agent_admin()
         self._seed_note("lessons/lock-free", "lockfree search probe qzw771")
         # Hold _db_lock from another thread; GET/POST search must still complete!
         self.server._db_lock.acquire()
@@ -181,6 +183,12 @@ class TestWave2DSecurityAndIdeContract(unittest.TestCase):
 
         self.assertIn("get", result_box)
         self.assertIn("post", result_box)
+        self.assertEqual(result_box["get"][0], 200, result_box["get"][1])
+        self.assertEqual(result_box["post"][0], 200, result_box["post"][1])
+        get_ids = [r.get("id") for r in result_box["get"][1].get("results", [])]
+        post_ids = [r.get("id") for r in result_box["post"][1].get("results", [])]
+        self.assertIn("lessons/lock-free", get_ids)
+        self.assertIn("lessons/lock-free", post_ids)
 
         # Static token auth must not invoke JWT verification DB lookup.
         with patch("infra.authlib_sso.verify_token") as mock_verify:
@@ -189,6 +197,7 @@ class TestWave2DSecurityAndIdeContract(unittest.TestCase):
         mock_verify.assert_not_called()
 
     def test_sec017_fp013_query_rejects_trailing_newline_and_uses_no_raw_interpolation(self) -> None:
+        self._grant_agent_admin()
         api_src = (INSTALL_DIR / "infra" / "api_server.py").read_text(encoding="utf-8")
         self.assertNotIn("WHERE tenant_id = '{tenant_id}'", api_src)
 
@@ -217,6 +226,7 @@ class TestWave2DSecurityAndIdeContract(unittest.TestCase):
         self.assertEqual(captured[0][1], 400)
 
     def test_f036_masked_errors_negative_cl_secure_cookie_private_discovery_and_b011(self) -> None:
+        self._grant_agent_admin()
         # SEC-012: 500 error responses must not expose raw exception text or secret paths.
         secret_leak = "".join(("sk", "-ant-api03-", "SUPERSECRET")) + " /Users/private/secret.db"
         with patch.object(MemoryClient, "stats", side_effect=RuntimeError(secret_leak)):
@@ -266,10 +276,33 @@ class TestWave2DSecurityAndIdeContract(unittest.TestCase):
                 r_https.read()
                 self.assertEqual(r_https.status, 200)
                 set_cookie = r_https.getheader("Set-Cookie", "")
-                self.assertIn("Secure", set_cookie)
+                # F18: X-Forwarded-Proto is ignored unless trust_proxy=True.
+                self.assertNotIn("Secure", set_cookie)
                 self.assertIn("HttpOnly", set_cookie)
             finally:
                 conn2.close()
+
+            self.server.trust_proxy = True
+            conn3 = http.client.HTTPConnection("127.0.0.1", self.server.port, timeout=5)
+            try:
+                payload = json.dumps({"token": self.token}).encode("utf-8")
+                conn3.request(
+                    "POST",
+                    "/api/v1/auth/login",
+                    body=payload,
+                    headers={
+                        "Content-Type": "application/json",
+                        "Content-Length": str(len(payload)),
+                        "X-Forwarded-Proto": "https",
+                    },
+                )
+                r_proxy = conn3.getresponse()
+                r_proxy.read()
+                self.assertEqual(r_proxy.status, 200)
+                self.assertIn("Secure", r_proxy.getheader("Set-Cookie", ""))
+            finally:
+                conn3.close()
+                self.server.trust_proxy = False
         finally:
             self.server.stop()
 
@@ -292,8 +325,26 @@ class TestWave2DSecurityAndIdeContract(unittest.TestCase):
             tenant_id="default",
             api_base="http://169.254.169.254/latest/meta-data",
         )
-        st_ssrf, _ = self._req("GET", "/gateway/dep-ssrf/api/v1/memories")
+        self._grant_agent_admin()
+        conn = sqlite3.connect(str(self.db_path))
+        try:
+            conn.execute(
+                "INSERT OR IGNORE INTO roles (id, name, tenant_id, description) "
+                "VALUES ('r-w2d-ops', 'ops:reader', 'default', '')"
+            )
+            conn.execute(
+                "INSERT OR IGNORE INTO policies (role_id, resource, action) VALUES ('r-w2d-ops', 'ops', 'read')"
+            )
+            conn.execute(
+                "INSERT OR IGNORE INTO role_bindings (principal_id, role_id, granted_at, granted_by) "
+                "VALUES ('wave2d-agent', 'r-w2d-ops', datetime('now'), 'test')"
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        st_ssrf, data_ssrf = self._req("GET", "/gateway/dep-ssrf/api/v1/memories")
         self.assertEqual(st_ssrf, 403)
+        self.assertIn("SSRF", json.dumps(data_ssrf))
 
         # Health endpoint caches belief_assertions schema flags after first call.
         st1, _ = self._req("GET", "/health")

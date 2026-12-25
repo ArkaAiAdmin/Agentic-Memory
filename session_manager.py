@@ -194,18 +194,12 @@ def _scrub_metadata(d: Optional[dict]) -> dict:
 
 
 def _resolve_session_db_path(db_path: Optional[Path] = None) -> str:
-    """Resolve session DB path honoring explicit args, env overrides, and canonical App Support."""
+    """Resolve session DB path via the shared canonical resolver in infra.config."""
+    from infra.config import resolve_canonical_db_path
+
     if db_path is not None:
         return str(db_path)
-    env_db = os.environ.get("MEMORY_DB_PATH")
-    if env_db:
-        return env_db
-    env_base = os.environ.get("AGENTIC_MEMORY_BASE")
-    if env_base:
-        return str((Path(env_base).expanduser() / "memory.db").resolve())
-    from infra.config import get_config
-
-    return str(get_config().db_path)
+    return str(resolve_canonical_db_path())
 
 
 def _mark_audit_pending(

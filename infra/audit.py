@@ -208,14 +208,20 @@ _AUDIT_BACKLOG_MAX_ROWS = 50_000
 
 
 def _requeue_audit_rows(rows: list) -> None:
-    """Re-enqueue failed rows for the next flush attempt (bounded)."""
+    """Re-enqueue failed rows for the next flush attempt (bounded).
+
+    Re-queued rows are already counted in ``_PENDING``, so only overflow
+    drops adjust the pending counter downward.
+    """
     with _PENDING_COND:
         global _PENDING
-        overflow = max(0, _PENDING + len(rows) - _AUDIT_BACKLOG_MAX_ROWS)
+        overflow = max(0, _PENDING - _AUDIT_BACKLOG_MAX_ROWS)
         if overflow:
-            logger.error("audit backlog overflow: dropping %d oldest rows", overflow)
-            rows = rows[overflow:]
-        _PENDING += len(rows)
+            drop_n = min(overflow, len(rows))
+            logger.error("audit backlog overflow: dropping %d oldest rows", drop_n)
+            rows = rows[drop_n:]
+            _PENDING -= drop_n
+            _PENDING_COND.notify_all()
     for row in rows:
         _AUDIT_QUEUE.put(row)
 
@@ -281,6 +287,7 @@ def _flush_audit_rows(rows: list) -> int:
         except Exception as e:
             if not Path(db_path).exists() and not Path(db_path).parent.exists():
                 logger.debug("audit flush discarded for deleted db %s: %s", db_path, e)
+                written += len(batch)
             else:
                 logger.warning(
                     "audit flush failed for %s (%d rows retained for retry, not dropped): %s",

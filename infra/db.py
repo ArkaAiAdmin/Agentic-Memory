@@ -80,7 +80,21 @@ def set_include_global(enabled: bool) -> None:
     _tenant_local.include_global = bool(enabled)
 
 
-def _setup_tenant_view(conn: Any, tenant_id: str) -> None:
+def _validate_db_path(path: Any) -> str:
+    """Reject None, empty, or literal 'None' DB paths before sqlite3.connect."""
+    if path is None:
+        raise ValueError("Refusing to open SQLite database for db_path=None")
+    s = str(path).strip()
+    if not s:
+        raise ValueError("Refusing to open SQLite database for empty db_path")
+    if s == ":memory:":
+        return s
+    if s == "None" or Path(s).name == "None":
+        raise ValueError(f"Refusing to open SQLite database for invalid db_path: {path!r}")
+    return str(path)
+
+
+def _setup_tenant_view(conn: Any, tenant_id: str, *, fail_closed: bool | None = None) -> None:
     """Register tenant_id() UDF and create the tenant_memories view.
 
     Creates an INSTEAD OF UPDATE trigger so that helpers like
@@ -92,6 +106,11 @@ def _setup_tenant_view(conn: Any, tenant_id: str) -> None:
     memories, never another tenant's private rows.
     """
     effective_tenant = str(tenant_id or "default")
+    should_fail_closed = (
+        fail_closed
+        if fail_closed is not None
+        else (os.environ.get("MEMORY_AUTH_MODE", "").strip().lower() == "closed")
+    )
     try:
         conn.create_function("tenant_id", 0, lambda: effective_tenant)
         conn.create_function("is_global", 0, lambda: int(get_include_global()))
@@ -135,6 +154,8 @@ def _setup_tenant_view(conn: Any, tenant_id: str) -> None:
             type(conn).__name__,
             exc,
         )
+        if should_fail_closed:
+            raise
 
 __all__ = [
     "connection_pool",
@@ -158,13 +179,14 @@ class _ConnectionPool:
         if max_size is None:
             max_size = int(os.environ.get("MEMORY_DB_POOL_SIZE", "24"))
         self._lock = threading.Lock()
-        self._pool: dict[tuple[str, int], sqlite3.Connection] = {}
+        self._pool: dict[tuple[str, int, str], sqlite3.Connection] = {}
         self._pooled_ids: set[int] = set()
         self._max_size = max_size
-        self._lru: deque[tuple[str, int]] = deque()
+        self._lru: deque[tuple[str, int, str]] = deque()
         self._migrated: set[tuple[str, int]] = set()  # (db_path, conn_id) pairs with full schema
-        self._depth: dict[tuple[str, int], int] = {}
-        self._tenant_stack: dict[tuple[str, int], list[str]] = {}
+        self._depth: dict[tuple[str, int, str], int] = {}
+        self._tenant_stack: dict[tuple[str, int, str], list[str]] = {}
+        self._active_by_path_thread: dict[tuple[str, int], list[str]] = {}
         self._migration_locks: dict[str, threading.Lock] = {}
         self._migration_locks_lock = threading.Lock()
         # 2026-06-26 fix: track the inode each connection was opened
@@ -173,7 +195,7 @@ class _ConnectionPool:
         # lived daemons would otherwise keep pointing at the old
         # inode forever. get() compares the stored inode against the
         # current st_ino and evicts + reopens on mismatch.
-        self._inodes: dict[tuple[str, int], int] = {}
+        self._inodes: dict[tuple[str, int, str], int] = {}
         # Intra-process serialization is handled by per-thread connection
         # keys in the pool; inter-process serialization uses flock files.
         self._reval_thread = threading.Thread(target=self._revalidate_loop, daemon=True)
@@ -230,7 +252,7 @@ class _ConnectionPool:
         except OSError:
             return 0
 
-    def _inode_mismatch(self, key: tuple[str, int], conn: AnyConnection) -> bool:
+    def _inode_mismatch(self, key: tuple[str, int, str], conn: AnyConnection) -> bool:
         """True if *conn*'s stored inode no longer matches the current file.
 
         A mismatch means the on-disk file was replaced (e.g. via
@@ -238,7 +260,7 @@ class _ConnectionPool:
         for the old inode but is stale relative to the live data.
         """
         stored = self._inodes.get(key)
-        if stored is None:
+        if not stored:
             return False
         current = self._inode_of(key[0])
         if current == 0:
@@ -374,6 +396,9 @@ class _ConnectionPool:
             self._migrated.clear()
             self._lru.clear()
             self._depth.clear()
+            self._inodes.clear()
+            self._tenant_stack.clear()
+            self._active_by_path_thread.clear()
         self._close_journal_conns()
 
     def _ensure_full_schema(self, conn: AnyConnection) -> None:
@@ -449,26 +474,63 @@ class _ConnectionPool:
             except Exception as exc:
                 logger.warning("db: schema ensure_failed: %s", exc)
 
-    def get(self, path: str, timeout: float = 30.0, tenant_id: str | None = None) -> sqlite3.Connection:
-        """Return a live connection for *path*, creating one if needed.
-
-        Connections are keyed by ``(path, thread_ident)`` so different
-        threads always get separate connections. Within the same thread,
-        repeated calls return the same connection — callers must
-        ``put()`` it back before calling ``get()`` again for the same
-        path.
-        """
-        current_thread = threading.current_thread().ident or 0
-        key = (path, current_thread)
+    def _evict_and_close_conn(self, key: tuple[str, int, str], conn: AnyConnection) -> None:
+        """Close and purge a connection from all pool bookkeeping structures."""
+        conn_id = id(conn)
         with self._lock:
+            if self._pool.get(key) is conn:
+                self._pool.pop(key, None)
+            self._depth.pop(key, None)
+            self._inodes.pop(key, None)
+            self._tenant_stack.pop(key, None)
+            self._pooled_ids.discard(conn_id)
+            self._migrated.discard((key[0], conn_id))
+            try:
+                self._lru.remove(key)
+            except ValueError:
+                pass
+            pt_key = (key[0], key[1])
+            active = self._active_by_path_thread.get(pt_key)
+            if active:
+                try:
+                    active.remove(key[2])
+                except ValueError:
+                    pass
+                if not active:
+                    self._active_by_path_thread.pop(pt_key, None)
+        try:
+            conn.close()
+        except Exception as close_exc:
+            logger.warning("db: connection close_failed during eviction: %s", close_exc)
+
+    def get(self, path: str, timeout: float = 30.0, tenant_id: str | None = None) -> sqlite3.Connection:
+        """Return a live connection for *(path, thread, tenant_id)*, creating one if needed.
+
+        Connections are keyed by ``(path, thread_ident, effective_tenant)`` so
+        different threads AND concurrent cross-tenant checkouts on the same
+        thread always receive separate isolated connections without mutating
+        an outer caller's live ``tenant_memories`` view.
+        """
+        path = _validate_db_path(path)
+        current_thread = threading.current_thread().ident or 0
+        pt_key = (path, current_thread)
+        bind_conn: sqlite3.Connection | None = None
+        bind_tenant: str = "default"
+        key: tuple[str, int, str]
+
+        with self._lock:
+            if tenant_id is not None and str(tenant_id).strip():
+                effective_tenant = str(tenant_id).strip()
+            else:
+                active = self._active_by_path_thread.get(pt_key)
+                effective_tenant = active[-1] if active else "default"
+            key = (path, current_thread, effective_tenant)
+
             conn = self._pool.get(key)
             if conn is not None:
                 prev_depth = self._depth.get(key, 0)
                 self._depth[key] = prev_depth + 1
                 conn_id = id(conn)
-                # B17 fix: remove any prior occurrence of this key to keep
-                # the deque bounded; previous behaviour appended without
-                # removing, slowly leaking memory in long-lived daemons.
                 try:
                     self._lru.remove(key)
                 except ValueError:
@@ -476,32 +538,26 @@ class _ConnectionPool:
                 self._lru.append(key)
                 try:
                     conn.execute("SELECT 1")
-                except Exception:
+                except Exception as stale_exc:
                     logger.warning(
-                        "db: connection stale_detected during pool get, closing"
+                        "db: connection stale_detected during pool get, closing: %s",
+                        stale_exc,
                     )
                     try:
                         conn.close()
-                    except Exception:
+                    except Exception as close_exc:
                         logger.warning(
-                            "db: connection stale_close_failed during pool get"
+                            "db: connection stale_close_failed during pool get: %s",
+                            close_exc,
                         )
-                        pass
                     self._pooled_ids.discard(conn_id)
+                    self._migrated.discard((path, conn_id))
                     self._pool.pop(key, None)
                     self._depth.pop(key, None)
                     self._inodes.pop(key, None)
                     self._tenant_stack.pop(key, None)
                 else:
-                    # 2026-06-26: also evict if the on-disk inode changed
-                    # (e.g. rebuild_index.py os.replace()'d the db file).
-                    # The old conn is still valid for the old inode, but
-                    # it's stale relative to the live data — writes
-                    # through it would never reach the new file.
-                    # Rule 2: a missing path (deleted db file) also means
-                    # stale — the conn holds an FD into the unlinked
-                    # inode; reopen against the path.
-                    if self._inode_mismatch(key, conn) or not os.path.exists(path):
+                    if self._inode_mismatch(key, conn) or (path != ":memory:" and not os.path.exists(path)):
                         logger.warning(
                             "memory.db inode changed under pooled connection "
                             "(%s) — reopening against new file",
@@ -509,127 +565,120 @@ class _ConnectionPool:
                         )
                         try:
                             conn.close()
-                        except Exception:
-                            pass
+                        except Exception as close_exc:
+                            logger.warning("db: inode_evict close_failed: %s", close_exc)
                         self._pooled_ids.discard(conn_id)
+                        self._migrated.discard((path, conn_id))
                         self._pool.pop(key, None)
                         self._depth.pop(key, None)
                         self._inodes.pop(key, None)
                         self._tenant_stack.pop(key, None)
                     else:
+                        self._active_by_path_thread.setdefault(pt_key, []).append(effective_tenant)
                         if prev_depth == 0:
-                            # Idle connection reuse: always bind tenant view
-                            # (fail-closed to 'default' when tenant_id is None).
-                            effective_tenant = str(tenant_id or "default")
+                            # Idle connection reuse: bind tenant view outside self._lock.
                             self._tenant_stack[key] = [effective_tenant]
-                            _setup_tenant_view(conn, effective_tenant)
+                            bind_conn = conn
+                            bind_tenant = effective_tenant
                         else:
-                            # Re-entrant nested checkout on the same thread:
-                            # push/restore so inner put() restores the outer tenant.
-                            stack = self._tenant_stack.setdefault(key, [])
-                            if tenant_id is not None:
-                                effective_tenant = str(tenant_id)
-                                stack.append(effective_tenant)
-                                _setup_tenant_view(conn, effective_tenant)
-                            else:
-                                active_tenant = stack[-1] if stack else "default"
-                                stack.append(active_tenant)
-                        return conn
-            # Reuse an idle connection from another thread holding the same path
-            for other_key in list(self._pool):
-                if other_key[0] == path and self._depth.get(other_key, 0) == 0:
-                    candidate = self._pool.pop(other_key)
-                    self._depth.pop(other_key, None)
-                    self._inodes.pop(other_key, None)
-                    self._tenant_stack.pop(other_key, None)
-                    try:
-                        self._lru.remove(other_key)
-                    except ValueError:
-                        pass
-                    # Validate candidate connection
-                    stale = False
-                    try:
-                        candidate.execute("SELECT 1")
-                    except Exception:
-                        stale = True
-                    if not stale and (self._inode_mismatch(other_key, candidate) or not os.path.exists(path)):
-                        stale = True
+                            # Same-tenant re-entrant checkout: keep existing view intact.
+                            self._tenant_stack.setdefault(key, []).append(effective_tenant)
+                            return conn
 
-                    if stale:
+            if bind_conn is None:
+                # Reuse an idle connection holding the same path (any thread/tenant key).
+                for other_key in list(self._pool):
+                    if other_key[0] == path and self._depth.get(other_key, 0) == 0:
+                        candidate = self._pool.pop(other_key)
+                        cand_inode = self._inodes.pop(other_key, None)
+                        self._depth.pop(other_key, None)
+                        self._tenant_stack.pop(other_key, None)
                         try:
-                            candidate.close()
-                        except Exception:
+                            self._lru.remove(other_key)
+                        except ValueError:
                             pass
-                        self._pooled_ids.discard(id(candidate))
-                        continue
+                        stale = False
+                        try:
+                            candidate.execute("SELECT 1")
+                        except Exception:
+                            stale = True
+                        current_inode = self._inode_of(path) if not stale else 0
+                        if not stale and (
+                            (cand_inode and current_inode and cand_inode != current_inode)
+                            or (path != ":memory:" and not os.path.exists(path))
+                        ):
+                            stale = True
+                        if stale:
+                            try:
+                                candidate.close()
+                            except Exception as close_exc:
+                                logger.warning("db: stale candidate close_failed: %s", close_exc)
+                            self._pooled_ids.discard(id(candidate))
+                            self._migrated.discard((path, id(candidate)))
+                            continue
 
-                    # Re-assign valid candidate connection to current key
-                    self._pool[key] = candidate
-                    self._depth[key] = 1
-                    self._inodes[key] = self._inode_of(path)
-                    self._lru.append(key)
-                    t_id = str(tenant_id or "default")
-                    self._tenant_stack[key] = [t_id]
-                    _setup_tenant_view(candidate, t_id)
-                    return candidate
-            self._evict_lru()
-            conn = sqlite3.connect(path, timeout=timeout, check_same_thread=False)
-            conn.execute("PRAGMA journal_mode=WAL")
-            conn.execute(f"PRAGMA busy_timeout={int(timeout * 1000)}")
-            conn.execute("PRAGMA foreign_keys=ON")
-            # synchronous=NORMAL trades a small durability window for ~2x
-            # write throughput.  With WAL mode, data is fsynced to the WAL
-            # on each transaction commit; NORMAL skips the second sync on
-            # checkpoint.  Risk: a power loss between checkpoint and the
-            # second sync may lose up to one checkpoint worth of writes.
-            # FULL would eliminate that window but halve write throughput.
-            conn.execute("PRAGMA synchronous=NORMAL")
-            conn.execute("PRAGMA wal_autocheckpoint=500")
-            # S4.1 (2026-06-23): apply mmap_size from config. The
-            # value 0 disables mmap (SQLite default).  The value
-            # is bytes. If requested mmap exceeds available
-            # virtual memory, the kernel may map partially and
-            # SQLite will silently fall back; that's acceptable.
-            # We log the configured value for the operator to see
-            # in cron logs.
-            mmap_bytes = _resolve_mmap_size()
-            if mmap_bytes > 0:
+                        self._pool[key] = candidate
+                        self._depth[key] = 1
+                        self._inodes[key] = current_inode or cand_inode or self._inode_of(path)
+                        self._lru.append(key)
+                        self._tenant_stack[key] = [effective_tenant]
+                        self._active_by_path_thread.setdefault(pt_key, []).append(effective_tenant)
+                        bind_conn = candidate
+                        bind_tenant = effective_tenant
+                        break
+
+            if bind_conn is None:
+                self._evict_lru()
+                conn = sqlite3.connect(path, timeout=timeout, check_same_thread=False)
+                conn.execute("PRAGMA journal_mode=WAL")
+                conn.execute(f"PRAGMA busy_timeout={int(timeout * 1000)}")
+                conn.execute("PRAGMA foreign_keys=ON")
+                conn.execute("PRAGMA synchronous=NORMAL")
+                conn.execute("PRAGMA wal_autocheckpoint=500")
+                mmap_bytes = _resolve_mmap_size()
+                if mmap_bytes > 0:
+                    try:
+                        conn.execute(f"PRAGMA mmap_size={int(mmap_bytes)}")
+                    except sqlite3.OperationalError as e:
+                        logger.debug(
+                            "mmap_size=%d not applied for %s: %s",
+                            mmap_bytes,
+                            path,
+                            e,
+                        )
+                self._pool[key] = conn
+                self._depth[key] = 1
+                self._inodes[key] = self._inode_of(path)
+                conn_id = id(conn)
+                self._pooled_ids.add(conn_id)
                 try:
-                    conn.execute(f"PRAGMA mmap_size={int(mmap_bytes)}")
-                except sqlite3.OperationalError as e:
-                    logger.debug(
-                        "mmap_size=%d not applied for %s: %s",
-                        mmap_bytes,
-                        path,
-                        e,
-                    )
-            self._pool[key] = conn
-            self._depth[key] = 1
-            self._inodes[key] = self._inode_of(path)
-            conn_id = id(conn)
-            self._pooled_ids.add(conn_id)
-            # B17 fix: remove any prior occurrence of this key to keep
-            # the deque bounded.
-            try:
-                self._lru.remove(key)
-            except ValueError:
-                pass
-            self._lru.append(key)
-        # Run full schema outside the lock (migrations are idempotent)
-        self._ensure_full_schema(conn)
+                    self._lru.remove(key)
+                except ValueError:
+                    pass
+                self._lru.append(key)
+                self._tenant_stack[key] = [effective_tenant]
+                self._active_by_path_thread.setdefault(pt_key, []).append(effective_tenant)
+                bind_conn = conn
+                bind_tenant = effective_tenant
+                is_new_conn = True
+            else:
+                is_new_conn = False
 
-        # Bind tenant_id and configure view routing
-        t_id = str(tenant_id or "default")
-        with self._lock:
-            if self._pool.get(key) is conn:
-                self._tenant_stack[key] = [t_id]
-        _setup_tenant_view(conn, t_id)
-
-        return conn
+        # Run full schema & tenant view DDL outside self._lock; fail closed on view error.
+        if is_new_conn:
+            self._ensure_full_schema(bind_conn)
+        try:
+            _setup_tenant_view(bind_conn, bind_tenant, fail_closed=True)
+        except Exception:
+            self._evict_and_close_conn(key, bind_conn)
+            raise
+        return bind_conn
 
     def put(self, conn: AnyConnection) -> None:
-        """Return a pooled connection for reuse. Resets tenant view on idle return."""
+        """Return a pooled connection for reuse. Resets tenant view outside lock on idle return."""
         conn_id = id(conn)
+        reset_key: tuple[str, int, str] | None = None
+        reset_inode: int = 0
         with self._lock:
             key = None
             for k, v in self._pool.items():
@@ -638,44 +687,82 @@ class _ConnectionPool:
                     break
             if key is not None:
                 d = self._depth.get(key, 0)
+                pt_key = (key[0], key[1])
+                active = self._active_by_path_thread.get(pt_key)
+                if active:
+                    try:
+                        active.remove(key[2])
+                    except ValueError:
+                        pass
+                    if not active:
+                        self._active_by_path_thread.pop(pt_key, None)
                 if d > 1:
                     self._depth[key] = d - 1
                     stack = self._tenant_stack.get(key)
                     if stack:
-                        popped = stack.pop()
-                        restore_tenant = stack[-1] if stack else "default"
-                        if restore_tenant != popped:
-                            _setup_tenant_view(conn, restore_tenant)
+                        stack.pop()
                     return
-                self._depth[key] = 0
+                # Detach from pool while resetting tenant view outside self._lock
+                # so no other thread can observe a stale tenant binding.
+                self._pool.pop(key, None)
+                self._depth.pop(key, None)
                 self._tenant_stack.pop(key, None)
+                reset_inode = self._inodes.pop(key, 0)
+                try:
+                    self._lru.remove(key)
+                except ValueError:
+                    pass
+                reset_key = key
             if conn_id not in self._pooled_ids:
                 try:
                     conn.close()
-                except Exception:
-                    logger.warning("db: connection non_pooled_close_failed during put")
-                self._migrated.discard(key)
+                except Exception as close_exc:
+                    logger.warning("db: connection non_pooled_close_failed during put: %s", close_exc)
+                if reset_key is not None:
+                    self._migrated.discard((reset_key[0], conn_id))
                 return
-            try:
-                conn.execute("SELECT 1")
-            except Exception:
-                logger.warning("db: connection stale_detected during pool put, closing")
+
+        if reset_key is None:
+            return
+
+        try:
+            conn.execute("SELECT 1")
+        except Exception as stale_exc:
+            logger.warning("db: connection stale_detected during pool put, closing: %s", stale_exc)
+            self._evict_and_close_conn(reset_key, conn)
+            return
+
+        # Reset tenant view/context before the connection becomes idle;
+        # evict and close on failure so a stale tenant binding can never leak.
+        try:
+            _setup_tenant_view(conn, "default", fail_closed=True)
+        except Exception as reset_exc:
+            logger.error(
+                "db: tenant view reset failed during put for %s — evicting connection: %s",
+                reset_key[0],
+                reset_exc,
+            )
+            self._evict_and_close_conn(reset_key, conn)
+            return
+
+        with self._lock:
+            if (
+                reset_key in self._pool
+                or len(self._pool) >= self._max_size
+                or not isinstance(conn, sqlite3.Connection)
+            ):
+                # Slot already replaced or pool full: close cleanly.
+                self._pooled_ids.discard(conn_id)
+                self._migrated.discard((reset_key[0], conn_id))
                 try:
                     conn.close()
-                except Exception:
-                    logger.warning("db: connection stale_close_failed during pool put")
-                self._pooled_ids.discard(conn_id)
-                self._migrated.discard(key)
-                for k, v in list(self._pool.items()):
-                    if v is conn:
-                        self._pool.pop(k, None)
-                        self._depth.pop(k, None)
-                        self._inodes.pop(k, None)
-                        self._tenant_stack.pop(k, None)
-                        break
+                except Exception as close_exc:
+                    logger.warning("db: connection close_failed returning reset conn: %s", close_exc)
                 return
-            # Reset tenant view/context before the connection becomes idle.
-            _setup_tenant_view(conn, "default")
+            self._pool[reset_key] = conn
+            self._depth[reset_key] = 0
+            self._inodes[reset_key] = reset_inode or self._inode_of(reset_key[0])
+            self._lru.append(reset_key)
 
     def close(self, path: str) -> None:
         """Close and remove the pooled connection for *path*."""
@@ -717,6 +804,7 @@ class _ConnectionPool:
             self._lru.clear()
             self._inodes.clear()
             self._tenant_stack.clear()
+            self._active_by_path_thread.clear()
         self._close_journal_conns()
 
     def get_state(self) -> dict:
@@ -907,27 +995,26 @@ def _maybe_checkpoint_on_startup(path: Path) -> None:
         pass
 
 
-def get_db_connection(db_path: str | Path, timeout: float = 10.0) -> Any:
+def get_db_connection(
+    db_path: str | Path,
+    timeout: float = 10.0,
+    tenant_id: str | None = None,
+) -> Any:
     """Get a connection from the pool for *db_path*.
 
     Returns the connection object; the caller is responsible for
     calling ``safe_close_db()`` when done.
 
-    Detects the current agent context and passes its tenant_id to the
-    pool so the tenant_memories TEMP VIEW filters correctly.
+    Resolves tenant_id from *tenant_id* or agent context (never conflating
+    agent_id with tenant_id) and passes it to the pool so tenant_memories
+    filters correctly.
     """
     from infra._lazy_imports import connection_pool
+    from infra.tenant_query import resolve_tenant_id
 
-    tenant_id = "default"
-    try:
-        from agent_context import get_agent
-
-        ctx = get_agent()
-        if ctx and ctx.agent_id:
-            tenant_id = ctx.agent_id
-    except Exception:
-        pass
-    return connection_pool.get(str(db_path), timeout=timeout, tenant_id=tenant_id)
+    validated_path = _validate_db_path(db_path)
+    resolved_tenant = resolve_tenant_id(None, tenant_id)
+    return connection_pool.get(validated_path, timeout=timeout, tenant_id=resolved_tenant)
 
 
 def safe_close_db(conn: AnyConnection, *, should_commit: bool = True) -> None:
@@ -978,7 +1065,7 @@ def open_db(
 
 
 
-    path = Path(path)
+    path = Path(_validate_db_path(path))
     if str(path) != ":memory:":
         try:
             if not path.exists():
