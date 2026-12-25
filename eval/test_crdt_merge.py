@@ -18,7 +18,8 @@ sys.path.insert(0, str(INSTALL_DIR))
 from infra.memory_common import connection_pool, open_db
 
 import crdt.crdt_merge as crdt_merge
-from crdt.crdt_merge import crdt_save, crdt_sync_all, dominates, concurrent
+from crdt.crdt_merge import crdt_save, crdt_sync_all, dominates
+from crdt.vv_utils import vv_concurrent as concurrent
 
 
 def _fresh_db(name: str) -> Path:

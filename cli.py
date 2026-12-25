@@ -79,9 +79,11 @@ def server_main() -> None:
             )
 
     os.environ.setdefault("MEMORY_DB_PATH", str(db_path))
-    from mcp_surface.mcp_instance import mcp as _mcp_app
-    import mcp_surface.mcp_tools  # noqa: F401
-    import memory_mcp  # noqa: F401
+    import memory_mcp
+
+    # Accessing memory_mcp.mcp ensures logging, [rate_limits], full FP-001 tool
+    # module registration, and ADMIN_TOOLS/DEPRECATED stripping always run.
+    _mcp_app = memory_mcp.mcp
 
     # Start the optional CRDT sync server as a daemon thread.
     # Also started from memory_mcp.py:__main__ for direct python memory_mcp.py execution.

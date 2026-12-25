@@ -82,12 +82,6 @@ def main():
                     session_content[sid] = content
     print(f"  Loaded content for {len(session_content)} sessions from oracle")
 
-    # Also load from cleaned.json which has haystack_session_ids
-    # Build a mapping from session_id to content
-    # The oracle haystack_sessions are indexed by question, not by session_id
-    # We need to match them up
-    with open(str(HERE / "longmemeval_s" / "longmemeval_s_cleaned.json")) as f:
-        json.load(f)
     # Build session_id -> content mapping from oracle
     for q in oracle:
         if "haystack_session_ids" in q and "haystack_sessions" in q:

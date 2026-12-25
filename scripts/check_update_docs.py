@@ -77,14 +77,25 @@ def main() -> int:
         text=True,
     )
     if status.returncode != 0:
-        return 0
+        print(
+            "ERROR: git status failed during Rule 24 doc drift check.\n"
+            + (status.stderr or status.stdout),
+            file=sys.stderr,
+        )
+        return 1
+
+    def _porcelain_path(line: str) -> str:
+        raw = line[3:].strip()
+        if " -> " in raw:
+            raw = raw.split(" -> ", 1)[1].strip()
+        return raw.strip('"').rstrip("/")
+
     changed = [
         ln for ln in status.stdout.splitlines()
-        if len(ln) > 1
+        if len(ln) > 3
         and ln[1] != " "
-        and ln.strip()
         and not ln.startswith(("??", "!!"))
-        and not any(ln.strip().endswith(x) for x in ("ide", "ide/", "scripts/check_update_docs.py"))
+        and _porcelain_path(ln) != "ide"
     ]
     if not changed:
         return 0

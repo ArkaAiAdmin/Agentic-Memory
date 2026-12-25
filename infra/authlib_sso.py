@@ -502,9 +502,7 @@ def _parse_saml_assertion(
             name_id = (nid.text or "").strip()
     if not name_id:
         raise SsoAuthError("SAML assertion missing Subject/NameID")
-    # Issuer
-    issuer_el = _find_first(assertion, "Issuer")
-    (issuer_el.text or "").strip() if issuer_el is not None else ""    # AttributeStatement
+    # AttributeStatement
     attributes: Dict[str, Any] = {}
     attr_stmt = _find_first(assertion, "AttributeStatement")
     email = ""

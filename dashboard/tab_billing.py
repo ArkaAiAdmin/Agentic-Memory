@@ -23,7 +23,6 @@ def render_billing():
         st.error(f"Failed to fetch billing status from API: {e}")
         return
 
-    data.get("deployment", {})
     sub = data.get("subscription")
     plan = data.get("plan", {})
     usage_history = data.get("usage", [])

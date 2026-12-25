@@ -143,7 +143,6 @@ def _solve_binary_precedence(query: str, candidates: list[tuple]) -> str | None:
 
 def _extract_event_phrase_generic(text: str, query: str = "") -> str | None:
     """Extract generic event/activity phrase from a candidate session snippet using natural action grammar."""
-    query.lower()
     _STOP = {"I", "My", "The", "A", "An", "In", "At", "To", "With", "We", "He", "She", "It", "They", "Our", "Your"}
 
     # 1. Dynamically extract target entity noun from query grammar

@@ -115,7 +115,8 @@ class TestAuditRedirectBehavior(TestCase):
         _reset_autosave_state()
 
     def test_audit_slug_writes_to_audits_dir(self) -> None:
-        _call_save_memory(            content="audit-behavior-test-a",
+        _call_save_memory(
+            content="audit-behavior-test-a",
             category="lessons",
             title_slug="audit-load-50",
             db_path=self.db_path,

@@ -122,12 +122,26 @@ def verify_ide_contract() -> None:
             f"IDE contract violation: memory-bridge invokes DEPRECATED tools: {deprecated_overlap}"
         )
 
+    from infra.api_server import _IDE_ADMIN_TOOL_ALLOWLIST
+
+    if IDE_BRIDGE_ADMIN_ALLOWLIST != _IDE_ADMIN_TOOL_ALLOWLIST:
+        raise RuntimeError(
+            "IDE contract violation: IDE_BRIDGE_ADMIN_ALLOWLIST "
+            f"{sorted(IDE_BRIDGE_ADMIN_ALLOWLIST)} != infra.api_server._IDE_ADMIN_TOOL_ALLOWLIST "
+            f"{sorted(_IDE_ADMIN_TOOL_ALLOWLIST)}"
+        )
+
 
 def check_ide_parity(ts_path: Path | None = None) -> tuple[bool, str]:
     """Read-only parity check against IDE toolNames.ts and tool_registry.py."""
     verify_ide_contract()
     target = ts_path or IDE_TOOL_NAMES_PATH
     if not target.is_file():
+        if ts_path is None and (REPO_ROOT / "ide" / "packages").is_dir():
+            return (
+                False,
+                f"ERROR: ide/packages exists but {target} is missing (fail-closed IDE parity check).",
+            )
         return (
             True,
             f"IDE tool contract verified; {target.name} absent (skipped file parity check).",
@@ -180,8 +194,8 @@ def main(argv: list[str] | None = None) -> int:
         print(msg, file=stream)
         return 0 if ok else 1
 
-    ts_path = generate_ts()
     verify_ide_contract()
+    ts_path = generate_ts()
     try:
         rel = ts_path.relative_to(REPO_ROOT)
     except ValueError:

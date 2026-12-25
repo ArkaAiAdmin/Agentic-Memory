@@ -195,7 +195,6 @@ def render_audit():
     p50 = df["latency_ms"].quantile(0.5)
     p95 = df["latency_ms"].quantile(0.95)
     p99 = df["latency_ms"].quantile(0.99)
-    df["has_err"].sum()
     n_tools = df["tool"].nunique()
 
     c1, c2, c3, c4, c5, c6 = st.columns(6)

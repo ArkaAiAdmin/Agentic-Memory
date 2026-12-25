@@ -161,7 +161,6 @@ def _parse_tool_registry() -> dict[str, Any]:
         "admin_count": len(admin_names),
         "deprecated_count": len(deprecated_names),
         "unique_total": unique_total,
-        "core_visible": len(core_names) + 1,
     }
 
 
@@ -284,7 +283,6 @@ def gather() -> dict[str, Any]:
             "admin": tools["admin_count"],
             "deprecated": tools["deprecated_count"],
             "unique_total": tools["unique_total"],
-            "core_visible": tools["core_visible"],
         },
         "core_tool_names": json.dumps(tools["core_names"][:5]) + " ...",
         "test_file_count": test_files,
@@ -383,7 +381,7 @@ def main() -> None:
 
     # Expose per-section timestamps for gen_doc_meta / verify_doc_meta
     ts_path = REPO / "docs" / "_auto_gen_timestamps.json"
-    ts = {k: v for k, v in data.items() if k.startswith("_section_timestamp_")}
+    ts = data.get("auto_gen_section_timestamps", {})
     ts_path.write_text(json.dumps(ts, indent=2) + "\n", encoding="utf-8")
 
 

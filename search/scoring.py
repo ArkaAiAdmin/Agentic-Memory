@@ -51,10 +51,10 @@ _np_mod: Any = None
 def _get_numpy() -> Any:
     """Lazily import numpy only when bandit/SSM scoring actually runs."""
     global _np_mod, HAS_NUMPY
-    if _np_mod is not None:
-        return _np_mod
     if not HAS_NUMPY:
         return None
+    if _np_mod is not None:
+        return _np_mod
     try:
         import numpy as _np
     except ImportError:
@@ -1091,7 +1091,10 @@ def _apply_temporal_ssm_rerank(query, scored_results, as_of=None):
         r[8]=importance, r[10]=last_accessed, r[12]=access_count
     """
     model = _get_ssm_model()
-    if model is None or not scored_results or not HAS_NUMPY:
+    if model is None or not scored_results:
+        return scored_results
+    _np = _get_numpy()
+    if _np is None:
         return scored_results
     now_ts = time.time() if as_of is None else as_of
     q_tokens = set(re.findall(r"\w+", (query or "").lower()))
@@ -1123,10 +1126,6 @@ def _apply_temporal_ssm_rerank(query, scored_results, as_of=None):
                 union = len(q_tokens | c_tokens)
                 query_surprise = 1.0 - (len(q_tokens & c_tokens) / union if union else 0.0)
 
-        _np = _get_numpy()
-        if _np is None:
-            modified.append(r)
-            continue
         q = _ssm_input_vector(access_count, query_surprise, importance, fitness, recency_penalty)
         try:
             model.observe(note_id, _np.array(q, dtype=float), hours_since_access=recency_days * 24.0)

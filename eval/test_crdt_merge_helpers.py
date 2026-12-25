@@ -24,10 +24,10 @@ sys.path.insert(0, str(INSTALL_DIR))
 from crdt.crdt_merge import (
     crdt_sync_all,
     dominates,
-    concurrent,
     merge_vectors,
     parse_version_vector,
 )
+from crdt.vv_utils import vv_concurrent as concurrent
 
 
 def _vv(agent_id: str, count: int) -> str:

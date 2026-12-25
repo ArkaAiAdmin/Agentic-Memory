@@ -410,7 +410,6 @@ def _rerank_results(
         ) = r[:9]
         last_accessed = r[9] if len(r) > 9 else None
         metadata_json = r[10] if len(r) > 10 else None
-        r[11] if len(r) > 11 else 1
         forget_score = r[12] if len(r) > 12 else None
         supersedes = r[13] if len(r) > 13 else None
         # Pre-compute query tokens once for tag matching (Phase 8 optimization)

@@ -120,7 +120,8 @@ class TestTenantIsolationEndToEnd(unittest.TestCase):
 
         with open_db(self.db_path) as conn:
             project_crdt_to_sql(conn, id_a, tenant_id="tenant_A")
-            project_crdt_to_sql(conn, id_b, tenant_id="tenant_B")            # Projecting with cross tenant_id should affect 0 fields
+            project_crdt_to_sql(conn, id_b, tenant_id="tenant_B")
+            # Projecting with cross tenant_id should affect 0 fields
             cross_a = project_crdt_to_sql(conn, id_a, tenant_id="tenant_B")
             self.assertEqual(len(cross_a), 0)
 

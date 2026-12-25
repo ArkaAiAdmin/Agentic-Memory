@@ -88,12 +88,10 @@ def main() -> int:
     # Also enable global scope: detection runs cross-tenant when --tenant
     # is unset, so the resolver must see all tenants too — otherwise
     # non-default-tenant notes error with "note(s) not found".
-    from contextlib import nullcontext
     from infra.db import connection_pool, set_include_global
 
     shared_session = False
     if args.dry_run:
-        nullcontext(None)
         shared_conn = None
     else:
         set_include_global(True)

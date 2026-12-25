@@ -181,7 +181,7 @@ class TestRBACMultiTenant:
         # The grant should succeed (role bindings don't check tenant match)
         # But the effective policies should be empty since the role's policies
         # are in tenant-b's scope
-        _get_policies_for_principal(db_path, "xten-a")        # Since the role is in tenant-b, it may or may not have policies
+        # Since the role is in tenant-b, it may or may not have policies
         # depending on implementation. The key test is that the authorizer
         # should NOT grant cross-tenant access.
         authorizer = _get_authorizer(db_path)

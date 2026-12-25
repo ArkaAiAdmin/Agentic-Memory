@@ -49,7 +49,6 @@ set_benchmark_env()
 
 def generate_adversarial_dataset() -> list[dict]:
     """Generate 20 tough synthetic evaluation cases across 4 hard categories."""
-    []
     # -----------------------------------------------------------------------
     # Track 1: State Collisions & Preference Drift (50+ updates)
     # -----------------------------------------------------------------------
@@ -469,7 +468,6 @@ def run_adversarial_eval() -> dict:
 
     wall_time = time.time() - t_start_wall
     overall_acc = sum(r["score"] for r in results) / len(results) if results else 0
-    sum(latencies) / len(latencies) if latencies else 0
     # Phase 5: Results Aggregation & Verification
     print_stage_banner(5, "Results Aggregation & Verification", f"{len(results)} questions analyzed")
 

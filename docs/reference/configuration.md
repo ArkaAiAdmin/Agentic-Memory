@@ -24,7 +24,7 @@ Agentic Memory is configured via environment variables or `memory.toml`. (Schema
 | `MEMORY_MULTI_AGENT` | `True` | TOML: `features.multi_agent=True` |
 | `MEMORY_NER_SPACY` | `False` | TOML: `features.ner_spacy_enabled=True` |
 | `MEMORY_NEURAL_FORGET_MODE` | `formula` | TOML: `features.neural_forget_mode=learned` |
-| `MEMORY_NEURAL_FORGET_WEIGHTS` | `` |  |
+| `MEMORY_NEURAL_FORGET_WEIGHTS` | `` | TOML: `features.neural_forget_weights=` |
 | `MEMORY_QUALITY_GATES` | `True` | TOML: `features.quality_gates=True` |
 | `MEMORY_SAGA_ENABLED` | `True` | TOML: `features.saga_enabled=True` |
 | `MEMORY_SELF_DIRECTED` | `True` | TOML: `features.self_directed=True` |
@@ -35,7 +35,7 @@ Agentic Memory is configured via environment variables or `memory.toml`. (Schema
 | `MEMORY_SUMMARIZATION` | `True` |  |
 | `MEMORY_TEMPORAL_KG_LLM_TIER` | `light` | TOML: `features.temporal_kg_llm_tier=light` |
 | `MEMORY_TEMPORAL_SSM_ENABLED` | `False` | TOML: `features.temporal_ssm_enabled=True` |
-| `MEMORY_TEMPORAL_SSM_WEIGHTS` | `` |  |
+| `MEMORY_TEMPORAL_SSM_WEIGHTS` | `` | TOML: `features.temporal_ssm_weights=` |
 | `MEMORY_TEMPORAL_TIERS` | `True` | TOML: `features.temporal_tiers=True` |
 | `MEMORY_USER_PROFILE` | `True` | TOML: `features.user_profile=True` |
 | `MEMORY_WRITE_JOURNAL_ENABLED` | `False` | TOML: `features.write_journal=True` |
@@ -58,7 +58,7 @@ Agentic Memory is configured via environment variables or `memory.toml`. (Schema
 | `MEMORY_KG_LLM_FALLBACK_MIN_ENTITIES` | `2` |  |
 | `MEMORY_KNOWLEDGE_GRAPH` | `True` | TOML: `search.knowledge_graph=True` |
 | `MEMORY_LATE_INTERACTION` | `True` |  |
-| `MEMORY_LLM_ALLOW_REMOTE_CODE` | `False` |  |
+| `MEMORY_LLM_ALLOW_REMOTE_CODE` | `False` | TOML: `features.llm_allow_remote_code=False` |
 | `MEMORY_QUERY_CACHE` | `True` | TOML: `search.query_cache=True` |
 | `MEMORY_QUERY_CACHE_MAX` | `128` |  |
 | `MEMORY_QUERY_TYPE_WEIGHTS` | `` |  |
@@ -108,6 +108,7 @@ Agentic Memory is configured via environment variables or `memory.toml`. (Schema
 
 | Variable | Default | Description |
 |----------|---------|-------------|
+| `MEMORY_DEFER_EXPENSIVE` | `True` | TOML: `write.defer_expensive=True` |
 | `MEMORY_SAVE_MAX_CATEGORY_LEN` | `64` |  |
 | `MEMORY_SAVE_MAX_CONTENT_BYTES` | `50000` |  |
 | `MEMORY_SAVE_MAX_SLUG_LEN` | `128` |  |
@@ -303,7 +304,9 @@ user_profile = true                   # MEMORY_USER_PROFILE — personalize reca
 self_directed = true                  # MEMORY_SELF_DIRECTED — self-healing: heartbeat, tier assignment, archive
 adaptive_retention = true             # MEMORY_ADAPTIVE_RETENTION — psi formula + spaced repetition
 neural_forget_mode = "learned"        # MEMORY_NEURAL_FORGET_MODE — "formula" | "learned" | "hybrid"; falls back to formula until trained
+neural_forget_weights = ""            # MEMORY_NEURAL_FORGET_WEIGHTS — optional path to trained neural forget checkpoint
 temporal_ssm_enabled = true           # MEMORY_TEMPORAL_SSM_ENABLED — opt-in; trained weekly by cron/cron_train_temporal_ssm.py. Neutral (no ranking effect) until a checkpoint is written.
+temporal_ssm_weights = ""             # MEMORY_TEMPORAL_SSM_WEIGHTS — optional path to trained temporal SSM checkpoint
 consolidation = true                  # MEMORY_CONSOLIDATION — SHA-256 + n-gram Jaccard dedup, contradiction scan
 quality_gates = true                  # MEMORY_QUALITY_GATES — filter results below relevance threshold
 saga_enabled = true                   # MEMORY_SAGA_ENABLED — transactional save (DB + vec + file)
@@ -311,6 +314,7 @@ temporal_tiers = true                 # MEMORY_TEMPORAL_TIERS — hot/warm/cold 
 crdt_enabled = true                   # MEMORY_CRDT_ENABLED — version vector tracking + conflict resolution on every save
 legacy_note_crdt = false              # MEMORY_LEGACY_NOTE_CRDT — bump legacy note-level version vector on save. Deprecated: per-field CRDT is the source of truth. Warns when enabled.
 llm_extraction = true                # MEMORY_LLM_EXTRACTION — use local LLM for fact/entity extraction (hook subprocesses are excluded automatically)
+llm_allow_remote_code = false         # MEMORY_LLM_ALLOW_REMOTE_CODE — disallow remote code execution when loading HuggingFace models by default
 feature_temporal_kg = true            # MEMORY_TEMPORAL_KG (T8, 2026-06-23) — fact-level temporal KG: event_time extraction, contradiction detection, supersession, edit invalidation. Default ON. Set to false to disable the entire temporal subsystem (reverts to plain fact extraction with no temporal logic).
 feature_temporal_kg_llm = true        # MEMORY_TEMPORAL_KG_LLM (T11, 2026-06-30) — use LLM to score contradiction confidence in [0.0, 1.0]. OFF by default to avoid ~100-500ms per candidate. Set to false to disable LLM scoring and revert to deterministic 1.0.
 temporal_kg_llm_tier = "light"        # MEMORY_TEMPORAL_KG_LLM_TIER — "light" (max_new_tokens=4, threshold=0.5, cheaper) or "heavy" (max_new_tokens=8, threshold=0.7, thorough). Default "light".
@@ -321,6 +325,9 @@ graph_centrality_boost = true         # MEMORY_GRAPH_CENTRALITY_BOOST (Sprint 4,
 graph_communities = true              # MEMORY_GRAPH_COMMUNITIES (Sprint 4, 2026-07-03) — community detection (connected components + Louvain). Default ON. Set to false to disable background community detection tasks.
 graph_evolution_tracking = true       # MEMORY_GRAPH_EVOLUTION_TRACKING (Sprint 4, 2026-07-03) — graph snapshot and evolution diff tracking. Default ON. Set to false to disable snapshot capture.
 ner_spacy_enabled = true              # MEMORY_NER_SPACY — optional spaCy NER augmentation. Requires: pip install agentic-memory[ner] && python -m spacy download en_core_web_trf
+
+[write]
+defer_expensive = true                # MEMORY_DEFER_EXPENSIVE — defer expensive post-save hooks (contradiction/KG) to background worker
 
 [cache]
 fts5_cache = true                     # MEMORY_FTS5_CACHE — LRU result cache for search

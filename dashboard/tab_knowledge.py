@@ -602,7 +602,8 @@ def _render_facts():
         display_f["locked"] = display_f["locked"].apply(lambda x: "\U0001f512" if x else "")
         display_f.columns = ["Subject", "Predicate", "Object", "Confidence", "Mentions", "Locked"]
 
-        st.dataframe(            display_f, use_container_width=True, hide_index=True,
+        st.dataframe(
+            display_f, use_container_width=True, hide_index=True,
             column_config={
                 "Confidence": st.column_config.ProgressColumn("Confidence", min_value=0, max_value=1, format="%.2f"),
                 "Subject": st.column_config.TextColumn("Subject", width="medium"),

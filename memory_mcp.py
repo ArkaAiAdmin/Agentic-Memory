@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """Agentic Memory MCP server entry point with lazy PEP 562 exports.
 
-Heavy subsystems (FastMCP, search_pipeline, save_pipeline, and the 22
-``mcp_surface.mcp_*`` tool-registration modules) are deferred until either
-``memory_mcp.mcp`` / a re-exported attribute is accessed or the module runs
-as ``__main__``. This keeps ``import memory_mcp`` fast and lightweight while
-preserving FP-001 dynamic ``@mcp.tool()`` registration and exact backward-
-compatible attribute identity.
+Heavy subsystems (FastMCP, search_pipeline, save_pipeline, and the dynamically
+discovered ``mcp_surface.mcp_*`` tool-registration modules) are deferred until
+either ``memory_mcp.mcp`` / a re-exported attribute is accessed or the module
+runs as ``__main__``. This keeps ``import memory_mcp`` lightweight while
+preserving FP-001 dynamic ``@mcp.tool()`` registration via ``mcp_surface.mcp_tools``
+and exact backward-compatible attribute identity.
 """
 
 from __future__ import annotations
@@ -16,6 +16,7 @@ import logging
 import os
 import signal
 import sys
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -33,33 +34,20 @@ logger = logging.getLogger(__name__)
 # below so importing memory_mcp never poisons in-process network listeners.
 
 _SEARCH_CACHE_QUERY_MAX = 256
+_init_lock = threading.RLock()
 _configured = False
 _tools_registered = False
 
-# Modules imported for @mcp.tool() registration side effects (FP-001).
-_MCP_TOOL_MODULES: tuple[str, ...] = (
-    "mcp_surface.mcp_verbs",
-    "mcp_surface.mcp_agent",
-    "mcp_surface.mcp_async",
-    "mcp_surface.mcp_crdt",
-    "mcp_surface.mcp_ctr_drift",
-    "mcp_surface.mcp_dashboard",
-    "mcp_surface.mcp_kg",
-    "mcp_surface.mcp_kg_traversal",
-    "mcp_surface.mcp_maintenance",
-    "mcp_surface.mcp_maintenance_ops",
-    "mcp_surface.mcp_metrics",
-    "mcp_surface.mcp_multi_modal",
-    "mcp_surface.mcp_okf",
-    "mcp_surface.mcp_profile",
-    "mcp_surface.mcp_quality",
-    "mcp_surface.mcp_safety",
-    "mcp_surface.mcp_sdk",
-    "mcp_surface.mcp_session",
-    "mcp_surface.mcp_sharing",
-    "mcp_surface.mcp_health",
-    "mcp_surface.mcp_coordination",
-)
+
+def _discover_mcp_tool_modules() -> tuple[str, ...]:
+    """Dynamically discover all ``mcp_surface/mcp_*.py`` tool modules (FP-001)."""
+    tools_dir = Path(__file__).resolve().parent / "mcp_surface"
+    skip = {"mcp_tools", "mcp_instance"}
+    return tuple(
+        f"mcp_surface.{p.stem}"
+        for p in sorted(tools_dir.glob("mcp_*.py"))
+        if p.stem not in skip
+    )
 
 # Map backward-compatible attribute name -> (module_name, attr_name).
 # When attr_name is None, the module itself is returned.
@@ -74,6 +62,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str | None]] = {
     # Shared infrastructure re-exports
     "_bootstrap_path": ("mcp_surface.mcp_common", "_bootstrap_path"),
     "configure_logging": ("infra.memory_common", "configure_logging"),
+    "configure_rate_limits": ("infra.rate_limiter", "configure_rate_limits"),
     "resolve_active_memory_dir": ("infra.infrastructure", "resolve_active_memory_dir"),
     "with_audit": ("infra.infrastructure", "with_audit"),
     "safe_close_db": ("infra.memory_common", "safe_close_db"),
@@ -217,49 +206,59 @@ _LAZY_EXPORTS: dict[str, tuple[str, str | None]] = {
 def _ensure_server_configured() -> None:
     """Configure root logging and per-tool rate limits once on demand."""
     global _configured
-    if _configured:
-        return
-    _configured = True
-    from infra.memory_common import configure_logging
+    with _init_lock:
+        if _configured:
+            return
+        from infra.memory_common import configure_logging
 
-    configure_logging()
-    try:
-        from infra.rate_limiter import configure_rate_limits
+        configure_logging()
+        try:
+            from infra.rate_limiter import configure_rate_limits
 
-        configure_rate_limits()
-    except Exception as exc:
-        logger.info(
-            "rate_limits not configured (no [rate_limits] section or import error): %s",
-            exc,
-        )
+            configure_rate_limits()
+        except Exception as exc:
+            logger.info(
+                "rate_limits not configured (no [rate_limits] section or import error): %s",
+                exc,
+            )
+        _configured = True
 
 
 def _ensure_tools_registered() -> Any:
-    """Lazily initialize FastMCP, register MCP modules (FP-001), and strip ADMIN tools."""
+    """Lazily initialize FastMCP, register all MCP modules (FP-001), and strip ADMIN tools."""
     global _tools_registered
-    _ensure_server_configured()
-    from mcp_surface.mcp_instance import mcp as _mcp
+    with _init_lock:
+        _ensure_server_configured()
+        from mcp_surface.mcp_instance import mcp as _mcp
 
-    if _tools_registered:
+        if _tools_registered:
+            globals()["mcp"] = _mcp
+            return _mcp
+
+        import tool_registry as _tool_registry
+
+        # Single-SSOT dynamic discovery via mcp_surface.mcp_tools ensures every
+        # mcp_surface/mcp_*.py module (including mcp_audit, mcp_memory, mcp_search,
+        # mcp_rebuild, mcp_summarization, mcp_retention, mcp_auth, etc.) registers
+        # before privileged ADMIN/DEPRECATED tools are stripped below.
+        importlib.import_module("mcp_surface.mcp_tools")
+        for mod_name in _discover_mcp_tool_modules():
+            if mod_name not in sys.modules:
+                importlib.import_module(mod_name)
+
+        # Remove deprecated and admin tools from direct MCP surface.
+        # Admin tools remain accessible via the memory_maintenance router.
+        for _admin_name in list(_tool_registry.DEPRECATED) + list(
+            _tool_registry.ADMIN_TOOLS
+        ):
+            try:
+                _mcp.remove_tool(_admin_name)
+            except Exception as exc:
+                logger.debug("skip tool removal: %s (%s)", _admin_name, exc)
+
+        _tools_registered = True
         globals()["mcp"] = _mcp
         return _mcp
-
-    import tool_registry as _tool_registry
-
-    for mod_name in _MCP_TOOL_MODULES:
-        importlib.import_module(mod_name)
-
-    # Remove deprecated and admin tools from direct MCP surface.
-    # Admin tools remain accessible via the memory_maintenance router.
-    for _admin_name in list(_tool_registry.DEPRECATED) + list(_tool_registry.ADMIN_TOOLS):
-        try:
-            _mcp.remove_tool(_admin_name)
-        except Exception as exc:
-            logger.debug("skip tool removal: %s (%s)", _admin_name, exc)
-
-    _tools_registered = True
-    globals()["mcp"] = _mcp
-    return _mcp
 
 
 def __getattr__(name: str) -> Any:

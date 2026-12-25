@@ -143,7 +143,6 @@ def run_diagnosis():
 
         # Categorize failure modes
         no_results = [f for f in failures if f["n_results"] == 0]
-        [f for f in failures if f["n_results"] > 0 and not f["gold_missing"]]
         gold_below_cutoff = [f for f in failures if f["gold_ranks"] and max(f["gold_ranks"].values()) > k]
         gold_missing_entirely = [f for f in failures if f["gold_missing"] and not f["gold_ranks"]]
 

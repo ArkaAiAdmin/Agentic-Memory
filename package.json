@@ -1,8 +1,8 @@
 {
-  "name": "agentic-memory-ide",
+  "name": "agentic-memory",
   "version": "1.2.0",
   "private": true,
-  "description": "Memory-First Agent IDE — agentic-memory is the kernel",
+  "description": "Agentic Memory kernel workspace tooling (TS SDK & verification scripts)",
   "scripts": {
     "verify": "node scripts/verify.mjs",
     "verify:fast": "node scripts/verify.mjs --fast",

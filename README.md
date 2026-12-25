@@ -2,7 +2,7 @@
 
 [![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
-[![Tests](https://img.shields.io/badge/tests-5,962\+-brightgreen)](#testing)
+[![Tests](https://img.shields.io/badge/tests-6,140\+-brightgreen)](#testing)
 [![Schema](https://img.shields.io/badge/schema-v83-orange.svg)](docs/reference/schema.md)
 [![MCP Tools](https://img.shields.io/badge/MCP-19%20CORE%20tools-purple.svg)](docs/reference/mcp-tools.md)
 [![CRDT Sync](https://img.shields.io/badge/CRDT-field--level%20LWWES-green.svg)](docs/concepts/multi-agent-sync.md)
@@ -174,13 +174,13 @@ agentic-memory/
 ├── cron/                        # 55 scheduled jobs (cron/jobs.py) + consolidated scheduler
 ├── hooks/                       # 7 lifecycle hooks (+ _log_error.py helper)
 ├── migrations/                  # 84 reversible migrations
-├── eval/                        # 409 test files, 5,962+ test functions (6,051 collected)
+├── eval/                        # 409 test files, 5,972+ test functions (6,140 collected)
 ├── ts-sdk/                      # TypeScript SDK
 ├── mcp_surface/                 # 32 MCP modules (mcp_*.py)
 └── dashboard/                   # Streamlit observability package
 ```
 
-**Production stats:** ~156K prod LOC (~321K total), 409 test files, 5,962+ test functions (6,051 collected tests), schema v83, 84 reversible migrations, 19 CORE MCP tools (111 unique total), 1 consolidated scheduler, 7 lifecycle hooks.
+**Production stats:** ~156K prod LOC (~321K total), 409 test files, 5,972+ test functions (6,140 collected tests), schema v83, 84 reversible migrations, 19 CORE MCP tools (111 unique total), 1 consolidated scheduler, 7 lifecycle hooks.
 
 ---
 
@@ -325,7 +325,7 @@ pip install agentic-memory[all]         # Everything
 | **LangChain** | Yes | Yes | Yes | Yes |
 | **CrewAI** | Yes | Yes | Yes | No |
 | **OKF support** | Yes | No | No | No |
-| **Test coverage** | 6,051 collected tests | ~500 | ~2,000 | ~300 |
+| **Test coverage** | 6,140 collected tests | ~500 | ~2,000 | ~300 |
 | **License** | Apache 2.0 | Apache 2.0 | Apache 2.0 | Apache 2.0 |
 
 ---

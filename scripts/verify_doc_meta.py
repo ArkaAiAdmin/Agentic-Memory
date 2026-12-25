@@ -18,8 +18,12 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 META_PATH = REPO_ROOT / "docs" / "_meta.json"
 
 
-def _get_pytest_test_count() -> int:
-    """Collect test count via pytest --collect-only."""
+def _get_pytest_test_count() -> tuple[int | None, str]:
+    """Collect test count via pytest --collect-only.
+
+    Returns ``(count, diagnostic_output)``. On non-zero exit or unparseable
+    output, returns ``(None, diagnostic_output)`` so callers fail closed.
+    """
     result = subprocess.run(
         [sys.executable, "-m", "pytest", "eval/", "--collect-only", "-q"],
         capture_output=True,
@@ -27,19 +31,18 @@ def _get_pytest_test_count() -> int:
         cwd=REPO_ROOT,
         timeout=120,
     )
+    combined = "\n".join(
+        part for part in (result.stderr.strip(), result.stdout.strip()) if part
+    )
     if result.returncode != 0:
-        return 0
-    last_line = result.stderr.strip().splitlines()[-1] if result.stderr.strip() else ""
-    # e.g. "4431 tests collected in 5.28s"
-    m = re.match(r"(\d+)\s+tests collected", last_line)
-    if m:
-        return int(m.group(1))
-    # fallback: stdout
-    for line in result.stdout.strip().splitlines():
-        m = re.match(r"(\d+)\s+tests collected", line)
-        if m:
-            return int(m.group(1))
-    return 0
+        return None, combined or f"pytest exited with code {result.returncode}"
+    for stream in (result.stderr, result.stdout):
+        for line in reversed(stream.strip().splitlines()):
+            # e.g. "6051 tests collected in 5.28s" or "1 test collected in 0.1s"
+            m = re.match(r"(\d+)\s+tests?\s+collected", line.strip())
+            if m:
+                return int(m.group(1)), ""
+    return None, combined or "pytest output did not report a collected test count"
 
 
 def _count_lines(pattern: list[str]) -> int:
@@ -65,8 +68,12 @@ def _count_files(glob_pattern: str) -> int:
     return len(list(REPO_ROOT.glob(glob_pattern)))
 
 
-def _get_live_values() -> dict[str, Any]:
-    """Extract live values from the single canonical gatherer (agents_md_generator)."""
+def _get_live_values() -> tuple[dict[str, Any], dict[str, str]]:
+    """Extract live values from the single canonical gatherer (agents_md_generator).
+
+    Returns ``(live_values, errors_by_field)``.
+    """
+    errors: dict[str, str] = {}
     sys.path.insert(0, str(REPO_ROOT / "infra"))
     try:
         from agents_md_generator import get_meta_for_json  # type: ignore[import-untyped]
@@ -74,15 +81,18 @@ def _get_live_values() -> dict[str, Any]:
     except ImportError:
         return _get_live_values_fallback()
     if live.get("num_tests") is None:
-        collected = _get_pytest_test_count()
-        if collected > 0:
+        collected, err = _get_pytest_test_count()
+        if collected is not None:
             live["num_tests"] = collected
-    return live
+        else:
+            errors["num_tests"] = err
+    return live, errors
 
 
-def _get_live_values_fallback() -> dict[str, Any]:
+def _get_live_values_fallback() -> tuple[dict[str, Any], dict[str, str]]:
     """Legacy collector — safety net only, should not be reached in normal operation."""
     live: dict[str, Any] = {}
+    errors: dict[str, str] = {}
 
     # Schema version
     sys.path.insert(0, str(REPO_ROOT))
@@ -109,7 +119,10 @@ def _get_live_values_fallback() -> dict[str, Any]:
     live["num_cron_scripts"] = _count_files("cron/cron_*.py")
 
     # Test count
-    live["num_tests"] = _get_pytest_test_count()
+    collected, err = _get_pytest_test_count()
+    live["num_tests"] = collected
+    if collected is None:
+        errors["num_tests"] = err
 
     # LOC
     excludes = [
@@ -123,7 +136,7 @@ def _get_live_values_fallback() -> dict[str, Any]:
     live["loc_production"] = prod_loc
     live["loc_test"] = total_loc - prod_loc if total_loc and prod_loc else None
 
-    return live
+    return live, errors
 
 
 # Order + labels for the human-readable report.
@@ -200,14 +213,22 @@ def main() -> int:
         return 1
 
     meta = json.loads(META_PATH.read_text())
-    live = _get_live_values()
+    live, field_errors = _get_live_values()
 
     failures = []
+    unavailable = []
     for field in ALL_FIELDS:
         expected = meta.get(field)
         actual = live.get(field)
-        if expected is None or actual is None:
-            print(f"  SKIP  {field}: meta={expected}, live={actual} (unavailable)")
+        if expected is None:
+            print(f"  SKIP  {field}: meta={expected}, live={actual} (unset in _meta.json)")
+            continue
+        if actual is None:
+            unavailable.append(field)
+            print(f"  FAIL  {field}: meta={expected}, live=None (unavailable)")
+            err_detail = field_errors.get(field)
+            if err_detail:
+                print(err_detail, file=sys.stderr)
             continue
         if expected != actual:
             failures.append((field, expected, actual))
@@ -218,8 +239,15 @@ def main() -> int:
     if args.markdown:
         _print_markdown(meta, live)
 
+    if unavailable:
+        print(
+            f"\n{len(unavailable)} required field(s) unavailable from live code: "
+            f"{', '.join(unavailable)}. Failing closed.",
+            file=sys.stderr,
+        )
     if failures:
         print(f"\n{len(failures)} field(s) drifted. Update docs/_meta.json or fix the code.")
+    if failures or unavailable:
         return 1
 
     # Staleness gate

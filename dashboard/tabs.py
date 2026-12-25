@@ -57,7 +57,6 @@ def render_overview():
     n_chk = try_count("memory_chunks", "parent_id IS NOT NULL")
     n_emb = try_count("memory_embeddings")
     n_ctr = try_count("memory_ctr_feedback")
-    try_count("concept_drift")
     n_ops_today = try_count(
         "memory_audit_log",
         "DATE(ts,'unixepoch') = DATE('now')",
@@ -398,7 +397,8 @@ def render_memories():
         display_df["created"] = pd.to_datetime(m_df["created_at"], errors="coerce").dt.strftime("%Y-%m-%d")
         display_df.columns = ["ID", "Category", "Fitness", "Tier", "Importance", "Pinned", "Preview", "Created"]
 
-        st.dataframe(            display_df, use_container_width=True, hide_index=True,
+        st.dataframe(
+            display_df, use_container_width=True, hide_index=True,
             column_config={
                 "Fitness": st.column_config.ProgressColumn("Fitness", min_value=0, max_value=1, format="%.2f"),
                 "Pinned": st.column_config.CheckboxColumn("Pinned"),
@@ -1004,7 +1004,6 @@ def render_facts():
         n_locked = try_count("kg_facts", "locked=1")
         avg_conf = get_conn().execute("SELECT AVG(confidence) FROM kg_facts").fetchone()[0]
         n_high_conf = try_count("kg_facts", "confidence >= 0.7")
-        try_count("kg_facts", "1=1")
         c1, c2, c3, c4, c5 = st.columns(5)
         c1.metric("Total Facts", n_facts)
         c2.metric("Locked", n_locked)
@@ -1085,7 +1084,8 @@ def render_facts():
             display_f["confidence"] = display_f["confidence"].apply(lambda x: f"{x:.2f}")
             display_f.columns = ["Subject", "Predicate", "Object", "Confidence", "Mentions", "Locked"]
 
-            st.dataframe(                display_f, use_container_width=True, hide_index=True,
+            st.dataframe(
+                display_f, use_container_width=True, hide_index=True,
                 column_config={
                     "Confidence": st.column_config.ProgressColumn("Confidence", min_value=0, max_value=1, format="%.2f"),
                     "Locked": st.column_config.CheckboxColumn("Locked"),
@@ -1284,7 +1284,8 @@ def render_concept_drift():
             display_alarms.columns = ["Level", "Concept", "Drift Score", "Threshold", "Memory ID", "Acknowledged"]
             display_alarms["Memory ID"] = display_alarms["Memory ID"].str[:40]
 
-            st.dataframe(                display_alarms, use_container_width=True, hide_index=True,
+            st.dataframe(
+                display_alarms, use_container_width=True, hide_index=True,
                 selection_mode="single-row",
                 key="alarm_table",
             )
@@ -1511,7 +1512,8 @@ def render_ctr_feedback():
             display_ctr = fdf[["query_id", "source", "status", "returned_ts"]].copy()
             display_ctr.columns = ["Query ID", "Source", "Status", "Time"]
 
-            st.dataframe(                display_ctr, use_container_width=True, hide_index=True,
+            st.dataframe(
+                display_ctr, use_container_width=True, hide_index=True,
                 column_config={
                     "Query ID": st.column_config.TextColumn("Query ID", width="medium"),
                     "Source": st.column_config.TextColumn("Source", width="small"),
@@ -2209,7 +2211,6 @@ def render_health():
         row_checks = checks[i:i+cols_per_row]
         cols = st.columns(cols_per_row)
         for j, (name, sev, detail) in enumerate(row_checks):
-            {"ok": "#10b981", "warning": "#f59e0b", "failure": "#ef4444", "error": "#dc2626"}.get(sev, "#6b7280")
             icon = {"ok": "\u2705", "warning": "\u26a0\ufe0f", "failure": "\u274c", "error": "\u2620\ufe0f"}.get(sev, "\u2753")
             cols[j].html(
                 f"<div style='background:#1a1d23;border:1px solid #2d3139;border-radius:8px;padding:10px;text-align:center;'>"
@@ -2419,7 +2420,6 @@ def render_audit_log():
 
         p50 = df["latency_ms"].quantile(0.5)
         p95 = df["latency_ms"].quantile(0.95)
-        df["has_err"].sum()
         n_tools = df["tool"].nunique()
 
         c1, c2, c3, c4, c5 = st.columns(5)

@@ -44,7 +44,7 @@ if str(REPO_ROOT) not in sys.path:
 import tool_registry
 from agent_context import temporary_agent_context
 from eval._fixtures import bootstrap_temp_db_clean
-from infra.api_server import APIServer
+from infra.api_server import APIServer, _IDE_ADMIN_TOOL_ALLOWLIST
 from infra.authlib_sso import sign_token
 from infra.memory_common import connection_pool
 from infra.rbac import grant_role, seed_default_roles
@@ -200,6 +200,18 @@ def _live_api_server() -> Iterator[tuple[str, Path, Path, dict[str, str]]]:
                 "ide-admin-a",
                 "tenant-a",
                 ("memory:read", "memory:write", "memory:delete", "memory:admin", "ops:admin"),
+            ),
+            "ops_admin_a": _seed_principal(
+                db_path,
+                "ide-ops-admin-a",
+                "tenant-a",
+                ("memory:read", "ops:admin"),
+            ),
+            "memory_admin_a": _seed_principal(
+                db_path,
+                "ide-memory-admin-a",
+                "tenant-a",
+                ("memory:read", "memory:admin"),
             ),
             "writer_b": _seed_principal(
                 db_path,
@@ -524,6 +536,27 @@ def test_memory_note_patch_updates_content_metadata_md_and_tenant_scope() -> Non
             )
         assert cross_res.startswith("Error [") or '"error"' in cross_res, cross_res
 
+        # Combining content/metadata with additions/deletions must return INVALID_PARAMS (S1-P2-6)
+        with temporary_agent_context("ide-writer-a", principal_id="ide-writer-a", tenant_id="tenant-a"):
+            combo_content_res = memory_note(
+                note_id=note_id,
+                action="patch",
+                content="Conflicting body",
+                additions=["extra line"],
+                rationale="Invalid combo check",
+                tenant_id="tenant-a",
+            )
+            combo_meta_res = memory_note(
+                note_id=note_id,
+                action="patch",
+                deletions=["old line"],
+                rationale="Invalid meta combo check",
+                tenant_id="tenant-a",
+                metadata={"k": "v"},
+            )
+        assert "INVALID_PARAMS" in combo_content_res, combo_content_res
+        assert "INVALID_PARAMS" in combo_meta_res, combo_meta_res
+
         with sqlite3.connect(str(db_path)) as conn:
             row_after = conn.execute(
                 "SELECT content, metadata FROM memories WHERE id = ? AND tenant_id = 'tenant-a'",
@@ -543,6 +576,8 @@ def test_tools_call_enforces_core_plus_fp015_allowlist_and_contradictions_empty(
     with _live_api_server() as (base_url, _db_path, _mem_dir, tokens):
         reader_token = tokens["reader_a"]
         admin_token = tokens["admin_a"]
+        ops_admin_token = tokens["ops_admin_a"]
+        memory_admin_token = tokens["memory_admin_a"]
 
         # CORE tool permitted for memory:read principal
         status, core_res = _http_json(
@@ -565,26 +600,47 @@ def test_tools_call_enforces_core_plus_fp015_allowlist_and_contradictions_empty(
             )
             assert deny_status == 403, f"Expected 403 for non-admin calling {admin_tool}, got {deny_status}"
 
-        # Admin principal can call memory_check_contradictions with empty {} (IDE-003)
-        status, contra_res = _http_json(
-            base_url,
-            "POST",
-            "/api/v1/tools/call",
-            body={"tool": "memory_check_contradictions", "arguments": {}},
-            token=admin_token,
-        )
-        assert status == 200, contra_res
-        assert "No contradictions found." in json.dumps(contra_res)
+        # S1-P2-6: All 4 FP-015 tools verified positively with role-specific principals
+        # memory_check_contradictions: permitted for BOTH ops:admin and memory:admin
+        for role_label, tok in (("ops:admin", ops_admin_token), ("memory:admin", memory_admin_token)):
+            status, contra_res = _http_json(
+                base_url,
+                "POST",
+                "/api/v1/tools/call",
+                body={"tool": "memory_check_contradictions", "arguments": {}},
+                token=tok,
+            )
+            assert status == 200, f"{role_label} failed memory_check_contradictions: {contra_res}"
+            assert "No contradictions found." in json.dumps(contra_res)
 
-        # Admin principal can reach memory_graph_traverse (not blocked by allowlist 403)
-        status, trav_res = _http_json(
+        # memory_graph_traverse: permitted for BOTH ops:admin and memory:admin
+        for role_label, tok in (("ops:admin", ops_admin_token), ("memory:admin", memory_admin_token)):
+            status, trav_res = _http_json(
+                base_url,
+                "POST",
+                "/api/v1/tools/call",
+                body={"tool": "memory_graph_traverse", "arguments": {"start": "nonexistent"}},
+                token=tok,
+            )
+            assert status == 200, f"{role_label} failed memory_graph_traverse: {status} {trav_res}"
+
+        # memory_maintenance: requires ops:admin (memory:admin must be denied 403)
+        status, maint_denied = _http_json(
             base_url,
             "POST",
             "/api/v1/tools/call",
-            body={"tool": "memory_graph_traverse", "arguments": {"start": "nonexistent"}},
-            token=admin_token,
+            body={"tool": "memory_maintenance", "arguments": {"operation": "memory_stats"}},
+            token=memory_admin_token,
         )
-        assert status != 403, trav_res
+        assert status == 403, f"Expected 403 for memory:admin calling memory_maintenance, got {status}: {maint_denied}"
+        status, maint_ok = _http_json(
+            base_url,
+            "POST",
+            "/api/v1/tools/call",
+            body={"tool": "memory_maintenance", "arguments": {"operation": "memory_stats"}},
+            token=ops_admin_token,
+        )
+        assert status == 200, f"ops:admin failed memory_maintenance: {status} {maint_ok}"
 
         # Non-allowlisted ADMIN tools and DEPRECATED tools are blocked with 403 even for admin
         blocked_tools = ("memory_gdpr_erase", "memory_rotate_key", "memory_audit_query") + tuple(
@@ -618,9 +674,37 @@ def test_tools_call_enforces_core_plus_fp015_allowlist_and_contradictions_empty(
         )
         assert inv_status == 400
 
-        # Ensure allowlist matches tool_registry expectations
+        # Ensure allowlist matches tool_registry and api_server SSOT (S1-P2-2)
         assert IDE_BRIDGE_CORE_TOOLS.issubset(set(tool_registry.CORE_TOOLS))
         assert IDE_BRIDGE_ADMIN_ALLOWLIST.issubset(set(tool_registry.ADMIN_TOOLS))
+        assert IDE_BRIDGE_ADMIN_ALLOWLIST == _IDE_ADMIN_TOOL_ALLOWLIST
+
+
+def test_memory_compact_fp015_requires_ops_admin() -> None:
+    """S1-P2-6: memory_compact requires ops:admin (memory:admin denied 403).
+
+    Runs in its own isolated temp server because mcp_surface/mcp_rebuild.py's
+    memory_compact currently invokes rebuild_index.py even when dry_run=True,
+    replacing the temp SQLite file inode.
+    """
+    with _live_api_server() as (base_url, _db_path, _mem_dir, tokens):
+        status, compact_denied = _http_json(
+            base_url,
+            "POST",
+            "/api/v1/tools/call",
+            body={"tool": "memory_compact", "arguments": {"dry_run": True}},
+            token=tokens["memory_admin_a"],
+        )
+        assert status == 403, f"Expected 403 for memory:admin calling memory_compact, got {status}: {compact_denied}"
+
+        status, compact_ok = _http_json(
+            base_url,
+            "POST",
+            "/api/v1/tools/call",
+            body={"tool": "memory_compact", "arguments": {"dry_run": True}},
+            token=tokens["ops_admin_a"],
+        )
+        assert status == 200, f"ops:admin failed memory_compact: {status} {compact_ok}"
 
 
 def test_readonly_ide_parity_and_ts_sdk_drift_guards() -> None:
@@ -659,6 +743,24 @@ def test_readonly_ide_parity_and_ts_sdk_drift_guards() -> None:
         ok, msg = check_ide_parity(ts_path=drifted)
         assert ok is False
         assert "drifted" in msg
+
+    # Negative control: ide/packages present with missing toolNames.ts must fail closed (S1-P2-2)
+    import scripts.gen_ide_memory_tools as gimt
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        fake_root = Path(tmpdir)
+        (fake_root / "ide" / "packages").mkdir(parents=True)
+        missing_ts = fake_root / "ide" / "packages" / "memory-bridge" / "src" / "__generated__" / "toolNames.ts"
+        orig_root, orig_ts = gimt.REPO_ROOT, gimt.IDE_TOOL_NAMES_PATH
+        try:
+            gimt.REPO_ROOT = fake_root
+            gimt.IDE_TOOL_NAMES_PATH = missing_ts
+            ok_missing, msg_missing = gimt.check_ide_parity()
+        finally:
+            gimt.REPO_ROOT = orig_root
+            gimt.IDE_TOOL_NAMES_PATH = orig_ts
+        assert ok_missing is False
+        assert "missing" in msg_missing.lower()
 
     # Package version parity & kernel decoupling (DEP-008)
     versions_ok, versions_msg = check_package_versions(REPO_ROOT)

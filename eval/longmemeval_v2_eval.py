@@ -1176,7 +1176,6 @@ def evaluate_question(
 
     # Official scoring
     scores: dict[str, float] = {}
-    is_abstention_question(q_type)
     # Retrieval metrics against true gold trajectories
     if gold_session_ids:
         r_metrics = compute_retrieval_metrics(normalized_retrieved, gold_session_ids, ks=(1, 5, 10, 20))

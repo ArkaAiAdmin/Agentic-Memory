@@ -37,9 +37,6 @@ TS_SDK_DIR = REPO_ROOT / "ts-sdk"
 DIST_DIR = TS_SDK_DIR / "dist"
 LOCAL_TSC = TS_SDK_DIR / "node_modules" / ".bin" / "tsc"
 LOCK_FILE = TS_SDK_DIR / "package-lock.json"
-PYPROJECT_FILE = REPO_ROOT / "pyproject.toml"
-ROOT_PACKAGE_JSON = REPO_ROOT / "package.json"
-TS_SDK_PACKAGE_JSON = TS_SDK_DIR / "package.json"
 
 
 def get_expected_tsc_version() -> str | None:

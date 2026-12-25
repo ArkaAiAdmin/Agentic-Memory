@@ -306,7 +306,6 @@ def _render_impact_score():
     df["pinned_bonus"] = df["pinned"].apply(lambda x: 2.0 if x else 1.0)
 
     previews = df["preview"].fillna("").tolist()
-    df["id"].tolist()
     n = len(previews)
     peer_counts = []
     for i in range(n):
@@ -470,11 +469,9 @@ def _merge_memories(keep_id, remove_id):
         keep_data = keep_res.get("results", [{}])[0] if keep_res.get("results") else {}
         remove_data = remove_res.get("results", [{}])[0] if remove_res.get("results") else {}
         keep_content = keep_data.get("content", "")
-        keep_fitness = keep_data.get("fitness_score", 0.5)
         remove_content = remove_data.get("content", "")
         if keep_content and remove_content:
             new_content = keep_content + "\n\n---\n\n" + remove_content
-            max(keep_fitness or 0.5, 0.5)
             _c.update_memory(keep_id, content=new_content)
             _c.delete_memory(remove_id)
         st.toast("Merged memories", icon="\u2705")
@@ -581,7 +578,6 @@ def _render_gap_detector():
                     existing_edges.add((r["source_id"], r["target_id"]))
                     existing_edges.add((r["target_id"], r["source_id"]))
 
-            dict(zip(entities["id"], entities["name"]))
             gaps = []
             ent_ids = entities["id"].tolist()
             ent_names = entities["name"].tolist()
@@ -657,7 +653,6 @@ def _render_optimize():
     n_mem = _try_count_api("memories")
     db_size = dashboard.DB.stat().st_size / (1024 * 1024) if dashboard.DB and dashboard.DB.exists() else 0
     n_emb = _try_count_api("memory_embeddings")
-    _try_count_api("memory_chunks")
     n_entities = _try_count_api("kg_entities")
     n_edges = _try_count_api("kg_edges")
 

@@ -325,7 +325,6 @@ class TestConceptNaming:
             result = compile_concept(db, db_path_str, memory_ids=ids)
 
         assert result is not None, "compile_concept should return a concept"
-        result.get("concept_id", "")
         concept_slug = result.get("slug", "")
         assert "python" in concept_slug.lower(), (
             f"Concept slug should derive from 'is_a' object 'Python'; got '{concept_slug}'"

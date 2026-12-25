@@ -103,3 +103,71 @@ def test_feature_flags_include_toml_path() -> None:
     assert flags
     missing = [name for name, meta in flags.items() if not meta.get("toml_path")]
     assert not missing, f"Feature flags missing toml_path: {missing}"
+
+
+def test_audit_config_flags_rejects_empty_introspection() -> None:
+    """S1-P1-2: audit_config_flags fails closed on empty get_feature_flags()."""
+    from scripts import audit_config_flags as acf
+
+    errors = acf._validate_flags({}, {})
+    assert errors
+    assert "empty" in errors[0].lower()
+    inv_errors = acf._check_inventory("# Header\n\n| Flag | Env | TOML | Cur | Def | Status |\n|---|---|---|---|---|---|\n")
+    assert inv_errors
+
+
+def test_audit_config_flags_rejects_blank_env_var_and_whitespace_toml_path() -> None:
+    """S1-P1-2: reject missing/'—' env_var, whitespace toml_path, and unknown TOML keys."""
+    from scripts import audit_config_flags as acf
+
+    toml_data = {"features": {"ok_flag": True}}
+    flags = {
+        "bad_env": {"env_var": "—", "toml_path": "features.ok_flag", "value": True, "default": True},
+        "blank_toml": {"env_var": "MEMORY_BLANK", "toml_path": "   ", "value": True, "default": True},
+        "missing_toml": {"env_var": "MEMORY_MISS", "toml_path": "features.nope", "value": True, "default": True},
+    }
+    errors = acf._validate_flags(flags, toml_data)
+    assert any("bad_env" in e and "env_var" in e for e in errors), errors
+    assert any("blank_toml" in e and "toml_path" in e for e in errors), errors
+    assert any("missing_toml" in e and "memory.toml" in e for e in errors), errors
+
+    ws_row = "| `ws_flag` | `MEMORY_WS` | `   ` | `True` | `True` | Safe / Active |"
+    row_errors = acf._check_inventory(ws_row)
+    assert any("ws_flag" in e and "toml_path" in e for e in row_errors), row_errors
+    env_row = "| `no_env` | `—` | `features.ok_flag` | `True` | `True` | Safe / Active |"
+    env_errors = acf._check_inventory(env_row)
+    assert any("no_env" in e and "env_var" in e for e in env_errors), env_errors
+
+
+def test_audit_config_flags_check_fails_on_stale_inventory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """S1-P1-2: --check fails when docs/config-flag-inventory.md differs from generated output."""
+    from scripts import audit_config_flags as acf
+
+    stale = tmp_path / "config-flag-inventory.md"
+    stale.write_text("# stale inventory\n", encoding="utf-8")
+    monkeypatch.setattr(acf, "INVENTORY_PATH", stale)
+    assert acf.main(["--check"]) == 1
+
+    fresh = acf.generate_inventory() + "\n"
+    stale.write_text(fresh, encoding="utf-8")
+    assert acf.main(["--check"]) == 0
+
+
+def test_temporal_kg_llm_tier_and_reconciled_keys_in_repo_toml() -> None:
+    """S1-P2-5: all feature flag toml_paths exist in memory.toml and env var names match."""
+    from scripts import audit_config_flags as acf
+
+    toml_data = _load_repo_toml()
+    flags = cfg_mod.get_feature_flags()
+    assert flags["temporal_kg_llm_tier"]["env_var"] == "MEMORY_TEMPORAL_KG_LLM_TIER"
+    assert flags["llm_allow_remote_code"]["toml_path"] == "features.llm_allow_remote_code"
+    assert acf._validate_flags(flags, toml_data) == []
+
+
+def test_infra_config_uses_stdlib_tomllib_without_tomli_fallback() -> None:
+    """S2-P2-2: infra/config.py imports stdlib tomllib directly (no tomli fallback)."""
+    src = (REPO_ROOT / "infra" / "config.py").read_text(encoding="utf-8")
+    assert "import tomli" not in src
+    assert "import tomllib\n" in src

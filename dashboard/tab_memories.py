@@ -531,7 +531,8 @@ def render_memories():
 
         # Single-select for editing
         st.markdown("**Click a row to edit:**")
-        st.dataframe(            display_df, use_container_width=True, hide_index=True,
+        st.dataframe(
+            display_df, use_container_width=True, hide_index=True,
             column_config={
                 "Fitness": st.column_config.ProgressColumn("Fitness", min_value=0, max_value=1, format="%.2f"),
                 "Preview": st.column_config.TextColumn("Preview", width="large"),

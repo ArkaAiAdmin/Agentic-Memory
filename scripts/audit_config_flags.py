@@ -13,13 +13,55 @@ Introspects config flags and generates a markdown table with:
 from __future__ import annotations
 
 import sys
+import tomllib
 from pathlib import Path
+from typing import Any
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from infra.config import get_feature_flags
+
+TOML_PATH = _REPO_ROOT / "memory.toml"
+INVENTORY_PATH = _REPO_ROOT / "docs" / "config-flag-inventory.md"
+
+
+def _load_toml(toml_path: Path = TOML_PATH) -> dict[str, Any]:
+    return tomllib.loads(toml_path.read_text(encoding="utf-8"))
+
+
+def _toml_has_path(toml_data: dict[str, Any], dotted: str) -> bool:
+    cur: Any = toml_data
+    for part in dotted.split("."):
+        if not isinstance(cur, dict) or part not in cur:
+            return False
+        cur = cur[part]
+    return True
+
+
+def _validate_flags(flags: dict[str, Any], toml_data: dict[str, Any]) -> list[str]:
+    if not flags:
+        return ["get_feature_flags() returned empty dict; expected configured feature flags"]
+
+    errors: list[str] = []
+    for flag_name, meta in sorted(flags.items()):
+        raw_env = meta.get("env_var")
+        env_var = raw_env.strip() if isinstance(raw_env, str) else ""
+        if not env_var or env_var == "—":
+            errors.append(f"Flag '{flag_name}' is missing env_var")
+
+        raw_toml = meta.get("toml_path")
+        toml_key = raw_toml.strip() if isinstance(raw_toml, str) else ""
+        if not toml_key or toml_key == "—":
+            errors.append(f"Flag '{flag_name}' is missing toml_path")
+            continue
+
+        if not _toml_has_path(toml_data, toml_key):
+            errors.append(
+                f"Flag '{flag_name}' toml_path '{toml_key}' not found in memory.toml"
+            )
+    return errors
 
 
 def generate_inventory() -> str:
@@ -48,34 +90,66 @@ def generate_inventory() -> str:
 
 def _check_inventory(inventory: str) -> list[str]:
     errors: list[str] = []
+    row_count = 0
     for line in inventory.splitlines():
         if not line.startswith("| `"):
             continue
-        cols = [c.strip().strip("`") for c in line.strip("|").split("|")]
+        row_count += 1
+        cols = [c.strip().strip("`").strip() for c in line.strip("|").split("|")]
         if len(cols) != 6:
             errors.append(f"Malformed row ({len(cols)} cols): {line}")
             continue
-        flag_name, _env_var, toml_key, _val, _default, _status = cols
+        flag_name, env_var, toml_key, _val, _default, _status = cols
+        if not env_var or env_var == "—":
+            errors.append(f"Flag '{flag_name}' is missing env_var")
         if not toml_key or toml_key == "—":
             errors.append(f"Flag '{flag_name}' is missing toml_path")
+    if row_count == 0:
+        errors.append("Rendered config flag inventory contains 0 flag rows")
     return errors
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    args = sys.argv[1:] if argv is None else argv
+    flags = get_feature_flags()
+    try:
+        toml_data = _load_toml()
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        print(f"ERROR: Failed to read {TOML_PATH}: {exc}", file=sys.stderr)
+        return 1
+
+    errors = _validate_flags(flags, toml_data)
     inventory = generate_inventory()
-    errors = _check_inventory(inventory)
+    errors.extend(_check_inventory(inventory))
     if errors:
         for err in errors:
             print(f"ERROR: {err}", file=sys.stderr)
         return 1
-    if "--check" in sys.argv:
-        print(f"OK: {len(get_feature_flags())} config flags verified with non-empty toml_path.")
+
+    expected_text = inventory + "\n"
+    if "--check" in args:
+        if not INVENTORY_PATH.is_file():
+            print(
+                f"ERROR: Missing inventory file {INVENTORY_PATH}. Run scripts/audit_config_flags.py.",
+                file=sys.stderr,
+            )
+            return 1
+        actual_text = INVENTORY_PATH.read_text(encoding="utf-8")
+        if actual_text != expected_text:
+            print(
+                f"ERROR: {INVENTORY_PATH} is out of date. Run scripts/audit_config_flags.py.",
+                file=sys.stderr,
+            )
+            return 1
+        print(
+            f"OK: {len(flags)} config flags verified (non-empty env_var, toml_path in memory.toml, docs in sync)."
+        )
         return 0
+
     print(inventory)
-    out_file = _REPO_ROOT / "docs" / "config-flag-inventory.md"
-    out_file.parent.mkdir(parents=True, exist_ok=True)
-    out_file.write_text(inventory + "\n", encoding="utf-8")
-    print(f"\n[+] Wrote flag inventory to {out_file}")
+    INVENTORY_PATH.parent.mkdir(parents=True, exist_ok=True)
+    INVENTORY_PATH.write_text(expected_text, encoding="utf-8")
+    print(f"\n[+] Wrote flag inventory to {INVENTORY_PATH}")
     return 0
 
 

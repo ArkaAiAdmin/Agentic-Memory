@@ -161,7 +161,7 @@ class TestKGSelfEditingE2E:
             )
             assert result["facts"] > 0
 
-            conn.execute("SELECT COUNT(*) FROM kg_edges").fetchone()[0]            # Edges may or may not be created depending on extraction,
+            # Edges may or may not be created depending on extraction,
             # but kg_facts should exist
             fact_count = conn.execute("SELECT COUNT(*) FROM kg_facts").fetchone()[0]
             assert fact_count > 0, "Expected kg_facts to be created"

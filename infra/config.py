@@ -19,9 +19,9 @@ import logging
 import os
 import sys
 import threading
+import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
-from types import ModuleType
 from typing import Any, Dict, Optional
 
 # ---------------------------------------------------------------------------
@@ -44,19 +44,8 @@ _INTEGRITY_CRITICAL_FLAGS: frozenset[str] = frozenset(
 )
 
 # ---------------------------------------------------------------------------
-# TOML parsing — tomllib (3.11+) with tomli fallback
+# TOML parsing — stdlib tomllib (requires-python >= 3.11)
 # ---------------------------------------------------------------------------
-
-tomllib: ModuleType | None
-try:
-    import tomllib as _tomllib_stdlib
-    tomllib = _tomllib_stdlib
-except ModuleNotFoundError:
-    try:
-        import tomli as _tomllib_fallback
-        tomllib = _tomllib_fallback
-    except ModuleNotFoundError:
-        tomllib = None
 
 # ---------------------------------------------------------------------------
 # Paths
@@ -167,8 +156,8 @@ _TOML_CACHE: dict[str, tuple[float, Dict[str, Any]]] = {}
 
 
 def _read_toml(path: Path) -> Dict[str, Any]:
-    """Return parsed TOML dict, or empty dict if file missing / lib absent."""
-    if not path.exists() or tomllib is None:
+    """Return parsed TOML dict, or empty dict if file missing."""
+    if not path.exists():
         return {}
     try:
         mtime = path.stat().st_mtime
@@ -1189,7 +1178,9 @@ def _build_config_from_toml(toml_data: dict) -> MemoryConfig:
         write_journal=features.write_journal,
         quality_gates=features.quality_gates,
         saga_enabled=features.saga_enabled,
-        defer_expensive=True,
+        defer_expensive=_b(
+            "MEMORY_DEFER_EXPENSIVE", "write.defer_expensive", True, bool, toml_data
+        ),
         save_max_content_bytes=_b(
             "MEMORY_SAVE_MAX_CONTENT_BYTES", "save_pipeline.max_content_bytes", 50000, int, toml_data
         ),
@@ -1401,6 +1392,7 @@ def _build_config_from_toml(toml_data: dict) -> MemoryConfig:
         extraction_force=_b(
             "MEMORY_LLM_FORCE", "llm_extraction.force", False, bool, toml_data
         ),
+        allow_remote_code=search.llm_allow_remote_code,
     )
 
     # ---- hybrid ----
@@ -1788,7 +1780,7 @@ def get_feature_flags() -> dict:
         ),
         "temporal_kg_llm_tier": _flag(
             _f.temporal_kg_llm_tier,
-            "MEMORY_TEMPORAL_KG_TIER",
+            "MEMORY_TEMPORAL_KG_LLM_TIER",
             "features.temporal_kg_llm_tier",
             "light",
         ),
@@ -1861,7 +1853,7 @@ def get_feature_flags() -> dict:
         "llm_allow_remote_code": _flag(
             cfg.llm.allow_remote_code,
             "MEMORY_LLM_ALLOW_REMOTE_CODE",
-            "llm.allow_remote_code",
+            "features.llm_allow_remote_code",
             False,
         ),
         "contextual_retrieval": _flag(

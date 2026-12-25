@@ -43,7 +43,8 @@ PROBE1_TARGETS = [
     "infra.api_server",
     "save.pipeline",
     "search.orchestrator",
-    "memory_mcp",
+    "memory_mcp_import_stub",
+    "memory_mcp_server_boot",
 ]
 
 PROBE2_QUERIES = [
@@ -204,14 +205,20 @@ def _run_probe_1(n_runs: int = 10, warmup: int = 1) -> dict[str, Any]:
     env["PYTHONPATH"] = str(REPO_ROOT)
 
     code = (
-        "import importlib, json, resource, sys, time; "
-        "mod = sys.argv[1]; "
-        "t0 = time.perf_counter(); "
-        "importlib.import_module(mod); "
-        "dt = (time.perf_counter() - t0) * 1000.0; "
-        "div = 1048576.0 if sys.platform == 'darwin' else 1024.0; "
-        "rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / div; "
-        "print(json.dumps({'ms': dt, 'rss_mb': rss, 'mods': len(sys.modules)}))"
+        "import importlib, json, resource, sys, time\n"
+        "target = sys.argv[1]\n"
+        "t0 = time.perf_counter()\n"
+        "if target == 'memory_mcp_import_stub':\n"
+        "    import memory_mcp\n"
+        "elif target == 'memory_mcp_server_boot':\n"
+        "    import memory_mcp\n"
+        "    _ = memory_mcp.mcp\n"
+        "else:\n"
+        "    importlib.import_module(target)\n"
+        "dt = (time.perf_counter() - t0) * 1000.0\n"
+        "div = 1048576.0 if sys.platform == 'darwin' else 1024.0\n"
+        "rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / div\n"
+        "print(json.dumps({'ms': dt, 'rss_mb': rss, 'mods': len(sys.modules)}))\n"
     )
     for mod_name in PROBE1_TARGETS:
         times: list[float] = []
@@ -236,10 +243,13 @@ def _run_probe_1(n_runs: int = 10, warmup: int = 1) -> dict[str, Any]:
         med_rss = round(statistics.median(rss_vals), 2)
         med_mods = int(statistics.median(mod_counts))
         details[mod_name] = {**st, "rss_mb": med_rss, "modules": med_mods}
+        scenario_name = (
+            mod_name if mod_name.startswith("memory_mcp_") else f"import_{mod_name}"
+        )
         scenarios.append(
             {
                 "probe": 1,
-                "name": f"import_{mod_name}",
+                "name": scenario_name,
                 "n": n_runs,
                 "warmup": warmup,
                 **st,
@@ -455,7 +465,6 @@ def _run_probe_2(snap_db: Path, n_runs: int = 30, warmup: int = 3) -> dict[str, 
     }
     try:
         for label, sql in hot_queries:
-            label.split("_")[0]
             try:
                 plan = [r[3] for r in con.execute("EXPLAIN QUERY PLAN " + sql).fetchall()]
             except sqlite3.OperationalError as exc:
