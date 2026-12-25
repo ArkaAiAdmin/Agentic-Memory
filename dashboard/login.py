@@ -9,16 +9,27 @@ never persisted in the browser session state.
 
 from __future__ import annotations
 
+import logging
 import os
 
 import streamlit as st
 
-from dashboard.api_client import ApiClient
+from dashboard.api_client import ApiClient, resolve_api_token
+
+logger = logging.getLogger(__name__)
+
+_TRUTHY = frozenset({"1", "true", "yes", "on"})
 
 
-def render_login(base_url: str) -> None:
+def is_auth_enabled() -> bool:
+    """Return True when opt-in dashboard authentication is enabled."""
+    return os.environ.get("MEMORY_DASHBOARD_AUTH_ENABLED", "").strip().lower() in _TRUTHY
+
+
+def render_login(base_url: str, *, set_page_config: bool = True) -> None:
     """Render the login form and perform the token -> cookie exchange."""
-    st.set_page_config(page_title="Agentic Memory — Sign in", page_icon="\U0001f9e0")
+    if set_page_config:
+        st.set_page_config(page_title="Agentic Memory — Sign in", page_icon="\U0001f9e0")
     st.title("Agentic Memory")
     st.caption("Operator console — sign in to continue")
 
@@ -51,9 +62,39 @@ def render_login(base_url: str) -> None:
 def requires_login() -> bool:
     """Return True if the dashboard must gate behind login.
 
-    Login is required when no static API token is configured for the
-    ApiClient (i.e. the deployment relies on the session-cookie flow).
-    Operators who set MEMORY_API_TOKEN get the legacy bearer behaviour and
-    skip the login page.
+    Auth is opt-in via ``MEMORY_DASHBOARD_AUTH_ENABLED`` (default off for
+    local single-operator backwards compatibility). When enabled and no static
+    ``MEMORY_API_TOKEN`` is configured, operators must sign in via session
+    cookie flow.
     """
-    return not bool(os.environ.get("MEMORY_API_TOKEN", "").strip())
+    return is_auth_enabled() and not bool(os.environ.get("MEMORY_API_TOKEN", "").strip())
+
+
+def enforce_auth_gate(base_url: str, db_parent: str) -> bool:
+    """Enforce the dashboard auth gate. Returns True when rendering may proceed."""
+    if st.session_state.get("authenticated"):
+        return True
+
+    resolved_token = resolve_api_token(db_parent)
+    client = st.session_state.get("api_client")
+
+    if not is_auth_enabled():
+        if resolved_token and client is not None:
+            try:
+                client.login(resolved_token)
+            except Exception as exc:
+                logger.warning("Dashboard API login skipped: %s", exc)
+        st.session_state.authenticated = True
+        return True
+
+    if resolved_token and client is not None:
+        try:
+            client.login(resolved_token)
+            if client.authenticated:
+                st.session_state.authenticated = True
+                return True
+        except Exception as exc:
+            logger.warning("Dashboard API login failed: %s", exc)
+
+    render_login(base_url, set_page_config=False)
+    return False

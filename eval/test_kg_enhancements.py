@@ -12,7 +12,7 @@ sys.path.insert(0, str(REPO_ROOT))
 
 from knowledge_graph.kg_schema import ensure_kg_schema
 from knowledge_graph.kg_db import _jaccard_similarity, _upsert_entity
-from kg.graph_analytics import compute_pagerank, update_graph_analytics
+from knowledge_graph.graph_analytics import compute_pagerank, update_graph_analytics
 
 
 class TestKGEnhancements(unittest.TestCase):

@@ -71,20 +71,14 @@ token = os.environ.get("MEMORY_API_TOKEN", "")
 if "api_client" not in st.session_state:
     st.session_state.api_client = ApiClient(base_url=base_url, token=token)
 
-# ── Phase 2: login gate ────────────────────────────────────────────────────
-# When no static API token is configured, the operator must sign in to obtain
-# a JWT session cookie. Operators who set MEMORY_API_TOKEN (or have a persisted
-# .api_token) get auto-signed-in on startup; otherwise the login page is shown.
-from dashboard.api_client import resolve_api_token
+# ── Phase 2: login gate (opt-in via MEMORY_DASHBOARD_AUTH_ENABLED) ────────
+# Default off preserves local single-operator ergonomics. When enabled,
+# operators without a valid API token or JWT session cookie must sign in via
+# dashboard.login before any sidebar or tab content renders.
+from dashboard.login import enforce_auth_gate
 
-_resolved_token = resolve_api_token(str(_dk.DB.parent))
-if not st.session_state.get("authenticated"):
-    if _resolved_token:
-        try:
-            st.session_state.api_client.login(_resolved_token)
-        except Exception as exc:
-            logger.warning("Dashboard API login skipped: %s", exc)
-    st.session_state.authenticated = True
+if not enforce_auth_gate(base_url, str(_dk.DB.parent)):
+    st.stop()
 
 # ── Sidebar ──────────────────────────────────────────────────────────────
 render_sidebar()

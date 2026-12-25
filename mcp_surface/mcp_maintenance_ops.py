@@ -34,89 +34,100 @@ _domain_tools: dict | None = None
 _maintenance_op_cls = None
 
 
-def _get_local_tools() -> dict:
-    """Lazy import of mcp_maintenance's @mcp.tool() functions.
+import importlib
 
-    Resolved on first call to break the import cycle (mcp_maintenance
-    imports this module, and we import mcp_maintenance).
-    """
+# Declarative lazy-load tables: (module_path, (attr_name, ...))
+# Replaces duplicate manual import + dict boilerplate across local/domain tools.
+_LOCAL_TOOL_SPECS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("mcp_surface.mcp_rebuild", ("memory_rebuild", "memory_compact", "memory_backfill_all")),
+    (
+        "mcp_surface.mcp_audit",
+        (
+            "memory_audit", "memory_audit_query", "memory_check_integrity",
+            "memory_circuit_breaker_status", "memory_temporal_contradictions",
+            "memory_temporal_query", "memory_compliance_check",
+        ),
+    ),
+    ("mcp_surface.mcp_crdt", ("memory_crdt_sync", "memory_crdt_status")),
+    (
+        "mcp_surface.mcp_maintenance",
+        (
+            "memory_heartbeat", "memory_tier_stats", "memory_run_tier_migration",
+            "memory_check_embedding_model", "memory_incremental_update", "memory_dedup",
+            "memory_session_admin_stats", "memory_consolidate", "memory_rewrite_links",
+            "memory_detect_contradictions", "memory_arc_stats", "memory_arc_reset",
+            "memory_extract_skills", "memory_list_skills", "memory_review_schedule",
+            "memory_pinned_decay_check", "memory_compile_skill", "memory_llm_unload",
+            "memory_resolve_contradiction", "memory_list_federated_skills",
+        ),
+    ),
+)
+
+_DOMAIN_TOOL_SPECS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("mcp_surface.mcp_agent", ("memory_agent_init", "memory_agent_clear", "memory_agent_list")),
+    ("mcp_surface.mcp_sdk", ("memory_sdk_demo",)),
+    (
+        "mcp_surface.mcp_sharing",
+        ("memory_auto_share", "memory_share", "memory_shared_list", "memory_shared_import", "memory_shared_stats"),
+    ),
+    ("mcp_surface.mcp_okf", ("memory_okf_export", "memory_okf_import")),
+    (
+        "mcp_surface.mcp_memory",
+        (
+            "memory_reinforce", "memory_trash", "memory_purge_expired",
+            "memory_auto_save_hook", "memory_auto_save_status",
+            "memory_auto_save_daemon_metrics", "memory_daily_digest",
+            "memory_purge_auto_saves", "memory_restore", "memory_supersede",
+        ),
+    ),
+    ("mcp_surface.mcp_summarization", ("memory_summarize", "memory_auto_summarize", "memory_summarization_stats")),
+    ("mcp_surface.mcp_quality", ("memory_quality_filter", "memory_quality_stats")),
+    ("mcp_surface.mcp_retention", ("memory_adaptive_retention", "memory_retention_stats")),
+    (
+        "mcp_surface.mcp_ctr_drift",
+        ("memory_record_ctr_feedback", "memory_check_concept_drift", "memory_list_drift_alarms"),
+    ),
+    (
+        "mcp_surface.mcp_kg",
+        (
+            "memory_facts_list", "memory_facts_stats", "memory_graph_stats",
+            "memory_graph_insights", "memory_graph_evolution",
+            "memory_facts_search", "memory_graph_search",
+        ),
+    ),
+    ("mcp_surface.mcp_kg_traversal", ("memory_graph_shortest_path", "memory_graph_traverse")),
+    ("mcp_surface.mcp_profile", ("memory_profile_stats", "memory_user_profile", "memory_profile_access")),
+    ("mcp_surface.mcp_multi_modal", ("memory_ingest",)),
+    ("mcp_surface.mcp_dashboard", ("memory_dashboard",)),
+    ("mcp_surface.mcp_metrics", ("memory_metrics_server",)),
+    ("mcp_surface.mcp_search", ("memory_semantic_search", "memory_recall_stats")),
+    ("mcp_surface.mcp_session", ("memory_thread_context", "memory_list_threads", "memory_resolve_thread")),
+    ("mcp_surface.mcp_safety", ("memory_check_contradictions", "memory_scan_injection", "memory_strip_provenance")),
+    (
+        "mcp_surface.mcp_auth",
+        (
+            "memory_login_url", "memory_callback", "memory_whoami",
+            "memory_rotate_key", "memory_sso_sync_metadata",
+            "memory_sso_idp_list", "memory_sso_idp_add",
+        ),
+    ),
+)
+
+
+def _load_tool_specs(specs: tuple[tuple[str, tuple[str, ...]], ...]) -> dict[str, Any]:
+    tools: dict[str, Any] = {}
+    for mod_path, names in specs:
+        mod = importlib.import_module(mod_path)
+        for name in names:
+            tools[name] = getattr(mod, name)
+    return tools
+
+
+def _get_local_tools() -> dict:
+    """Lazy import of mcp_maintenance's @mcp.tool() functions."""
     global _local_tools
     if _local_tools is None:
-        from mcp_surface.mcp_rebuild import (
-            memory_rebuild,
-            memory_compact,
-            memory_backfill_all,
-        )
-        from mcp_surface.mcp_audit import (
-            memory_audit,
-            memory_audit_query,
-            memory_check_integrity,
-            memory_circuit_breaker_status,
-            memory_temporal_contradictions,
-            memory_temporal_query,
-            memory_compliance_check,
-        )
-        from mcp_surface.mcp_crdt import (
-            memory_crdt_sync,
-            memory_crdt_status,
-        )
-        from mcp_surface.mcp_maintenance import (
-            memory_heartbeat,
-            memory_tier_stats,
-            memory_run_tier_migration,
-            memory_check_embedding_model,
-            memory_incremental_update,
-            memory_dedup,
-            memory_session_admin_stats,
-            memory_consolidate,
-            memory_rewrite_links,
-            memory_detect_contradictions,
-            memory_arc_stats,
-            memory_arc_reset,
-            memory_extract_skills,
-            memory_list_skills,
-            memory_review_schedule,
-            memory_pinned_decay_check,
-            memory_compile_skill,
-            memory_llm_unload,
-            memory_resolve_contradiction,
-            memory_list_federated_skills,
-        )
-
-        _local_tools = {
-            "memory_heartbeat": memory_heartbeat,
-            "memory_tier_stats": memory_tier_stats,
-            "memory_run_tier_migration": memory_run_tier_migration,
-            "memory_check_embedding_model": memory_check_embedding_model,
-            "memory_incremental_update": memory_incremental_update,
-            "memory_dedup": memory_dedup,
-            "memory_session_admin_stats": memory_session_admin_stats,
-            "memory_rebuild": memory_rebuild,
-            "memory_audit": memory_audit,
-            "memory_audit_query": memory_audit_query,
-            "memory_consolidate": memory_consolidate,
-            "memory_rewrite_links": memory_rewrite_links,
-            "memory_detect_contradictions": memory_detect_contradictions,
-            "memory_compact": memory_compact,
-            "memory_arc_stats": memory_arc_stats,
-            "memory_arc_reset": memory_arc_reset,
-            "memory_extract_skills": memory_extract_skills,
-            "memory_list_skills": memory_list_skills,
-            "memory_review_schedule": memory_review_schedule,
-            "memory_pinned_decay_check": memory_pinned_decay_check,
-            "memory_check_integrity": memory_check_integrity,
-            "memory_circuit_breaker_status": memory_circuit_breaker_status,
-            "memory_temporal_contradictions": memory_temporal_contradictions,
-            "memory_temporal_query": memory_temporal_query,
-            "memory_compile_skill": memory_compile_skill,
-            "memory_llm_unload": memory_llm_unload,
-            "memory_backfill_all": memory_backfill_all,
-            "memory_crdt_sync": memory_crdt_sync,
-            "memory_crdt_status": memory_crdt_status,
-            "memory_compliance_check": memory_compliance_check,
-            "memory_resolve_contradiction": memory_resolve_contradiction,
-            "memory_list_federated_skills": memory_list_federated_skills,
-        }
+        _local_tools = _load_tool_specs(_LOCAL_TOOL_SPECS)
     return _local_tools
 
 
@@ -124,141 +135,7 @@ def _get_domain_tools() -> dict:
     """Lazy import of domain module @mcp.tool() functions."""
     global _domain_tools
     if _domain_tools is None:
-        from mcp_surface.mcp_agent import (
-            memory_agent_init,
-            memory_agent_clear,
-            memory_agent_list,
-        )
-        from mcp_surface.mcp_sdk import memory_sdk_demo
-        from mcp_surface.mcp_sharing import (
-            memory_auto_share,
-            memory_share,
-            memory_shared_list,
-            memory_shared_import,
-            memory_shared_stats,
-        )
-        from mcp_surface.mcp_okf import memory_okf_export, memory_okf_import
-        from mcp_surface.mcp_memory import (
-            memory_reinforce,
-            memory_trash,
-            memory_purge_expired,
-            memory_auto_save_hook,
-            memory_auto_save_status,
-            memory_auto_save_daemon_metrics,
-            memory_daily_digest,
-            memory_purge_auto_saves,
-            memory_restore,
-            memory_supersede,
-        )
-        from mcp_surface.mcp_summarization import (
-            memory_summarize,
-            memory_auto_summarize,
-            memory_summarization_stats,
-        )
-        from mcp_surface.mcp_quality import memory_quality_filter, memory_quality_stats
-        from mcp_surface.mcp_retention import (
-            memory_adaptive_retention,
-            memory_retention_stats,
-        )
-        from mcp_surface.mcp_ctr_drift import (
-            memory_record_ctr_feedback,
-            memory_check_concept_drift,
-            memory_list_drift_alarms,
-        )
-        from mcp_surface.mcp_kg import (
-            memory_facts_list,
-            memory_facts_stats,
-            memory_graph_stats,
-            memory_graph_insights,
-            memory_graph_evolution,
-            memory_facts_search,
-            memory_graph_search,
-        )
-        from mcp_surface.mcp_kg_traversal import (
-            memory_graph_shortest_path,
-            memory_graph_traverse,
-        )
-        from mcp_surface.mcp_profile import memory_profile_stats, memory_user_profile, memory_profile_access
-        from mcp_surface.mcp_multi_modal import memory_ingest
-        from mcp_surface.mcp_dashboard import memory_dashboard
-        from mcp_surface.mcp_metrics import memory_metrics_server
-        from mcp_surface.mcp_search import memory_semantic_search, memory_recall_stats
-        from mcp_surface.mcp_session import memory_thread_context, memory_list_threads, memory_resolve_thread
-        from mcp_surface.mcp_safety import memory_check_contradictions, memory_scan_injection, memory_strip_provenance
-        from mcp_surface.mcp_auth import (
-            memory_login_url,
-            memory_callback,
-            memory_whoami,
-            memory_rotate_key,
-            memory_sso_sync_metadata,
-            memory_sso_idp_list,
-            memory_sso_idp_add,
-        )
-
-        _domain_tools = {
-            "memory_agent_init": memory_agent_init,
-            "memory_agent_clear": memory_agent_clear,
-            "memory_agent_list": memory_agent_list,
-            "memory_graph_shortest_path": memory_graph_shortest_path,
-            "memory_graph_traverse": memory_graph_traverse,
-            "memory_graph_insights": memory_graph_insights,
-            "memory_graph_evolution": memory_graph_evolution,
-            "memory_sdk_demo": memory_sdk_demo,
-            "memory_auto_share": memory_auto_share,
-            "memory_share": memory_share,
-            "memory_shared_list": memory_shared_list,
-            "memory_shared_import": memory_shared_import,
-            "memory_shared_stats": memory_shared_stats,
-            "memory_okf_export": memory_okf_export,
-            "memory_okf_import": memory_okf_import,
-            "memory_reinforce": memory_reinforce,
-            "memory_trash": memory_trash,
-            "memory_purge_expired": memory_purge_expired,
-            "memory_auto_save_hook": memory_auto_save_hook,
-            "memory_auto_save_status": memory_auto_save_status,
-            "memory_auto_save_daemon_metrics": memory_auto_save_daemon_metrics,
-            "memory_purge_auto_saves": memory_purge_auto_saves,
-            "memory_daily_digest": memory_daily_digest,
-            "memory_restore": memory_restore,
-            "memory_supersede": memory_supersede,
-            "memory_summarize": memory_summarize,
-            "memory_auto_summarize": memory_auto_summarize,
-            "memory_summarization_stats": memory_summarization_stats,
-            "memory_quality_filter": memory_quality_filter,
-            "memory_quality_stats": memory_quality_stats,
-            "memory_adaptive_retention": memory_adaptive_retention,
-            "memory_retention_stats": memory_retention_stats,
-            "memory_record_ctr_feedback": memory_record_ctr_feedback,
-            "memory_check_concept_drift": memory_check_concept_drift,
-            "memory_list_drift_alarms": memory_list_drift_alarms,
-            "memory_facts_list": memory_facts_list,
-            "memory_facts_stats": memory_facts_stats,
-            "memory_graph_stats": memory_graph_stats,
-            "memory_profile_stats": memory_profile_stats,
-            "memory_ingest": memory_ingest,
-            "memory_dashboard": memory_dashboard,
-            "memory_metrics_server": memory_metrics_server,
-            "memory_semantic_search": memory_semantic_search,
-            "memory_facts_search": memory_facts_search,
-            "memory_graph_search": memory_graph_search,
-            "memory_recall_stats": memory_recall_stats,
-            "memory_thread_context": memory_thread_context,
-            "memory_list_threads": memory_list_threads,
-            "memory_resolve_thread": memory_resolve_thread,
-            "memory_user_profile": memory_user_profile,
-            "memory_check_contradictions": memory_check_contradictions,
-            "memory_scan_injection": memory_scan_injection,
-            "memory_strip_provenance": memory_strip_provenance,
-            "memory_profile_access": memory_profile_access,
-            # Phase 2 SSO verbs (admin-only).
-            "memory_login_url": memory_login_url,
-            "memory_callback": memory_callback,
-            "memory_whoami": memory_whoami,
-            "memory_rotate_key": memory_rotate_key,
-            "memory_sso_sync_metadata": memory_sso_sync_metadata,
-            "memory_sso_idp_list": memory_sso_idp_list,
-            "memory_sso_idp_add": memory_sso_idp_add,
-        }
+        _domain_tools = _load_tool_specs(_DOMAIN_TOOL_SPECS)
     return _domain_tools
 
 

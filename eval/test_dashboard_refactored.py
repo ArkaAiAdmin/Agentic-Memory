@@ -119,22 +119,16 @@ _dk.MEM_DIR = _TMP_MEM_DIR
 # Now import tab functions
 from dashboard import CSS, DARK, TABS, get_conn, query, resolve_db, table, try_count
 from dashboard.sidebar import render_sidebar
-from dashboard.tabs import (
-    render_audit_log,
-    render_backups,
-    render_benchmarks,
-    render_concept_drift,
-    render_cron,
-    render_ctr_feedback,
-    render_embeddings,
-    render_explorer,
-    render_facts,
-    render_health,
-    render_knowledge_graph,
-    render_memories,
-    render_multi_agent,
-    render_overview,
-)
+from dashboard.tab_audit import render_audit
+from dashboard.tab_billing import render_billing
+from dashboard.tab_compliance import render_compliance
+from dashboard.tab_coordination import render_coordination
+from dashboard.tab_dashboard import render_dashboard
+from dashboard.tab_knowledge import render_knowledge
+from dashboard.tab_memories import render_memories
+from dashboard.tab_operations import render_operations
+from dashboard.tab_quality import render_quality
+from dashboard.tab_settings import render_settings
 
 # Restore the real streamlit / infra.infrastructure modules now that the
 # dashboard package has finished importing. The dashboard's own st reference
@@ -178,7 +172,7 @@ class TestPackageImports(_ut.TestCase):
         self.assertTrue(hasattr(_dk, "try_count"))
         self.assertTrue(hasattr(_dk, "_table_status"))
         self.assertTrue(hasattr(_dk, "_get_schema_version"))
-        self.assertTrue(hasattr(_dk, "_live_health"))
+        self.assertTrue(hasattr(_dk, "_run_health_checks"))
         self.assertTrue(hasattr(_dk, "_render_memory_content"))
         self.assertTrue(hasattr(_dk, "_auto_refresh"))
         self.assertTrue(hasattr(_dk, "_blob_weight"))
@@ -190,20 +184,16 @@ class TestPackageImports(_ut.TestCase):
 
     def test_all_render_functions_exist(self) -> None:
         expected = [
-            render_overview,
+            render_dashboard,
             render_memories,
-            render_knowledge_graph,
-            render_embeddings,
-            render_facts,
-            render_concept_drift,
-            render_ctr_feedback,
-            render_benchmarks,
-            render_cron,
-            render_multi_agent,
-            render_health,
-            render_backups,
-            render_audit_log,
-            render_explorer,
+            render_knowledge,
+            render_quality,
+            render_operations,
+            render_compliance,
+            render_coordination,
+            render_audit,
+            render_billing,
+            render_settings,
         ]
         for fn in expected:
             with self.subTest(fn=fn.__name__):
@@ -246,11 +236,12 @@ class TestPackageImports(_ut.TestCase):
         self.assertTrue(callable(rs))
 
     def test_tabs_importable(self) -> None:
-        """Tabs module was imported without errors."""
-        from dashboard.tabs import render_overview, render_memories
+        """Split tab modules import without errors."""
+        from dashboard.tab_dashboard import render_dashboard as rd
+        from dashboard.tab_memories import render_memories as rm
 
-        self.assertTrue(callable(render_overview))
-        self.assertTrue(callable(render_memories))
+        self.assertTrue(callable(rd))
+        self.assertTrue(callable(rm))
 
     def test_pkg_meta_importable(self) -> None:
         """dashboard package imports cleanly."""
@@ -427,18 +418,19 @@ class TestSharedHelpersIntegration(_ut.TestCase):
         self.assertEqual(sev, "info")
         self.assertIn("expected", detail)
 
-    def test_live_health_returns_dict(self) -> None:
-        result = _dk._live_health()
-        self.assertIn("ts", result)
-        self.assertIn("checks", result)
-        self.assertGreater(len(result["checks"]), 0)
-        for check in result["checks"]:
-            self.assertIsInstance(check, tuple)
-            self.assertEqual(len(check), 3)
+    def test_run_health_checks_returns_list(self) -> None:
+        result = _dk._run_health_checks()
+        self.assertIsInstance(result, list)
+        self.assertGreater(len(result), 0)
+        for check in result:
+            self.assertIsInstance(check, dict)
+            self.assertIn("name", check)
+            self.assertIn("status", check)
+            self.assertIn("detail", check)
 
-    def test_live_health_includes_core_tables(self) -> None:
-        result = _dk._live_health()
-        names = [c[0] for c in result["checks"]]
+    def test_run_health_checks_includes_core_tables(self) -> None:
+        result = _dk._run_health_checks()
+        names = [c["name"] for c in result]
         # New subsystem checks (replaces old per-table checks)
         self.assertIn("Database", names)
         self.assertIn("Knowledge Graph", names)

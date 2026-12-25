@@ -15,7 +15,7 @@ sys.path.insert(0, str(INSTALL_DIR))
 
 from infra.sync_server import SyncServer
 from infra.sync_client import sync_kg_with_peer
-from kg.kg_crdt import (
+from knowledge_graph.kg_crdt import (
     record_entity_add,
     record_edge_add,
     project_crdt_to_entities,

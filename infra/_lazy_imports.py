@@ -67,9 +67,9 @@ _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
     # backfill
     "backfill_health_check": ("backfill.orchestrator", "health_check"),
     # knowledge graph traversal
-    "find_shortest_path": ("kg.kg_traversal", "find_shortest_path"),
-    "find_neighbors": ("kg.kg_traversal", "find_neighbors"),
-    "traverse_graph": ("kg.kg_traversal", "traverse_graph"),
+    "find_shortest_path": ("knowledge_graph.kg_traversal", "find_shortest_path"),
+    "find_neighbors": ("knowledge_graph.kg_traversal", "find_neighbors"),
+    "traverse_graph": ("knowledge_graph.kg_traversal", "traverse_graph"),
     # crdt
     "crdt_save": ("crdt.crdt_merge", "crdt_save"),
     "crdt_sync_all": ("crdt.crdt_merge", "crdt_sync_all"),

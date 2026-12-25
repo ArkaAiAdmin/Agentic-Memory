@@ -31,8 +31,8 @@ LIBRARY_CRON_MODULES = frozenset({"cron_runs.py", "monitor_task_queue.py", "jobs
 OPERATOR_CLI_MODULES = frozenset({"manage_task_timeouts.py", "enqueue_task.py", "scheduler.py"})
 # Quick-action scripts invoked directly from dashboard/tab_dashboard.py (FP-011).
 QUICK_ACTION_SCRIPTS = frozenset({"cron_rebuild_fts.py", "cron_embedding_recompute.py"})
-# Compatibility shims delegating to renamed cron scripts (FP-012).
-COMPAT_SHIM_MODULES = frozenset({"cleanup_auto_logs.py"})
+# Compatibility shims delegating to renamed cron scripts (none active after DC-010).
+COMPAT_SHIM_MODULES: frozenset[str] = frozenset()
 
 
 def _extract_subprocess_scripts(

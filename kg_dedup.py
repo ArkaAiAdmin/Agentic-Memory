@@ -1,8 +1,8 @@
-# backward compat — real implementation is in kg/kg_dedup.py
+# backward compat — real implementation is in knowledge_graph/kg_dedup.py
 import sys
 from pathlib import Path
 
-import kg.kg_dedup as _real
+import knowledge_graph.kg_dedup as _real
 
 def __getattr__(name):
     return getattr(_real, name)

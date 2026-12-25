@@ -52,7 +52,7 @@ def test_save_does_not_recompute_pagerank():
     db = _make_db(tmp)
 
     calls = []
-    import kg.graph_analytics as ga
+    import knowledge_graph.graph_analytics as ga
 
     real_update = ga.update_graph_analytics
 

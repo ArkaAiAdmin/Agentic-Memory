@@ -16,7 +16,7 @@ sys.path.insert(0, str(INSTALL_DIR))
 
 from infra.memory_common import open_db, connection_pool  # noqa: E402
 from infra.embedding_search import get_embedding_search  # noqa: E402
-from kg.contradiction_detector import detect_contradictions_semantic  # noqa: E402
+from knowledge_graph.contradiction_detector import detect_contradictions_semantic  # noqa: E402
 
 _es = get_embedding_search()
 _es.wait_for_model(timeout_s=10.0)

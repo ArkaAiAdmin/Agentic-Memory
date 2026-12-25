@@ -28,7 +28,7 @@ from eval._fixtures import bootstrap_temp_db_clean
 from infra.db import connection_pool, set_include_global
 from infra.embedding_search import EmbeddingSearch, _get_memories_table
 from infra.tenant_query import install_tenant_context, tenant_filtered_query
-from kg.kg_traversal import (
+from knowledge_graph.kg_traversal import (
     find_cross_session_graph_walk,
     find_neighbors,
     find_shortest_path,

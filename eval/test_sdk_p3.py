@@ -396,7 +396,7 @@ class TestSyncManagerInit(unittest.TestCase):
 
 
 class TestSyncManagerSync(unittest.TestCase):
-    @patch("crdt_merge.crdt_sync_all")
+    @patch("crdt.crdt_merge.crdt_sync_all")
     @patch("save.crdt_helpers._crdt_agent_id")
     def test_sync_success(self, mock_crdt_id, mock_sync):
         from agentic_memory import SyncManager
@@ -420,7 +420,7 @@ class TestSyncManagerSync(unittest.TestCase):
         self.assertEqual(result["applied"], 2)
         self.assertEqual(result["total"], 2)
 
-    @patch("crdt_merge.crdt_sync_all")
+    @patch("crdt.crdt_merge.crdt_sync_all")
     @patch("save.crdt_helpers._crdt_agent_id")
     def test_sync_invalid_data_raises(self, mock_crdt_id, mock_sync):
         from agentic_memory import SyncManager
@@ -432,7 +432,7 @@ class TestSyncManagerSync(unittest.TestCase):
         with self.assertRaises(SyncError):
             sm.sync("remote-agent", {"bad-note": "not-a-list"})
 
-    @patch("crdt_merge.crdt_sync_all")
+    @patch("crdt.crdt_merge.crdt_sync_all")
     @patch("save.crdt_helpers._crdt_agent_id")
     def test_sync_string_result(self, mock_crdt_id, mock_sync):
         from agentic_memory import SyncManager
@@ -446,7 +446,7 @@ class TestSyncManagerSync(unittest.TestCase):
 
 
 class TestSyncManagerStatus(unittest.TestCase):
-    @patch("_lazy_imports.get_config")
+    @patch("infra._lazy_imports.get_config")
     def test_status_no_peers(self, mock_config):
         from agentic_memory import SyncManager
 

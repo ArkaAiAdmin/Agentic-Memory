@@ -9,7 +9,7 @@ def test_embedding_search_singleton():
     assert hasattr(es, "search")
 
 # 2. Test contradiction_detector
-from kg.contradiction_detector import detect_contradictions_all
+from knowledge_graph.contradiction_detector import detect_contradictions_all
 
 def test_contradiction_detector_basic(tmp_path):
     # detect_contradictions_all requires a directory path

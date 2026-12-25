@@ -6,7 +6,7 @@ import sqlite3
 import pytest
 from pathlib import Path
 
-from kg.kg_traversal import find_cross_session_graph_walk
+from knowledge_graph.kg_traversal import find_cross_session_graph_walk
 from knowledge_graph.kg_schema import ensure_kg_schema
 from fact.fact_schema import ensure_facts_schema
 

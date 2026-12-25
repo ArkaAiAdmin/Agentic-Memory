@@ -871,7 +871,7 @@ class TestCronRetentionStatsBehavior(unittest.TestCase):
                 return_value={"updated": 5, "failed": 0},
             ),
             unittest.mock.patch(
-                "infrastructure.resolve_active_memory_dir"
+                "infra.infrastructure.resolve_active_memory_dir"
             ) as mock_resolve,
             unittest.mock.patch(
                 "pathlib.Path.exists",

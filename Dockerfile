@@ -47,7 +47,7 @@ RUN pip install --no-cache-dir --upgrade pip && \
 # Verify the install: import the package and confirm version.
 # If this fails, the build fails loudly instead of producing a
 # broken image that surfaces only at runtime.
-RUN python -c "import cli, mcp_surface.mcp_instance, sync_server; print('imports ok')"
+RUN python -c "import cli, mcp_surface.mcp_instance, infra.sync_server; print('imports ok')"
 
 # Entrypoint uses tini for signal handling. The script picks
 # the service from $SERVICE.

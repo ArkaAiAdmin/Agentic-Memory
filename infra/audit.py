@@ -180,6 +180,7 @@ def _audit_writer_loop() -> None:
     the whole audit pipeline is not.
     """
     while not _AUDIT_SHUTDOWN.is_set():
+        rows: list[Any] = []
         try:
             rows = _drain_queue(
                 max_rows=AUDIT_BATCH_MAX_ROWS,
@@ -190,7 +191,10 @@ def _audit_writer_loop() -> None:
                 _mark_rows_processed(written)
         except Exception as e:
             logger.exception("audit writer loop caught exception, will retry: %s", e)
+            if rows:
+                _mark_rows_processed(len(rows))
     # Final drain on shutdown
+    final: list[Any] = []
     try:
         final = _drain_queue(max_rows=AUDIT_BATCH_MAX_ROWS, timeout=0.0)
         if final:
@@ -198,6 +202,8 @@ def _audit_writer_loop() -> None:
             _mark_rows_processed(written)
     except Exception as e:
         logger.exception("audit final-drain on shutdown failed: %s", e)
+        if final:
+            _mark_rows_processed(len(final))
 
 
 def _mark_rows_processed(n: int) -> None:
@@ -249,13 +255,25 @@ def _drain_queue(max_rows: int, timeout: float) -> list:
     return rows
 
 
+# Maximum retries for transient SQLite errors before discarding a row so
+# a permanently broken/deleted DB never strands ``_PENDING`` forever.
+_AUDIT_MAX_RETRIES = 3
+_PERMANENT_AUDIT_ERRORS = (
+    "no such table",
+    "readonly database",
+    "not a database",
+    "permission denied",
+    "unable to open database",
+)
+
+
 def _flush_audit_rows(rows: list) -> int:
     """Group rows by db_path, open one connection per path, write a batch.
 
-    Returns the number of rows successfully written. Failed rows are
-    re-enqueued (bounded backlog) instead of dropped — audit data must
-    survive transient DB/flock failures (Hard Rule 19: no silent data
-    loss). The audit log never propagates failures.
+    Returns the number of rows processed (written or permanently discarded).
+    Rows hitting transient DB/flock errors are re-enqueued (bounded backlog
+    and retry cap) — audit data survives transient failures without ever
+    stranding ``_PENDING`` forever on deleted or schema-less DBs.
     """
     # Local import to avoid circular dependency with memory_common.
     from infra._lazy_imports import open_db
@@ -266,6 +284,10 @@ def _flush_audit_rows(rows: list) -> int:
     written = 0
     failed: list = []
     for db_path, batch in by_path.items():
+        if not Path(db_path).exists():
+            logger.debug("audit flush discarded for missing db %s (%d rows)", db_path, len(batch))
+            written += len(batch)
+            continue
         try:
             with open_db(Path(db_path), timeout=5.0) as conn:
                 with conn:
@@ -292,17 +314,39 @@ def _flush_audit_rows(rows: list) -> int:
                     )
             written += len(batch)
         except Exception as e:
-            if not Path(db_path).exists() and not Path(db_path).parent.exists():
-                logger.debug("audit flush discarded for deleted db %s: %s", db_path, e)
+            err_lower = str(e).lower()
+            is_permanent = (
+                not Path(db_path).exists()
+                or any(tok in err_lower for tok in _PERMANENT_AUDIT_ERRORS)
+            )
+            if is_permanent:
+                logger.debug("audit flush discarded for %s (%d rows): %s", db_path, len(batch), e)
                 written += len(batch)
             else:
-                logger.warning(
-                    "audit flush failed for %s (%d rows retained for retry, not dropped): %s",
-                    db_path,
-                    len(batch),
-                    e,
-                )
-                failed.extend(batch)
+                retryable = []
+                for r in batch:
+                    attempts = r.get("_retry_count", 0) + 1
+                    if attempts > _AUDIT_MAX_RETRIES:
+                        written += 1
+                    else:
+                        r["_retry_count"] = attempts
+                        retryable.append(r)
+                if retryable:
+                    logger.warning(
+                        "audit flush failed for %s (%d rows retained for retry, not dropped): %s",
+                        db_path,
+                        len(retryable),
+                        e,
+                    )
+                    failed.extend(retryable)
+                if len(retryable) < len(batch):
+                    logger.warning(
+                        "audit flush dropped %d rows for %s after %d retries: %s",
+                        len(batch) - len(retryable),
+                        db_path,
+                        _AUDIT_MAX_RETRIES,
+                        e,
+                    )
     if failed:
         _requeue_audit_rows(failed)
 

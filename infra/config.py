@@ -924,656 +924,265 @@ def _apply_scope_overrides(toml_data: dict) -> dict:
     return toml_data
 
 
-def _build_config_from_toml(toml_data: dict) -> MemoryConfig:
-    """Build a MemoryConfig from a parsed TOML dict.
+# Declarative config specification table:
+# (section, attr, env_var, toml_path, cast, default)
+# Keeps TOML loading, env overrides, defaults, and Gate 7 keys in one SSOT.
+_CONFIG_FIELD_SPECS: tuple[tuple[str, str, str, str, type | None, Any], ...] = (
+    # general
+    ("general", "db_path", "MEMORY_DB_PATH", "general.db_path", None, "memory/memory.db"),
+    ("general", "wal_checkpoint_startup", "MEMORY_WAL_CHECKPOINT_STARTUP", "general.wal_checkpoint_startup", bool, True),
+    ("general", "wal_checkpoint_interval_s", "MEMORY_WAL_CHECKPOINT_INTERVAL_S", "general.wal_checkpoint_interval_s", int, 300),
+    ("general", "mmap_size", "MEMORY_SQLITE_MMAP_SIZE", "general.mmap_size", int, 268_435_456),
+    ("general", "unindexed_safety_net_limit", "MEMORY_UNINDEXED_SAFETY_NET_LIMIT", "general.unindexed_safety_net_limit", int, 1000),
+    ("general", "db_pool_size", "MEMORY_DB_POOL_SIZE", "general.db_pool_size", int, 24),
+    ("general", "agent_id", "MEMORY_AGENT_ID", "general.agent_id", str, ""),
+    # search
+    ("search", "temporal_half_life", "MEMORY_TEMPORAL_HALF_LIFE", "search.temporal_half_life", float, 180.0),
+    ("search", "temporal_decay_mode", "MEMORY_TEMPORAL_DECAY_MODE", "search.temporal_decay_mode", str, "exponential"),
+    ("search", "late_interaction", "MEMORY_LATE_INTERACTION", "search.late_interaction", bool, True),
+    ("search", "knowledge_graph", "MEMORY_KNOWLEDGE_GRAPH", "search.knowledge_graph", bool, True),
+    ("search", "graph_rag_hops", "MEMORY_GRAPH_RAG_HOPS", "search.graph_rag_hops", int, 3),
+    ("search", "graph_rag_expansions", "MEMORY_GRAPH_RAG_EXPANSIONS", "search.graph_rag_expansions", int, 5),
+    ("search", "embedding_score_threshold", "MEMORY_EMBEDDING_SCORE_THRESHOLD", "search.embedding_score_threshold", float, 0.25),
+    ("search", "kg_llm_fallback_min_entities", "MEMORY_KG_LLM_FALLBACK_MIN_ENTITIES", "search.kg_llm_fallback_min_entities", int, 2),
+    ("search", "rerank_weights", "MEMORY_RERANK_WEIGHTS", "search.rerank_weights", str, ""),
+    ("search", "query_type_weights", "MEMORY_QUERY_TYPE_WEIGHTS", "search.query_type_weights", str, ""),
+    ("search", "query_cache", "MEMORY_QUERY_CACHE", "search.query_cache", bool, True),
+    ("search", "query_cache_max", "MEMORY_QUERY_CACHE_MAX", "search.query_cache_max", int, 128),
+    ("search", "search_parallel_enabled", "MEMORY_SEARCH_PARALLEL", "search.search_parallel_enabled", bool, True),
+    ("search", "reranker_disabled", "MEMORY_RERANKER_DISABLED", "search.reranker_disabled", bool, False),
+    ("search", "llm_allow_remote_code", "MEMORY_LLM_ALLOW_REMOTE_CODE", "features.llm_allow_remote_code", bool, False),
+    ("search", "deep_rerank_timeout", "MEMORY_DEEP_RERANK_TIMEOUT", "search.deep_rerank_timeout", float, 30.0),
+    ("search", "contextual_retrieval", "MEMORY_CONTEXTUAL_RETRIEVAL", "search.contextual_retrieval", bool, True),
+    ("search", "contextual_enrichment", "MEMORY_CONTEXTUAL_ENRICHMENT", "search.contextual_enrichment", bool, True),
+    ("search", "forgetting_curve", "MEMORY_FORGETTING_CURVE", "search.forgetting_curve", bool, True),
+    ("search", "forgetting_curve_half_life", "MEMORY_FORGETTING_CURVE_HALF_LIFE", "search.forgetting_curve_half_life", float, 30.0),
+    ("search", "vec_rebuild_threshold", "MEMORY_VEC_REBUILD_THRESHOLD", "search.vec_rebuild_threshold", int, 15),
+    ("search", "vec_rebuild_adaptive", "MEMORY_VEC_REBUILD_ADAPTIVE", "search.vec_rebuild_adaptive", bool, True),
+    ("search", "ctr_data_window_days", "MEMORY_CTR_DATA_WINDOW_DAYS", "search.ctr_data_window_days", int, 90),
+    ("search", "exploration_mode", "MEMORY_EXPLORATION_MODE", "search.exploration_mode", str, "off"),
+    ("search", "search_compute_budget_ms", "MEMORY_SEARCH_COMPUTE_BUDGET_MS", "search.search_compute_budget_ms", float, 200.0),
+    # kg
+    ("kg", "entity_min_occurrences", "MEMORY_ENTITY_MIN_OCCURRENCES", "search.entity_min_occurrences", int, 2),
+    ("kg", "kg_coccurr_entity_cap", "MEMORY_KG_COCCUR_ENTITY_CAP", "search.kg_coccurr_entity_cap", int, 20),
+    ("kg", "kg_edge_weight_increment", "MEMORY_KG_EDGE_WEIGHT_INCREMENT", "search.kg_edge_weight_increment", float, 0.1),
+    ("kg", "kg_edge_weight_cap", "MEMORY_KG_EDGE_WEIGHT_CAP", "search.kg_edge_weight_cap", float, 10.0),
+    ("kg", "ner_spacy_enabled", "MEMORY_NER_SPACY", "features.ner_spacy_enabled", bool, False),
+    # graph_cache
+    ("graph_cache", "graph_cache_max", "MEMORY_GRAPH_CACHE_MAX", "search.graph_cache_max", int, 50),
+    ("graph_cache", "graph_cache_ttl_s", "MEMORY_GRAPH_CACHE_TTL_S", "search.graph_cache_ttl_s", float, 60.0),
+    # features
+    ("features", "write_journal", "MEMORY_WRITE_JOURNAL_ENABLED", "features.write_journal", bool, False),
+    ("features", "write_journal_fallback_sync", "MEMORY_WRITE_JOURNAL_FALLBACK_SYNC", "features.write_journal_fallback_sync", bool, False),
+    ("features", "multi_agent", "MEMORY_MULTI_AGENT", "features.multi_agent", bool, True),
+    ("features", "summarization", "MEMORY_SUMMARIZATION", "features.summarization", bool, True),
+    ("features", "user_profile", "MEMORY_USER_PROFILE", "features.user_profile", bool, True),
+    ("features", "self_directed", "MEMORY_SELF_DIRECTED", "features.self_directed", bool, True),
+    ("features", "adaptive_retention", "MEMORY_ADAPTIVE_RETENTION", "features.adaptive_retention", bool, True),
+    ("features", "neural_forget_mode", "MEMORY_NEURAL_FORGET_MODE", "features.neural_forget_mode", str, "formula"),
+    ("features", "neural_forget_weights", "MEMORY_NEURAL_FORGET_WEIGHTS", "features.neural_forget_weights", str, ""),
+    ("features", "temporal_ssm_enabled", "MEMORY_TEMPORAL_SSM_ENABLED", "features.temporal_ssm_enabled", bool, False),
+    ("features", "temporal_ssm_weights", "MEMORY_TEMPORAL_SSM_WEIGHTS", "features.temporal_ssm_weights", str, ""),
+    ("features", "consolidation", "MEMORY_CONSOLIDATION", "features.consolidation", bool, True),
+    ("features", "saga_enabled", "MEMORY_SAGA_ENABLED", "features.saga_enabled", bool, True),
+    ("features", "quality_gates", "MEMORY_QUALITY_GATES", "features.quality_gates", bool, True),
+    ("features", "temporal_tiers", "MEMORY_TEMPORAL_TIERS", "features.temporal_tiers", bool, True),
+    ("features", "crdt_enabled", "MEMORY_CRDT_ENABLED", "features.crdt_enabled", bool, True),
+    ("features", "legacy_note_crdt", "MEMORY_LEGACY_NOTE_CRDT", "features.legacy_note_crdt", bool, False),
+    ("features", "llm_extraction", "MEMORY_LLM_EXTRACTION", "features.llm_extraction", bool, True),
+    ("features", "feature_temporal_kg", "MEMORY_TEMPORAL_KG", "features.feature_temporal_kg", bool, True),
+    ("features", "feature_temporal_kg_llm", "MEMORY_TEMPORAL_KG_LLM", "features.feature_temporal_kg_llm", bool, True),
+    ("features", "temporal_kg_llm_tier", "MEMORY_TEMPORAL_KG_LLM_TIER", "features.temporal_kg_llm_tier", str, "light"),
+    ("features", "feature_belief_layer", "MEMORY_BELIEF_LAYER", "features.feature_belief_layer", bool, True),
+    ("features", "self_editing", "MEMORY_SELF_EDITING", "features.self_editing", bool, True),
+    ("features", "knowledge_compilation", "MEMORY_KNOWLEDGE_COMPILATION", "features.knowledge_compilation", bool, True),
+    ("features", "graph_centrality_boost", "MEMORY_GRAPH_CENTRALITY_BOOST", "features.graph_centrality_boost", bool, True),
+    ("features", "graph_communities", "MEMORY_GRAPH_COMMUNITIES", "features.graph_communities", bool, True),
+    ("features", "graph_evolution_tracking", "MEMORY_GRAPH_EVOLUTION_TRACKING", "features.graph_evolution_tracking", bool, True),
+    ("features", "ner_spacy_enabled", "MEMORY_NER_SPACY", "features.ner_spacy_enabled", bool, False),
+    ("features", "session_memory", "MEMORY_SESSION_MEMORY", "session_memory.enabled", bool, True),
+    ("features", "session_decision_llm", "MEMORY_SESSION_DECISION_LLM", "session_memory.decision_llm", bool, False),
+    ("features", "session_cross_entity_boost", "MEMORY_SESSION_CROSS_ENTITY_BOOST", "session_memory.cross_entity_boost", bool, True),
+    # write (save pipeline)
+    ("write", "defer_expensive", "MEMORY_DEFER_EXPENSIVE", "write.defer_expensive", bool, True),
+    ("write", "save_max_content_bytes", "MEMORY_SAVE_MAX_CONTENT_BYTES", "save_pipeline.max_content_bytes", int, 50000),
+    ("write", "save_max_tags", "MEMORY_SAVE_MAX_TAGS", "save_pipeline.max_tags", int, 50),
+    ("write", "save_max_category_len", "MEMORY_SAVE_MAX_CATEGORY_LEN", "save_pipeline.max_category_len", int, 64),
+    ("write", "save_max_slug_len", "MEMORY_SAVE_MAX_SLUG_LEN", "save_pipeline.max_slug_len", int, 128),
+    # embedding
+    ("embedding", "backend", "MEMORY_EMBEDDING_BACKEND", "embedding.backend", str, "auto"),
+    ("embedding", "model_id", "MEMORY_EMBEDDING_MODEL_ID", "embedding.model_id", str, "Potion-8M"),
+    ("embedding", "model_revision", "MEMORY_EMBEDDING_MODEL_REVISION", "embedding.model_revision", str, ""),
+    ("embedding", "idle_unload_seconds", "MEMORY_LLM_EXTRACTION_IDLE_UNLOAD_SECONDS", "llm_extraction.idle_unload_seconds", int, 600),
+    # auto_save
+    ("auto_save", "max_retries", "MEMORY_AUTO_SAVE_MAX_RETRIES", "auto_save.max_retries", int, 3),
+    ("auto_save", "backoff_base_seconds", "MEMORY_AUTO_SAVE_BACKOFF_BASE_SECONDS", "auto_save.backoff_base_seconds", float, 1.0),
+    ("auto_save", "backoff_cap_seconds", "MEMORY_AUTO_SAVE_BACKOFF_CAP_SECONDS", "auto_save.backoff_cap_seconds", float, 300.0),
+    ("auto_save", "circuit_breaker_seconds", "MEMORY_AUTO_SAVE_CIRCUIT_BREAKER_SECONDS", "auto_save.circuit_breaker_seconds", float, 300.0),
+    ("auto_save", "failure_window_seconds", "MEMORY_AUTO_SAVE_FAILURE_WINDOW_SECONDS", "auto_save.failure_window_seconds", float, 60.0),
+    ("auto_save", "batch_interval_seconds", "MEMORY_AUTO_SAVE_BATCH_INTERVAL_SECONDS", "auto_save.batch_interval_seconds", float, 5.0),
+    ("auto_save", "batch_size", "MEMORY_AUTO_SAVE_BATCH_SIZE", "auto_save.batch_size", int, 50),
+    ("auto_save", "daemon_idle_seconds", "MEMORY_AUTO_SAVE_DAEMON_IDLE_SECONDS", "auto_save.daemon_idle_seconds", int, 300),
+    ("auto_save", "inbox_max_bytes", "MEMORY_AUTO_SAVE_INBOX_MAX_BYTES", "auto_save.inbox_max_bytes", int, 500_000),
+    ("auto_save", "preview_max", "AUTO_SAVE_PREVIEW_MAX", "auto_save.preview_max", int, 200),
+    ("auto_save", "params_max", "AUTO_SAVE_PARAMS_MAX", "auto_save.params_max", int, 2000),
+    ("auto_save", "health_check_minutes", "MEMORY_AUTO_SAVE_HEALTH_CHECK_MINUTES", "auto_save.health_check_minutes", int, 15),
+    (
+        "auto_save", "allowlist", "AUTO_SAVE_TOOL_ALLOWLIST", "auto_save.allowlist", str,
+        "memory_save,memory_supersede,memory_delete,todowrite,task,question,write,edit",
+    ),
+    (
+        "auto_save", "denylist", "AUTO_SAVE_TOOL_DENYLIST", "auto_save.denylist", str,
+        "filesystem_list_allowed_directories,filesystem_list_directory,"
+        "filesystem_directory_tree,filesystem_read_multiple_files,"
+        "filesystem_search_files,filesystem_get_file_info,"
+        "filesystem_list_directory_with_sizes,memory_session_start,"
+        "memory_user_profile,memory_recall,memory_profile_access,"
+        "memory_record_ctr_feedback,memory_check_concept_drift,todo,process,"
+        "read_terminal",
+    ),
+    ("auto_save", "keyword_routing", "MEMORY_AUTO_SAVE_KEYWORD_ROUTING", "auto_save.keyword_routing", bool, True),
+    ("auto_save", "always_sessions", "MEMORY_AUTO_SAVE_ALWAYS_SESSIONS", "auto_save.always_sessions", bool, False),
+    ("auto_save", "async_enabled", "MEMORY_ASYNC_AUTOSAVE", "auto_save.async_enabled", bool, True),
+    # recall
+    ("recall", "max_tokens", "MEMORY_RECALL_MAX_TOKENS", "recall.max_tokens", int, 800),
+    ("recall", "tier1_hot_days", "MEMORY_RECALL_TIER1_DAYS", "recall.tier1_hot_days", int, 7),
+    ("recall", "tier_fallback_threshold", "MEMORY_RECALL_TIER_FALLBACK_THRESHOLD", "recall.tier_fallback_threshold", int, 5),
+    # user_profile
+    ("user_profile", "ctr_data_window_days", "MEMORY_CTR_DATA_WINDOW_DAYS", "search.ctr_data_window_days", int, 90),
+    ("user_profile", "window_days", "MEMORY_USER_PROFILE_WINDOW_DAYS", "user_profile.window_days", int, 90),
+    ("user_profile", "max_size", "MEMORY_USER_PROFILE_MAX_SIZE", "user_profile.max_size", int, 50),
+    ("user_profile", "recency_half_life_days", "MEMORY_USER_PROFILE_RECENCY_HALF_LIFE_DAYS", "user_profile.recency_half_life_days", int, 30),
+    # quality_gates
+    ("quality_gates", "min_content_length", "MEMORY_QUALITY_MIN_CONTENT_LENGTH", "quality_gates.min_content_length", int, 20),
+    ("quality_gates", "max_duplicate_similarity", "MEMORY_QUALITY_MAX_DUPLICATE_SIMILARITY", "quality_gates.max_duplicate_similarity", float, 0.90),
+    ("quality_gates", "min_relevance_score", "MEMORY_QUALITY_MIN_RELEVANCE_SCORE", "quality_gates.min_relevance_score", float, 0.30),
+    # sharing
+    ("sharing", "shared_pool_ttl_days", "MEMORY_SHARED_POOL_TTL_DAYS", "multi_agent.shared_pool_ttl_days", int, 30),
+    ("sharing", "shared_pool_max_size", "MEMORY_SHARED_POOL_MAX_SIZE", "multi_agent.shared_pool_max_size", int, 1000),
+    # cache
+    ("cache", "fts5_cache", "MEMORY_FTS5_CACHE", "cache.fts5_cache", bool, True),
+    ("cache", "fts5_cache_ttl", "MEMORY_FTS5_CACHE_TTL", "cache.fts5_cache_ttl", int, 30),
+    ("cache", "vec_cache_max", "MEMORY_VEC_CACHE_MAX", "cache.vec_cache_max", int, 500),
+    ("cache", "vec_cache_ttl_s", "MEMORY_VEC_CACHE_TTL_S", "cache.vec_cache_ttl_s", float, 300.0),
+    # llm
+    ("llm", "provider", "MEMORY_LLM_PROVIDER", "llm_extraction.provider", str, "none"),
+    ("llm", "ollama_host", "MEMORY_OLLAMA_HOST", "llm_extraction.ollama_host", str, "http://localhost:11434"),
+    ("llm", "ollama_model", "MEMORY_OLLAMA_MODEL", "llm_extraction.ollama_model", str, "qwen2.5:3b"),
+    ("llm", "ollama_timeout_s", "MEMORY_OLLAMA_TIMEOUT_S", "llm_extraction.ollama_timeout_s", float, 30.0),
+    ("llm", "llama_cpp_host", "MEMORY_LLAMA_CPP_HOST", "llm_extraction.llama_cpp_host", str, "http://localhost:8080"),
+    ("llm", "llama_cpp_model", "MEMORY_LLAMA_CPP_MODEL", "llm_extraction.llama_cpp_model", str, ""),
+    ("llm", "llama_cpp_timeout_s", "MEMORY_LLAMA_CPP_TIMEOUT_S", "llm_extraction.llama_cpp_timeout_s", float, 30.0),
+    ("llm", "openai_compatible_host", "MEMORY_OPENAI_COMPATIBLE_HOST", "llm_extraction.openai_compatible_host", str, "http://127.0.0.1:1234"),
+    ("llm", "openai_compatible_model", "MEMORY_OPENAI_COMPATIBLE_MODEL", "llm_extraction.openai_compatible_model", str, "qwen/qwen3.5-9b"),
+    ("llm", "openai_compatible_timeout_s", "MEMORY_OPENAI_COMPATIBLE_TIMEOUT_S", "llm_extraction.openai_compatible_timeout_s", float, 120.0),
+    ("llm", "extraction_model_id", "MEMORY_LLM_EXTRACTION_MODEL_ID", "llm_extraction.model_id", str, "Qwen/Qwen2.5-3B-Instruct"),
+    ("llm", "extraction_max_tokens", "MEMORY_LLM_EXTRACTION_MAX_TOKENS", "llm_extraction.max_tokens", int, 256),
+    ("llm", "extraction_hybrid_threshold", "MEMORY_LLM_HYBRID_THRESHOLD", "llm_extraction.hybrid_threshold", float, 0.5),
+    ("llm", "extraction_force", "MEMORY_LLM_FORCE", "llm_extraction.force", bool, False),
+    # hybrid
+    ("hybrid", "fts_weight", "MEMORY_HYBRID_FTS_WEIGHT", "hybrid.fts_weight", float, 0.5),
+    ("hybrid", "semantic_weight", "MEMORY_HYBRID_SEMANTIC_WEIGHT", "hybrid.semantic_weight", float, 0.3),
+    ("hybrid", "chunk_fts_weight", "MEMORY_HYBRID_CHUNK_FTS_WEIGHT", "hybrid.chunk_fts_weight", float, 0.8),
+    ("hybrid", "rrf_k", "MEMORY_HYBRID_RRF_K", "hybrid.rrf_k", int, 60),
+    ("hybrid", "semantic_overfetch", "MEMORY_HYBRID_SEMANTIC_OVERFETCH", "hybrid.semantic_overfetch", int, 50),
+    ("hybrid", "rank_proxy_scale", "MEMORY_HYBRID_RANK_PROXY_SCALE", "hybrid.rank_proxy_scale", float, 30.0),
+    # rerank
+    ("rerank", "half_life_days", "MEMORY_RERANK_HALF_LIFE_DAYS", "search.rerank_half_life_days", float, 180.0),
+    ("rerank", "cross_encoder_blend", "MEMORY_CROSS_ENCODER_BLEND", "search.cross_encoder_blend", float, 0.6),
+    ("rerank", "late_interaction_blend", "MEMORY_LATE_INTERACTION_BLEND", "search.late_interaction_blend", float, 0.3),
+    ("rerank", "topic_similarity_threshold", "MEMORY_TOPIC_SIMILARITY_THRESHOLD", "search.topic_similarity_threshold", float, 0.15),
+    ("rerank", "concept_drift_threshold", "MEMORY_CONCEPT_DRIFT_THRESHOLD", "search.concept_drift_threshold", float, 0.15),
+    ("rerank", "temporal_decay_weight", "MEMORY_TEMPORAL_DECAY_WEIGHT", "search.temporal_decay_weight", float, 0.15),
+    ("rerank", "ce_blend", "MEMORY_CE_BLEND", "search.ce_blend", float, 0.85),
+    ("rerank", "ce_chunk_blend", "MEMORY_CE_CHUNK_BLEND", "search.ce_chunk_blend", float, 0.7),
+    ("rerank", "ce_deep_enabled", "MEMORY_CE_DEEP", "search.ce_deep_enabled", bool, False),
+    # semantic_kg
+    ("semantic_kg", "max_claims_semantic", "MEMORY_MAX_CLAIMS_SEMANTIC", "semantic.max_claims_semantic", int, 10000),
+    ("semantic_kg", "semantic_threshold", "MEMORY_SEMANTIC_THRESHOLD", "semantic.semantic_threshold", float, 0.65),
+    ("semantic_kg", "kg_dedup_threshold", "MEMORY_KG_DEDUP_THRESHOLD", "kg.dedup.threshold", float, 0.92),
+    # sync
+    ("sync", "enable_server", "MEMORY_SYNC_ENABLE_SERVER", "sync.enable_server", bool, False),
+    ("sync", "listen_host", "MEMORY_SYNC_LISTEN_HOST", "sync.listen_host", str, "127.0.0.1"),
+    ("sync", "listen_port", "MEMORY_SYNC_LISTEN_PORT", "sync.listen_port", int, 9877),
+    ("sync", "interval_minutes", "MEMORY_SYNC_INTERVAL_MINUTES", "sync.schedule.interval_minutes", int, 5),
+    ("sync", "allow_unauthenticated_loopback", "MEMORY_SYNC_ALLOW_UNAUTHENTICATED_LOOPBACK", "sync.allow_unauthenticated_loopback", bool, False),
+    ("sync", "token_required", "MEMORY_SYNC_TOKEN_REQUIRED", "sync.token_required", bool, True),
+    # api
+    ("api", "enable_server", "MEMORY_API_ENABLE_SERVER", "api.enable_server", bool, False),
+    ("api", "listen_host", "MEMORY_API_LISTEN_HOST", "api.listen_host", str, "127.0.0.1"),
+    ("api", "listen_port", "MEMORY_API_LISTEN_PORT", "api.listen_port", int, 9876),
+    ("api", "api_token", "MEMORY_API_TOKEN", "api.token", str, ""),
+    ("api", "insecure_loopback", "MEMORY_API_INSECURE_LOOPBACK", "api.insecure_loopback", bool, False),
+    ("api", "dashboard_address", "MEMORY_DASHBOARD_ADDRESS", "api.dashboard_address", str, "127.0.0.1"),
+    ("api", "strict_token", "MEMORY_API_STRICT_TOKEN", "api.strict_token", bool, False),
+    ("api", "rate_limit", "MEMORY_API_RATE_LIMIT", "api.rate_limit", int, 600),
+    # health_check
+    ("health_check", "vec_index_drift_threshold", "MEMORY_VEC_INDEX_DRIFT_THRESHOLD", "health_check.vec_index_drift_threshold", int, 50),
+    ("health_check", "disk_pct_used_threshold", "MEMORY_DISK_PCT_USED_THRESHOLD", "health_check.disk_pct_used_threshold", int, 95),
+)
 
-    Each TOML section maps to a nested frozen dataclass. The flat keyword-
-    argument form is replaced by per-section constructors. No behavior
-    change — same defaults, same env-var / TOML precedence.
+_SECTION_CLASSES: dict[str, type] = {
+    "general": GeneralDBConfig,
+    "search": SearchConfig,
+    "kg": KGConfig,
+    "graph_cache": GraphCacheConfig,
+    "features": FeatureFlagsConfig,
+    "write": WritePipelineConfig,
+    "embedding": EmbeddingConfig,
+    "auto_save": AutoSaveConfig,
+    "recall": RecallConfig,
+    "user_profile": UserProfileConfig,
+    "quality_gates": QualityGatesConfig,
+    "sharing": MemorySharingConfig,
+    "cache": CacheConfig,
+    "llm": LLMConfig,
+    "hybrid": HybridSearchConfig,
+    "rerank": RerankConfig,
+    "semantic_kg": SemanticKGConfig,
+    "sync": SyncConfig,
+    "api": APIConfig,
+    "health_check": HealthCheckConfig,
+}
+
+
+def _build_config_from_toml(toml_data: dict) -> MemoryConfig:
+    """Build a MemoryConfig from a parsed TOML dict via ``_CONFIG_FIELD_SPECS``.
+
+    Single TOML load (``BS-013``), preserving every attribute, type,
+    env-override precedence, and Gate 7 key.
     """
     toml_data = _apply_scope_overrides(toml_data)
+    sections: dict[str, dict[str, Any]] = {name: {} for name in _SECTION_CLASSES}
 
-    def _b(
-        env_var: str, toml_key: str, default, cast=None, toml_data: dict | None = None
-    ):
-        """Shorthand for _resolve + cast."""
-        v = _resolve(env_var, toml_key, default, toml_data)
+    for section, attr, env_var, toml_path, cast, default in _CONFIG_FIELD_SPECS:
+        val = _resolve(env_var, toml_path, default, toml_data)
         if cast is not None:
-            return cast(v)
-        return v
+            val = cast(val)
+        sections[section][attr] = val
 
-    def _abs(v):
-        return _abs_db_path(str(v))
+    # Special derived/validated fields
+    sections["general"]["db_path"] = _abs_db_path(str(sections["general"]["db_path"]))
+    sections["write"]["write_journal"] = sections["features"]["write_journal"]
+    sections["write"]["quality_gates"] = sections["features"]["quality_gates"]
+    sections["write"]["saga_enabled"] = sections["features"]["saga_enabled"]
+    sections["user_profile"]["exploration_mode"] = sections["search"]["exploration_mode"]
+    sections["llm"]["allow_remote_code"] = sections["search"]["llm_allow_remote_code"]
+    sections["sync"]["peers"] = _resolve_sync_peers(toml_data)
 
-    # ---- general ----
-    general = GeneralDBConfig(
-        db_path=_abs(
-            _b("MEMORY_DB_PATH", "general.db_path", "memory/memory.db", toml_data=toml_data)
-        ),
-        wal_checkpoint_startup=_b(
-            "MEMORY_WAL_CHECKPOINT_STARTUP", "general.wal_checkpoint_startup", True, bool, toml_data
-        ),
-        wal_checkpoint_interval_s=_b(
-            "MEMORY_WAL_CHECKPOINT_INTERVAL_S", "general.wal_checkpoint_interval_s", 300, int, toml_data
-        ),
-        mmap_size=_b(
-            "MEMORY_SQLITE_MMAP_SIZE", "general.mmap_size", 268_435_456, int, toml_data
-        ),
-        unindexed_safety_net_limit=_b(
-            "MEMORY_UNINDEXED_SAFETY_NET_LIMIT", "general.unindexed_safety_net_limit", 1000, int, toml_data
-        ),
-        db_pool_size=_b(
-            "MEMORY_DB_POOL_SIZE", "general.db_pool_size", 24, int, toml_data
-        ),
-        agent_id=_b("MEMORY_AGENT_ID", "general.agent_id", "", str, toml_data),
-    )
-
-    # ---- search ----
-    search = SearchConfig(
-        temporal_half_life=_b(
-            "MEMORY_TEMPORAL_HALF_LIFE", "search.temporal_half_life", 180.0, float, toml_data
-        ),
-        temporal_decay_mode=_b(
-            "MEMORY_TEMPORAL_DECAY_MODE", "search.temporal_decay_mode", "exponential", str, toml_data
-        ),
-        late_interaction=_b(
-            "MEMORY_LATE_INTERACTION", "search.late_interaction", True, bool, toml_data
-        ),
-        knowledge_graph=_b(
-            "MEMORY_KNOWLEDGE_GRAPH", "search.knowledge_graph", True, bool, toml_data
-        ),
-        graph_rag_hops=_b(
-            "MEMORY_GRAPH_RAG_HOPS", "search.graph_rag_hops", 3, int, toml_data
-        ),
-        graph_rag_expansions=_b(
-            "MEMORY_GRAPH_RAG_EXPANSIONS", "search.graph_rag_expansions", 5, int, toml_data
-        ),
-        embedding_score_threshold=_b(
-            "MEMORY_EMBEDDING_SCORE_THRESHOLD", "search.embedding_score_threshold", 0.25, float, toml_data
-        ),
-        kg_llm_fallback_min_entities=_b(
-            "MEMORY_KG_LLM_FALLBACK_MIN_ENTITIES", "search.kg_llm_fallback_min_entities", 2, int, toml_data
-        ),
-        rerank_weights=_b(
-            "MEMORY_RERANK_WEIGHTS", "search.rerank_weights", "", str, toml_data
-        ),
-        query_type_weights=_b(
-            "MEMORY_QUERY_TYPE_WEIGHTS", "search.query_type_weights", "", str, toml_data
-        ),
-        query_cache=_b(
-            "MEMORY_QUERY_CACHE", "search.query_cache", True, bool, toml_data
-        ),
-        query_cache_max=_b(
-            "MEMORY_QUERY_CACHE_MAX", "search.query_cache_max", 128, int, toml_data
-        ),
-        search_parallel_enabled=_b(
-            "MEMORY_SEARCH_PARALLEL", "search.search_parallel_enabled", True, bool, toml_data
-        ),
-        reranker_disabled=_b(
-            "MEMORY_RERANKER_DISABLED", "search.reranker_disabled", False, bool, toml_data
-        ),
-        llm_allow_remote_code=_b(
-            "MEMORY_LLM_ALLOW_REMOTE_CODE", "features.llm_allow_remote_code", False, bool, toml_data
-        ),
-        deep_rerank_timeout=_b(
-            "MEMORY_DEEP_RERANK_TIMEOUT", "search.deep_rerank_timeout", 30.0, float, toml_data
-        ),
-        contextual_retrieval=_b(
-            "MEMORY_CONTEXTUAL_RETRIEVAL", "search.contextual_retrieval", True, bool, toml_data
-        ),
-        contextual_enrichment=_b(
-            "MEMORY_CONTEXTUAL_ENRICHMENT", "search.contextual_enrichment", True, bool, toml_data
-        ),
-        forgetting_curve=_b(
-            "MEMORY_FORGETTING_CURVE", "search.forgetting_curve", True, bool, toml_data
-        ),
-        forgetting_curve_half_life=_b(
-            "MEMORY_FORGETTING_CURVE_HALF_LIFE", "search.forgetting_curve_half_life", 30.0, float, toml_data
-        ),
-        vec_rebuild_threshold=_b(
-            "MEMORY_VEC_REBUILD_THRESHOLD", "search.vec_rebuild_threshold", 15, int, toml_data
-        ),
-        vec_rebuild_adaptive=_b(
-            "MEMORY_VEC_REBUILD_ADAPTIVE", "search.vec_rebuild_adaptive", True, bool, toml_data
-        ),
-        ctr_data_window_days=_b(
-            "MEMORY_CTR_DATA_WINDOW_DAYS", "search.ctr_data_window_days", 90, int, toml_data
-        ),
-        exploration_mode=_b(
-            "MEMORY_EXPLORATION_MODE", "search.exploration_mode", "off", str, toml_data
-        ),
-        search_compute_budget_ms=_b(
-            "MEMORY_SEARCH_COMPUTE_BUDGET_MS", "search.search_compute_budget_ms", 200.0, float, toml_data
-        ),
-    )
-
-    # ---- kg ----
-    kg = KGConfig(
-        entity_min_occurrences=_b(
-            "MEMORY_ENTITY_MIN_OCCURRENCES", "search.entity_min_occurrences", 2, int, toml_data
-        ),
-        kg_coccurr_entity_cap=_b(
-            "MEMORY_KG_COCCUR_ENTITY_CAP", "search.kg_coccurr_entity_cap", 20, int, toml_data
-        ),
-        kg_edge_weight_increment=_b(
-            "MEMORY_KG_EDGE_WEIGHT_INCREMENT", "search.kg_edge_weight_increment", 0.1, float, toml_data
-        ),
-        kg_edge_weight_cap=_b(
-            "MEMORY_KG_EDGE_WEIGHT_CAP", "search.kg_edge_weight_cap", 10.0, float, toml_data
-        ),
-        ner_spacy_enabled=_b(
-            "MEMORY_NER_SPACY", "features.ner_spacy_enabled", False, bool, toml_data
-        ),
-    )
-
-    # ---- graph_cache ----
-    graph_cache = GraphCacheConfig(
-        graph_cache_max=_b(
-            "MEMORY_GRAPH_CACHE_MAX", "search.graph_cache_max", 50, int, toml_data
-        ),
-        graph_cache_ttl_s=_b(
-            "MEMORY_GRAPH_CACHE_TTL_S", "search.graph_cache_ttl_s", 60.0, float, toml_data
-        ),
-    )
-
-    # ---- features ----
-    features = FeatureFlagsConfig(
-        write_journal=_b(
-            "MEMORY_WRITE_JOURNAL_ENABLED", "features.write_journal", False, bool, toml_data
-        ),
-        write_journal_fallback_sync=_b(
-            "MEMORY_WRITE_JOURNAL_FALLBACK_SYNC", "features.write_journal_fallback_sync", False, bool, toml_data
-        ),
-        multi_agent=_b(
-            "MEMORY_MULTI_AGENT", "features.multi_agent", True, bool, toml_data
-        ),
-        summarization=_b(
-            "MEMORY_SUMMARIZATION", "features.summarization", True, bool, toml_data
-        ),
-        user_profile=_b(
-            "MEMORY_USER_PROFILE", "features.user_profile", True, bool, toml_data
-        ),
-        self_directed=_b(
-            "MEMORY_SELF_DIRECTED", "features.self_directed", True, bool, toml_data
-        ),
-        adaptive_retention=_b(
-            "MEMORY_ADAPTIVE_RETENTION", "features.adaptive_retention", True, bool, toml_data
-        ),
-        neural_forget_mode=_b(
-            "MEMORY_NEURAL_FORGET_MODE", "features.neural_forget_mode", "formula", str, toml_data
-        ),
-        neural_forget_weights=_b(
-            "MEMORY_NEURAL_FORGET_WEIGHTS", "features.neural_forget_weights", "", str, toml_data
-        ),
-        temporal_ssm_enabled=_b(
-            "MEMORY_TEMPORAL_SSM_ENABLED", "features.temporal_ssm_enabled", False, bool, toml_data
-        ),
-        temporal_ssm_weights=_b(
-            "MEMORY_TEMPORAL_SSM_WEIGHTS", "features.temporal_ssm_weights", "", str, toml_data
-        ),
-        consolidation=_b(
-            "MEMORY_CONSOLIDATION", "features.consolidation", True, bool, toml_data
-        ),
-        saga_enabled=_b(
-            "MEMORY_SAGA_ENABLED", "features.saga_enabled", True, bool, toml_data
-        ),
-        quality_gates=_b(
-            "MEMORY_QUALITY_GATES", "features.quality_gates", True, bool, toml_data
-        ),
-        temporal_tiers=_b(
-            "MEMORY_TEMPORAL_TIERS", "features.temporal_tiers", True, bool, toml_data
-        ),
-        crdt_enabled=_b(
-            "MEMORY_CRDT_ENABLED", "features.crdt_enabled", True, bool, toml_data
-        ),
-        legacy_note_crdt=_b(
-            "MEMORY_LEGACY_NOTE_CRDT", "features.legacy_note_crdt", False, bool, toml_data
-        ),
-        llm_extraction=_b(
-            "MEMORY_LLM_EXTRACTION", "features.llm_extraction", True, bool, toml_data
-        ),
-        feature_temporal_kg=_b(
-            "MEMORY_TEMPORAL_KG", "features.feature_temporal_kg", True, bool, toml_data
-        ),
-        feature_temporal_kg_llm=_b(
-            "MEMORY_TEMPORAL_KG_LLM", "features.feature_temporal_kg_llm", True, bool, toml_data
-        ),
-        temporal_kg_llm_tier=_b(
-            "MEMORY_TEMPORAL_KG_LLM_TIER", "features.temporal_kg_llm_tier", "light", str, toml_data
-        ),
-        feature_belief_layer=_b(
-            "MEMORY_BELIEF_LAYER", "features.feature_belief_layer", True, bool, toml_data
-        ),
-        self_editing=_b(
-            "MEMORY_SELF_EDITING", "features.self_editing", True, bool, toml_data
-        ),
-        knowledge_compilation=_b(
-            "MEMORY_KNOWLEDGE_COMPILATION", "features.knowledge_compilation", True, bool, toml_data
-        ),
-        graph_centrality_boost=_b(
-            "MEMORY_GRAPH_CENTRALITY_BOOST", "features.graph_centrality_boost", True, bool, toml_data
-        ),
-        graph_communities=_b(
-            "MEMORY_GRAPH_COMMUNITIES", "features.graph_communities", True, bool, toml_data
-        ),
-        graph_evolution_tracking=_b(
-            "MEMORY_GRAPH_EVOLUTION_TRACKING", "features.graph_evolution_tracking", True, bool, toml_data
-        ),
-        ner_spacy_enabled=_b(
-            "MEMORY_NER_SPACY", "features.ner_spacy_enabled", False, bool, toml_data
-        ),
-        session_memory=_b(
-            "MEMORY_SESSION_MEMORY", "session_memory.enabled", True, bool, toml_data
-        ),
-        session_decision_llm=_b(
-            "MEMORY_SESSION_DECISION_LLM", "session_memory.decision_llm", False, bool, toml_data
-        ),
-        session_cross_entity_boost=_b(
-            "MEMORY_SESSION_CROSS_ENTITY_BOOST", "session_memory.cross_entity_boost", True, bool, toml_data
-        ),
-    )
-
-    # ---- write (save pipeline) ----
-    write = WritePipelineConfig(
-        write_journal=features.write_journal,
-        quality_gates=features.quality_gates,
-        saga_enabled=features.saga_enabled,
-        defer_expensive=_b(
-            "MEMORY_DEFER_EXPENSIVE", "write.defer_expensive", True, bool, toml_data
-        ),
-        save_max_content_bytes=_b(
-            "MEMORY_SAVE_MAX_CONTENT_BYTES", "save_pipeline.max_content_bytes", 50000, int, toml_data
-        ),
-        save_max_tags=_b(
-            "MEMORY_SAVE_MAX_TAGS", "save_pipeline.max_tags", 50, int, toml_data
-        ),
-        save_max_category_len=_b(
-            "MEMORY_SAVE_MAX_CATEGORY_LEN", "save_pipeline.max_category_len", 64, int, toml_data
-        ),
-        save_max_slug_len=_b(
-            "MEMORY_SAVE_MAX_SLUG_LEN", "save_pipeline.max_slug_len", 128, int, toml_data
-        ),
-    )
-
-    # ---- embedding ----
-    embedding = EmbeddingConfig(
-        backend=_b(
-            "MEMORY_EMBEDDING_BACKEND", "embedding.backend", "auto", str, toml_data
-        ),
-        model_id=_b(
-            "MEMORY_EMBEDDING_MODEL_ID", "embedding.model_id", "Potion-8M", str, toml_data
-        ),
-        model_revision=_b(
-            "MEMORY_EMBEDDING_MODEL_REVISION", "embedding.model_revision", "", str, toml_data
-        ),
-        idle_unload_seconds=_b(
-            "MEMORY_LLM_EXTRACTION_IDLE_UNLOAD_SECONDS", "llm_extraction.idle_unload_seconds", 600, int, toml_data
-        ),
-    )
-    _validate_model_revision(embedding.model_revision)
-
-    # ---- auto_save ----
-    auto_save = AutoSaveConfig(
-        max_retries=_b(
-            "MEMORY_AUTO_SAVE_MAX_RETRIES", "auto_save.max_retries", 3, int, toml_data
-        ),
-        backoff_base_seconds=_b(
-            "MEMORY_AUTO_SAVE_BACKOFF_BASE_SECONDS", "auto_save.backoff_base_seconds", 1.0, float, toml_data
-        ),
-        backoff_cap_seconds=_b(
-            "MEMORY_AUTO_SAVE_BACKOFF_CAP_SECONDS", "auto_save.backoff_cap_seconds", 300.0, float, toml_data
-        ),
-        circuit_breaker_seconds=_b(
-            "MEMORY_AUTO_SAVE_CIRCUIT_BREAKER_SECONDS", "auto_save.circuit_breaker_seconds", 300.0, float, toml_data
-        ),
-        failure_window_seconds=_b(
-            "MEMORY_AUTO_SAVE_FAILURE_WINDOW_SECONDS", "auto_save.failure_window_seconds", 60.0, float, toml_data
-        ),
-        batch_interval_seconds=_b(
-            "MEMORY_AUTO_SAVE_BATCH_INTERVAL_SECONDS", "auto_save.batch_interval_seconds", 5.0, float, toml_data
-        ),
-        batch_size=_b(
-            "MEMORY_AUTO_SAVE_BATCH_SIZE", "auto_save.batch_size", 50, int, toml_data
-        ),
-        daemon_idle_seconds=_b(
-            "MEMORY_AUTO_SAVE_DAEMON_IDLE_SECONDS", "auto_save.daemon_idle_seconds", 300, int, toml_data
-        ),
-        inbox_max_bytes=_b(
-            "MEMORY_AUTO_SAVE_INBOX_MAX_BYTES", "auto_save.inbox_max_bytes", 500_000, int, toml_data
-        ),
-        preview_max=_b(
-            "AUTO_SAVE_PREVIEW_MAX", "auto_save.preview_max", 200, int, toml_data
-        ),
-        params_max=_b(
-            "AUTO_SAVE_PARAMS_MAX", "auto_save.params_max", 2000, int, toml_data
-        ),
-        health_check_minutes=_b(
-            "MEMORY_AUTO_SAVE_HEALTH_CHECK_MINUTES", "auto_save.health_check_minutes", 15, int, toml_data
-        ),
-        allowlist=_b(
-            "AUTO_SAVE_TOOL_ALLOWLIST",
-            "auto_save.allowlist",
-            "memory_save,memory_supersede,memory_delete,todowrite,task,question,write,edit",
-            str,
-            toml_data,
-        ),
-        denylist=_b(
-            "AUTO_SAVE_TOOL_DENYLIST",
-            "auto_save.denylist",
-            "filesystem_list_allowed_directories,filesystem_list_directory,"
-            "filesystem_directory_tree,filesystem_read_multiple_files,"
-            "filesystem_search_files,filesystem_get_file_info,"
-            "filesystem_list_directory_with_sizes,memory_session_start,"
-            "memory_user_profile,memory_recall,memory_profile_access,"
-            "memory_record_ctr_feedback,memory_check_concept_drift,todo,process,"
-            "read_terminal",
-            str,
-            toml_data,
-        ),
-        keyword_routing=_b(
-            "MEMORY_AUTO_SAVE_KEYWORD_ROUTING", "auto_save.keyword_routing", True, bool, toml_data
-        ),
-        always_sessions=_b(
-            "MEMORY_AUTO_SAVE_ALWAYS_SESSIONS", "auto_save.always_sessions", False, bool, toml_data
-        ),
-        async_enabled=_b(
-            "MEMORY_ASYNC_AUTOSAVE", "auto_save.async_enabled", True, bool, toml_data
-        ),
-    )
-
-    # ---- recall ----
-    recall = RecallConfig(
-        max_tokens=_b(
-            "MEMORY_RECALL_MAX_TOKENS", "recall.max_tokens", 800, int, toml_data
-        ),
-        tier1_hot_days=_b(
-            "MEMORY_RECALL_TIER1_DAYS", "recall.tier1_hot_days", 7, int, toml_data
-        ),
-        tier_fallback_threshold=_b(
-            "MEMORY_RECALL_TIER_FALLBACK_THRESHOLD", "recall.tier_fallback_threshold", 5, int, toml_data
-        ),
-    )
-
-    # ---- user_profile ----
-    user_profile = UserProfileConfig(
-        ctr_data_window_days=_b(
-            "MEMORY_CTR_DATA_WINDOW_DAYS", "search.ctr_data_window_days", 90, int, toml_data
-        ),
-        exploration_mode=search.exploration_mode,
-        window_days=_b(
-            "MEMORY_USER_PROFILE_WINDOW_DAYS", "user_profile.window_days", 90, int, toml_data
-        ),
-        max_size=_b(
-            "MEMORY_USER_PROFILE_MAX_SIZE", "user_profile.max_size", 50, int, toml_data
-        ),
-        recency_half_life_days=_b(
-            "MEMORY_USER_PROFILE_RECENCY_HALF_LIFE_DAYS", "user_profile.recency_half_life_days", 30, int, toml_data
-        ),
-    )
-
-    # ---- quality_gates ----
-    quality_gates_cfg = QualityGatesConfig(
-        min_content_length=_b(
-            "MEMORY_QUALITY_MIN_CONTENT_LENGTH", "quality_gates.min_content_length", 20, int, toml_data
-        ),
-        max_duplicate_similarity=_b(
-            "MEMORY_QUALITY_MAX_DUPLICATE_SIMILARITY", "quality_gates.max_duplicate_similarity", 0.90, float, toml_data
-        ),
-        min_relevance_score=_b(
-            "MEMORY_QUALITY_MIN_RELEVANCE_SCORE", "quality_gates.min_relevance_score", 0.30, float, toml_data
-        ),
-    )
-
-    # ---- sharing ----
-    sharing = MemorySharingConfig(
-        shared_pool_ttl_days=_b(
-            "MEMORY_SHARED_POOL_TTL_DAYS", "multi_agent.shared_pool_ttl_days", 30, int, toml_data
-        ),
-        shared_pool_max_size=_b(
-            "MEMORY_SHARED_POOL_MAX_SIZE", "multi_agent.shared_pool_max_size", 1000, int, toml_data
-        ),
-    )
-
-    # ---- cache ----
-    cache = CacheConfig(
-        fts5_cache=_b("MEMORY_FTS5_CACHE", "cache.fts5_cache", True, bool, toml_data),
-        fts5_cache_ttl=_b(
-            "MEMORY_FTS5_CACHE_TTL", "cache.fts5_cache_ttl", 30, int, toml_data
-        ),
-        vec_cache_max=_b(
-            "MEMORY_VEC_CACHE_MAX", "cache.vec_cache_max", 500, int, toml_data
-        ),
-        vec_cache_ttl_s=_b(
-            "MEMORY_VEC_CACHE_TTL_S", "cache.vec_cache_ttl_s", 300.0, float, toml_data
-        ),
-    )
-
-    # ---- llm ----
-    llm = LLMConfig(
-        provider=_b(
-            "MEMORY_LLM_PROVIDER", "llm_extraction.provider", "none", str, toml_data
-        ),
-        ollama_host=_b(
-            "MEMORY_OLLAMA_HOST", "llm_extraction.ollama_host", "http://localhost:11434", str, toml_data
-        ),
-        ollama_model=_b(
-            "MEMORY_OLLAMA_MODEL", "llm_extraction.ollama_model", "qwen2.5:3b", str, toml_data
-        ),
-        ollama_timeout_s=_b(
-            "MEMORY_OLLAMA_TIMEOUT_S", "llm_extraction.ollama_timeout_s", 30.0, float, toml_data
-        ),
-        llama_cpp_host=_b(
-            "MEMORY_LLAMA_CPP_HOST", "llm_extraction.llama_cpp_host", "http://localhost:8080", str, toml_data
-        ),
-        llama_cpp_model=_b(
-            "MEMORY_LLAMA_CPP_MODEL", "llm_extraction.llama_cpp_model", "", str, toml_data
-        ),
-        llama_cpp_timeout_s=_b(
-            "MEMORY_LLAMA_CPP_TIMEOUT_S", "llm_extraction.llama_cpp_timeout_s", 30.0, float, toml_data
-        ),
-        openai_compatible_host=_b(
-            "MEMORY_OPENAI_COMPATIBLE_HOST", "llm_extraction.openai_compatible_host", "http://127.0.0.1:1234", str, toml_data
-        ),
-        openai_compatible_model=_b(
-            "MEMORY_OPENAI_COMPATIBLE_MODEL", "llm_extraction.openai_compatible_model", "qwen/qwen3.5-9b", str, toml_data
-        ),
-        openai_compatible_timeout_s=_b(
-            "MEMORY_OPENAI_COMPATIBLE_TIMEOUT_S", "llm_extraction.openai_compatible_timeout_s", 120.0, float, toml_data
-        ),
-        extraction_model_id=_b(
-            "MEMORY_LLM_EXTRACTION_MODEL_ID", "llm_extraction.model_id", "Qwen/Qwen2.5-3B-Instruct", str, toml_data
-        ),
-        extraction_max_tokens=_b(
-            "MEMORY_LLM_EXTRACTION_MAX_TOKENS", "llm_extraction.max_tokens", 256, int, toml_data
-        ),
-        extraction_hybrid_threshold=_b(
-            "MEMORY_LLM_HYBRID_THRESHOLD", "llm_extraction.hybrid_threshold", 0.5, float, toml_data
-        ),
-        extraction_force=_b(
-            "MEMORY_LLM_FORCE", "llm_extraction.force", False, bool, toml_data
-        ),
-        allow_remote_code=search.llm_allow_remote_code,
-    )
-
-    # ---- hybrid ----
-    hybrid = HybridSearchConfig(
-        fts_weight=_b(
-            "MEMORY_HYBRID_FTS_WEIGHT", "hybrid.fts_weight", 0.5, float, toml_data
-        ),
-        semantic_weight=_b(
-            "MEMORY_HYBRID_SEMANTIC_WEIGHT", "hybrid.semantic_weight", 0.3, float, toml_data
-        ),
-        chunk_fts_weight=_b(
-            "MEMORY_HYBRID_CHUNK_FTS_WEIGHT", "hybrid.chunk_fts_weight", 0.8, float, toml_data
-        ),
-        rrf_k=_b(
-            "MEMORY_HYBRID_RRF_K", "hybrid.rrf_k", 60, int, toml_data
-        ),
-        semantic_overfetch=_b(
-            "MEMORY_HYBRID_SEMANTIC_OVERFETCH", "hybrid.semantic_overfetch", 50, int, toml_data
-        ),
-        rank_proxy_scale=_b(
-            "MEMORY_HYBRID_RANK_PROXY_SCALE", "hybrid.rank_proxy_scale", 30.0, float, toml_data
-        ),
-    )
-
-    # ---- rerank ----
-    rerank = RerankConfig(
-        half_life_days=_b(
-            "MEMORY_RERANK_HALF_LIFE_DAYS", "search.rerank_half_life_days", 180.0, float, toml_data
-        ),
-        cross_encoder_blend=_b(
-            "MEMORY_CROSS_ENCODER_BLEND", "search.cross_encoder_blend", 0.6, float, toml_data
-        ),
-        late_interaction_blend=_b(
-            "MEMORY_LATE_INTERACTION_BLEND", "search.late_interaction_blend", 0.3, float, toml_data
-        ),
-        topic_similarity_threshold=_b(
-            "MEMORY_TOPIC_SIMILARITY_THRESHOLD", "search.topic_similarity_threshold", 0.15, float, toml_data
-        ),
-        concept_drift_threshold=_b(
-            "MEMORY_CONCEPT_DRIFT_THRESHOLD", "search.concept_drift_threshold", 0.15, float, toml_data
-        ),
-        temporal_decay_weight=_b(
-            "MEMORY_TEMPORAL_DECAY_WEIGHT", "search.temporal_decay_weight", 0.15, float, toml_data
-        ),
-        ce_blend=_b(
-            "MEMORY_CE_BLEND", "search.ce_blend", 0.85, float, toml_data
-        ),
-        ce_chunk_blend=_b(
-            "MEMORY_CE_CHUNK_BLEND", "search.ce_chunk_blend", 0.7, float, toml_data
-        ),
-        ce_deep_enabled=_b(
-            "MEMORY_CE_DEEP", "search.ce_deep_enabled", False, bool, toml_data
-        ),
-    )
-
-    # ---- semantic_kg ----
-    semantic_kg = SemanticKGConfig(
-        max_claims_semantic=_b(
-            "MEMORY_MAX_CLAIMS_SEMANTIC", "semantic.max_claims_semantic", 10000, int, toml_data
-        ),
-        semantic_threshold=_b(
-            "MEMORY_SEMANTIC_THRESHOLD", "semantic.semantic_threshold", 0.65, float, toml_data
-        ),
-        kg_dedup_threshold=_b(
-            "MEMORY_KG_DEDUP_THRESHOLD", "kg.dedup.threshold", 0.92, float, toml_data
-        ),
-    )
-
-    # ---- sync ----
-    sync = SyncConfig(
-        enable_server=_b(
-            "MEMORY_SYNC_ENABLE_SERVER", "sync.enable_server", False, bool, toml_data
-        ),
-        listen_host=_b(
-            "MEMORY_SYNC_LISTEN_HOST", "sync.listen_host", "127.0.0.1", str, toml_data
-        ),
-        listen_port=_b(
-            "MEMORY_SYNC_LISTEN_PORT", "sync.listen_port", 9877, int, toml_data
-        ),
-        peers=_resolve_sync_peers(toml_data),
-        interval_minutes=_b(
-            "MEMORY_SYNC_INTERVAL_MINUTES", "sync.schedule.interval_minutes", 5, int, toml_data
-        ),
-        allow_unauthenticated_loopback=_b(
-            "MEMORY_SYNC_ALLOW_UNAUTHENTICATED_LOOPBACK",
-            "sync.allow_unauthenticated_loopback",
-            False,
-            bool,
-            toml_data,
-        ),
-        token_required=_b(
-            "MEMORY_SYNC_TOKEN_REQUIRED",
-            "sync.token_required",
-            True,
-            bool,
-            toml_data,
-        ),
-    )
-
-    # ---- api ----
     _api_port_env = os.environ.get("MEMORY_API_PORT", "").strip()
     _api_listen_port_env = os.environ.get("MEMORY_API_LISTEN_PORT", "").strip()
-    _api_port_fallback: int | None = None
     if not _api_listen_port_env and _api_port_env:
         try:
-            _api_port_fallback = int(_api_port_env)
+            sections["api"]["listen_port"] = int(_api_port_env)
         except ValueError:
-            _api_port_fallback = None
-    api = APIConfig(
-        enable_server=_b(
-            "MEMORY_API_ENABLE_SERVER", "api.enable_server", False, bool, toml_data
-        ),
-        listen_host=_b(
-            "MEMORY_API_LISTEN_HOST", "api.listen_host", "127.0.0.1", str, toml_data
-        ),
-        listen_port=_b(
-            "MEMORY_API_LISTEN_PORT", "api.listen_port", 9876, int, toml_data
-        )
-        if _api_port_fallback is None
-        else _api_port_fallback,
-        api_token=_b("MEMORY_API_TOKEN", "api.token", "", str, toml_data),
-        insecure_loopback=_b(
-            "MEMORY_API_INSECURE_LOOPBACK", "api.insecure_loopback", False, bool, toml_data
-        ),
-        dashboard_address=_b(
-            "MEMORY_DASHBOARD_ADDRESS", "api.dashboard_address", "127.0.0.1", str, toml_data
-        ),
-        strict_token=_b(
-            "MEMORY_API_STRICT_TOKEN", "api.strict_token", False, bool, toml_data
-        ),
-        rate_limit=_b(
-            "MEMORY_API_RATE_LIMIT", "api.rate_limit", 600, int, toml_data
-        ),
-    )
+            pass
 
-    # ---- health_check ----
-    health_check = HealthCheckConfig(
-        vec_index_drift_threshold=_b(
-            "MEMORY_VEC_INDEX_DRIFT_THRESHOLD",
-            "health_check.vec_index_drift_threshold",
-            50,
-            int,
-            toml_data,
-        ),
-        disk_pct_used_threshold=_b(
-            "MEMORY_DISK_PCT_USED_THRESHOLD",
-            "health_check.disk_pct_used_threshold",
-            95,
-            int,
-            toml_data,
-        ),
-    )
+    _validate_model_revision(sections["embedding"]["model_revision"])
 
-    # ---- rate_limits (raw dict — not yet mapped to RateLimitsConfig) ----
-    raw_rate_limits = _b(
-        "MEMORY_RATE_LIMITS", "rate_limits", None, cast=None, toml_data=toml_data
-    )
-
-    return MemoryConfig(
-        general=general,
-        search=search,
-        kg=kg,
-        graph_cache=graph_cache,
-        write=write,
-        embedding=embedding,
-        auto_save=auto_save,
-        sync=sync,
-        api=api,
-        quality_gates=quality_gates_cfg,
-        sharing=sharing,
-        cache=cache,
-        llm=llm,
-        hybrid=hybrid,
-        rerank=rerank,
-        features=features,
-        user_profile=user_profile,
-        recall=recall,
-        semantic_kg=semantic_kg,
-        rate_limits=raw_rate_limits,
-        health_check=health_check,
-    )
+    raw_rate_limits = _resolve("MEMORY_RATE_LIMITS", "rate_limits", None, toml_data)
+    built = {name: cls(**sections[name]) for name, cls in _SECTION_CLASSES.items()}
+    return MemoryConfig(**built, rate_limits=raw_rate_limits)
 
 
 def get_config() -> MemoryConfig:

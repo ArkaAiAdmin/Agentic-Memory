@@ -12,9 +12,9 @@ regardless of which integration surface you use.
 | `AgenticMemoryChatHistory` | `integrations/langchain/history.py` | LangChain ≥0.2.0 |
 | `search_tool`, `save_tool` | `integrations/langchain/tool.py` | LangChain ≥0.2.0 |
 | `AgenticMemoryCallbackHandler` | `integrations/langchain/callback.py` | LangChain ≥0.2.0 |
-| `AgenticMemorySearchTool` | `integrations/crewai/tool.py` | CrewAI 0.x |
-| `AgenticMemorySaveTool` | `integrations/crewai/tool.py` | CrewAI 0.x |
-| `AgenticMemoryMemory` | `integrations/crewai/memory.py` | CrewAI 0.x |
+| `AgenticMemorySearchTool` | `integrations/crewai/tool.py` | CrewAI 0.x / 1.x |
+| `AgenticMemorySaveTool` | `integrations/crewai/tool.py` | CrewAI 0.x / 1.x |
+| `AgenticMemoryMemory` | `integrations/crewai/memory.py` | CrewAI 0.x / 1.x |
 
 ## Installation
 

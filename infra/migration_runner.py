@@ -157,7 +157,7 @@ def _migration_lock(conn: "AnyConnection | None" = None):
 #   tables.  Bumping to 67 makes the three additive migrations apply.
 # 2026-07-20: bumped to 73 — migration 073 re-checksums apply under
 #   SCHEMA_STABLE=True; migration 073 is the no-data-loss
-#   bookkeeping entry that pairs with the kg/kg_crdt.py write-target
+#   bookkeeping entry that pairs with the knowledge_graph/kg_crdt.py write-target
 #   redirect (kg_entity_crdt / kg_edge_crdt → kg_*_crdt_append) so the
 #   pre-existing UNIQUE(entity_id) collision on re-projection stops
 #   rolling back materializations.

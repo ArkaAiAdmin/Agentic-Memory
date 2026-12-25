@@ -22,7 +22,7 @@ from unittest.mock import patch
 INSTALL_DIR = Path.home() / ".config" / "agentic-memory"
 sys.path.insert(0, str(INSTALL_DIR))
 
-from eval_judge import (  # noqa: E402
+from eval.eval_judge import (  # noqa: E402
     JudgeRunner,
     JudgeSample,
     JudgeScore,

@@ -29,7 +29,7 @@ from infra.memory_common import connection_pool, open_db
 from save_pipeline import save_memory, reinforce_memories_db
 from consolidation import cluster_related
 from crdt.crdt_merge import crdt_sync_all
-from kg.contradiction_resolver import auto_resolve_contradiction_pair
+from knowledge_graph.contradiction_resolver import auto_resolve_contradiction_pair
 from test_adversarial_e2e import _setup_test_env, _restore_test_env
 
 

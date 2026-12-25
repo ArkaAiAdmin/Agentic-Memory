@@ -16,7 +16,7 @@ Orphan policy (L71): This module uses POST-HOC cleanup — it scans the
 entire DB and deletes orphaned rows after the fact. This is a different
 strategy from the other orphan-handling sites:
 
-  - kg/kg_crdt.py (Sprint 2.11): PREVENTS orphans at write time by
+  - knowledge_graph/kg_crdt.py (Sprint 2.11): PREVENTS orphans at write time by
     canonicalising edge endpoints through kg_entity_redirect before
     every INSERT. No orphan can be created in the first place.
   - knowledge_graph/kg_db.py (_upsert_edge): Also PREVENTS via

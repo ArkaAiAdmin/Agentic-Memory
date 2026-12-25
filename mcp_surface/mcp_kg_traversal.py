@@ -45,7 +45,7 @@ def memory_graph_shortest_path(
     try:
         import os
         from infra.db import open_db
-        from kg.kg_traversal import find_shortest_path
+        from knowledge_graph.kg_traversal import find_shortest_path
 
         resolved_tenant = None
         if tenant_id and tenant_id != "default":
@@ -136,7 +136,7 @@ def memory_graph_traverse(
     try:
         import os
         from infra.db import open_db
-        from kg.kg_traversal import traverse_graph
+        from knowledge_graph.kg_traversal import traverse_graph
 
         resolved_tenant = None
         if tenant_id and tenant_id != "default":

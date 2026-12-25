@@ -42,7 +42,7 @@ import threading
 import time
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
-from typing import TYPE_CHECKING, Callable, Optional
+from typing import TYPE_CHECKING, Any, Callable, Optional
 
 if TYPE_CHECKING:
     from infra.mdns_discovery import MDNSAdvertiser, MDNSBrowser
@@ -1186,31 +1186,102 @@ class _SyncHandler(BaseHTTPRequestHandler):
                 except Exception as close_exc:
                     logger.debug("sync_server: query conn close failed: %s", close_exc)
 
-    def _handle_changes(self, query: dict):
+    def _authorize_changes_request(
+        self,
+        query: dict,
+        *,
+        default_limit: int = 500,
+        max_limit: int = 5000,
+        require_since: bool = False,
+    ) -> Optional[tuple[Optional[int], int]]:
+        """Shared auth/replay/tenant/pagination framing for all */changes pulls."""
         if not self._require_auth():
-            return
+            return None
         if not self._check_replay():
-            return
+            return None
         if not self._check_request_tenant(query=query):
-            return
-        since_str = query.get("since", [""])[0]
-        limit_str = query.get("limit", ["200"])[0]
+            return None
 
-        try:
-            limit = max(1, min(1000, int(limit_str)))
-        except (ValueError, TypeError):
-            limit = 200
-
-        if not since_str:
+        raw_since = query.get("since", [""])[0] or ""
+        if require_since and not raw_since:
             self._error("'since' query parameter is required (ISO-8601 or unix epoch)")
-            return
+            return None
+        since: Optional[int] = None
+        if raw_since.strip():
+            since = self._parse_since(raw_since)
+            if since is None:
+                self._error(
+                    "Invalid 'since' parameter. Use ISO-8601 or unix epoch integer."
+                )
+                return None
 
-        since_epoch = self._parse_since(since_str)
-        if since_epoch is None:
-            self._error(
-                "Invalid 'since' parameter. Use ISO-8601 or unix epoch integer."
-            )
+        limit = default_limit
+        raw_limit = query.get("limit", [None])[0]
+        if raw_limit:
+            try:
+                limit = max(1, min(int(raw_limit), max_limit))
+            except (TypeError, ValueError):
+                limit = default_limit
+        return since, limit
+
+    def _authorize_push_request(self) -> Optional[dict]:
+        """Shared auth/replay/tenant/JSON-object framing for all */push handlers."""
+        if not self._require_auth():
+            return None
+        if not self._check_replay():
+            return None
+        if not self._check_request_tenant():
+            return None
+        data = self._read_json_object()
+        if data is None:
+            return None
+        if not self._check_request_tenant(payload=data):
+            return None
+        return data
+
+    def _validate_tenant_claims(self, entries: Any, label: str) -> bool:
+        """Validate list entries are dicts with matching tenant_id if present."""
+        for entry in entries:
+            if not isinstance(entry, dict):
+                self._error(f"{label} must be objects", 400)
+                return False
+            if "tenant_id" in entry and entry["tenant_id"] is not None:
+                e_tid = entry["tenant_id"]
+                if not isinstance(e_tid, str) or (
+                    e_tid.strip() and e_tid.strip() != self.server_tenant_id
+                ):
+                    self._error("Cross-tenant push forbidden", 403)
+                    return False
+        return True
+
+    def _has_tenant_pk_collision(
+        self,
+        conn: Any,
+        table: str,
+        key_col: str,
+        keys: list[Any],
+    ) -> bool:
+        """SEC-010: return True and send 403 if any key belongs to another tenant."""
+        if not keys:
+            return False
+        placeholders = ",".join("?" for _ in keys)
+        conflict = conn.execute(
+            f"SELECT 1 FROM {table} WHERE {key_col} IN ({placeholders}) AND tenant_id != ? LIMIT 1",
+            (*keys, self.server_tenant_id),
+        ).fetchone()
+        if conflict is not None:
+            self._error("Cross-tenant push forbidden", 403)
+            return True
+        return False
+
+    def _handle_changes(self, query: dict):
+        parsed = self._authorize_changes_request(
+            query, default_limit=200, max_limit=1000, require_since=True
+        )
+        if parsed is None:
             return
+        since_epoch, limit = parsed
+        assert since_epoch is not None
         try:
             _epoch_to_utc_iso(since_epoch)
             since_lower = (
@@ -1333,16 +1404,8 @@ class _SyncHandler(BaseHTTPRequestHandler):
     # ------------------------------------------------------------------
 
     def _handle_push(self) -> None:
-        if not self._require_auth():
-            return
-        if not self._check_replay():
-            return
-        if not self._check_request_tenant():
-            return
-        data = self._read_json_object()
+        data = self._authorize_push_request()
         if data is None:
-            return
-        if not self._check_request_tenant(payload=data):
             return
 
         # SECURITY (M22): agent_id is self-asserted by the client.
@@ -1411,17 +1474,12 @@ class _SyncHandler(BaseHTTPRequestHandler):
             try:
                 _tconn = sqlite3.connect(str(self.db_path), timeout=10.0)
                 try:
-                    note_keys = list(notes.keys())
-                    placeholders = ",".join("?" for _ in note_keys)
-                    foreign_row = _tconn.execute(
-                        f"SELECT 1 FROM memories WHERE id IN ({placeholders}) AND tenant_id != ? LIMIT 1",
-                        (*note_keys, self.server_tenant_id),
-                    ).fetchone()
+                    if self._has_tenant_pk_collision(
+                        _tconn, "memories", "id", list(notes.keys())
+                    ):
+                        return
                 finally:
                     _tconn.close()
-                if foreign_row is not None:
-                    self._error("Cross-tenant push forbidden", 403)
-                    return
             except sqlite3.OperationalError as _texc:
                 if "no such table" in str(_texc).lower():
                     logger.debug("sync_server: memories table absent, skipping tenant check: %s", _texc)
@@ -1551,28 +1609,13 @@ class _SyncHandler(BaseHTTPRequestHandler):
 
         Filters by tenant_id for tenant isolation.
         """
-        if not self._require_auth():
+        parsed = self._authorize_changes_request(query, default_limit=500, max_limit=5000)
+        if parsed is None:
             return
-        if not self._check_replay():
-            return
-        if not self._check_request_tenant(query=query):
-            return
-
-        raw_since = query.get("since", [""])[0] or ""
-        since = self._parse_since(raw_since)
-        if raw_since.strip() and since is None:
-            self._error("Invalid 'since' parameter. Use ISO-8601 or unix epoch integer.")
-            return
-        limit = 500
-        raw_limit = query.get("limit", [None])[0]
-        if raw_limit:
-            try:
-                limit = max(1, min(int(raw_limit), 5000))
-            except (TypeError, ValueError):
-                pass
+        since, limit = parsed
 
         try:
-            from kg.kg_crdt import ensure_kg_crdt_schema
+            from knowledge_graph.kg_crdt import ensure_kg_crdt_schema
 
             db_path = self.db_path
             conn = _open_server_db(db_path, tenant_id=self.server_tenant_id)
@@ -1658,16 +1701,8 @@ class _SyncHandler(BaseHTTPRequestHandler):
         Injects self.server_tenant_id into each CRDT row and rejects
         cross-tenant claims or PK collisions with 403.
         """
-        if not self._require_auth():
-            return
-        if not self._check_replay():
-            return
-        if not self._check_request_tenant():
-            return
-        data = self._read_json_object()
+        data = self._authorize_push_request()
         if data is None:
-            return
-        if not self._check_request_tenant(payload=data):
             return
 
         entity_ops = data.get("entity_ops", [])
@@ -1675,20 +1710,11 @@ class _SyncHandler(BaseHTTPRequestHandler):
         if not isinstance(entity_ops, list) or not isinstance(edge_ops, list):
             self._error("'entity_ops' and 'edge_ops' must be lists", 400)
             return
-        for op in (*entity_ops, *edge_ops):
-            if not isinstance(op, dict):
-                self._error("KG op entries must be objects", 400)
-                return
-            if "tenant_id" in op and op["tenant_id"] is not None:
-                op_tid = op["tenant_id"]
-                if not isinstance(op_tid, str) or (
-                    op_tid.strip() and op_tid.strip() != self.server_tenant_id
-                ):
-                    self._error("Cross-tenant push forbidden", 403)
-                    return
+        if not self._validate_tenant_claims((*entity_ops, *edge_ops), "KG op entries"):
+            return
 
         try:
-            from kg.kg_crdt import ensure_kg_crdt_schema
+            from knowledge_graph.kg_crdt import ensure_kg_crdt_schema
 
             db_path = self.db_path
             conn = _open_server_db(db_path, tenant_id=self.server_tenant_id)
@@ -1698,27 +1724,13 @@ class _SyncHandler(BaseHTTPRequestHandler):
                 entity_ids = [
                     op.get("entity_id") for op in entity_ops if op.get("entity_id") is not None
                 ]
-                if entity_ids:
-                    placeholders = ",".join("?" for _ in entity_ids)
-                    conflict = conn.execute(
-                        f"SELECT 1 FROM kg_entity_crdt WHERE entity_id IN ({placeholders}) AND tenant_id != ? LIMIT 1",
-                        (*entity_ids, self.server_tenant_id),
-                    ).fetchone()
-                    if conflict is not None:
-                        self._error("Cross-tenant push forbidden", 403)
-                        return
+                if self._has_tenant_pk_collision(conn, "kg_entity_crdt", "entity_id", entity_ids):
+                    return
                 edge_ids = [
                     op.get("edge_id") for op in edge_ops if op.get("edge_id") is not None
                 ]
-                if edge_ids:
-                    placeholders = ",".join("?" for _ in edge_ids)
-                    conflict = conn.execute(
-                        f"SELECT 1 FROM kg_edge_crdt WHERE edge_id IN ({placeholders}) AND tenant_id != ? LIMIT 1",
-                        (*edge_ids, self.server_tenant_id),
-                    ).fetchone()
-                    if conflict is not None:
-                        self._error("Cross-tenant push forbidden", 403)
-                        return
+                if self._has_tenant_pk_collision(conn, "kg_edge_crdt", "edge_id", edge_ids):
+                    return
 
                 n_entities = 0
                 n_edges = 0
@@ -1768,7 +1780,7 @@ class _SyncHandler(BaseHTTPRequestHandler):
                 conn.commit()
                 projected = {}
                 try:
-                    from kg.kg_crdt import project_crdt_to_entities
+                    from knowledge_graph.kg_crdt import project_crdt_to_entities
 
                     n_e, n_g, _ = project_crdt_to_entities(
                         conn, tenant_id=self.server_tenant_id
@@ -1843,26 +1855,11 @@ class _SyncHandler(BaseHTTPRequestHandler):
 
         Filters by tenant_id for tenant isolation.
         """
-        if not self._require_auth():
+        parsed = self._authorize_changes_request(query, default_limit=500, max_limit=5000)
+        if parsed is None:
             return
-        if not self._check_replay():
-            return
-        if not self._check_request_tenant(query=query):
-            return
-
-        raw_since = query.get("since", [""])[0] or ""
-        since = self._parse_since(raw_since)
-        if raw_since.strip() and since is None:
-            self._error("Invalid 'since' parameter. Use ISO-8601 or unix epoch integer.")
-            return
+        since, limit = parsed
         agent = (query.get("agent", [""])[0] or "").strip()
-        limit = 500
-        raw_limit = query.get("limit", [None])[0]
-        if raw_limit:
-            try:
-                limit = max(1, min(int(raw_limit), 5000))
-            except (TypeError, ValueError):
-                pass
 
         try:
             conn = _open_server_db(self.db_path, tenant_id=self.server_tenant_id)
@@ -1933,33 +1930,16 @@ class _SyncHandler(BaseHTTPRequestHandler):
         Injects self.server_tenant_id into each skill dict and rejects
         cross-tenant claims or UNIQUE-name collisions with 403.
         """
-        if not self._require_auth():
-            return
-        if not self._check_replay():
-            return
-        if not self._check_request_tenant():
-            return
-        data = self._read_json_object()
+        data = self._authorize_push_request()
         if data is None:
-            return
-        if not self._check_request_tenant(payload=data):
             return
 
         raw_skills = data.get("skills", [])
         if not isinstance(raw_skills, list):
             self._error("'skills' must be a list", 400)
             return
-        for skill in raw_skills:
-            if not isinstance(skill, dict):
-                self._error("Skill entries must be objects", 400)
-                return
-            if "tenant_id" in skill and skill["tenant_id"] is not None:
-                s_tid = skill["tenant_id"]
-                if not isinstance(s_tid, str) or (
-                    s_tid.strip() and s_tid.strip() != self.server_tenant_id
-                ):
-                    self._error("Cross-tenant push forbidden", 403)
-                    return
+        if not self._validate_tenant_claims(raw_skills, "Skill entries"):
+            return
 
         try:
             from skill_extractor import ensure_skill_schema, merge_and_save_skill
@@ -1970,15 +1950,8 @@ class _SyncHandler(BaseHTTPRequestHandler):
                 skill_names = [
                     str(s["name"]) for s in raw_skills if s.get("name")
                 ]
-                if skill_names:
-                    placeholders = ",".join("?" for _ in skill_names)
-                    conflict = conn.execute(
-                        f"SELECT 1 FROM memory_skills WHERE name IN ({placeholders}) AND tenant_id != ? LIMIT 1",
-                        (*skill_names, self.server_tenant_id),
-                    ).fetchone()
-                    if conflict is not None:
-                        self._error("Cross-tenant push forbidden", 403)
-                        return
+                if self._has_tenant_pk_collision(conn, "memory_skills", "name", skill_names):
+                    return
 
                 applied = 0
                 skipped = 0
@@ -2015,25 +1988,10 @@ class _SyncHandler(BaseHTTPRequestHandler):
 
         Tenant-scoped for isolation.
         """
-        if not self._require_auth():
+        parsed = self._authorize_changes_request(query, default_limit=200, max_limit=1000)
+        if parsed is None:
             return
-        if not self._check_replay():
-            return
-        if not self._check_request_tenant(query=query):
-            return
-
-        raw_since = query.get("since", [""])[0] or ""
-        since = self._parse_since(raw_since)
-        if raw_since.strip() and since is None:
-            self._error("Invalid 'since' parameter. Use ISO-8601 or unix epoch integer.")
-            return
-        limit = 200
-        raw_limit = query.get("limit", [None])[0]
-        if raw_limit:
-            try:
-                limit = max(1, min(int(raw_limit), 1000))
-            except (TypeError, ValueError):
-                pass
+        since, limit = parsed
 
         try:
             conn = _open_server_db(self.db_path, tenant_id=self.server_tenant_id)
@@ -2084,33 +2042,16 @@ class _SyncHandler(BaseHTTPRequestHandler):
         Each entry is upserted into the local ``agent_registry_crdt``
         table with LWW conflict resolution via version_vector comparison.
         """
-        if not self._require_auth():
-            return
-        if not self._check_replay():
-            return
-        if not self._check_request_tenant():
-            return
-        data = self._read_json_object()
+        data = self._authorize_push_request()
         if data is None:
-            return
-        if not self._check_request_tenant(payload=data):
             return
 
         raw_agents = data.get("agents", [])
         if not isinstance(raw_agents, list):
             self._error("'agents' must be a list", 400)
             return
-        for entry in raw_agents:
-            if not isinstance(entry, dict):
-                self._error("Agent entries must be objects", 400)
-                return
-            if "tenant_id" in entry and entry["tenant_id"] is not None:
-                a_tid = entry["tenant_id"]
-                if not isinstance(a_tid, str) or (
-                    a_tid.strip() and a_tid.strip() != self.server_tenant_id
-                ):
-                    self._error("Cross-tenant push forbidden", 403)
-                    return
+        if not self._validate_tenant_claims(raw_agents, "Agent entries"):
+            return
 
         try:
             from crdt.crdt_merge import parse_version_vector, dominates, merge_vectors
@@ -2123,15 +2064,8 @@ class _SyncHandler(BaseHTTPRequestHandler):
                     for entry in raw_agents
                     if entry.get("agent_id", "")
                 ]
-                if agent_ids:
-                    placeholders = ",".join("?" for _ in agent_ids)
-                    conflict = conn.execute(
-                        f"SELECT 1 FROM agent_registry_crdt WHERE agent_id IN ({placeholders}) AND tenant_id != ? LIMIT 1",
-                        (*agent_ids, self.server_tenant_id),
-                    ).fetchone()
-                    if conflict is not None:
-                        self._error("Cross-tenant push forbidden", 403)
-                        return
+                if self._has_tenant_pk_collision(conn, "agent_registry_crdt", "agent_id", agent_ids):
+                    return
 
                 applied = 0
                 skipped = 0
@@ -2445,6 +2379,7 @@ class SyncServer:
 
         self._thread = threading.Thread(
             target=self._server.serve_forever,
+            kwargs={"poll_interval": 0.05},
             name="sync-server",
             daemon=True,
         )

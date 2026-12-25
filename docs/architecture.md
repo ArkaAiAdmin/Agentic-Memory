@@ -122,7 +122,7 @@ agentic-memory/                    # Repo root
 ├── memory_common.py                # Shared utilities (connection pool, flock)
 ├── db.py                           # Connection pool with tenant routing
 ├── migration_runner.py             # Schema migrations (current v83)
-└── ... (93 root .py modules)
+└── ... (57 root .py modules)
 ```
 
 | Module | Layer | Purpose |

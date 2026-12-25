@@ -148,7 +148,7 @@ class TestReadPathRemediation(unittest.TestCase):
 
     def test_usearch_contradiction_detector(self):
         """Verify that the usearch index is used and successfully finds contradictions."""
-        from kg.contradiction_detector import detect_contradictions_semantic
+        from knowledge_graph.contradiction_detector import detect_contradictions_semantic
         
         # We can construct a mock database in a temporary directory
         import tempfile

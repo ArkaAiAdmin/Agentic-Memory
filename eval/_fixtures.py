@@ -7,104 +7,159 @@ but tests that need to call the helper directly should import from
 here.
 """
 
+import hashlib
 import logging
 import os
 import shutil
 import sqlite3
 import tempfile
+import threading as _threading
+import uuid
 from pathlib import Path
-
-from infra.memory_common import get_memory_paths
 
 logger = logging.getLogger(__name__)
 
-
-def bootstrap_temp_db(db_path: Path) -> None:
-    """Copy the live prod schema (and data) into *db_path*, then bring it
-    up to the current schema version via ``run_schema_setup``.
-
-    This is the H21-recommended bootstrap: a fully-bootstrapped temp DB
-    with all numbered migrations applied (currently 52).  The extra
-    ``run_schema_setup`` call ensures post-052 corrective helpers
-    (e.g. kg_edges tenant_id, audit tenant_id index) are applied even
-    when the prod snapshot was taken before those helpers were added.
-
-    Use as a function (e.g. in setUp()) or via the temp_db_path pytest
-    fixture in conftest.py.
-
-    NOTE: This copies prod DATA, not just schema. Tests that need a
-    clean DB (no pre-existing notes) should use
-    `bootstrap_temp_db_clean` instead.
-    """
-    _, _, global_mem = get_memory_paths()
-    prod_db = global_mem / "memory.db"
-    if prod_db.exists():
-        # M8 fix: copy WAL sidecar files alongside the main DB
-        for suffix in ("", "-wal", "-shm"):
-            src = prod_db.parent / (prod_db.name + suffix)
-            if src.exists():
-                shutil.copy2(src, db_path.parent / (db_path.name + suffix))
-    conn = sqlite3.connect(str(db_path), timeout=30.0)
-    conn.execute("PRAGMA journal_mode = WAL")
-    conn.execute("PRAGMA foreign_keys = ON")
-    conn.execute("PRAGMA busy_timeout = 30000")
-    try:
-        conn.execute("PRAGMA journal_mode = WAL")
-        conn.execute("PRAGMA foreign_keys = ON")
-        from infra.db_migrations import run_schema_setup
-
-        run_schema_setup(conn)
-    finally:
-        conn.close()
-
-
-import threading as _threading
-
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+_MIGRATIONS_DIR = _REPO_ROOT / "migrations"
+_TEMPLATE_PREFIX = "ami_schema_template_"
 _TEMPLATE_DB_PATH: Path | None = None
+_TEMPLATE_DB_HASH: str | None = None
 _TEMPLATE_DB_LOCK = _threading.Lock()
 
 
+def _compute_migrations_hash(migrations_dir: Path | None = None) -> str:
+    """Return a deterministic SHA-256 hex digest covering all migrations/*.sql."""
+    mig_dir = migrations_dir or _MIGRATIONS_DIR
+    hasher = hashlib.sha256()
+    sql_files = sorted(mig_dir.glob("*.sql")) if mig_dir.is_dir() else []
+    for sql_file in sql_files:
+        hasher.update(sql_file.name.encode("utf-8"))
+        hasher.update(b"\0")
+        hasher.update(sql_file.read_bytes())
+        hasher.update(b"\0")
+    return hasher.hexdigest()
+
+
+def _cleanup_stale_templates(cache_dir: Path, keep_name: str) -> None:
+    """Best-effort removal of template DBs from older migration hashes."""
+    for candidate in cache_dir.glob(f"{_TEMPLATE_PREFIX}*.db*"):
+        if candidate.name == keep_name:
+            continue
+        if candidate.name.endswith(".tmp"):
+            continue
+        try:
+            os.chmod(candidate, 0o644)
+        except OSError as err:
+            logger.debug("chmod failed for stale template %s: %s", candidate, err)
+        try:
+            candidate.unlink(missing_ok=True)
+        except OSError as err:
+            logger.debug("Failed to remove stale template %s: %s", candidate, err)
+
+
 def _get_or_create_template_db() -> Path:
-    global _TEMPLATE_DB_PATH
-    if _TEMPLATE_DB_PATH is not None and _TEMPLATE_DB_PATH.exists():
-        return _TEMPLATE_DB_PATH
+    """Return a cached, immutable, freshly-migrated SQLite template DB path.
+
+    Keyed by the SHA-256 digest of all ``migrations/*.sql`` files so schema
+    changes automatically invalidate the cache, while unchanged migrations are
+    reused across processes and test runs in <1ms via file copy.
+    """
+    global _TEMPLATE_DB_PATH, _TEMPLATE_DB_HASH
+    mig_hash = _compute_migrations_hash()
+    cache_dir = Path(tempfile.gettempdir())
+    cache_path = cache_dir / f"{_TEMPLATE_PREFIX}{mig_hash[:16]}.db"
+
+    if (
+        _TEMPLATE_DB_PATH == cache_path
+        and _TEMPLATE_DB_HASH == mig_hash
+        and cache_path.exists()
+    ):
+        return cache_path
+
     with _TEMPLATE_DB_LOCK:
-        if _TEMPLATE_DB_PATH is not None and _TEMPLATE_DB_PATH.exists():
-            return _TEMPLATE_DB_PATH
-        tmp = Path(tempfile.gettempdir()) / f"ami_schema_template_v78_{os.getpid()}.db"
-        if tmp.exists():
+        if cache_path.exists() and cache_path.stat().st_size > 0:
+            _TEMPLATE_DB_PATH = cache_path
+            _TEMPLATE_DB_HASH = mig_hash
+            return cache_path
+
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        tmp_build = cache_dir / f"{_TEMPLATE_PREFIX}{mig_hash[:16]}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+        conn = sqlite3.connect(str(tmp_build), timeout=30.0)
+        try:
+            conn.execute("PRAGMA journal_mode = WAL")
+            conn.execute("PRAGMA foreign_keys = ON")
+            conn.execute("PRAGMA busy_timeout = 30000")
+            from infra.db_migrations import run_schema_setup
+
+            run_schema_setup(conn)
+            from fact import ensure_facts_schema
+
+            ensure_facts_schema(conn)
+            conn.commit()
+            # Checkpoint and switch to rollback journal so the template is a
+            # single self-contained immutable file requiring no -wal/-shm copy.
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            conn.execute("PRAGMA journal_mode = DELETE")
+            conn.commit()
+        finally:
+            conn.close()
+
+        for suffix in ("-wal", "-shm"):
+            Path(f"{tmp_build}{suffix}").unlink(missing_ok=True)
+
+        os.chmod(tmp_build, 0o444)
+        try:
+            os.replace(tmp_build, cache_path)
+        except OSError:
+            if not cache_path.exists():
+                raise
             try:
-                tmp.unlink(missing_ok=True)
+                os.chmod(tmp_build, 0o644)
             except OSError as err:
-                logger.debug("Failed to remove stale template DB %s: %s", tmp, err)
-        conn = sqlite3.connect(str(tmp), timeout=30.0)
-        conn.execute("PRAGMA journal_mode = WAL")
-        conn.execute("PRAGMA foreign_keys = ON")
-        from infra.db_migrations import run_schema_setup
+                logger.debug("chmod cleanup failed for %s: %s", tmp_build, err)
+            tmp_build.unlink(missing_ok=True)
 
-        run_schema_setup(conn)
-        from fact import ensure_facts_schema
+        _cleanup_stale_templates(cache_dir, cache_path.name)
+        _TEMPLATE_DB_PATH = cache_path
+        _TEMPLATE_DB_HASH = mig_hash
+        return cache_path
 
-        ensure_facts_schema(conn)
-        conn.commit()
-        conn.close()
-        _TEMPLATE_DB_PATH = tmp
-        return tmp
+
+def _clone_template_db(db_path: Path | str) -> Path:
+    """Clone the immutable cached schema template into *db_path* (writable)."""
+    target = Path(db_path)
+    template = _get_or_create_template_db()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    for suffix in ("-wal", "-shm"):
+        sidecar = Path(f"{target}{suffix}")
+        if sidecar.exists():
+            try:
+                sidecar.unlink(missing_ok=True)
+            except OSError as err:
+                logger.debug("Failed to remove sidecar file %s: %s", sidecar, err)
+    if target.exists():
+        try:
+            os.chmod(target, 0o644)
+        except OSError as err:
+            logger.debug("chmod failed for existing target %s: %s", target, err)
+    # copyfile does not copy 0o444 mode bits, leaving the cloned DB writable.
+    shutil.copyfile(template, target)
+    return target
+
+
+def bootstrap_temp_db(db_path: Path | str) -> None:
+    """Clone a freshly migrated immutable template DB into *db_path*.
+
+    Never copies live production ``memory/memory.db`` data into test sandboxes;
+    always clones the migration-hash-keyed template cache built from
+    ``migrations/*.sql`` via ``run_schema_setup``.
+    """
+    _clone_template_db(db_path)
 
 
 def bootstrap_temp_db_clean(db_path: Path | str) -> None:
-    """Create a fresh DB with the full schema by cloning pre-migrated template in < 1ms."""
-    db_path = Path(db_path)
-    template = _get_or_create_template_db()
-    db_path.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(template, db_path)
-    for s in ("-wal", "-shm"):
-        p = Path(str(db_path) + s)
-        if p.exists():
-            try:
-                p.unlink(missing_ok=True)
-            except OSError as err:
-                logger.debug("Failed to remove sidecar file %s: %s", p, err)
+    """Create a fresh DB with the full schema by cloning the cached template in <1ms."""
+    _clone_template_db(db_path)
 
 
 def set_benchmark_env() -> None:

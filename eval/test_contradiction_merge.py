@@ -10,7 +10,7 @@ import time
 from unittest.mock import patch
 
 from eval._fixtures import bootstrap_temp_db_clean
-from kg.contradiction_resolver import auto_resolve_contradiction_pair, _pick_strategy
+from knowledge_graph.contradiction_resolver import auto_resolve_contradiction_pair, _pick_strategy
 
 
 def _insert_memories(conn, now):

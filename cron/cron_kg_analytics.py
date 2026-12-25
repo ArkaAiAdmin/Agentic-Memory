@@ -50,7 +50,7 @@ def _resolve_db_path() -> Path:
     return active_dir / "memory.db"
 
 
-from kg.graph_communities import compute_communities
+from knowledge_graph.graph_communities import compute_communities
 
 
 def capture_snapshot(conn: sqlite3.Connection, communities: dict[int, int]) -> int:
@@ -109,7 +109,7 @@ def capture_snapshot(conn: sqlite3.Connection, communities: dict[int, int]) -> i
 def run_analytics(db_path: Path) -> dict[str, Any]:
     import sqlite3 as _sql
 
-    from kg.graph_analytics import update_betweenness, update_graph_analytics
+    from knowledge_graph.graph_analytics import update_betweenness, update_graph_analytics
 
     conn = _sql.connect(str(db_path))
     try:

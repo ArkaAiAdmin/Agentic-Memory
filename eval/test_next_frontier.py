@@ -252,7 +252,7 @@ class TestContradictionResolver(unittest.TestCase):
 
     def test_auto_supersedes_older(self):
         import infra.db_migrations as db_migrations
-        from kg.contradiction_resolver import auto_resolve_contradiction_pair
+        from knowledge_graph.contradiction_resolver import auto_resolve_contradiction_pair
 
         conn = sqlite3.connect(self.db)
         conn.row_factory = sqlite3.Row
@@ -267,11 +267,11 @@ class TestContradictionResolver(unittest.TestCase):
     def test_auto_keep_both_when_future_enabled(self):
         os_env_patch = {"MEMORY_CONTRADICTION_AUTO_RESOLVE_LLM": "1"}
         with patch.dict("os.environ", os_env_patch, clear=False):
-            from kg.contradiction_resolver import _pick_strategy
+            from knowledge_graph.contradiction_resolver import _pick_strategy
 
             mock_provider = MagicMock()
             mock_provider.generate.return_value = {"content": '{"action": "keep_both", "rationale": "mock"}'}
-            with patch("kg.contradiction_resolver._get_provider", return_value=mock_provider):
+            with patch("knowledge_graph.contradiction_resolver._get_provider", return_value=mock_provider):
                 row_a = ("note-a", "Content A", "Title A", "2026-01-01", "2026-01-01", "{}")
                 row_b = ("note-b", "Content B", "Title B", "2026-02-01", "2026-02-01", "{}")
                 strategy = _pick_strategy(row_a, row_b)

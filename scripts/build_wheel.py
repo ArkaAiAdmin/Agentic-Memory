@@ -19,7 +19,6 @@ CORE_SUBPACKAGES = (
     "search",
     "cron",
     "hooks",
-    "kg",
     "fact",
     "mcp_surface",
     "knowledge_graph",

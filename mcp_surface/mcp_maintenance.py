@@ -1463,7 +1463,7 @@ def memory_resolve_contradiction(
     if strategy == "keep_both":
         return json.dumps({"action": "kept_both", "source": source_note_id, "target": target_note_id})
     if strategy == "merge":
-        from kg.contradiction_resolver import auto_resolve_contradiction_pair
+        from knowledge_graph.contradiction_resolver import auto_resolve_contradiction_pair
         result = auto_resolve_contradiction_pair(
             _resolve_memory_dir() / "memory.db",
             source_note_id, target_note_id,

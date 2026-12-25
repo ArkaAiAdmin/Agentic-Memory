@@ -1,8 +1,8 @@
-# backward compat — real implementation is in kg/contradiction_detector.py
+# backward compat — real implementation is in knowledge_graph/contradiction_detector.py
 import sys
 from pathlib import Path
 
-import kg.contradiction_detector as _real
+import knowledge_graph.contradiction_detector as _real
 
 def __getattr__(name):
     return getattr(_real, name)

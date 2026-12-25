@@ -383,8 +383,8 @@ def memory_graph_insights(
         return "Knowledge graph disabled. Set MEMORY_KNOWLEDGE_GRAPH=1 to enable."
     try:
         from contextlib import nullcontext, AbstractContextManager
-        from kg.graph_analytics import compute_pagerank
-        from kg.graph_communities import connected_components
+        from knowledge_graph.graph_analytics import compute_pagerank
+        from knowledge_graph.graph_communities import connected_components
 
         out = ["Graph Analytics Insights"]
         if conn is not None:
@@ -421,7 +421,7 @@ def memory_graph_insights(
             betweenness: dict[int, float] = {}
             if include_bridge:
                 try:
-                    from kg.graph_analytics import compute_betweenness
+                    from knowledge_graph.graph_analytics import compute_betweenness
                     betweenness = compute_betweenness(conn)
                 except Exception as e:
                     logger.warning("Unhandled exception in memory_graph_insights: %s", e)
@@ -433,7 +433,7 @@ def memory_graph_insights(
                 sample_n = min(sample_size, entity_count)
                 sample_ids = [nid for nid, _ in top_pr[:sample_n]] if top_pr else []
                 if len(sample_ids) >= 2:
-                    from kg.kg_traversal import find_shortest_path
+                    from knowledge_graph.kg_traversal import find_shortest_path
                     max_pairs = min(len(sample_ids) - 1, 20)  # Bound pairwise shortest paths to at most 20
                     for i in range(max_pairs):
                         try:

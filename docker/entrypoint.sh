@@ -7,7 +7,7 @@
 #
 # Valid SERVICE values:
 #   mcp     — MCP server (default; runs the FastMCP server)
-#   sync    — sync_server.py HTTP server (CRDT peer sync)
+#   sync    — infra.sync_server HTTP server (CRDT peer sync)
 #   cron    — cron_runner.py (the containerized cron loop)
 #   shell   — drop into a shell for debugging
 #
@@ -40,7 +40,7 @@ case "$SERVICE" in
     sync)
         echo "[entrypoint] starting sync server..."
         cd /app
-        exec python sync_server.py
+        exec python -m infra.sync_server
         ;;
     cron)
         echo "[entrypoint] starting cron runner..."

@@ -20,7 +20,7 @@ from knowledge_graph import (
     _upsert_entity,
     _upsert_edge,
 )
-from kg.kg_crdt import ensure_kg_crdt_schema
+from knowledge_graph.kg_crdt import ensure_kg_crdt_schema
 from fact import (
     ensure_facts_schema,
     extract_facts,
@@ -697,7 +697,7 @@ class TestFingerprintDedup(KGTestBase):
     def test_fingerprint_via_description_differentiates(self):
         """Entities with the same (name, type) but different descriptions
         get different fingerprints and remain distinct."""
-        from kg.kg_crdt import _compute_fingerprint
+        from knowledge_graph.kg_crdt import _compute_fingerprint
         fp_no_desc = _compute_fingerprint("same_name", "same_type", "")
         fp_with_desc = _compute_fingerprint("same_name", "same_type", "different")
         self.assertNotEqual(fp_no_desc, fp_with_desc)

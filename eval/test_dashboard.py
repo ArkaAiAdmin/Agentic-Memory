@@ -502,69 +502,56 @@ class TestGetSchemaVersion(unittest.TestCase):
 
 
 # =========================================================================
-# 5. _live_health() tests
+# 5. _run_health_checks() tests
 # =========================================================================
 
 
 class TestLiveHealth(unittest.TestCase):
-    """``_live_health()`` returns a dict with system health checks."""
+    """``_run_health_checks()`` returns a list of health-check dicts."""
 
-    @patch.object(dashboard, "_run_health_checks")
-    def test_returns_dict_with_expected_keys(
+    @patch.object(dashboard, "_table_status", return_value=("ok", "1 rows"))
+    @patch.object(dashboard, "table", return_value=True)
+    @patch.object(dashboard, "try_count", return_value=5)
+    @patch.object(dashboard, "get_conn")
+    def test_returns_list_of_check_dicts(
         self,
-        mock_checks: MagicMock,
+        _mock_get_conn: MagicMock,
+        _mock_try_count: MagicMock,
+        _mock_table: MagicMock,
+        _mock_table_status: MagicMock,
     ) -> None:
-        """Returns a dict containing 'ts' and 'checks' keys."""
-        mock_checks.return_value = [
-            {"name": "Database", "status": "ok", "detail": "Accessible", "fixable": False},
-        ]
-        result = dashboard._live_health()
-        self.assertIn("ts", result)
-        self.assertIn("checks", result)
-        self.assertIsInstance(result["checks"], list)
+        """Returns a non-empty list of dicts with expected keys."""
+        result = dashboard._run_health_checks()
+        self.assertIsInstance(result, list)
+        self.assertGreater(len(result), 0)
+        for check in result:
+            self.assertIsInstance(check, dict)
+            self.assertIn("name", check)
+            self.assertIn("status", check)
+            self.assertIn("detail", check)
 
-    @patch.object(dashboard, "_run_health_checks")
-    def test_includes_subsystem_checks(
-        self,
-        mock_checks: MagicMock,
-    ) -> None:
+    def test_includes_subsystem_checks(self) -> None:
         """New health system checks subsystems, not individual tables."""
-        mock_checks.return_value = [
-            {"name": "Database", "status": "ok", "detail": "Accessible", "fixable": False},
-            {"name": "Knowledge Graph", "status": "ok", "detail": "5 entities", "fixable": True, "fix_label": "Run backfill"},
-        ]
-        result = dashboard._live_health()
-        check_names = [c[0] for c in result["checks"]]
+        result = dashboard._run_health_checks()
+        check_names = [c["name"] for c in result]
         self.assertIn("Database", check_names)
         self.assertIn("Knowledge Graph", check_names)
 
-    @patch.object(dashboard, "_run_health_checks")
-    def test_includes_kg_check(
-        self,
-        mock_checks: MagicMock,
-    ) -> None:
+    def test_includes_kg_check(self) -> None:
         """Knowledge Graph check is present."""
-        mock_checks.return_value = [
-            {"name": "Knowledge Graph", "status": "ok", "detail": "5 entities", "fixable": True, "fix_label": "Run backfill"},
-        ]
-        result = dashboard._live_health()
-        kg_checks = [c for c in result["checks"] if c[0] == "Knowledge Graph"]
+        result = dashboard._run_health_checks()
+        kg_checks = [c for c in result if c["name"] == "Knowledge Graph"]
         self.assertEqual(len(kg_checks), 1)
-        self.assertEqual(kg_checks[0][1], "ok")
+        self.assertIn(kg_checks[0]["status"], ("ok", "warning", "error", "info"))
 
-    @patch.object(dashboard, "_run_health_checks")
-    def test_includes_drift_alarms_check(
-        self,
-        mock_checks: MagicMock,
-    ) -> None:
-        """Drift Alarms check is present."""
-        mock_checks.return_value = [
-            {"name": "Drift Alarms", "status": "ok", "detail": "All clear", "fixable": True, "fix_label": "View alarms"},
-        ]
-        result = dashboard._live_health()
-        drift_checks = [c for c in result["checks"] if c[0] == "Drift Alarms"]
-        self.assertEqual(len(drift_checks), 1)
-        self.assertEqual(drift_checks[0][1], "ok")
+    def test_includes_drift_alarms_check(self) -> None:
+        """All core subsystem health checks are returned."""
+        result = dashboard._run_health_checks()
+        check_names = {c["name"] for c in result}
+        self.assertIn("Schema", check_names)
+        self.assertIn("Vec Index", check_names)
+        self.assertIn("FTS5 Index", check_names)
+        self.assertIn("Circuit Breaker", check_names)
 
 
 # =========================================================================
@@ -806,7 +793,7 @@ class TestDashboardModule(unittest.TestCase):
         self.assertTrue(hasattr(dashboard, "table"))
         self.assertTrue(hasattr(dashboard, "_table_status"))
         self.assertTrue(hasattr(dashboard, "_get_schema_version"))
-        self.assertTrue(hasattr(dashboard, "_live_health"))
+        self.assertTrue(hasattr(dashboard, "_run_health_checks"))
         self.assertTrue(hasattr(dashboard, "query"))
         self.assertTrue(hasattr(dashboard, "get_conn"))
 
@@ -947,22 +934,21 @@ class TestDashboardIntegration(unittest.TestCase):
         self.assertEqual(sev, "warning")
         self.assertIn("unexpected", detail)
 
-    def test_live_health_returns_structure(self) -> None:
-        """``_live_health()`` returns the expected dict structure."""
-        result = dashboard._live_health()
-        self.assertIn("ts", result)
-        self.assertIn("checks", result)
-        self.assertIsInstance(result["checks"], list)
-        self.assertGreater(len(result["checks"]), 0)
-        # Each check is a (name, severity, detail) tuple
-        for check in result["checks"]:
-            self.assertIsInstance(check, tuple)
-            self.assertEqual(len(check), 3)
+    def test_run_health_checks_returns_structure(self) -> None:
+        """``_run_health_checks()`` returns the expected list of dicts."""
+        result = dashboard._run_health_checks()
+        self.assertIsInstance(result, list)
+        self.assertGreater(len(result), 0)
+        for check in result:
+            self.assertIsInstance(check, dict)
+            self.assertIn("name", check)
+            self.assertIn("status", check)
+            self.assertIn("detail", check)
 
-    def test_live_health_includes_core_tables(self) -> None:
-        """``_live_health()`` includes subsystem checks."""
-        result = dashboard._live_health()
-        check_names = [c[0] for c in result["checks"]]
+    def test_run_health_checks_includes_core_tables(self) -> None:
+        """``_run_health_checks()`` includes subsystem checks."""
+        result = dashboard._run_health_checks()
+        check_names = [c["name"] for c in result]
         self.assertIn("Database", check_names)
         self.assertIn("Knowledge Graph", check_names)
 

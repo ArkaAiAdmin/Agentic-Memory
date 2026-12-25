@@ -6,7 +6,7 @@ A single image runs three services, selected via the `SERVICE` env var:
 | Service | Entry point            | Purpose                                   |
 |---------|------------------------|-------------------------------------------|
 | `mcp`   | `cli.py server`        | FastMCP server (stdio or HTTP)            |
-| `sync`  | `sync_server.py`       | CRDT peer sync HTTP server (port 9877)    |
+| `sync`  | `infra/sync_server.py` | CRDT peer sync HTTP server (port 9877)    |
 | `cron`  | `docker/cron_runner.py`| Replaces host crontab for scheduled jobs  |
 
 ## Quick start

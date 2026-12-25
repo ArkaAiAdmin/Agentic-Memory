@@ -102,7 +102,7 @@ class TestGraphCommunities(unittest.TestCase):
             add_edge(conn, c, a)
             add_edge(conn, d, a)
 
-            from kg.graph_communities import connected_components
+            from knowledge_graph.graph_communities import connected_components
             cc = connected_components(conn)
             assert len(set(cc.values())) == 1, f"Expected 1 component, got {set(cc.values())}"
             community = next(iter(set(cc.values())))
@@ -124,7 +124,7 @@ class TestGraphCommunities(unittest.TestCase):
             c = add_entity(conn, "C")
             add_edge(conn, a, b)
 
-            from kg.graph_communities import connected_components
+            from knowledge_graph.graph_communities import connected_components
             cc = connected_components(conn, min_component_size=3)
             assert cc[a] == 0, f"Expected 0, got {cc[a]}"
             assert cc[b] == 0, f"Expected 0, got {cc[b]}"
@@ -150,7 +150,7 @@ class TestGraphCommunities(unittest.TestCase):
             for u, v in ((d, e), (e, f), (f, d)):
                 add_edge(conn, u, v)
 
-            from kg.graph_communities import louvain_communities
+            from knowledge_graph.graph_communities import louvain_communities
             membership = louvain_communities(conn, resolution=1.0)
             num_communities = len(set(membership.values()))
             assert num_communities >= 2, f"Expected >= 2 communities, got {num_communities}"
@@ -166,7 +166,7 @@ class TestGraphCommunities(unittest.TestCase):
             conn = sqlite3.connect(":memory:")
             setup_schema(conn)
 
-            from kg.graph_communities import louvain_communities
+            from knowledge_graph.graph_communities import louvain_communities
             result = louvain_communities(conn)
             assert result == {}, f"Expected empty dict, got {result}"
             print("PASS")
@@ -185,7 +185,7 @@ class TestGraphCommunities(unittest.TestCase):
             add_edge(conn, a, b)
             add_edge(conn, b, c)
 
-            from kg.graph_communities import connected_components, write_community_ids
+            from knowledge_graph.graph_communities import connected_components, write_community_ids
             membership = connected_components(conn, min_component_size=1)
             write_community_ids(conn, membership)
             conn.commit()
@@ -213,7 +213,7 @@ class TestBetweennessCentrality(unittest.TestCase):
             add_edge(conn, b, c)
             add_edge(conn, b, d)
 
-            from kg.graph_analytics import compute_betweenness
+            from knowledge_graph.graph_analytics import compute_betweenness
             bw = compute_betweenness(conn)
             assert a in bw, f"A not in betweenness"
             assert b in bw, f"B not in betweenness"
@@ -232,7 +232,7 @@ class TestBetweennessCentrality(unittest.TestCase):
             conn = sqlite3.connect(":memory:")
             setup_schema(conn)
 
-            from kg.graph_analytics import compute_betweenness
+            from knowledge_graph.graph_analytics import compute_betweenness
             result = compute_betweenness(conn)
             assert result == {}, f"Expected empty dict, got {result}"
             print("PASS")
@@ -251,7 +251,7 @@ class TestBetweennessCentrality(unittest.TestCase):
             add_edge(conn, a, b)
             add_edge(conn, b, c)
 
-            from kg.graph_analytics import update_betweenness
+            from knowledge_graph.graph_analytics import update_betweenness
             res = update_betweenness(conn)
             assert res["entities_updated"] == 3, f"Expected 3, got {res['entities_updated']}"
 
@@ -426,7 +426,7 @@ class TestGraphInsightsAndCentrality(unittest.TestCase):
             add_edge(conn, n2, n3)
             add_edge(conn, n3, n1)
 
-            from kg.graph_analytics import compute_pagerank
+            from knowledge_graph.graph_analytics import compute_pagerank
             pr = compute_pagerank(conn)
             assert len(pr) == 3, f"Expected 3 nodes, got {{len(pr)}}"
             score_sum = sum(pr.values())

@@ -165,7 +165,7 @@ class TestSpecificCommands(unittest.TestCase):
         cli._run = mock_run
         from cli import rebuild_main
 
-        with patch("infrastructure.resolve_active_memory_dir") as mock_resolve:
+        with patch("infra.infrastructure.resolve_active_memory_dir") as mock_resolve:
             mock_resolve.return_value = Path("/tmp/memory")
             rebuild_main()
             mock_run.assert_called_once()

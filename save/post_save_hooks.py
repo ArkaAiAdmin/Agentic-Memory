@@ -589,7 +589,7 @@ def _hook_resolve_contradictions(db_path_obj, note_id, contradictions, conn=None
 def _resolve_with_llm(db_path: str, source_note_id: str, target_note_id: str, conn=None) -> None:
     """Attempt LLM-assisted contradiction resolution (best-effort, never raises)."""
     try:
-        from kg.contradiction_resolver import auto_resolve_contradiction_pair
+        from knowledge_graph.contradiction_resolver import auto_resolve_contradiction_pair
         result = auto_resolve_contradiction_pair(db_path, source_note_id, target_note_id, conn=conn)
         logger.info(
             "save_memory: LLM contradiction resolution — %s | action=%s",

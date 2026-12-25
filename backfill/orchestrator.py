@@ -639,7 +639,7 @@ def _run_post_backfill_cleanup(db_path: Path, stats: dict) -> None:
 
         if os.environ.get("MEMORY_KNOWLEDGE_GRAPH") == "1":
             try:
-                from kg.kg_dedup import (
+                from knowledge_graph.kg_dedup import (
                     dedup_entities as _dedup_entities,
                     dedup_entities_semantic as _dedup_entities_semantic,
                 )

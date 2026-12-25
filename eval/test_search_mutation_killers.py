@@ -534,6 +534,20 @@ class TestComputeFinalScore(unittest.TestCase):
         ))
         self.assertGreaterEqual(score_zeroed, score_default)
 
+    def test_recency_weight_recent_date(self):
+        now_str = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
+        score_high = _compute_final_score(ScoreContext(
+            rank=-1.0, fitness=0.9, importance=3, pinned=False,
+            created=now_str, tags_json='["tag1"]',
+            query='test', boost_pinned=True, recency_weight=0.5
+        ))
+        score_low = _compute_final_score(ScoreContext(
+            rank=-1.0, fitness=0.9, importance=3, pinned=False,
+            created=now_str, tags_json='["tag1"]',
+            query='test', boost_pinned=True, recency_weight=0.0
+        ))
+        self.assertGreaterEqual(score_high, score_low)
+
     def test_tag_match(self):
         score = _compute_final_score(ScoreContext(
             rank=-1.0, fitness=0.9, importance=3, pinned=False,

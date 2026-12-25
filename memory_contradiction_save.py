@@ -121,7 +121,7 @@ def _import_detector_helpers():
     this module's "top-N candidates chosen by the caller" design.
     """
     try:
-        from kg.contradiction_detector import (
+        from knowledge_graph.contradiction_detector import (
             NEGATION_PAIRS,
             split_segments,
             find_phrase_in_sentence,

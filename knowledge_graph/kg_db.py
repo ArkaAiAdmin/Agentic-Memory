@@ -68,8 +68,8 @@ def _upsert_entity(
     entity_type_norm = entity_type.lower().strip()
     
     # Fingerprint key: (name, entity_type, description) — same canonicalisation
-    # as kg.kg_crdt._compute_fingerprint.
-    from kg.kg_crdt import _compute_fingerprint as _cfp
+    # as knowledge_graph.kg_crdt._compute_fingerprint.
+    from knowledge_graph.kg_crdt import _compute_fingerprint as _cfp
     _fp = _cfp(name, entity_type, description)
     
     # 0. Fast path: fingerprint already matches an existing row.
@@ -202,12 +202,12 @@ def _upsert_edge(
     never reference a merged-away (loser) entity id.
 
     Orphan policy (L71): This is the PREVENT side of the orphan
-    strategy, matching kg/kg_crdt.py. Compare with:
+    strategy, matching knowledge_graph/kg_crdt.py. Compare with:
       - backfill/backfill_orphans.py: post-hoc cleanup of orphaned rows.
-      - kg/kg_crdt.py (resolve_edge_endpoints): same prevention via
+      - knowledge_graph/kg_crdt.py (resolve_edge_endpoints): same prevention via
         kg_entity_redirect table.
     """
-    from kg.kg_crdt import resolve_entity_id
+    from knowledge_graph.kg_crdt import resolve_entity_id
 
     tenant_id = _resolve_tenant_id(conn, tenant_id)
     source_id = resolve_entity_id(conn, source_id)

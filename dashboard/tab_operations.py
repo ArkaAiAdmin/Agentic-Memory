@@ -79,61 +79,39 @@ def _cached_extra_jobs(known_task_types_tuple):
 def _render_scheduled_jobs() -> None:
     """Dynamic job list from task_queue table with stats, charts, and controls."""
 
-    # Full job list derived from cron/jobs.py scheduler registry
-    _KNOWN_JOBS: list[tuple[str, str, str, str, str]] = [
-        # ── 15-minute tier ──
-        ("health-check", "cron_health_check", "System health probe", "every 15 min", "\U0001f3e0"),
-        ("queue-monitor", "cron_monitor_task_queue", "Task queue monitor", "every 15 min", "\u2699\ufe0f"),
-        # ── Hourly tier ──
-        ("sync", "cron_sync", "Cross-agent sync", "every 1 h", "\U0001f504"),
-        ("crdt-sync", "cron_crdt_sync", "CRDT merge sync", "every 1 h", "\U0001f504"),
-        ("auto-retry", "cron_retry_dead_tasks", "Retry dead tasks", "every 1 h", "\U0001f504"),
-        ("policy-hash", "cron_policy_hash_status", "Policy alignment check", "every 1 h", "\U0001f512"),
-        # ── Daily tier ──
-        ("heartbeat", "cron_heartbeat", "Daemon liveness + tier rebalance", "daily", "\U0001fa78"),
-        ("digest", "cron_daily_digest", "Daily session digest", "daily", "\U0001f4f0"),
-        ("purge-saves", "cron_purge_auto_saves", "Purge stale auto-saves", "daily", "\U0001f5d1\ufe0f"),
-        ("cleanup-logs", "cron_cleanup_auto_logs", "Clean old log files", "daily", "\U0001f5d1\ufe0f"),
-        ("backfill", "cron_backfill_all", "KG + FTS + embedding backfill", "daily", "\U0001f504"),
-        ("backup", "cron_backup", "Database backup", "daily", "\U0001f4be"),
-        ("backup-validate", "cron_backup_validate", "Validate backup integrity", "daily", "\u2705"),
-        ("emb-recompute", "cron_embedding_recompute", "Embedding refresh", "daily", "\U0001f9e0"),
-        ("fts-rebuild", "cron_rebuild_fts", "FTS5 index rebuild", "daily", "\U0001f4d1"),
-        ("vec-drift", "cron_detect_vec_drift", "Vector index drift detection", "daily", "\U0001f4d0"),
-        ("config-drift", "cron_check_config_drift", "Config drift detection", "daily", "\U0001f527"),
-        ("contradictions", "cron_resolve_contradictions", "Resolve KG contradictions", "daily", "\U0001f91d"),
-        ("auto-share", "cron_auto_share", "Auto-share high-value memories", "daily", "\U0001f4e4"),
-        ("kg-monitor", "cron_kg_backfill_monitor", "KG backfill health monitor", "daily", "\U0001f4ca"),
-        ("revalidate", "cron_revalidate_entailments", "Revalidate entailment chains", "daily", "\U0001f504"),
-        # ── Weekly tier ──
-        ("integrity", "cron_integrity_check", "DB integrity + FTS5 deep check", "weekly", "\U0001f50d"),
-        ("log-retention", "cron_log_retention", "Archive old logs", "weekly", "\U0001f4da"),
-        ("tier-migration", "cron_tier_migration", "Memory tier promotion/demotion", "weekly", "\U0001f4c8"),
-        ("kg-backfill", "cron_kg_backfill", "Full KG backfill", "weekly", "\U0001f504"),
-        ("consolidate", "cron_consolidate", "Memory consolidation", "weekly", "\U0001f4c6"),
-        ("rewrite-links", "cron_rewrite_links", "Rewrite backlinks", "weekly", "\U0001f517"),
-        ("pinned-decay", "cron_pinned_decay", "Pinned memory decay", "weekly", "\U0001f4cc"),
-        ("concept-drift", "cron_concept_drift", "Concept drift detection", "weekly", "\U0001f4d0"),
-        ("forget-model", "cron_train_forget_model", "Train neural forget model", "weekly", "\U0001f9e0"),
-        ("temporal-ssm", "cron_train_temporal_ssm", "Train temporal SSM", "weekly", "\U0001f9e0"),
-        ("clusters", "cron_semantic_clusters", "Semantic cluster analysis", "weekly", "\U0001f4ca"),
-        ("skill-decay", "cron_skill_decay", "Skill relevance decay", "weekly", "\U0001f9e0"),
-        ("skill-extract", "cron_skill_extraction", "Extract reusable skills", "weekly", "\U0001f4d1"),
-        ("cross-session", "cron_cross_session_learn", "Cross-session learning", "weekly", "\U0001f4da"),
-        ("quality-filter", "cron_quality_filter", "Memory quality filter", "weekly", "\u2705"),
-        ("auto-summarize", "cron_auto_summarize", "Auto-summarize long notes", "weekly", "\U0001f4dd"),
-        ("retention-stats", "cron_retention_stats", "Retention statistics", "weekly", "\U0001f4ca"),
-        ("train-ltr", "cron_train_ltr", "Train LTR ranking model", "weekly", "\U0001f9e0"),
-        # ── Monthly tier ──
-        ("purge-expired", "cron_purge_expired", "Purge expired memories", "monthly", "\U0001f5d1\ufe0f"),
-    ]
+    # Derive scheduled jobs from canonical cron/jobs.py registry (SSOT)
+    from cron.jobs import JOBS as _CRON_JOBS
+
+    _FREQ_META: dict[str, tuple[str, int | None, str]] = {
+        "5m": ("every 5 min", 300, "\u2699\ufe0f"),
+        "15m": ("every 15 min", 900, "\U0001f3e0"),
+        "30m": ("every 30 min", 1800, "\u23f1\ufe0f"),
+        "1h": ("every 1 h", 3600, "\U0001f504"),
+        "6h": ("every 6 h", 21600, "\U0001f504"),
+        "1d": ("daily", 86400, "\U0001f4be"),
+        "1w": ("weekly", 604800, "\U0001f4c6"),
+        "1m": ("monthly", 2592000, "\U0001f5d1\ufe0f"),
+    }
+
+    def _derive_known_jobs() -> list[tuple[str, str, str, str, str]]:
+        derived: list[tuple[str, str, str, str, str]] = []
+        for job_name, spec in _CRON_JOBS.items():
+            args = spec.get("args", [])
+            if "--task-type" in args:
+                idx = args.index("--task-type")
+                task_type = args[idx + 1] if idx + 1 < len(args) else job_name
+            else:
+                task_type = job_name
+            freq = spec.get("freq", "dynamic")
+            trigger, _, emoji = _FREQ_META.get(freq, (freq, None, "\U0001f4e6"))
+            desc = spec.get("description") or f"{job_name.replace('_', ' ').capitalize()}"
+            derived.append((job_name.replace("_", "-"), task_type, desc, trigger, emoji))
+        return derived
+
+    _KNOWN_JOBS = _derive_known_jobs()
 
     _INTERVAL_S: dict[str, int | None] = {
-        "every 15 min": 900,
-        "every 1 h": 3600,
-        "daily": 86400,
-        "weekly": 604800,
-        "monthly": 2592000,
+        label: secs for label, secs, _ in _FREQ_META.values()
     }
 
     # Also discover any extra task_types not in the known list

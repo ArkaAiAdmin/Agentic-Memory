@@ -164,7 +164,7 @@ class KnowledgeGraph:
             no path exists.
         """
         from infra.db import open_db
-        from kg.kg_traversal import find_shortest_path
+        from knowledge_graph.kg_traversal import find_shortest_path
 
         with open_db(self._db_path, timeout=5.0, write=False) as conn:
             path = find_shortest_path(conn, source, target, max_depth=max_hops)
@@ -207,7 +207,7 @@ class KnowledgeGraph:
             and all discovered relations.
         """
         from infra.db import open_db
-        from kg.kg_traversal import find_neighbors
+        from knowledge_graph.kg_traversal import find_neighbors
 
         with open_db(self._db_path, timeout=5.0, write=False) as conn:
             edges = find_neighbors(conn, start, direction="out", max_depth=max_hops)

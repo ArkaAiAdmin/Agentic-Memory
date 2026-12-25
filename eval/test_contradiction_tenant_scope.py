@@ -20,7 +20,7 @@ INSTALL_DIR = Path.home() / ".config" / "agentic-memory"
 sys.path.insert(0, str(INSTALL_DIR))
 
 from infra.memory_common import open_db, connection_pool  # noqa: E402
-from kg.contradiction_detector import detect_contradictions  # noqa: E402
+from knowledge_graph.contradiction_detector import detect_contradictions  # noqa: E402
 
 
 class TestContradictionTenantScope(unittest.TestCase):

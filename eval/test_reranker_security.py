@@ -38,7 +38,7 @@ class TestRerankerDisabled(unittest.TestCase):
             ("note-1", "content about auth", "src.md", "[]", "2024-01-01", 1, 0.9, 0.5, 3, False),
             ("note-2", "content about oauth", "src.md", "[]", "2024-01-02", 2, 0.8, 0.5, 3, False),
         ]
-        with patch("_lazy_imports.get_config") as mock_cfg:
+        with patch("infra._lazy_imports.get_config") as mock_cfg:
             mock_cfg.return_value.reranker_disabled = True
             result = _apply_cross_encoder_rerank(
                 "how to handle auth", scored, top_k=5, deep_rerank=True
@@ -53,7 +53,7 @@ class TestRerankerDisabled(unittest.TestCase):
             ("note-1", "python async await", "src.md", "[]", "2024-01-01", 1, 0.9, 0.5, 3, False),
             ("note-2", "javascript promises", "src.md", "[]", "2024-01-02", 2, 0.8, 0.5, 3, False),
         ]
-        with patch("_lazy_imports.get_config") as mock_cfg:
+        with patch("infra._lazy_imports.get_config") as mock_cfg:
             mock_cfg.return_value.reranker_disabled = False
             result = _apply_cross_encoder_rerank(
                 "async programming", scored, top_k=5, deep_rerank=False
@@ -74,7 +74,7 @@ class TestRerankerDisabled(unittest.TestCase):
             ("note-1", "some text", "src.md", "[]", "2024-01-01", 1, 0.9, 0.5, 3, False),
         ]
 
-        with patch("_lazy_imports.get_config") as mock_cfg:
+        with patch("infra._lazy_imports.get_config") as mock_cfg:
             mock_cfg.return_value.reranker_disabled = False
             mock_cfg.return_value.deep_rerank_timeout = 30.0
             with patch("torch.backends.mps.is_available", return_value=True):

@@ -140,17 +140,14 @@ _KG_DERIVED_TABLE_MODULES: dict[str, int] = {
     "fact/fact_temporal.py": 7,
     "infra/ami_sync_router.py": 16,
     "infra/api_server.py": 19,
-    "kg/graph_analytics.py": 2,
-    "kg/graph_communities.py": 1,
-    "kg/kg_crdt.py": 2,
-    "kg/kg_dedup.py": 9,
-    "kg/temporal_resolver.py": 1,
+    "knowledge_graph/graph_analytics.py": 2,
+    "knowledge_graph/graph_communities.py": 1,
+    "knowledge_graph/kg_crdt.py": 2,
     "knowledge_graph/kg_db.py": 12,
+    "knowledge_graph/kg_dedup.py": 9,
     "memory_integrity.py": 3,
     "paper_pipeline/ck_crdt.py": 4,
     "paper_pipeline/crdt_projection.py": 4,
-    "paper_pipeline_2/ck_crdt.py": 4,
-    "paper_pipeline_2/crdt_projection.py": 4,
 }
 
 _MEMORIES_WRITE_RE = re.compile(

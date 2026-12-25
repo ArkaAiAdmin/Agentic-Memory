@@ -19,14 +19,14 @@ from infra.memory_common import (
     connection_pool,
 )
 from infra.memory_config import get_memory_paths
-from kg.contradiction_detector import detect_contradictions
+from knowledge_graph.contradiction_detector import detect_contradictions
 
 # H2 fix: also import the semantic + all-mode detector so the cron
 # consolidation path catches antonym-based and polarity-flip
 # contradictions, not just the phrase-based ones.
 _detect_all: Any | None = None
 try:
-    from kg.contradiction_detector import detect_contradictions_all as _detect_all
+    from knowledge_graph.contradiction_detector import detect_contradictions_all as _detect_all
 
     _HAS_SEMANTIC = True
 except ImportError:

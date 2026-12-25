@@ -198,7 +198,7 @@ def main(test_root=None):
     print("=== A. Static / import smoke tests ===")
     modules = [
         "memory_mcp",
-        "memory_common",
+        "infra.memory_common",
         "arc_cache",
         "contradiction_detector",
         "rebuild_index",

@@ -90,7 +90,7 @@ class TestKnowledgeGraphSearchFacts(unittest.TestCase):
     def setUp(self):
         self.db = _fresh_db()
 
-    @patch("fact_extraction.facts_search_db")
+    @patch("fact.facts_search_db")
     def test_search_facts(self, mock_search):
         from agentic_memory import KnowledgeGraph, Fact
 
@@ -128,7 +128,7 @@ class TestKnowledgeGraphShortestPath(unittest.TestCase):
         self.db = _fresh_db()
 
     @patch("infra.db.open_db")
-    @patch("kg.kg_traversal.find_shortest_path")
+    @patch("knowledge_graph.kg_traversal.find_shortest_path")
     def test_shortest_path(self, mock_find, mock_open):
         from agentic_memory import KnowledgeGraph, Relation
 
@@ -148,7 +148,7 @@ class TestKnowledgeGraphShortestPath(unittest.TestCase):
         self.assertEqual(path[0].relation_type, "influenced")
 
     @patch("infra.db.open_db")
-    @patch("kg.kg_traversal.find_shortest_path")
+    @patch("knowledge_graph.kg_traversal.find_shortest_path")
     def test_shortest_path_no_path(self, mock_find, mock_open):
         from agentic_memory import KnowledgeGraph
 
@@ -165,7 +165,7 @@ class TestKnowledgeGraphTraverse(unittest.TestCase):
         self.db = _fresh_db()
 
     @patch("infra.db.open_db")
-    @patch("kg.kg_traversal.find_neighbors")
+    @patch("knowledge_graph.kg_traversal.find_neighbors")
     def test_traverse(self, mock_neighbors, mock_open):
         from agentic_memory import KnowledgeGraph, Entity, Relation
 
@@ -188,7 +188,7 @@ class TestKnowledgeGraphTraverse(unittest.TestCase):
         self.assertIsInstance(relations[0], Relation)
 
     @patch("infra.db.open_db")
-    @patch("kg.kg_traversal.find_neighbors")
+    @patch("knowledge_graph.kg_traversal.find_neighbors")
     def test_traverse_empty(self, mock_neighbors, mock_open):
         from agentic_memory import KnowledgeGraph
 
@@ -415,7 +415,7 @@ class TestTemporalKGInvalidate(unittest.TestCase):
     def setUp(self):
         self.db = _fresh_db()
 
-    @patch("fact_temporal.invalidate_fact")
+    @patch("fact.fact_temporal.invalidate_fact")
     def test_invalidate_fact(self, mock_invalidate):
         from agentic_memory import TemporalKG
 

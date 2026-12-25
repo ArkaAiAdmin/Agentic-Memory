@@ -1265,7 +1265,7 @@ def test_r1_p1_6_patch_conflicts_frontmatter_and_closed_tenant(
 
 
 def test_r1_p1_7_kg_traversal_blocks_foreign_entity_hop(tmp_path: Path) -> None:
-    from kg.kg_traversal import find_cross_session_graph_walk, find_neighbors
+    from knowledge_graph.kg_traversal import find_cross_session_graph_walk, find_neighbors
     from knowledge_graph.kg_db import _upsert_edge
 
     db_path = tmp_path / "memory.db"

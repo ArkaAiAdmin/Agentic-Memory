@@ -1,119 +1,220 @@
 #!/usr/bin/env python3
-"""Run the full agentic-memory test suite one file at a time.
+"""Run the full agentic-memory test suite across balanced persistent shard workers.
 
-Each test file is run in a subprocess to prevent torch/OpenMP threading
-issues that cause segfaults when multiple test files share a process.
-Additionally sets KMP_DUPLICATE_LIB_OK=TRUE env var before each run.
+Packs test files from both ``eval/`` and ``tests/`` into 6–8 balanced pytest
+shard subprocesses (LPT bin-packing using prior timings or file size) instead
+of spawning 400+ fresh Python/pytest processes per run.  Files marked with
+``@pytest.mark.isolate_native`` or invoking ``os.kill(os.getpid(), ...)`` /
+``signal.SIGSEGV`` / ``signal.SIGABRT`` run in dedicated single-file
+subprocesses.  If a multi-file shard crashes with a signal or times out, its
+files are retried individually to pinpoint the culprit without masking sibling
+failures.
 
-Counts are read from the JUnit XML report (--junit-xml) so they remain
-stable across pytest output format changes.
+Counts and per-file timings are parsed from JUnit XML reports (--junit-xml).
 """
 
+from __future__ import annotations
+
 import os
+import re
+import shutil
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import threading
 import time
 import xml.etree.ElementTree as ET
-import sys
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
+
 HERE = Path(__file__).resolve().parent
-if str(HERE.parent) not in sys.path:
-    sys.path.insert(0, str(HERE.parent))
+REPO_ROOT = HERE.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
 VENV_PYTHON = Path(sys.executable)
 if not VENV_PYTHON.exists():
-    VENV_PYTHON = HERE.parent / ".venv" / "bin" / "python"
+    VENV_PYTHON = REPO_ROOT / ".venv" / "bin" / "python"
     if not VENV_PYTHON.exists():
-        VENV_PYTHON = HERE.parent / "venv" / "bin" / "python"
+        VENV_PYTHON = REPO_ROOT / "venv" / "bin" / "python"
 
 try:
     from eval._fixtures import bootstrap_temp_db_clean
 except Exception:
     bootstrap_temp_db_clean = None
 
-# ── Template DB cache ───────────────────────────────────────────────────────
-# Create one template DB with the full schema, then copy it for each test
-# file instead of running all 74 migrations per test.  This cuts ~2s per
-# test file down to ~0.05s (file copy vs migration runner).
+_ISOLATE_PATTERN = re.compile(
+    r"pytest\.mark\.isolate_native|os\.kill\(\s*os\.getpid\(\)|signal\.SIGSEGV|signal\.SIGABRT"
+)
+_TIMING_LINE_RE = re.compile(r"^\s*([0-9]+\.[0-9]+)s\s*\|\s*(\S+)\s*\|")
+
+_SHARD_TIMEOUT_S = 180
+_ISOLATED_TIMEOUT_S = 180
+_SUITE_DEADLINE_S = 600
+
 _template_db: Path | None = None
+_template_db_dir: Path | None = None
 _template_db_lock = threading.Lock()
 
-def _get_template_db() -> Path:
-    """Return a cached template DB path, creating it on first call.
 
-    Double-checked locking: with 6+ concurrent worker threads hitting this on
-    first touch, an unlocked build let every worker create its own template
-    (tempfile.mktemp creates no file, so exists() is False until the build
-    finishes) and copy a path whose build was still in progress, producing
-    [Errno 2] WORKER ERRORs plus ~20 leaked template_db_* files per run.
-    Publish the global only after the build completes.
-    """
-    global _template_db
+def _label_for(path: Path) -> str:
+    return (
+        path.relative_to(REPO_ROOT).as_posix()
+        if path.is_relative_to(REPO_ROOT)
+        else path.name
+    )
+
+
+def _get_template_db() -> Path:
+    """Return a cached, immutable template DB path, creating it once per run."""
+    global _template_db, _template_db_dir
     if _template_db is not None and _template_db.exists():
         return _template_db
     with _template_db_lock:
         if _template_db is not None and _template_db.exists():
             return _template_db
-        _template_db = Path(tempfile.mktemp(suffix=".db", prefix="template_db_"))
+        tmp_dir = Path(tempfile.mkdtemp(prefix="ami_runner_tpl_"))
+        tpl = tmp_dir / "template.db"
         if bootstrap_temp_db_clean is not None:
-            bootstrap_temp_db_clean(_template_db)
+            bootstrap_temp_db_clean(tpl)
         else:
-            conn = sqlite3.connect(str(_template_db), timeout=30.0)
-            conn.execute("PRAGMA journal_mode=WAL")
-            conn.execute("PRAGMA busy_timeout = 30000")
-            from infra.db_migrations import run_schema_setup
-            from fact import ensure_facts_schema
-            run_schema_setup(conn)
-            ensure_facts_schema(conn)
-            conn.commit()
-            conn.close()
-        return _template_db
+            conn = sqlite3.connect(str(tpl), timeout=30.0)
+            try:
+                conn.execute("PRAGMA journal_mode=WAL")
+                conn.execute("PRAGMA busy_timeout = 30000")
+                from fact import ensure_facts_schema
+                from infra.db_migrations import run_schema_setup
 
-summary = {
-    "passed": 0,
-    "failed": 0,
-    "skipped": 0,
-    "xfailed": 0,
-    "xpassed": 0,
-    "errors": 0,
-}
-failures = []
-results_file = HERE / "results" / "full_suite_results.txt"
-results_file.parent.mkdir(parents=True, exist_ok=True)
-
-env = os.environ.copy()
-env["KMP_DUPLICATE_LIB_OK"] = "TRUE"
-env["OMP_NUM_THREADS"] = "1"
-env["OPENBLAS_NUM_THREADS"] = "1"
-env["MKL_NUM_THREADS"] = "1"
-env["VECLIB_MAXIMUM_THREADS"] = "1"
-env["NUMEXPR_NUM_THREADS"] = "1"
-env["TORCH_NUM_THREADS"] = "1"
-env["TOKENIZERS_PARALLELISM"] = "false"
-env["RAYON_NUM_THREADS"] = "1"
-env["OBJC_DISABLE_INITIALIZE_FORK_SAFETY"] = "YES"
-# Downgrade config drift enforcement so env-var overrides don't block
-# memory_mcp import in test subprocesses.
-env["MEMORY_FAIL_ON_INTEGRITY_DRIFT"] = "0"
-
-REPO_ROOT = HERE.parent
-TESTS_DIR = REPO_ROOT / "tests"
-test_files = [
-    f for f in sorted(HERE.glob("test_*.py")) if not f.name.startswith("test_all_")
-]
-if TESTS_DIR.is_dir():
-    test_files.extend(sorted(TESTS_DIR.glob("test_*.py")))
-
-passed_names = []
-failed_names = []
-file_timings: list[tuple[float, str, str, int, int]] = []
+                run_schema_setup(conn)
+                ensure_facts_schema(conn)
+                conn.commit()
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                conn.execute("PRAGMA journal_mode=DELETE")
+                conn.commit()
+            finally:
+                conn.close()
+        _template_db_dir = tmp_dir
+        _template_db = tpl
+        return tpl
 
 
-def _parse_junit(junit_path: Path) -> dict:
-    """Parse a pytest junit XML report into a counts dict."""
-    counts = {
+def _build_base_env() -> dict[str, str]:
+    base = os.environ.copy()
+    base["KMP_DUPLICATE_LIB_OK"] = "TRUE"
+    base["OMP_NUM_THREADS"] = "1"
+    base["OPENBLAS_NUM_THREADS"] = "1"
+    base["MKL_NUM_THREADS"] = "1"
+    base["VECLIB_MAXIMUM_THREADS"] = "1"
+    base["NUMEXPR_NUM_THREADS"] = "1"
+    base["TORCH_NUM_THREADS"] = "1"
+    base["TOKENIZERS_PARALLELISM"] = "false"
+    base["RAYON_NUM_THREADS"] = "1"
+    base["OBJC_DISABLE_INITIALIZE_FORK_SAFETY"] = "YES"
+    base["HF_HUB_OFFLINE"] = "1"
+    # Keep existing test runner parity; eval/conftest.py also configures test drift policy.
+    base["MEMORY_FAIL_ON_INTEGRITY_DRIFT"] = "0"
+    base["PYTHONPATH"] = str(REPO_ROOT)
+    return base
+
+
+def _needs_isolation(test_file: Path) -> bool:
+    """Return True if *test_file* requests native/process isolation."""
+    try:
+        text = test_file.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return False
+    # Never isolate the contract test itself merely because it writes a temp
+    # script string containing signal.SIGSEGV.
+    if test_file.name == "test_run_full_suite_contract.py":
+        return True
+    return bool(_ISOLATE_PATTERN.search(text))
+
+
+def _load_prior_timings(results_path: Path) -> dict[str, float]:
+    """Load per-file durations from the previous full_suite_results.txt."""
+    weights: dict[str, float] = {}
+    if not results_path.exists():
+        return weights
+    try:
+        for line in results_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            m = _TIMING_LINE_RE.match(line)
+            if m:
+                weights[m.group(2)] = float(m.group(1))
+    except OSError:
+        return {}
+    return weights
+
+
+def _file_weight(path: Path, prior_timings: dict[str, float]) -> float:
+    label = _label_for(path)
+    if label in prior_timings:
+        return max(prior_timings[label], 0.05)
+    try:
+        return max(path.stat().st_size / 10_000.0, 0.25)
+    except OSError:
+        return 1.0
+
+
+def _pack_shards(
+    files: list[Path], num_shards: int, prior_timings: dict[str, float]
+) -> list[list[Path]]:
+    """Distribute *files* across *num_shards* using LPT bin packing."""
+    if not files:
+        return []
+    k = max(1, min(num_shards, len(files)))
+    weighted = sorted(
+        ((_file_weight(f, prior_timings), _label_for(f), f) for f in files),
+        key=lambda item: (-item[0], item[1]),
+    )
+    shard_loads = [0.0] * k
+    shards: list[list[Path]] = [[] for _ in range(k)]
+    for weight, _, path in weighted:
+        idx = min(range(k), key=lambda i: shard_loads[i])
+        shards[idx].append(path)
+        shard_loads[idx] += weight
+    return [sorted(s, key=_label_for) for s in shards if s]
+
+
+def _resolve_testcase_label(
+    tc: ET.Element, shard_labels: set[str], label_by_stem: dict[str, str]
+) -> str | None:
+    file_attr = (tc.get("file") or "").replace("\\", "/")
+    if file_attr:
+        if file_attr in shard_labels:
+            return file_attr
+        for lbl in shard_labels:
+            if file_attr.endswith(lbl) or lbl.endswith(file_attr):
+                return lbl
+
+    classname = tc.get("classname") or ""
+    if classname:
+        candidate = classname.replace(".", "/") + ".py"
+        if candidate in shard_labels:
+            return candidate
+        parts = classname.split(".")
+        for part in reversed(parts):
+            if part in label_by_stem:
+                return label_by_stem[part]
+        for lbl in shard_labels:
+            mod = lbl.removesuffix(".py").replace("/", ".")
+            if classname == mod or classname.startswith(mod + "."):
+                return lbl
+
+    name_attr = tc.get("name") or ""
+    if name_attr:
+        for lbl in shard_labels:
+            stem = Path(lbl).stem
+            if name_attr == stem or name_attr.endswith("." + stem) or name_attr.endswith("/" + Path(lbl).name):
+                return lbl
+
+    if len(shard_labels) == 1:
+        return next(iter(shard_labels))
+    return None
+
+
+def _empty_counts() -> dict[str, int]:
+    return {
         "passed": 0,
         "failed": 0,
         "skipped": 0,
@@ -121,150 +222,257 @@ def _parse_junit(junit_path: Path) -> dict:
         "xpassed": 0,
         "errors": 0,
     }
+
+
+def _parse_junit_by_file(
+    junit_path: Path, shard_files: list[Path]
+) -> tuple[dict[str, int], dict[str, dict[str, int]], dict[str, float], dict[str, str]]:
+    """Parse pytest JUnit XML into suite totals and per-file breakdowns."""
+    totals = _empty_counts()
+    shard_labels = {_label_for(f) for f in shard_files}
+    label_by_stem = {f.stem: _label_for(f) for f in shard_files}
+    per_file: dict[str, dict[str, int]] = {lbl: _empty_counts() for lbl in shard_labels}
+    per_file_dur: dict[str, float] = {lbl: 0.0 for lbl in shard_labels}
+    per_file_msgs: dict[str, list[str]] = {}
+
     if not junit_path.exists():
-        return counts
+        return totals, per_file, per_file_dur, {}
     try:
-        tree = ET.parse(junit_path)
+        root = ET.parse(junit_path).getroot()
     except ET.ParseError:
-        return counts
-    suite = tree.getroot()
-    if suite.tag != "testsuite":
-        suite = suite.find("testsuite")
-    if suite is None:
-        return counts
-    counts["passed"] += (
-        int(suite.get("tests", 0))
-        - int(suite.get("failures", 0))
-        - int(suite.get("errors", 0))
-        - int(suite.get("skipped", 0))
-    )
-    counts["failed"] += int(suite.get("failures", 0))
-    counts["errors"] += int(suite.get("errors", 0))
-    for tc in suite.iter("testcase"):
-        for child in tc:
-            tag = child.tag
-            if tag == "skipped":
-                msg = child.get("message", "") or ""
-                if "xfail" in msg.lower():
-                    counts["xfailed"] += 1
-                    counts["skipped"] -= 1
-                else:
-                    counts["skipped"] += 1
-            elif tag == "failure":
-                msg = ET.tostring(child, encoding="unicode")
-                if "xpass" in msg.lower() or "XPASS" in msg:
-                    counts["xpassed"] += 1
-                    counts["failed"] -= 1
-                    counts["passed"] += 1
-    return counts
+        return totals, per_file, per_file_dur, {}
+
+    suites = [root] if root.tag == "testsuite" else list(root.findall("testsuite"))
+    for suite in suites:
+        for tc in suite.findall("testcase"):
+            lbl = _resolve_testcase_label(tc, shard_labels, label_by_stem)
+            tc_time = float(tc.get("time") or 0.0)
+            if lbl is not None:
+                per_file_dur[lbl] += tc_time
+
+            outcome = "passed"
+            detail_msg = ""
+            for child in tc:
+                tag = child.tag
+                if tag == "error":
+                    outcome = "errors"
+                    detail_msg = (child.get("message") or child.text or "").strip()
+                    break
+                if tag == "failure":
+                    msg_attr = child.get("message") or ""
+                    body = (child.text or "").strip()
+                    if "xpass(strict)" in msg_attr.lower() or "xpass" in msg_attr.lower():
+                        outcome = "xpassed"
+                    else:
+                        outcome = "failed"
+                    detail_msg = (msg_attr + ("\n" + body if body else "")).strip()
+                    break
+                if tag == "skipped":
+                    skip_type = (child.get("type") or "").lower()
+                    msg_attr = (child.get("message") or "").lower()
+                    if skip_type == "pytest.xfail" or "xfail" in msg_attr:
+                        outcome = "xfailed"
+                    elif skip_type == "pytest.xpass" or "xpass" in msg_attr:
+                        outcome = "xpassed"
+                    else:
+                        outcome = "skipped"
+                    break
+
+            totals[outcome] += 1
+            if lbl is not None:
+                per_file[lbl][outcome] += 1
+                if outcome in ("failed", "errors", "xpassed") and detail_msg:
+                    name = tc.get("name") or ""
+                    cname = tc.get("classname") or ""
+                    per_file_msgs.setdefault(lbl, []).append(f"{cname}::{name}: {detail_msg[:400]}")
+
+    joined_msgs = {lbl: "\n".join(msgs) for lbl, msgs in per_file_msgs.items()}
+    return totals, per_file, per_file_dur, joined_msgs
 
 
-from concurrent.futures import ThreadPoolExecutor, as_completed
+_SHARD_PLUGIN_SOURCE = '''"""Per-module isolation plugin generated into shard worker_dir by run_full_suite.py."""
+import os
+import shutil
+import sys
+from pathlib import Path
 
-lock = threading.Lock()
+_LAST_MODULE = None
+_MOD_COUNTER = 0
+_BASE_ENV_KEYS = (
+    "AGENTIC_MEMORY_DIR",
+    "MEMORY_CONFIG_DIR",
+    "MEMORY_AUTH_MODE",
+    "MEMORY_ASYNC_AUTOSAVE",
+    "MEMORY_WRITE_QUEUE_IDLE_S",
+    "MEMORY_WRITE_QUEUE_RESP_TIMEOUT_S",
+    "MEMORY_RERANKER_DISABLED",
+    "MEMORY_FAIL_ON_INTEGRITY_DRIFT",
+    "MEMORY_AUTO_SAVE_DISABLED",
+    "MEMORY_DB_FLOCK",
+    "MEMORY_LLM_EXTRACTION",
+    "MEMORY_SYNC_TOKEN",
+    "MEMORY_SYNC_ALLOW_UNAUTHENTICATED_LOOPBACK",
+)
+_BASE_ENV = None
+_WORKER_DIR = Path(os.environ.get("_AMI_SHARD_DIR", "."))
+_TEMPLATE_DB = Path(os.environ.get("_AMI_TEMPLATE_DB", ""))
 
 
-def run_one_test(f):
+def _capture_base_env() -> dict[str, str | None]:
+    global _BASE_ENV
+    if _BASE_ENV is None:
+        _BASE_ENV = {k: os.environ.get(k) for k in _BASE_ENV_KEYS}
+    return _BASE_ENV
+
+
+def pytest_sessionstart(session):
+    # Capture after conftest.py sets suite defaults (e.g. MEMORY_AUTH_MODE=open).
+    _capture_base_env()
+
+
+def _reset_between_modules(mod_path: str) -> None:
+    global _LAST_MODULE, _MOD_COUNTER
+    if mod_path == _LAST_MODULE:
+        return
+    _LAST_MODULE = mod_path
+    _MOD_COUNTER += 1
+
+    # 1. Clear pooled SQLite connections so sibling modules never share stale FDs.
+    db_mod = sys.modules.get("infra.db")
+    if db_mod is not None:
+        pool = getattr(db_mod, "connection_pool", None)
+        if pool is not None:
+            try:
+                pool.clear()
+            except Exception:
+                pass
+
+    # 1b. Recover stranded infra.audit._PENDING between modules when a prior
+    # module left the audit writer stalled (even while the daemon thread stays
+    # alive), otherwise conftest teardown's flush_audit(timeout=2.0) burns 2.0s
+    # on every subsequent test in the shard. A 0.5s drain window gives all
+    # healthy in-flight audit writes >100x headroom before resetting.
+    audit_mod = sys.modules.get("infra.audit")
+    if audit_mod is not None:
+        flush_fn = getattr(audit_mod, "flush_audit", None)
+        if callable(flush_fn):
+            try:
+                drained = bool(flush_fn(timeout=0.5))
+            except Exception:
+                drained = True
+            if not drained:
+                cond = getattr(audit_mod, "_PENDING_COND", None)
+                q = getattr(audit_mod, "_AUDIT_QUEUE", None)
+                if q is not None:
+                    while True:
+                        try:
+                            q.get_nowait()
+                        except Exception:
+                            break
+                if cond is not None:
+                    try:
+                        with cond:
+                            audit_mod._PENDING = 0
+                            cond.notify_all()
+                    except Exception:
+                        pass
+
+    # 2. Restore shard-level env defaults captured after conftest initialization.
+    base_env = _capture_base_env()
+    for key, val in base_env.items():
+        if val is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = val
+
+    # 3. Give each test module its own fresh DB cloned from the immutable template.
+    if _TEMPLATE_DB.exists():
+        mod_db = _WORKER_DIR / f"mod_{_MOD_COUNTER}.db"
+        for suffix in ("-wal", "-shm"):
+            Path(f"{mod_db}{suffix}").unlink(missing_ok=True)
+        shutil.copyfile(_TEMPLATE_DB, mod_db)
+        os.environ["MEMORY_DB_PATH"] = str(mod_db)
+
+
+def pytest_runtest_setup(item):
+    _reset_between_modules(str(getattr(item, "path", "") or item.nodeid.split("::")[0]))
+'''
+
+
+def _run_pytest_batch(
+    files: list[Path],
+    base_env: dict[str, str],
+    include_slow: bool,
+    timeout_s: int,
+) -> dict:
+    """Execute one pytest subprocess covering *files* inside a hermetic temp dir."""
     start = time.time()
-    import shutil
-
-    worker_dir = Path(tempfile.mkdtemp(prefix="runner_worker_"))
+    worker_dir = Path(tempfile.mkdtemp(prefix="runner_shard_"))
     junit_path = worker_dir / "junit.xml"
     temp_db_path = worker_dir / "memory.db"
 
-    # Copy template DB instead of running all migrations per test
     template = _get_template_db()
-    shutil.copy2(str(template), str(temp_db_path))
+    shutil.copyfile(str(template), str(temp_db_path))
 
-    # Copy base env and set hermetic per-worker environment
-    test_env = env.copy()
+    test_env = base_env.copy()
     test_env["TMPDIR"] = str(worker_dir)
     test_env["AGENTIC_MEMORY_DIR"] = str(worker_dir)
     test_env["MEMORY_CONFIG_DIR"] = str(worker_dir)
     test_env["MEMORY_DB_PATH"] = str(temp_db_path)
-    test_env["PYTHONPATH"] = str(HERE.parent)
 
-    include_slow = (
-        os.environ.get("INCLUDE_SLOW") == "1"
-        or os.environ.get("MEMORY_TEST_INCLUDE_SLOW") == "1"
-        or "--include-slow" in sys.argv
-    )
+    plugin_args: list[str] = []
+    if len(files) > 1:
+        plugin_path = worker_dir / "_ami_shard_isolation.py"
+        plugin_path.write_text(_SHARD_PLUGIN_SOURCE, encoding="utf-8")
+        test_env["_AMI_SHARD_DIR"] = str(worker_dir)
+        test_env["_AMI_TEMPLATE_DB"] = str(template)
+        test_env["PYTHONPATH"] = f"{worker_dir}{os.pathsep}{REPO_ROOT}"
+        plugin_args = ["-p", "_ami_shard_isolation"]
+
     marker_args = [] if include_slow else ["-m", "not slow"]
+    cmd = [
+        str(VENV_PYTHON),
+        "-m",
+        "pytest",
+        *[str(f) for f in files],
+        "-p",
+        "no:xdist",
+        "-p",
+        "no:faulthandler",
+        *plugin_args,
+        *marker_args,
+        "--timeout=60",
+        "--timeout-method=thread",
+        "--tb=line",
+        "-q",
+        f"--junit-xml={junit_path}",
+    ]
 
-    _all_slow = False
     timed_out = False
     output = ""
-    pp, ff, ss, xxf, xxp, ee = 0, 0, 0, 0, 0, 0
-    result = None
-    label = (
-        f.relative_to(REPO_ROOT).as_posix()
-        if f.is_relative_to(REPO_ROOT)
-        else f.name
-    )
-
+    rc = -1
     try:
-        result = subprocess.run(
-            [
-                str(VENV_PYTHON),
-                "-m",
-                "pytest",
-                str(f),
-                "-p",
-                "no:xdist",
-                "-p",
-                "no:faulthandler",
-                *marker_args,
-                "--tb=line",
-                "-q",
-                f"--junit-xml={junit_path}",
-            ],
+        proc = subprocess.run(
+            cmd,
             capture_output=True,
             text=True,
-            timeout=300,
+            timeout=timeout_s,
             env=test_env,
         )
-        output = result.stdout + result.stderr
-        _all_slow = (
-            result.returncode == 5
-            and ("deselected" in output or "0 tests" in output or "collected 0 items" in output)
-        )
-
-        counts = _parse_junit(junit_path)
-        pp = counts["passed"]
-        ff = counts["failed"]
-        ss = counts["skipped"]
-        xxf = counts["xfailed"]
-        xxp = counts["xpassed"]
-        ee = counts["errors"]
+        rc = proc.returncode
+        output = (proc.stdout or "") + (proc.stderr or "")
     except subprocess.TimeoutExpired as exc:
         timed_out = True
-        output = (
-            (exc.stdout.decode() if isinstance(exc.stdout, bytes) else (exc.stdout or ""))
-            + (exc.stderr.decode() if isinstance(exc.stderr, bytes) else (exc.stderr or ""))
-            + "\n[TIMEOUT after 300s]"
-        )
-        counts = _parse_junit(junit_path)
-        pp = counts["passed"]
-        ff = max(counts["failed"], 1)
-        ss = counts["skipped"]
-        xxf = counts["xfailed"]
-        xxp = counts["xpassed"]
-        ee = counts["errors"]
-        result = type("", (), {})()
-        result.returncode = -1  # type: ignore[attr-defined]
+        stdout = exc.stdout.decode(errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+        stderr = exc.stderr.decode(errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+        output = f"{stdout}{stderr}\n[TIMEOUT after {timeout_s}s]"
     except Exception as exc:
         output = str(exc)
-        pp, ff, ss, xxf, xxp, ee = 0, 1, 0, 0, 0, 0
-        result = type("", (), {})()
-        result.returncode = -1  # type: ignore[attr-defined]
-    finally:
-        shutil.rmtree(str(worker_dir), ignore_errors=True)
 
+    totals, per_file, per_file_dur, per_file_msgs = _parse_junit_by_file(junit_path, files)
+    shutil.rmtree(str(worker_dir), ignore_errors=True)
     dur = time.time() - start
 
-    rc = getattr(result, "returncode", -1)
-    # Check for segfault / signal termination (negative returncode when not a timeout,
-    # plus text heuristics when faulthandler or shell reports a crash).
     is_signal_crash = (not timed_out) and isinstance(rc, int) and rc < 0
     is_segfault = (
         is_signal_crash
@@ -273,134 +481,290 @@ def run_one_test(f):
         or "Segmentation fault" in output
         or "Fatal Python error" in output
     )
-
-    if timed_out:
-        status = f"TIMEOUT ({dur:.1f}s)"
-        ee = max(ee, 0)
-    elif is_segfault:
-        status = f"SEGFAULT (rc={rc})"
-        ff = (ff or 0) + 1
-    elif _all_slow:
-        status = f"SKIP (all slow) ({dur:.1f}s)"
-    elif rc == 5 and pp == 0 and ff == 0 and ee == 0:
-        status = f"EMPTY ({dur:.1f}s)"
-    elif ff == 0 and ee == 0 and rc == 0:
-        status = f"OK ({dur:.1f}s)"
-    else:
-        status = f"FAIL ({ff}f {ee}e rc={rc}) {dur:.1f}s"
-
-    is_ok = (
-        status.startswith("OK")
-        or status.startswith("EMPTY")
-        or status.startswith("SKIP")
+    all_slow = (
+        rc == 5
+        and (
+            "deselected" in output
+            or "0 tests" in output
+            or "collected 0 items" in output
+        )
     )
 
-    with lock:
-        file_timings.append((dur, label, status, pp, ff))
-        if is_ok:
-            passed_names.append(label)
+    return {
+        "files": files,
+        "rc": rc,
+        "dur": dur,
+        "timed_out": timed_out,
+        "is_segfault": is_segfault,
+        "all_slow": all_slow,
+        "output": output,
+        "totals": totals,
+        "per_file": per_file,
+        "per_file_dur": per_file_dur,
+        "per_file_msgs": per_file_msgs,
+    }
+
+
+def main() -> int:
+    wall_start = time.time()
+    results_file = HERE / "results" / "full_suite_results.txt"
+    results_file.parent.mkdir(parents=True, exist_ok=True)
+    prior_timings = _load_prior_timings(results_file)
+
+    tests_dir = REPO_ROOT / "tests"
+    test_files = [
+        f for f in sorted(HERE.glob("test_*.py")) if not f.name.startswith("test_all_")
+    ]
+    if tests_dir.is_dir():
+        test_files.extend(sorted(tests_dir.glob("test_*.py")))
+
+    include_slow = (
+        os.environ.get("INCLUDE_SLOW") == "1"
+        or os.environ.get("MEMORY_TEST_INCLUDE_SLOW") == "1"
+        or "--include-slow" in sys.argv
+    )
+    default_workers = min(max(os.cpu_count() or 6, 4), 8)
+    max_workers = max(1, int(os.environ.get("SUITE_WORKERS") or default_workers))
+    base_env = _build_base_env()
+
+    isolated_files: list[Path] = []
+    shardable_files: list[Path] = []
+    for f in test_files:
+        if _needs_isolation(f):
+            isolated_files.append(f)
         else:
-            failed_names.append(label)
+            shardable_files.append(f)
 
-        summary["passed"] += pp
-        summary["failed"] += ff
-        summary["skipped"] += ss
-        summary["xfailed"] += xxf
-        summary["xpassed"] += xxp
-        summary["errors"] += ee
+    # Balance shardable files across persistent worker shards (leaving room
+    # for isolated files when present).
+    num_shards = max_workers
+    batches: list[tuple[list[Path], int]] = []
+    for shard in _pack_shards(shardable_files, num_shards, prior_timings):
+        batches.append((shard, _SHARD_TIMEOUT_S))
+    for iso in isolated_files:
+        batches.append(([iso], _ISOLATED_TIMEOUT_S))
 
-        if not is_ok:
-            failures.append((label, output[-2000:]))
+    summary = _empty_counts()
+    passed_names: list[str] = []
+    failed_names: list[str] = []
+    failures: list[tuple[str, str]] = []
+    file_timings: list[tuple[float, str, str, int, int]] = []
+    worker_errors: list[str] = []
+    lock = threading.Lock()
 
-        print(f"  {label} ... {status}", flush=True)
+    def _record_single_result(res: dict) -> None:
+        files = res["files"]
+        rc = res["rc"]
+        dur = res["dur"]
+        timed_out = res["timed_out"]
+        is_segfault = res["is_segfault"]
+        all_slow = res["all_slow"]
+        output = res["output"]
+        per_file = res["per_file"]
+        per_file_dur = res["per_file_dur"]
+        per_file_msgs = res["per_file_msgs"]
 
-# Run up to 6 tests concurrently (subprocess isolation prevents threading issues).
-# Use as_completed with per-future timeout so a single stuck worker doesn't hang the whole suite.
-import threading as _threading
+        with lock:
+            if len(files) == 1:
+                lbl = _label_for(files[0])
+                c = per_file.get(lbl, _empty_counts())
+                pp, ff, ss, xxf, xxp, ee = (
+                    c["passed"],
+                    c["failed"],
+                    c["skipped"],
+                    c["xfailed"],
+                    c["xpassed"],
+                    c["errors"],
+                )
+                if timed_out:
+                    status = f"TIMEOUT ({dur:.1f}s)"
+                    ff = max(ff, 1)
+                elif is_segfault:
+                    status = f"SEGFAULT (rc={rc})"
+                    ff = max(ff, 1)
+                elif all_slow:
+                    status = f"SKIP (all slow) ({dur:.1f}s)"
+                elif rc == 5 and pp == 0 and ff == 0 and ee == 0:
+                    status = f"EMPTY ({dur:.1f}s)"
+                elif ff == 0 and ee == 0 and xxp == 0 and rc == 0:
+                    status = f"OK ({dur:.1f}s)"
+                else:
+                    if ff == 0 and ee == 0:
+                        ee = 1
+                    status = f"FAIL ({ff}f {ee}e rc={rc}) {dur:.1f}s"
 
-_SUITE_DEADLINE_S = 3600
+                is_ok = status.startswith(("OK", "EMPTY", "SKIP"))
+                file_timings.append((dur, lbl, status, pp, ff))
+                if is_ok:
+                    passed_names.append(lbl)
+                else:
+                    failed_names.append(lbl)
+                    failures.append((lbl, (per_file_msgs.get(lbl) or output)[-2000:]))
+                summary["passed"] += pp
+                summary["failed"] += ff
+                summary["skipped"] += ss
+                summary["xfailed"] += xxf
+                summary["xpassed"] += xxp
+                summary["errors"] += ee
+                print(f"  {lbl} ... {status}", flush=True)
+                return
 
-def _suite_watchdog():
-    _threading.Event().wait(timeout=_SUITE_DEADLINE_S)
-    print(f"\n⚠ SUITE WATCHDOG: {_SUITE_DEADLINE_S}s elapsed — terminating", flush=True)
-    import faulthandler
-    faulthandler.dump_traceback()
-    os._exit(2)
-
-_watchdog_thread = _threading.Thread(target=_suite_watchdog, daemon=True, name="suite-watchdog")
-_watchdog_thread.start()
-
-worker_errors: list[str] = []
-max_workers = int(os.environ.get("SUITE_WORKERS") or min(os.cpu_count() or 8, 12))
-with ThreadPoolExecutor(max_workers=max_workers) as executor:
-    future_to_file = {executor.submit(run_one_test, f): f for f in test_files}
-    for future in as_completed(future_to_file, timeout=_SUITE_DEADLINE_S):
-        f = future_to_file[future]
-        try:
-            future.result(timeout=1020)
-        except Exception as exc:
-            label = (
-                f.relative_to(REPO_ROOT).as_posix()
-                if f.is_relative_to(REPO_ROOT)
-                else f.name
+            # Multi-file shard succeeded or finished without process crash:
+            # record per-file results from JUnit XML.
+            shard_had_failure = (rc != 0 and not all_slow) or timed_out or is_segfault
+            unattributed_error = shard_had_failure and all(
+                (c["failed"] + c["errors"] + c["xpassed"]) == 0 for c in per_file.values()
             )
-            worker_errors.append(f"{label}: {exc}")
-            with lock:
-                failed_names.append(label)
-                failures.append((label, f"WORKER ERROR: {exc}"))
-                summary["errors"] += 1
-            print(f"  {label} ... WORKER ERROR: {exc}", flush=True)
+            for f in files:
+                lbl = _label_for(f)
+                c = per_file.get(lbl, _empty_counts())
+                fdur = per_file_dur.get(lbl, 0.0)
+                pp, ff, ss, xxf, xxp, ee = (
+                    c["passed"],
+                    c["failed"],
+                    c["skipped"],
+                    c["xfailed"],
+                    c["xpassed"],
+                    c["errors"],
+                )
+                if unattributed_error:
+                    status = f"FAIL (shard rc={rc}) {fdur:.1f}s"
+                    ee = max(ee, 1)
+                elif ff == 0 and ee == 0 and xxp == 0:
+                    if pp == 0 and ss == 0 and xxf == 0:
+                        status = f"EMPTY ({fdur:.1f}s)" if not all_slow else f"SKIP (all slow) ({fdur:.1f}s)"
+                    else:
+                        status = f"OK ({fdur:.1f}s)"
+                else:
+                    status = f"FAIL ({ff}f {ee}e rc={rc}) {fdur:.1f}s"
 
-_watchdog_thread.join(timeout=0)
+                is_ok = status.startswith(("OK", "EMPTY", "SKIP"))
+                file_timings.append((fdur, lbl, status, pp, ff))
+                if is_ok:
+                    passed_names.append(lbl)
+                else:
+                    failed_names.append(lbl)
+                    detail = per_file_msgs.get(lbl) or output[-2000:]
+                    failures.append((lbl, detail))
+                summary["passed"] += pp
+                summary["failed"] += ff
+                summary["skipped"] += ss
+                summary["xfailed"] += xxf
+                summary["xpassed"] += xxp
+                summary["errors"] += ee
+                print(f"  {lbl} ... {status}", flush=True)
 
-sorted_timings = sorted(file_timings, key=lambda x: x[0], reverse=True)
-total_dur = sum(t[0] for t in file_timings)
+    def _run_batch_with_fallback(files: list[Path], timeout_s: int) -> None:
+        res = _run_pytest_batch(files, base_env, include_slow, timeout_s)
+        # If a multi-file shard crashed with a signal or timed out, rerun files
+        # individually so one crashing file cannot hide sibling results.
+        if len(files) > 1 and (res["is_segfault"] or res["timed_out"]):
+            print(
+                f"  [shard fallback] {len(files)} files exited rc={res['rc']} "
+                f"(segfault={res['is_segfault']}, timeout={res['timed_out']}); retrying individually",
+                flush=True,
+            )
+            for f in files:
+                single_res = _run_pytest_batch([f], base_env, include_slow, _ISOLATED_TIMEOUT_S)
+                _record_single_result(single_res)
+            return
+        _record_single_result(res)
 
-# Write results file
-with open(results_file, "w") as r:
-    r.write(
-        f"Total: {summary['passed']} passed, {summary['failed']} failed, {summary['skipped']} skipped, {summary['xfailed']} xfailed (Suite time: {total_dur:.1f}s aggregate)\n"
+    def _suite_watchdog() -> None:
+        threading.Event().wait(timeout=_SUITE_DEADLINE_S)
+        print(f"\nSUITE WATCHDOG: {_SUITE_DEADLINE_S}s elapsed — terminating", flush=True)
+        import faulthandler
+
+        faulthandler.dump_traceback()
+        os._exit(2)
+
+    watchdog_thread = threading.Thread(
+        target=_suite_watchdog, daemon=True, name="suite-watchdog"
     )
-    r.write(f"Passed files: {len(passed_names)}\n")
-    r.write(f"Failed/segfault files: {len(failed_names)}\n\n")
-    for name in failed_names:
-        r.write(f"  FAILED: {name}\n")
-    r.write("\n")
-    for name in passed_names:
-        r.write(f"  PASSED: {name}\n")
-    r.write("\n\nAll File Timings (Slowest First):\n")
-    for dur, name, st, p, f_cnt in sorted_timings:
-        r.write(f"  {dur:6.2f}s | {name:<50} | {p}p {f_cnt}f | {st}\n")
-    r.write("\n\nFailure details:\n")
-    for name, out in failures:
-        r.write(f"\n=== {name} ===\n{out}\n")
+    watchdog_thread.start()
 
-print(f"\n{'=' * 75}")
-print(f"TOP 25 SLOWEST TEST FILES (Aggregate time: {total_dur:.1f}s):")
-print(f"{'-' * 75}")
-for dur, name, st, p, f_cnt in sorted_timings[:25]:
-    print(f"  {dur:6.2f}s | {name:<45} | {p}p {f_cnt}f | {st}")
-print(f"{'=' * 75}")
-print(
-    f"SUMMARY: {summary['passed']}p {summary['failed']}f {summary['skipped']}s {summary['xfailed']}xf {summary['xpassed']}xp {summary['errors']}e"
-)
-print(f"Failures: {[n for n, _ in failures]}")
-print(f"Results saved to: {results_file}")
+    try:
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            future_to_batch = {
+                executor.submit(_run_batch_with_fallback, batch_files, timeout_s): batch_files
+                for batch_files, timeout_s in batches
+            }
+            for future in as_completed(future_to_batch, timeout=_SUITE_DEADLINE_S):
+                batch_files = future_to_batch[future]
+                max_wait = (
+                    _ISOLATED_TIMEOUT_S * len(batch_files) + 60
+                    if len(batch_files) > 1
+                    else _ISOLATED_TIMEOUT_S + 60
+                )
+                try:
+                    future.result(timeout=max_wait)
+                except Exception as exc:
+                    for f in batch_files:
+                        lbl = _label_for(f)
+                        worker_errors.append(f"{lbl}: {exc}")
+                        with lock:
+                            failed_names.append(lbl)
+                            failures.append((lbl, f"WORKER ERROR: {exc}"))
+                            summary["errors"] += 1
+                        print(f"  {lbl} ... WORKER ERROR: {exc}", flush=True)
+    finally:
+        watchdog_thread.join(timeout=0)
+        if _template_db_dir and _template_db_dir.exists():
+            shutil.rmtree(str(_template_db_dir), ignore_errors=True)
 
-# Cleanup template DB
-if _template_db and _template_db.exists():
-    _template_db.unlink(missing_ok=True)
-    Path(str(_template_db) + "-wal").unlink(missing_ok=True)
-    Path(str(_template_db) + "-shm").unlink(missing_ok=True)
+    wall_elapsed = time.time() - wall_start
+    sorted_timings = sorted(file_timings, key=lambda x: x[0], reverse=True)
+    total_dur = sum(t[0] for t in file_timings)
 
-_exit_code = (
-    1
-    if (
-        failed_names
-        or worker_errors
-        or summary["failed"] > 0
-        or summary["errors"] > 0
+    with open(results_file, "w", encoding="utf-8") as r:
+        r.write(
+            f"Total: {summary['passed']} passed, {summary['failed']} failed, "
+            f"{summary['skipped']} skipped, {summary['xfailed']} xfailed "
+            f"(Suite wall: {wall_elapsed:.1f}s, aggregate: {total_dur:.1f}s, "
+            f"shards: {num_shards}, isolated: {len(isolated_files)})\n"
+        )
+        r.write(f"Passed files: {len(passed_names)}\n")
+        r.write(f"Failed/segfault files: {len(failed_names)}\n\n")
+        for name in failed_names:
+            r.write(f"  FAILED: {name}\n")
+        r.write("\n")
+        for name in passed_names:
+            r.write(f"  PASSED: {name}\n")
+        r.write("\n\nAll File Timings (Slowest First):\n")
+        for dur, name, st, p, f_cnt in sorted_timings:
+            r.write(f"  {dur:6.2f}s | {name:<50} | {p}p {f_cnt}f | {st}\n")
+        r.write("\n\nFailure details:\n")
+        for name, out in failures:
+            r.write(f"\n=== {name} ===\n{out}\n")
+
+    print(f"\n{'=' * 75}")
+    print(
+        f"TOP 25 SLOWEST TEST FILES (Wall: {wall_elapsed:.1f}s, Aggregate: {total_dur:.1f}s, "
+        f"Shards: {num_shards}, Isolated: {len(isolated_files)}):"
     )
-    else 0
-)
-sys.exit(_exit_code)
+    print(f"{'-' * 75}")
+    for dur, name, st, p, f_cnt in sorted_timings[:25]:
+        print(f"  {dur:6.2f}s | {name:<45} | {p}p {f_cnt}f | {st}")
+    print(f"{'=' * 75}")
+    print(
+        f"SUMMARY: {summary['passed']}p {summary['failed']}f {summary['skipped']}s "
+        f"{summary['xfailed']}xf {summary['xpassed']}xp {summary['errors']}e"
+    )
+    print(f"Failures: {[n for n, _ in failures]}")
+    print(f"Results saved to: {results_file}")
+
+    return (
+        1
+        if (
+            failed_names
+            or worker_errors
+            or summary["failed"] > 0
+            or summary["errors"] > 0
+            or summary["xpassed"] > 0
+        )
+        else 0
+    )
+
+
+if __name__ == "__main__":
+    sys.exit(main())

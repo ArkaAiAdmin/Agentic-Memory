@@ -651,14 +651,6 @@ def _compute_health_score(checks: list[dict]) -> tuple[int, str]:
     return score, label
 
 
-# ── Backward compatibility: _live_health wraps _run_health_checks ────────
-def _live_health():
-    """Legacy wrapper for old tabs.py — returns dict with 'ts' and 'checks'."""
-    checks = _run_health_checks()
-    legacy_checks = [(c["name"], c["status"], c["detail"]) for c in checks]
-    return {"ts": datetime.now(timezone.utc).isoformat(), "checks": legacy_checks}
-
-
 __all__ = [
     "CSS",
     "DARK",
@@ -679,6 +671,4 @@ __all__ = [
     "_blob_weight",
     "_run_health_checks",
     "_compute_health_score",
-    # Backward compatibility aliases
-    "_live_health",
 ]

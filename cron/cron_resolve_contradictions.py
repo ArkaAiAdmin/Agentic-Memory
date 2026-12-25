@@ -48,8 +48,8 @@ def main() -> int:
         return 0
 
     try:
-        from kg.contradiction_detector import detect_contradictions
-        from kg.contradiction_resolver import auto_resolve_contradiction_pair
+        from knowledge_graph.contradiction_detector import detect_contradictions
+        from knowledge_graph.contradiction_resolver import auto_resolve_contradiction_pair
         from pathlib import Path
         mem_dir = str(Path(db).parent)
     except ImportError as e:

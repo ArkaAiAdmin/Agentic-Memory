@@ -161,11 +161,11 @@ class TestMemoryCompactCallsCheckpoint(unittest.TestCase):
         return_value=("mocked output", 0),
     )
     @patch(
-        "memory_common.wal_checkpoint_idle",
-        return_value={"status": "skipped", "ok": True},
+        "infra.memory_common.wal_checkpoint_idle",
+        return_value={"status": "done", "ok": True, "log_pages": 0},
     )
     def test_compact_includes_checkpoint(self, mock_ckpt, mock_run):
-        """memory_compact calls wal_checkpoint_idle after rebuild."""
+        """Non-dry-run memory_compact calls wal_checkpoint_idle after rebuild."""
         import memory_mcp
         import infra.memory_common as memory_common
 
@@ -177,8 +177,9 @@ class TestMemoryCompactCallsCheckpoint(unittest.TestCase):
             old_env = os.environ.get("MEMORY_DB_PATH")
             os.environ["MEMORY_DB_PATH"] = str(db_path)
             try:
-                result = memory_mcp.memory_compact(dry_run=True)
+                result = memory_mcp.memory_compact(dry_run=False)
                 self.assertIn("Tier Migration", result)
+                self.assertIn("WAL Checkpoint", result)
                 mock_ckpt.assert_called_once()
             finally:
                 if old_env is not None:

@@ -103,10 +103,27 @@ assert isinstance(results, dict), f"expected dict, got {type(results)}"
 ok("agent save+search roundtrip OK")
 
 # ----
-section("F", "R2: Temporal contradiction resolver")
-from kg.temporal_resolver import get_temporal_facts
+section("F", "R2: Temporal fact query")
+from datetime import datetime, timezone
+from infra._lazy_imports import open_db
 
-facts = get_temporal_facts(DBPATH, note_id=nid)
+as_of = datetime.now(timezone.utc).isoformat(timespec="seconds")
+with open_db(DBPATH, timeout=5.0) as _conn:
+    facts = [
+        {
+            "id": r[0],
+            "content": r[1][:200],
+            "valid_from": r[2],
+            "valid_to": r[3],
+            "superseded_by": r[4],
+            "status": "active" if r[3] is None else "superseded",
+        }
+        for r in _conn.execute(
+            "SELECT id, content, valid_from, valid_to, superseded_by "
+            "FROM memories WHERE valid_from <= ? AND id = ? AND deleted_at IS NULL",
+            (as_of, nid),
+        ).fetchall()
+    ]
 assert isinstance(facts, list)
 ok(f"temporal facts query works ({len(facts)} results)")
 

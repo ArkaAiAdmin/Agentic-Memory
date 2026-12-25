@@ -17,7 +17,6 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
-import time
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -27,12 +26,13 @@ WORKER_LOCK = "background_worker_drain"
 
 
 def _holder_script(lock_name: str, hold_s: float) -> str:
-    """Python source that acquires the named flock and holds it alive."""
+    """Python source that acquires the named flock, signals readiness, and holds it."""
     return (
         "import sys, time\n"
         "sys.path.insert(0, sys.argv[1])\n"
         "from cron._flock import acquire_lock_or_exit\n"
         "acquire_lock_or_exit(sys.argv[2])\n"
+        "print('LOCKED', flush=True)\n"
         "time.sleep(float(sys.argv[3]))\n"
     )
 
@@ -40,13 +40,18 @@ def _holder_script(lock_name: str, hold_s: float) -> str:
 def _spawn_holder(lock_name: str, hold_s: float = 15.0):
     holder = _holder_script(lock_name, hold_s)
     p = subprocess.Popen(
-        [sys.executable, "-c", holder, REPO_ROOT, lock_name, str(hold_s)],
-        stdout=subprocess.DEVNULL,
+        [sys.executable, "-c", holder, str(REPO_ROOT), lock_name, str(hold_s)],
+        stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
+        text=True,
         cwd=str(REPO_ROOT),
     )
-    # Give the holder time to acquire the lock before the contender starts.
-    time.sleep(1.5)
+    assert p.stdout is not None
+    ready = p.stdout.readline().strip()
+    if ready != "LOCKED":
+        p.kill()
+        p.wait()
+        raise RuntimeError(f"flock holder for {lock_name} failed to signal ready (got {ready!r})")
     return p
 
 

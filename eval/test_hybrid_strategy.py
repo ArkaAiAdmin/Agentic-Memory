@@ -13,6 +13,7 @@ Covers:
 - index_facts_for_memory tries LLM when high-value
 """
 
+import importlib
 import importlib.util
 import os
 import sqlite3
@@ -26,18 +27,26 @@ REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 
 
+_MODULE_IMPORT_MAP = {
+    "fact_extraction": "fact.fact_extract",
+}
+
+
 def _load_module(name: str):
     """Load a module fresh from REPO."""
+    if name in _MODULE_IMPORT_MAP:
+        return importlib.reload(importlib.import_module(_MODULE_IMPORT_MAP[name]))
+    mod_path = REPO / f"{name}.py"
     spec = importlib.util.spec_from_file_location(
-        f"_test_{name}", str(REPO / f"{name}.py")
+        f"_test_{name}", str(mod_path)
     )
     if spec is None:
-        raise RuntimeError(f"Could not load {name}.py")
+        raise RuntimeError(f"Could not load {mod_path}")
     mod = importlib.util.module_from_spec(spec)
     sys.modules[f"_test_{name}"] = mod
     loader = spec.loader
     if loader is None:
-        raise RuntimeError(f"spec.loader is None for {name}.py")
+        raise RuntimeError(f"spec.loader is None for {mod_path}")
     loader.exec_module(mod)
     return mod
 

@@ -176,7 +176,7 @@ def _record_kg_crdt_ops(
     mentions > 0 (legacy behavior).
     """
     try:
-        from kg.kg_crdt import record_entity_add, record_edge_add, ensure_kg_crdt_schema
+        from knowledge_graph.kg_crdt import record_entity_add, record_edge_add, ensure_kg_crdt_schema
 
         ensure_kg_crdt_schema(db)
         agent_id = "default"
@@ -221,7 +221,7 @@ def _record_kg_crdt_ops(
             edge_rows = db.execute(
                 "SELECT source_id, target_id, relation, weight, valid_at FROM kg_edges"
             ).fetchall()
-        from kg.kg_crdt import _edge_key as _ek
+        from knowledge_graph.kg_crdt import _edge_key as _ek
         for src, tgt, rel, w, valid_at in edge_rows:
             eid = _ek(src, tgt, rel)
             existing_row = db.execute(

@@ -117,23 +117,33 @@ def memory_compact(dry_run: bool = False, session_id: str = "") -> str:
 
     consolidate_script = GLOBAL_SCRIPTS_DIR / "consolidate_facts.py"
     if consolidate_script.exists():
-        out, _ = _run_subprocess_output(
-            [sys.executable, str(consolidate_script)], timeout=120, cwd=str(active)
-        )
-        results.append(f"Fact Consolidation:\n{out[:500]}")
+        if dry_run:
+            results.append(
+                f"[DRY RUN] Would run Fact Consolidation: {consolidate_script.name}"
+            )
+        else:
+            out, _ = _run_subprocess_output(
+                [sys.executable, str(consolidate_script)], timeout=120, cwd=str(active)
+            )
+            results.append(f"Fact Consolidation:\n{out[:500]}")
 
     rebuild_script = GLOBAL_SCRIPTS_DIR / "rebuild_index.py"
     if rebuild_script.exists():
-        out, _ = _run_subprocess_output(
-            [
-                sys.executable,
-                str(rebuild_script),
-                str(active),
-                str(active / "memory.db"),
-            ],
-            timeout=60,
-        )
-        results.append(f"Index Rebuild:\n{out}")
+        if dry_run:
+            results.append(
+                f"[DRY RUN] Would run Index Rebuild: {rebuild_script.name}"
+            )
+        else:
+            out, _ = _run_subprocess_output(
+                [
+                    sys.executable,
+                    str(rebuild_script),
+                    str(active),
+                    str(active / "memory.db"),
+                ],
+                timeout=60,
+            )
+            results.append(f"Index Rebuild:\n{out}")
 
     sessions_dir = active / "sessions"
     archive_dir = active / "archive" / "sessions"
@@ -171,11 +181,14 @@ def memory_compact(dry_run: bool = False, session_id: str = "") -> str:
     try:
         db_path = active / "memory.db"
         if db_path.exists():
-            from infra.memory_common import wal_checkpoint_idle
+            if dry_run:
+                results.append("[DRY RUN] Would run WAL Checkpoint.")
+            else:
+                from infra.memory_common import wal_checkpoint_idle
 
-            ckpt = wal_checkpoint_idle(db_path, wal_size_threshold_mb=1.0)
-            if ckpt.get("status") != "skipped":
-                results.append(f"WAL Checkpoint:\n{json.dumps(ckpt, indent=2)}")
+                ckpt = wal_checkpoint_idle(db_path, wal_size_threshold_mb=1.0)
+                if ckpt.get("status") != "skipped":
+                    results.append(f"WAL Checkpoint:\n{json.dumps(ckpt, indent=2)}")
     except Exception as e:
         logger.warning("memory_compact failed: %s", e)
         results.append(f"WAL Checkpoint (error, non-fatal): {e}")

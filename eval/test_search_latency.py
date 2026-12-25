@@ -25,6 +25,7 @@ import sys
 import tempfile
 import time
 import unittest
+import pytest
 from pathlib import Path
 
 
@@ -81,6 +82,7 @@ TOPICS = [
 ]
 
 
+@pytest.mark.slow
 class TestSearchLatency(unittest.TestCase):
     """Latency regression gate for the search pipeline."""
 

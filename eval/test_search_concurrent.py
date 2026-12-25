@@ -17,6 +17,7 @@ import sys
 import tempfile
 import time
 import unittest
+import pytest
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
@@ -37,6 +38,7 @@ QUERIES = [
 ]
 
 
+@pytest.mark.slow
 class TestConcurrentSearch(unittest.TestCase):
     """5 concurrent search calls against the same DB."""
 

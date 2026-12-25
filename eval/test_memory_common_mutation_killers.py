@@ -24,7 +24,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-INSTALL_DIR = Path.home() / ".config" / "agentic-memory"
+INSTALL_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(INSTALL_DIR))
 sys.path.insert(0, str(INSTALL_DIR / "eval"))
 from _fixtures import bootstrap_temp_db_clean

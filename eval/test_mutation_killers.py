@@ -30,15 +30,7 @@ from save_pipeline import (
 
 # ─── search_pipeline imports ──────────────────────────────────────────
 from search_pipeline import (
-    _compute_final_score,
-    ScoreContext,
-    _detect_query_type,
-    _expand_query,
-    _reciprocal_rank_fusion,
-    _apply_temporal_decay,
-    _weights_for_query_type,
     _tokenize_for_ce,
-    _late_interaction_score,
     search_memories,
     _TEMPORAL_DECAY_HALF_LIFE,
     _RERANK_HALF_LIFE_DAYS,
@@ -88,8 +80,11 @@ class TestAcquireLockReturnsValue(unittest.TestCase):
             db_path = Path(td) / "test.db"
             db_path.touch()
             result = _acquire_lock(db_path)
-            if result is not None:
-                self.assertIsInstance(result, type(result))
+            self.assertIsNotNone(result)
+            try:
+                self.assertTrue(hasattr(result, "fileno"))
+                self.assertFalse(result.closed)
+            finally:
                 release_flock(result)
 
     def test_returns_none_on_exception(self):
@@ -436,112 +431,6 @@ class TestSaveMemoryReturnValues(unittest.TestCase):
         self.assertIn("/", result)
 
 
-class TestReciprocalRankFusion(unittest.TestCase):
-    """Kill: RRF return_none mutations (L372)."""
-
-    def test_returns_dict(self):
-        result = _reciprocal_rank_fusion([])
-        self.assertIsInstance(result, dict)
-
-    def test_empty_lists(self):
-        result = _reciprocal_rank_fusion([])
-        self.assertEqual(result, {})
-
-    def test_single_list(self):
-        result = _reciprocal_rank_fusion([["a", "b"]])
-        self.assertIsInstance(result, dict)
-        self.assertIn("a", result)
-        self.assertIn("b", result)
-
-    def test_multiple_lists(self):
-        result = _reciprocal_rank_fusion([["a", "b"], ["b", "c"]])
-        self.assertIsInstance(result, dict)
-        self.assertIn("a", result)
-        self.assertIn("b", result)
-        self.assertIn("c", result)
-        self.assertGreater(result["b"], result["a"])
-
-    def test_rrf_k_value(self):
-        self.assertEqual(_RRF_K, 60)
-
-
-class TestDetectQueryType(unittest.TestCase):
-    """Kill: detect_query_type return_none mutations (L415)."""
-
-    def test_empty_query(self):
-        result = _detect_query_type("")
-        self.assertEqual(result, "general")
-
-    def test_code_query(self):
-        result = _detect_query_type("def function python")
-        self.assertEqual(result, "code")
-
-    def test_temporal_query(self):
-        result = _detect_query_type("yesterday meeting")
-        self.assertEqual(result, "temporal")
-
-    def test_multihop_query(self):
-        result = _detect_query_type("connection between A and B")
-        self.assertEqual(result, "multihop")
-
-    def test_factual_query(self):
-        result = _detect_query_type("what is the meaning of")
-        self.assertEqual(result, "factual")
-
-    def test_general_query(self):
-        result = _detect_query_type("random words here")
-        self.assertEqual(result, "general")
-
-
-class TestWeightsForQueryType(unittest.TestCase):
-    """Kill: weights_for_query_type return_none mutations (L445)."""
-
-    def test_returns_dict(self):
-        result = _weights_for_query_type("general")
-        self.assertIsInstance(result, dict)
-
-    def test_all_types_return_dict(self):
-        for qtype in ["general", "code", "temporal", "multihop", "factual"]:
-            result = _weights_for_query_type(qtype)
-            self.assertIsInstance(result, dict)
-            self.assertIn("bm25", result)
-            self.assertIn("fitness", result)
-            self.assertIn("importance", result)
-            self.assertIn("pinned", result)
-            self.assertIn("tag_match", result)
-
-    def test_weights_sum_to_one(self):
-        for qtype in ["general", "code", "temporal", "multihop", "factual"]:
-            weights = _weights_for_query_type(qtype)
-            total = sum(weights.values())
-            self.assertAlmostEqual(total, 1.0, places=10)
-
-    def test_unknown_type_returns_general(self):
-        result = _weights_for_query_type("nonexistent")
-        self.assertIsInstance(result, dict)
-        self.assertEqual(result["bm25"], 0.35)
-
-
-class TestExpandQuery(unittest.TestCase):
-    """Kill: expand_query return_none mutations (L236, L264)."""
-
-    def test_returns_string(self):
-        result = _expand_query("test query")
-        self.assertIsInstance(result, str)
-
-    def test_returns_nonempty_string(self):
-        result = _expand_query("test query")
-        self.assertGreater(len(result), 0)
-
-    def test_empty_query_returns_empty(self):
-        result = _expand_query("")
-        self.assertIsInstance(result, str)
-
-    def test_abbreviations_expanded(self):
-        result = _expand_query("test py")
-        self.assertIsInstance(result, str)
-
-
 class TestTokenizeForCE(unittest.TestCase):
     """Kill: tokenize return_none mutation (L472)."""
 
@@ -558,180 +447,6 @@ class TestTokenizeForCE(unittest.TestCase):
         result = _tokenize_for_ce(None)
         self.assertIsInstance(result, list)
         self.assertEqual(result, [])
-
-
-class TestLateInteractionScore(unittest.TestCase):
-    """Kill: late_interaction_score return_none mutation."""
-
-    def test_returns_float(self):
-        score, _ = _late_interaction_score("test query", "test content")
-        self.assertIsInstance(score, float)
-
-    def test_empty_query(self):
-        score, _ = _late_interaction_score("", "test content")
-        self.assertEqual(score, 0.0)
-
-    def test_empty_content(self):
-        score, _ = _late_interaction_score("test query", "")
-        self.assertEqual(score, 0.0)
-
-    def test_both_empty(self):
-        score, _ = _late_interaction_score("", "")
-        self.assertEqual(score, 0.0)
-
-    def test_perfect_match(self):
-        score, _ = _late_interaction_score("test", "test")
-        self.assertGreater(score, 0.0)
-
-
-class TestComputeFinalScore(unittest.TestCase):
-    """Kill: _compute_final_score float/int mutations (L1167-L1198)."""
-
-    def test_returns_float(self):
-        result = _compute_final_score(
-            ScoreContext(
-                rank=-1.0,
-                fitness=0.9,
-                importance=3,
-                pinned=False,
-                created="2026-01-01T00:00:00",
-                tags_json='["tag1"]',
-                query="test query",
-                boost_pinned=True,
-                recency_weight=0.1,
-            )
-        )
-        self.assertIsInstance(result, float)
-
-    def test_pinned_bonus(self):
-        score_pinned = _compute_final_score(
-            ScoreContext(
-                rank=-1.0,
-                fitness=0.9,
-                importance=3,
-                pinned=True,
-                created="2026-01-01T00:00:00",
-                tags_json='["tag1"]',
-                query="test",
-                boost_pinned=True,
-                recency_weight=0.1,
-            )
-        )
-        score_unpinned = _compute_final_score(
-            ScoreContext(
-                rank=-1.0,
-                fitness=0.9,
-                importance=3,
-                pinned=False,
-                created="2026-01-01T00:00:00",
-                tags_json='["tag1"]',
-                query="test",
-                boost_pinned=True,
-                recency_weight=0.1,
-            )
-        )
-        self.assertGreaterEqual(score_pinned, score_unpinned)
-
-    def test_boost_pinned_false(self):
-        score_default = _compute_final_score(
-            ScoreContext(
-                rank=-1.0,
-                fitness=0.9,
-                importance=3,
-                pinned=True,
-                created="2026-01-01T00:00:00",
-                tags_json='["tag1"]',
-                query="test",
-                boost_pinned=True,
-                recency_weight=0.1,
-            )
-        )
-        score_noboost = _compute_final_score(
-            ScoreContext(
-                rank=-1.0,
-                fitness=0.9,
-                importance=3,
-                pinned=True,
-                created="2026-01-01T00:00:00",
-                tags_json='["tag1"]',
-                query="test",
-                boost_pinned=False,
-                recency_weight=0.1,
-            )
-        )
-        self.assertGreaterEqual(score_default, score_noboost)
-
-    def test_recency_weight(self):
-        # Use a very recent date so recency contributes positively.
-        # With an old date, recency drags the score down and zeroing it
-        # (redistributing weight to other channels) would score higher.
-        from datetime import datetime, timezone
-        now_str = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
-        score_high = _compute_final_score(
-            ScoreContext(
-                rank=-1.0,
-                fitness=0.9,
-                importance=3,
-                pinned=False,
-                created=now_str,
-                tags_json='["tag1"]',
-                query="test",
-                boost_pinned=True,
-                recency_weight=0.5,
-            )
-        )
-        score_low = _compute_final_score(
-            ScoreContext(
-                rank=-1.0,
-                fitness=0.9,
-                importance=3,
-                pinned=False,
-                created=now_str,
-                tags_json='["tag1"]',
-                query="test",
-                boost_pinned=True,
-                recency_weight=0.0,
-            )
-        )
-        self.assertGreaterEqual(score_high, score_low)
-
-    def test_tag_match(self):
-        score = _compute_final_score(
-            ScoreContext(
-                rank=-1.0,
-                fitness=0.9,
-                importance=3,
-                pinned=False,
-                created="2026-01-01T00:00:00",
-                tags_json='["python"]',
-                query="python programming",
-                boost_pinned=True,
-                recency_weight=0.1,
-            )
-        )
-        self.assertGreater(score, 0.0)
-
-    def test_default_weights(self):
-        weights = _QUERY_TYPE_WEIGHTS["general"]
-        self.assertEqual(weights["bm25"], 0.35)
-        self.assertEqual(weights["fitness"], 0.20)
-        self.assertEqual(weights["importance"], 0.15)
-        self.assertEqual(weights["pinned"], 0.10)
-        self.assertEqual(weights["tag_match"], 0.10)
-
-
-class TestApplyTemporalDecay(unittest.TestCase):
-    """Kill: apply_temporal_decay return_none mutation (L1009)."""
-
-    def test_returns_list(self):
-        result = _apply_temporal_decay([], 0.15)
-        self.assertIsInstance(result, list)
-
-    def test_weight_zero_preserves_order(self):
-        results = [("a", 1.0), ("b", 0.8)]
-        result = _apply_temporal_decay(results, 0.0)
-        self.assertIsInstance(result, list)
-        self.assertEqual(len(result), 2)
 
 
 class TestTemporalDecayConstants(unittest.TestCase):

@@ -139,7 +139,7 @@ def _existing_memory_id(conn: sqlite3.Connection, mem_id: Any, tenant_id: str) -
 
 def _compute_entity_fingerprint(name: str, entity_type: str, description: str = "") -> str:
     try:
-        from kg.kg_crdt import _compute_fingerprint as _cfp
+        from knowledge_graph.kg_crdt import _compute_fingerprint as _cfp
         return _cfp(name, entity_type, description)
     except Exception:
         key = f"{name.lower().strip()}|{entity_type.lower().strip()}|{description.lower().strip()}"

@@ -152,7 +152,7 @@ def handle_entity_resolution(
 ) -> str:
     """Run semantic entity dedup on the KG."""
     try:
-        from kg.kg_dedup import dedup_entities, dedup_entities_semantic
+        from knowledge_graph.kg_dedup import dedup_entities, dedup_entities_semantic
 
         # Exact dedup first
         exact = dedup_entities(conn)
@@ -594,7 +594,7 @@ def _lazy_skill_enrichment(payload: dict, conn: AnyConnection, db_path: Path) ->
 
 
 def _lazy_graph_communities(payload: dict, conn: AnyConnection, db_path: Path) -> str:
-    from kg.graph_communities import compute_communities, write_community_ids
+    from knowledge_graph.graph_communities import compute_communities, write_community_ids
 
     algorithm = payload.get("algorithm", "louvain")
     resolution = float(payload.get("resolution", 1.0))
@@ -646,8 +646,8 @@ def _lazy_splade_index(payload: dict, conn: AnyConnection, db_path: Path) -> str
 
 def _lazy_graph_snapshots(payload: dict, conn: AnyConnection, db_path: Path) -> str:
     import json as _json
-    from kg.graph_analytics import compute_pagerank
-    from kg.graph_communities import connected_components
+    from knowledge_graph.graph_analytics import compute_pagerank
+    from knowledge_graph.graph_communities import connected_components
 
     now = time.time()
     row = conn.execute("SELECT COUNT(*) FROM kg_entities").fetchone()
@@ -743,7 +743,7 @@ CRON_SCRIPT_MAP: dict[str, str] = {
     "cron_monitor_task_queue": "cron/monitor_task_queue.py",
     "cron_health_check": "cron/cron_health_check.py",
     # Pre-Phase B — already mapped
-    "cron_cleanup_auto_logs": "cron/cleanup_auto_logs.py",
+    "cron_cleanup_auto_logs": "cron/cron_cleanup_auto_logs.py",
     "cron_kg_backfill_monitor": "cron/cron_kg_backfill_monitor.py",
     "cron_embedding_recompute": "cron/cron_embedding_recompute.py",
     "cron_detect_vec_drift": "cron/cron_detect_vec_drift.py",

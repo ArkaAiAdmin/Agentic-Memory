@@ -281,7 +281,7 @@ class TestSagaFailureRaises(unittest.TestCase):
                     "MEMORY_ASYNC_AUTOSAVE": "0",
                 },
             ):
-                with mock.patch("_lazy_imports.save_memory", fake_save, create=True):
+                with mock.patch("infra._lazy_imports.save_memory", fake_save, create=True):
                     result = tool_complete(
                         tool="memory_save",
                         params='{"content": "saga fallback policy test"}',

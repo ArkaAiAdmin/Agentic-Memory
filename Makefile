@@ -1,45 +1,9 @@
-.PHONY: test test-quick test-file test-clean test-results update-agents-md help
-.PHONY: lint typecheck
-.PHONY: update-docs update-architecture update-mcp-tools update-schema update-config update-readme update-repowiki
+.PHONY: verify verify-fast lint lint-dashboard typecheck verify-rules doc-drift
+.PHONY: test test-safe test-quick test-file test-results test-clean
+.PHONY: update-docs update-agents-md update-ide-tools update-architecture update-mcp-tools update-schema update-config update-readme update-mcp-surface update-repowiki
+.PHONY: precommit help
 
 PYTHON := ./venv/bin/python
-
-# Config-drift surface: the production files that implement hot-reload / fleet
-# policy_hash / tier-patch PLUS their dedicated test files. Scoped so the gate
-# is GREEN while repo-wide `ruff check .` still carries ~81 pre-existing errors
-# (broadening to the rest of the repo is a separate future PR).
-CONFIG_DRIFT_SURFACE := \
-	infra/config_drift.py \
-	infra/config_drift_policy.py \
-	infra/config_drift_tier_patch.py \
-	infra/toml_watch.py \
-	infra/policy_hash_cache.py \
-	infra/policy_hash_fetcher.py \
-	infra/policy_hash_diff.py \
-	mcp_surface/mcp_maintenance_policy_hash.py \
-	eval/test_config_drift_tier_patching.py \
-	eval/test_config_drift_tier_reset.py \
-	eval/test_policy_hash_cache.py \
-	eval/test_policy_hash_fetcher.py \
-	eval/test_policy_hash_status.py \
-	eval/test_toml_watch.py \
-	eval/test_toml_hot_reload.py \
-	eval/test_policy_eligibility.py
-
-# infra/toml_watch.py is excluded from typecheck: it is owned by another
-# sub-agent and carries 2 pre-existing mypy no-any-return errors that must be
-# fixed by that owner, not here.
-CONFIG_DRIFT_TYPECHECK_SURFACE := \
-	infra/config_drift.py \
-	infra/config_drift_policy.py \
-	infra/config_drift_tier_patch.py \
-	infra/policy_hash_cache.py \
-	infra/policy_hash_fetcher.py \
-	infra/policy_hash_diff.py \
-	mcp_surface/mcp_maintenance_policy_hash.py
-
-.PHONY: verify verify-fast lint typecheck verify-rules doc-drift
-
 MACOS_TEST_ENV := KMP_DUPLICATE_LIB_OK=TRUE OMP_NUM_THREADS=1 OBJC_DISABLE_INITIALIZE_FORK_SAFETY=YES HF_HUB_OFFLINE=1
 
 verify: ## Run full unified verification gate (parallel DAG, read-only docs)

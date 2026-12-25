@@ -31,16 +31,30 @@ class _ProbeHandler(BaseHTTPRequestHandler):
 
 
 class _TimeoutHandler(BaseHTTPRequestHandler):
+    release_event: threading.Event | None = None
+
     def do_GET(self):
-        time.sleep(5)
-        self.send_response(200)
-        self.end_headers()
+        if self.release_event is not None:
+            self.release_event.wait(timeout=5.0)
+        else:
+            time.sleep(5)
+        try:
+            self.send_response(200)
+            self.end_headers()
+        except OSError:
+            pass
+
+    def log_message(self, *args, **kwargs):
+        pass
 
 
 class _AuthHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(401)
         self.end_headers()
+
+    def log_message(self, *args, **kwargs):
+        pass
 
 
 def _free_port():
@@ -52,7 +66,7 @@ class TestPolicyHashFetcher(unittest.TestCase):
     def test_fetch_ok_returns_payload(self):
         port = _free_port()
         server = HTTPServer(("127.0.0.1", port), _ProbeHandler)
-        t = threading.Thread(target=server.serve_forever)
+        t = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05})
         t.start()
         try:
             status, latency, body = fetch_peer_policy_hash(f"http://127.0.0.1:{port}")
@@ -61,26 +75,34 @@ class TestPolicyHashFetcher(unittest.TestCase):
             self.assertGreater(latency, 0)
         finally:
             server.shutdown()
+            server.server_close()
             t.join(timeout=3)
 
     def test_fetch_timeout_returns_unreachable(self):
         port = _free_port()
-        server = HTTPServer(("127.0.0.1", port), _TimeoutHandler)
-        t = threading.Thread(target=server.serve_forever)
+        release = threading.Event()
+
+        class _BoundTimeoutHandler(_TimeoutHandler):
+            release_event = release
+
+        server = HTTPServer(("127.0.0.1", port), _BoundTimeoutHandler)
+        t = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05})
         t.start()
         try:
             status, latency, body = fetch_peer_policy_hash(
-                f"http://127.0.0.1:{port}", timeout_s=0.5,
+                f"http://127.0.0.1:{port}", timeout_s=0.3,
             )
             self.assertEqual(status, "unreachable")
         finally:
+            release.set()
             server.shutdown()
+            server.server_close()
             t.join(timeout=3)
 
     def test_fetch_auth_failed_401(self):
         port = _free_port()
         server = HTTPServer(("127.0.0.1", port), _AuthHandler)
-        t = threading.Thread(target=server.serve_forever)
+        t = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05})
         t.start()
         try:
             status, latency, body = fetch_peer_policy_hash(
@@ -89,6 +111,7 @@ class TestPolicyHashFetcher(unittest.TestCase):
             self.assertEqual(status, "auth_failed")
         finally:
             server.shutdown()
+            server.server_close()
             t.join(timeout=3)
 
     def test_fetch_all_concurrent_bounded(self):
