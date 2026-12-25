@@ -109,6 +109,17 @@ class TestMcpProfileWrapper(unittest.TestCase):
 
 
 class TestMcpQualityWrapper(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix="mcp_quality_test_")
+        _setup_test_env(self.tmpdir)
+
+    def tearDown(self):
+        import shutil
+
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+        os.environ.pop("MEMORY_DB_PATH", None)
+        os.environ.pop("MEMORY_LOCAL_DIR", None)
+
     def test_memory_quality_stats(self):
         """memory_quality_stats returns a JSON-serializable dict."""
         from mcp_surface.mcp_quality import memory_quality_stats
@@ -122,6 +133,17 @@ class TestMcpQualityWrapper(unittest.TestCase):
 
 
 class TestMcpSafetyWrapper(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix="mcp_safety_test_")
+        _setup_test_env(self.tmpdir)
+
+    def tearDown(self):
+        import shutil
+
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+        os.environ.pop("MEMORY_DB_PATH", None)
+        os.environ.pop("MEMORY_LOCAL_DIR", None)
+
     def test_memory_scan_injection_clean(self):
         """memory_scan_injection on clean text returns safe result."""
         from mcp_surface.mcp_safety import memory_scan_injection
@@ -140,6 +162,17 @@ class TestMcpSafetyWrapper(unittest.TestCase):
 
 
 class TestMcpCtrDriftWrapper(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix="mcp_drift_test_")
+        _setup_test_env(self.tmpdir)
+
+    def tearDown(self):
+        import shutil
+
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+        os.environ.pop("MEMORY_DB_PATH", None)
+        os.environ.pop("MEMORY_LOCAL_DIR", None)
+
     def test_memory_check_concept_drift(self):
         """memory_check_concept_drift returns a dict."""
         from mcp_surface.mcp_ctr_drift import memory_check_concept_drift
@@ -153,6 +186,17 @@ class TestMcpCtrDriftWrapper(unittest.TestCase):
 
 
 class TestMcpRetentionWrapper(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix="mcp_retention_test_")
+        _setup_test_env(self.tmpdir)
+
+    def tearDown(self):
+        import shutil
+
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+        os.environ.pop("MEMORY_DB_PATH", None)
+        os.environ.pop("MEMORY_LOCAL_DIR", None)
+
     def test_memory_retention_stats(self):
         """memory_retention_stats returns a dict."""
         from mcp_surface.mcp_retention import memory_retention_stats

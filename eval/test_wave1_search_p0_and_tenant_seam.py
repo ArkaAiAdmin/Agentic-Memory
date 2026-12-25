@@ -929,10 +929,15 @@ def test_p1_s2_project_filter_uses_idx_memories_project_and_tolerates_malformed_
 def test_p1_r1_client_list_and_special_queries_guard_malformed_json(tmp_path: Path):
     """R1-P1: MemoryClient.list(project=...) and special_queries survive malformed JSON and align with idx_memories_project."""
     from agentic_memory.client import MemoryClient
+    from infra.migration_runner import SCHEMA_VERSION
     from search.phases.special_queries import _temporal_compare
 
     db_path = tmp_path / "client_proj.db"
     conn = sqlite3.connect(str(db_path))
+    conn.execute(
+        "CREATE TABLE schema_version (id INTEGER PRIMARY KEY CHECK (id = 1), version INTEGER NOT NULL)"
+    )
+    conn.execute("INSERT INTO schema_version (id, version) VALUES (1, ?)", (SCHEMA_VERSION,))
     conn.execute(
         """
         CREATE TABLE memories (

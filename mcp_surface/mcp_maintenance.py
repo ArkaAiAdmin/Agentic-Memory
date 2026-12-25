@@ -697,7 +697,8 @@ def memory_extract_skills(
                 is_skill_worthy,
             )
 
-            ensure_skill_schema(conn)
+            if not dry_run:
+                ensure_skill_schema(conn)
             # Access by index so the function works regardless of
             # whether the connection has row_factory=sqlite3.Row set.
             mid = row[0]

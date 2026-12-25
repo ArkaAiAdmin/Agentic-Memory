@@ -569,9 +569,6 @@ def _migrate_add_fk_constraints(conn) -> None:
                 conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_shared_tenant_id ON shared_memories(tenant_id)"
                 )
-                conn.execute(
-                    "CREATE INDEX IF NOT EXISTS idx_shared_tenant_id ON shared_memories(tenant_id)"
-                )
             elif table == "user_profile_access_log":
                 conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_user_profile_note ON user_profile_access_log(note_id)"
@@ -911,53 +908,58 @@ def run_schema_setup(conn: AnyConnection) -> None:
     except sqlite3.OperationalError:
         pass
 
-    from infra.migration_runner import run_migrations as _run_sql_migrations
+    from infra.migration_runner import (
+        _bypass_schema_stable,
+        _commit_if_in_transaction,
+        _disable_foreign_keys,
+        _enable_foreign_keys,
+        _enforce_checksum_integrity,
+        _is_query_only,
+        run_migrations as _run_sql_migrations,
+    )
 
-    # Fast-path: skip migrations if already at current schema version.
+    def _audit_log_ready(c: AnyConnection) -> bool:
+        cols = {
+            r[1] for r in c.execute("PRAGMA table_info(memory_audit_log)").fetchall()
+        }
+        return "tenant_id" in cols and "principal_id" in cols
+
+    def _run_sql_with_flock() -> None:
+        # migration_runner.run_migrations() acquires _migration_lock(conn) itself.
+        with _bypass_schema_stable():
+            _run_sql_migrations(conn)  # type: ignore[arg-type]
+
+    # Fast-path: skip migrations if already at current schema version, while
+    # ALWAYS verifying stored migration checksums (OWASP A08-002).
+    # Scope OperationalError strictly to missing schema_version table.
     try:
         row = conn.execute("SELECT version FROM schema_version WHERE id=1").fetchone()
-        if row is not None and row[0] >= SCHEMA_VERSION:
-            _migrate_memory_audit_log(conn)
-            return
     except sqlite3.OperationalError:
         row = None
+    if row is not None and row[0] >= SCHEMA_VERSION:
+        _enforce_checksum_integrity(conn)
+        if not _is_query_only(conn) and not _audit_log_ready(conn):
+            _migrate_memory_audit_log(conn)
+        return
 
     # H5: existing DB behind current schema.  Skip Python CREATE TABLE
     # IF NOT EXISTS (which may use stale column lists) and run only SQL
     # migrations + post-migration setup.  Tables already exist from a
     # prior run_schema_setup.
     if row is not None and row[0] > 0:
-        try:
-            conn.execute("PRAGMA foreign_keys = OFF")
-        except Exception:
-            pass
+        _commit_if_in_transaction(conn)
+        _disable_foreign_keys(conn, context="run_schema_setup(upgrade)")
         try:
             with conn:
                 _migrate_memory_audit_log(conn)
                 _migrate_ensure_chunks_table(conn)
                 _migrate_ensure_skill_columns(conn)
-                _stable_snapshot = None
-                try:
-                    import infra.migration_runner as _mr
-                    _stable_snapshot = _mr.SCHEMA_STABLE
-                    if _stable_snapshot:
-                        _mr.SCHEMA_STABLE = False
-                except Exception:
-                    pass
-                try:
-                    db_path = getattr(conn, "_db_path", None) or getattr(conn, "name", None)
-                    if db_path and isinstance(db_path, (str, Path)) and str(db_path) != ":memory:":
-                        from infra.db_path_flock import db_path_flock
-                        with db_path_flock(Path(db_path)):
-                            _run_sql_migrations(conn)
-                    else:
-                        _run_sql_migrations(conn)
-                finally:
-                    if _stable_snapshot is not None:
-                        try:
-                            _mr.SCHEMA_STABLE = _stable_snapshot
-                        except Exception:
-                            pass
+            # Run SQL migrations outside any outer transaction so each migration
+            # commits atomically with its schema_version/checksum and FK toggle.
+            _run_sql_with_flock()
+            _commit_if_in_transaction(conn)
+            _disable_foreign_keys(conn, context="run_schema_setup(upgrade-post)")
+            with conn:
                 from infra.fts import _migrate_fts5_porter_tokenizer, _migrate_ensure_fts_triggers
                 _cast_conn = cast("sqlite3.Connection", conn)
                 _migrate_fts5_porter_tokenizer(_cast_conn)
@@ -969,18 +971,10 @@ def run_schema_setup(conn: AnyConnection) -> None:
                 _migrate_kg_edges_tenant_id(conn)
                 _migrate_schema_version(conn)
         finally:
-            try:
-                conn.execute("PRAGMA foreign_keys = ON")
-            except Exception:
-                pass
+            _enable_foreign_keys(conn, context="run_schema_setup(upgrade)")
         return
 
-    # Fresh or stale DBs need all migrations up to SCHEMA_VERSION, but
-    # SCHEMA_STABLE=True in migration_runner would reject any migration
-    # number > the hard-coded SCHEMA_VERSION snapshot.  Bypass that guard
-    # only for the fresh-DB setup path; do NOT propagate to normal
-    # production paths.
-    _stable_snapshot = None
+    # Fresh or stale DBs need all migrations up to SCHEMA_VERSION.
     # Ensure the core memories table exists.
     conn.execute(
         """
@@ -1019,11 +1013,9 @@ def run_schema_setup(conn: AnyConnection) -> None:
     if not cols:
         return
 
-    # Disable foreign keys before schema migration DDL transaction
-    try:
-        conn.execute("PRAGMA foreign_keys = OFF")
-    except Exception as exc:
-        logger.debug("Failed to disable foreign_keys pragma (non-fatal): %s", exc)
+    # Commit any pending setup statement before disabling foreign keys.
+    _commit_if_in_transaction(conn)
+    _disable_foreign_keys(conn, context="run_schema_setup(fresh)")
 
     try:
         with conn:
@@ -1104,38 +1096,15 @@ def run_schema_setup(conn: AnyConnection) -> None:
                 )
                 pass
 
-            # ------------------------------------------------------------------
-            # 2. Run numbered SQL migrations.  All tables they reference are
-            #    already in place from step 1, so CREATE INDEX / ALTER TABLE
-            #    etc. succeed rather than being silently skipped.
-            # ------------------------------------------------------------------
-            try:
-                import infra.migration_runner as _mr
+        # ------------------------------------------------------------------
+        # 2. Run numbered SQL migrations outside any outer transaction so
+        #    PRAGMA foreign_keys = OFF and per-migration atomicity work cleanly.
+        # ------------------------------------------------------------------
+        _run_sql_with_flock()
+        _commit_if_in_transaction(conn)
+        _disable_foreign_keys(conn, context="run_schema_setup(fresh-post)")
 
-                _stable_snapshot = _mr.SCHEMA_STABLE
-                if _stable_snapshot:
-                    _mr.SCHEMA_STABLE = False
-            except Exception as e:
-                logger.warning("run_schema_setup stable-snapshot failed: %s", e)
-                _stable_snapshot = None
-
-            try:
-                db_path = getattr(conn, "_db_path", None) or getattr(conn, "name", None)
-                if db_path and isinstance(db_path, (str, Path)) and str(db_path) != ":memory:":
-                    from infra.db_path_flock import db_path_flock
-                    with db_path_flock(Path(db_path)):
-                        _run_sql_migrations(conn)  # type: ignore[arg-type]
-                else:
-                    _run_sql_migrations(conn)  # type: ignore[arg-type]
-            finally:
-                if _stable_snapshot is not None:
-                    try:
-                        import infra.migration_runner as _mr2
-
-                        _mr2.SCHEMA_STABLE = _stable_snapshot
-                    except Exception as e:
-                        logger.warning("run_schema_setup stable-restore failed: %s", e)
-
+        with conn:
             # Ensure memory_chunks FTS triggers AFTER migrations create the table.
             _migrate_ensure_chunks_table(conn)
 
@@ -1159,10 +1128,7 @@ def run_schema_setup(conn: AnyConnection) -> None:
     finally:
         # No need to mark the conn — the schema_version table is the
         # canonical fast-path. See the gate at the top of this function.
-        try:
-            conn.execute("PRAGMA foreign_keys = ON")
-        except Exception as e:
-            logger.warning("run_schema_setup failed: %s", e)
+        _enable_foreign_keys(conn, context="run_schema_setup")
 
 
 def run_db_migrations(conn) -> None:

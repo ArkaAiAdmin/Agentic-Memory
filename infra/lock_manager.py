@@ -222,7 +222,10 @@ class FlockLockManager(LockManager):
         self.base_path = str(base_path)
         self._lock_fds: dict[str, int] = {}
         self._lock_tokens: dict[str, set[str]] = {}
-        self._mu = threading.Lock()  # protects _lock_fds / _lock_tokens
+        self._lock_owners: dict[str, int] = {}
+        self._lock_delegates: dict[str, int] = {}
+        self._lock_depths: dict[str, int] = {}
+        self._mu = threading.Lock()  # protects lock state dicts
 
     def _lock_file(self, lock_name: str) -> str:
         if "/" in lock_name or "\\" in lock_name or os.path.isabs(lock_name):
@@ -230,18 +233,64 @@ class FlockLockManager(LockManager):
         h = hashlib.sha256(lock_name.encode()).hexdigest()[:16]
         return self.base_path + f".flock.{h}"
 
-    def acquire_lock(self, lock_name: str, holder_id: str, ttl_seconds: int = 60) -> Tuple[bool, str]:
-        # Cache ONE fd per lock_name per process. flock(2) is per
-        # open-file-description: locking the SAME fd again is re-entrant and
-        # succeeds immediately, while locking a FRESH fd for the same file
-        # self-conflicts (EWOULDBLOCK) — that fresh-fd-per-acquire pattern
-        # deadlocked same-process threads (main loop vs. SQLiteWriteQueue
-        # thread) while the contradiction-resolver cron held the flock.
+    def _is_authorized(
+        self,
+        lock_name: str,
+        tid: int,
+        *,
+        owner_tid: int | None = None,
+        allow_delegate: bool = False,
+    ) -> bool:
+        """Return True when the caller is allowed to re-enter, renew, or release lock_name.
+
+        Only the owning thread may access a held lock by default. Two explicit,
+        narrowly scoped delegation checks prevent ABBA deadlocks between a
+        synchronously blocked caller thread and SQLiteWriteQueueThread while
+        still excluding every unrelated sibling thread:
+          - ``owner_tid``: the worker is acting on behalf of the blocked thread
+            that already owns ``lock_name``.
+          - ``allow_delegate``: the caller thread matches the single delegated
+            caller recorded when the worker acquired ``lock_name`` for it.
+        """
+        owner = self._lock_owners.get(lock_name)
+        if owner == tid:
+            return True
+        if owner_tid is not None and owner == owner_tid:
+            return True
+        if allow_delegate and self._lock_delegates.get(lock_name) == tid:
+            return True
+        return False
+
+    def acquire_lock(
+        self,
+        lock_name: str,
+        holder_id: str,
+        ttl_seconds: int = 60,
+        *,
+        owner_tid: int | None = None,
+        delegate_tid: int | None = None,
+        allow_delegate: bool = False,
+    ) -> Tuple[bool, str]:
+        # Cache ONE fd per lock_name per owning thread. flock(2) is per
+        # open-file-description: locking the same fd again is re-entrant,
+        # so we track the owning thread id and recursion depth explicitly.
+        # Only the owning thread (or its explicitly delegated write-queue
+        # pair) may re-enter; sibling threads in the same process receive
+        # (False, "") (callers like PathLockFd.acquire and
+        # LockManager.acquire_context poll with timeout).
+        tid = threading.get_ident()
         with self._mu:
             fd = self._lock_fds.get(lock_name)
             if fd is not None:
+                if not self._is_authorized(
+                    lock_name, tid, owner_tid=owner_tid, allow_delegate=allow_delegate
+                ):
+                    return False, ""
                 token = str(uuid.uuid4())
                 self._lock_tokens.setdefault(lock_name, set()).add(token)
+                self._lock_depths[lock_name] = self._lock_depths.get(lock_name, 0) + 1
+                if delegate_tid is not None and delegate_tid != self._lock_owners.get(lock_name):
+                    self._lock_delegates.setdefault(lock_name, delegate_tid)
                 return True, token
             path = self._lock_file(lock_name)
             fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o644)
@@ -252,36 +301,83 @@ class FlockLockManager(LockManager):
             except (IOError, OSError):
                 os.close(fd)
                 return False, ""
-            self._lock_fds[lock_name] = fd
             token = str(uuid.uuid4())
+            self._lock_fds[lock_name] = fd
             self._lock_tokens[lock_name] = {token}
+            self._lock_owners[lock_name] = tid
+            if delegate_tid is not None and delegate_tid != tid:
+                self._lock_delegates[lock_name] = delegate_tid
+            else:
+                self._lock_delegates.pop(lock_name, None)
+            self._lock_depths[lock_name] = 1
             return True, token
 
-    def release_lock(self, lock_name: str, lease_token: str) -> bool:
+    def release_lock(
+        self,
+        lock_name: str,
+        lease_token: str,
+        *,
+        owner_tid: int | None = None,
+        allow_delegate: bool = False,
+    ) -> bool:
+        tid = threading.get_ident()
         with self._mu:
             fd = self._lock_fds.get(lock_name)
             tokens = self._lock_tokens.get(lock_name)
-            if fd is None or tokens is None or lease_token not in tokens:
+            if (
+                fd is None
+                or tokens is None
+                or lease_token not in tokens
+                or not self._is_authorized(
+                    lock_name, tid, owner_tid=owner_tid, allow_delegate=allow_delegate
+                )
+            ):
                 return False
             tokens.discard(lease_token)
-            if tokens:
+            depth = self._lock_depths.get(lock_name, 1) - 1
+            if depth > 0 and tokens:
+                self._lock_depths[lock_name] = depth
                 return True
             self._lock_tokens.pop(lock_name, None)
             self._lock_fds.pop(lock_name, None)
-        try:
-            unlock_fd(fd)
-        except Exception:
-            pass
-        try:
-            os.close(fd)
-        except Exception:
-            pass
-        return True
+            self._lock_owners.pop(lock_name, None)
+            self._lock_delegates.pop(lock_name, None)
+            self._lock_depths.pop(lock_name, None)
+            # Unlock and close while holding self._mu so a sibling thread
+            # cannot observe metadata cleared while the OS flock is still held.
+            try:
+                unlock_fd(fd)
+            except Exception:
+                pass
+            try:
+                os.close(fd)
+            except Exception:
+                pass
+            return True
 
-    def renew_lock(self, lock_name: str, lease_token: str, ttl_seconds: int = 60) -> bool:
-        return lock_name in self._lock_fds and lease_token in self._lock_tokens.get(lock_name, ())
+    def renew_lock(
+        self,
+        lock_name: str,
+        lease_token: str,
+        ttl_seconds: int = 60,
+        *,
+        owner_tid: int | None = None,
+        allow_delegate: bool = False,
+    ) -> bool:
+        tid = threading.get_ident()
+        with self._mu:
+            return (
+                lock_name in self._lock_fds
+                and lease_token in self._lock_tokens.get(lock_name, ())
+                and self._is_authorized(
+                    lock_name, tid, owner_tid=owner_tid, allow_delegate=allow_delegate
+                )
+            )
 
     def is_locked(self, lock_name: str) -> bool:
+        with self._mu:
+            if lock_name in self._lock_fds:
+                return True
         path = self._lock_file(lock_name)
         if not os.path.exists(path):
             return False

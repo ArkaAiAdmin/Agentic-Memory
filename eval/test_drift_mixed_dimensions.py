@@ -27,44 +27,37 @@ DIM = 128
 
 
 def _make_db(path: Path, mixed_dims: bool) -> None:
+    from infra.db_migrations import run_schema_setup
+
     conn = sqlite3.connect(str(path))
-    conn.executescript(
-        """
-        CREATE TABLE concept_drift (
-            id TEXT PRIMARY KEY,
-            drift_metric REAL,
-            drifted_dimensions TEXT,
-            triggered_at REAL
-        );
-        CREATE TABLE memory_embeddings (
-            memory_id TEXT PRIMARY KEY,
-            embedding BLOB
-        );
-        CREATE TABLE drift_alarms (
-            memory_id TEXT,
-            concept TEXT,
-            drift_score REAL,
-            threshold REAL,
-            alarm_level TEXT,
-            detected_at TEXT
-        );
-        """
-    )
+    run_schema_setup(conn)
     rng = np.random.default_rng(42)
     # Majority-dim vectors (these define the centroid space).
     for i in range(4):
+        mid = f"mem-full-{i}"
         vec = rng.standard_normal(DIM).astype(np.float32)
         conn.execute(
-            "INSERT INTO memory_embeddings VALUES (?, ?)",
-            (f"mem-full-{i}", vec.tobytes()),
+            "INSERT INTO memories (id, content, source_file, created_at, updated_at, observed_at) "
+            "VALUES (?, 'drift test', ?, '2026-01-01T00:00:00', '2026-01-01T00:00:00', '2026-01-01T00:00:00')",
+            (mid, f"{mid}.md"),
+        )
+        conn.execute(
+            "INSERT INTO memory_embeddings (memory_id, content_hash, embedding, model_revision, dim, updated_at) "
+            "VALUES (?, ?, ?, 'test', ?, 0.0)",
+            (mid, f"hash-full-{i}", vec.tobytes(), DIM),
         )
     if mixed_dims:
         # A legacy short vector whose dims are all below top_idxs range —
         # indexing it with centroid indices used to raise IndexError.
         short = rng.standard_normal(DIM // 2).astype(np.float32)
         conn.execute(
-            "INSERT INTO memory_embeddings VALUES (?, ?)",
-            ("mem-short", short.tobytes()),
+            "INSERT INTO memories (id, content, source_file, created_at, updated_at, observed_at) "
+            "VALUES ('mem-short', 'drift short', 'mem-short.md', '2026-01-01T00:00:00', '2026-01-01T00:00:00', '2026-01-01T00:00:00')"
+        )
+        conn.execute(
+            "INSERT INTO memory_embeddings (memory_id, content_hash, embedding, model_revision, dim, updated_at) "
+            "VALUES (?, ?, ?, 'test', ?, 0.0)",
+            ("mem-short", "hash-short", short.tobytes(), DIM // 2),
         )
     conn.commit()
     conn.close()

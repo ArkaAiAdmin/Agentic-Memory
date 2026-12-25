@@ -92,7 +92,7 @@ def repair_fts_drift(db_path: Path, *, dry_run: bool = False) -> dict[str, Any]:
     }
     if not db_path.exists():
         return result
-    with open_db(db_path, write=False) as db:
+    with open_db(db_path, write=not dry_run) as db:
         tables = _diag()._get_table_names(db)
         if "memories" not in tables or "memories_fts" not in tables:
             return result

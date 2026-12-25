@@ -46,11 +46,11 @@ Design
   session.  The current design acquires on ``__enter__`` and
   releases on ``__exit__``.
 
-* **Re-entrant within a process.**  Linux's ``flock`` is per-fd;
-  the same fd can be acquired multiple times by the same process
-  without blocking.  We exploit this to support nested
-  ``db_path_flock`` calls (e.g., a tool that opens a conn while
-  another conn is already open in the same context).
+* **Re-entrant per owning thread.**  ``FlockLockManager`` tracks the
+  owning thread id and recursion depth per lock name so nested
+  ``db_path_flock`` calls on the same thread (or a synchronously
+  delegated ``SQLiteWriteQueueThread`` pair) succeed without blocking,
+  while unrelated sibling threads remain strictly excluded.
 
 * **File descriptor cached.**  Opening the lock file on every
   acquire is wasteful; the fd is cached per-DB-path for the
@@ -88,6 +88,7 @@ __all__ = [
     "acquire_db_path_flock",
     "release_db_path_flock",
     "db_path_flock",
+    "delegated_flock_owner",
     "is_db_path_flock_enabled",
     "reset_db_path_flock_state",
 ]
@@ -102,46 +103,91 @@ from pathlib import Path
 logger = logging.getLogger(__name__)
 
 
-# Per-DB-path lock files.  Keyed by str(path).  The lock_file fd
-# is held for the process's lifetime so we don't re-open the file
-# on every acquire.  Linux's flock is per-fd: the same fd can be
-# acquired multiple times by the same process without blocking,
-# so re-entrant ``db_path_flock(path)`` calls within one process
-# are safe.
+# Per-DB-path lock cache. Keyed by resolved str(path). Re-entrancy is
+# enforced per owning thread by FlockLockManager (with explicit delegation
+# for synchronous SQLiteWriteQueueThread commands); sibling threads are
+# excluded until the owning thread releases its lock.
 _PATH_LOCK_FDS: dict[str, "PathLockFd"] = {}
 _PATH_LOCKS_LOCK = threading.Lock()
+_DELEGATED_OWNER = threading.local()
+
+
+def _get_delegated_owner_tid() -> int | None:
+    """Return the active delegated caller tid on this thread, if any."""
+    stack = getattr(_DELEGATED_OWNER, "stack", None)
+    return stack[-1] if stack else None
+
+
+@contextlib.contextmanager
+def delegated_flock_owner(owner_tid: int | None):
+    """Temporarily delegate flock ownership checks to a blocked caller thread.
+
+    Used strictly by ``SQLiteWriteQueueThread`` while synchronously executing
+    a queued command on behalf of a caller thread blocked on ``resp_queue``.
+    Unrelated sibling threads remain excluded by ``FlockLockManager``.
+    """
+    if owner_tid is None:
+        yield
+        return
+    stack = getattr(_DELEGATED_OWNER, "stack", None)
+    if stack is None:
+        stack = []
+        _DELEGATED_OWNER.stack = stack
+    stack.append(owner_tid)
+    try:
+        yield
+    finally:
+        stack.pop()
 
 
 class PathLockFd:
     """Holds a lock lease for the per-DB-path database lock.
 
     The lock is acquired dynamically using get_lock_manager().
-    Thread-safe and re-entrant across threads in the same process.
+    Single-thread-exclusive with per-thread re-entrancy (and explicit
+    synchronous delegation for ``SQLiteWriteQueueThread``).
     """
 
     def __init__(self, path: Path) -> None:
         self.path = path
         self._local = threading.local()
 
-    def acquire(self, timeout: float = 30.0) -> None:
-        """Acquire the lock."""
-        import os
+    def acquire(
+        self,
+        timeout: float = 30.0,
+        *,
+        owner_tid: int | None = None,
+        delegate_tid: int | None = None,
+    ) -> str:
+        """Acquire the lock and return its lease token."""
         import time
-        from infra.lock_manager import get_lock_manager
+        from infra.lock_manager import FlockLockManager, get_lock_manager
 
         if not hasattr(self._local, "tokens"):
             self._local.tokens = []
 
         lm = get_lock_manager()
         key = os.path.abspath(str(self.path))
+        eff_owner = owner_tid if owner_tid is not None else _get_delegated_owner_tid()
+        eff_delegate = delegate_tid if delegate_tid is not None else eff_owner
         deadline = time.monotonic() + timeout
         backoff = 0.05
 
         while True:
-            success, token = lm.acquire_lock(key, "db-path-flock", ttl_seconds=300)
+            if isinstance(lm, FlockLockManager):
+                success, token = lm.acquire_lock(
+                    key,
+                    "db-path-flock",
+                    ttl_seconds=300,
+                    owner_tid=eff_owner,
+                    delegate_tid=eff_delegate,
+                    allow_delegate=True,
+                )
+            else:
+                success, token = lm.acquire_lock(key, "db-path-flock", ttl_seconds=300)
             if success:
                 self._local.tokens.append(token)
-                return
+                return token
             if time.monotonic() >= deadline:
                 raise TimeoutError(
                     f"Could not acquire db_path_flock for {self.path} within {timeout}s"
@@ -149,18 +195,37 @@ class PathLockFd:
             time.sleep(min(backoff, max(0.001, deadline - time.monotonic())))
             backoff = min(backoff * 2, 1.0)
 
-    def release(self) -> None:
+    def release(
+        self,
+        *,
+        token: str | None = None,
+        owner_tid: int | None = None,
+    ) -> None:
         """Release the lock lease."""
-        if not hasattr(self._local, "tokens") or not self._local.tokens:
-            return
-        token = self._local.tokens.pop()
-        import os
-        from infra.lock_manager import get_lock_manager
+        if token is not None:
+            rel_token = token
+            local_tokens = getattr(self._local, "tokens", None)
+            if local_tokens and rel_token in local_tokens:
+                local_tokens.remove(rel_token)
+        else:
+            if not hasattr(self._local, "tokens") or not self._local.tokens:
+                return
+            rel_token = self._local.tokens.pop()
+        from infra.lock_manager import FlockLockManager, get_lock_manager
 
         lm = get_lock_manager()
         key = os.path.abspath(str(self.path))
+        eff_owner = owner_tid if owner_tid is not None else _get_delegated_owner_tid()
         try:
-            lm.release_lock(key, token)
+            if isinstance(lm, FlockLockManager):
+                lm.release_lock(
+                    key,
+                    rel_token,
+                    owner_tid=eff_owner,
+                    allow_delegate=True,
+                )
+            else:
+                lm.release_lock(key, rel_token)
         except Exception as e:
             logger.warning("db_path_flock release failed: %s", e)
 
@@ -192,21 +257,35 @@ def _get_or_create_path_lock(db_path: Path) -> PathLockFd:
         return lock
 
 
-def acquire_db_path_flock(db_path: Path) -> None:
+def acquire_db_path_flock(
+    db_path: Path,
+    *,
+    owner_tid: int | None = None,
+    delegate_tid: int | None = None,
+) -> str | None:
     """Acquire the per-DB-path flock (per-call, not per-process).
 
-    Re-entrant within a process: a second acquire on the same
-    path from the same process is a no-op.  The caller is
-    responsible for pairing with ``release_db_path_flock``.
+    Re-entrant on the owning thread (and explicitly delegated
+    ``SQLiteWriteQueueThread`` calls); unrelated sibling threads wait
+    until the lock is released. The caller is responsible for pairing
+    with ``release_db_path_flock``.
 
-    When the env var ``MEMORY_DB_FLOCK=0``, this is a no-op.
+    When the env var ``MEMORY_DB_FLOCK=0``, this is a no-op and returns None.
     """
     if not is_db_path_flock_enabled():
-        return
-    _get_or_create_path_lock(db_path).acquire()
+        return None
+    return _get_or_create_path_lock(db_path).acquire(
+        owner_tid=owner_tid,
+        delegate_tid=delegate_tid,
+    )
 
 
-def release_db_path_flock(db_path: Path) -> None:
+def release_db_path_flock(
+    db_path: Path,
+    *,
+    token: str | None = None,
+    owner_tid: int | None = None,
+) -> None:
     """Release a per-DB-path flock acquired via ``acquire_db_path_flock``.
 
     When the env var ``MEMORY_DB_FLOCK=0``, this is a no-op.
@@ -225,7 +304,7 @@ def release_db_path_flock(db_path: Path) -> None:
             db_path,
         )
         return
-    lock.release()
+    lock.release(token=token, owner_tid=owner_tid)
 
 
 @contextlib.contextmanager
@@ -234,23 +313,19 @@ def db_path_flock(db_path: Path):
 
     When the env var ``MEMORY_DB_FLOCK=0``, the body runs without
     any locking.  Otherwise the body runs while holding a
-    per-process flock on ``<dbpath>.db.flock`` — concurrent
-    processes block on the same flock for the duration of the
-    body.
+    per-thread-exclusive flock on ``<dbpath>.flock`` — concurrent
+    processes and unrelated sibling threads block until release.
 
-    Re-entrant: nesting ``db_path_flock(path)`` inside
-    ``db_path_flock(path)`` is a no-op for the inner acquire
-    (Linux flock is per-fd; the inner acquisition is a no-op
-    since the outer already holds it).
+    Re-entrant on the owning thread (and on a synchronously delegated
+    ``SQLiteWriteQueueThread`` call via ``delegated_flock_owner``).
     """
     enabled = is_db_path_flock_enabled()
-    if enabled:
-        acquire_db_path_flock(db_path)
+    token = acquire_db_path_flock(db_path) if enabled else None
     try:
         yield
     finally:
         if enabled:
-            release_db_path_flock(db_path)
+            release_db_path_flock(db_path, token=token)
 
 
 def reset_db_path_flock_state() -> None:

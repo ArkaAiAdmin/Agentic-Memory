@@ -150,12 +150,13 @@ def test_varying_factors_never_reorder(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(E, "_load_concept_map", fake_concept_map)
     monkeypatch.setattr(E, "_load_centrality_map", fake_centrality_map)
     monkeypatch.setattr(E, "_load_jaccard_map", fake_jaccard_map)
+    monkeypatch.setattr(E, "_load_temporal_priors", lambda db_path, tenant_id=None: {})
 
     base = _make_items(20, seed=4)
     rnd = random.Random(123)
     rnd.shuffle(base)
 
-    out = E._apply_post_rank_metadata(base, "widgets gizmos", db_path="dummy")
+    out = E._apply_post_rank_metadata(base, "widgets gizmos", db_path="/no/such/db")
     assert _ids(out) == _ids(base)
 
     concept = {it["id"]: it["concept_boost"] for it in out}

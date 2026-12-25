@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """L82: Migration forward/rollback tests.
 
-Verifies that each migration (000-082):
+Verifies that each migration (000-084):
   1. Applies cleanly on a fresh DB (and legacy pre-000 / altered v81 DBs)
   2. Creates expected tables and columns matching Rust v5 schema parity
   3. Preserves seeded rows across migration and rollback (Rule 19)
   4. Rolls back cleanly via .down.sql files with zero orphan tables
+  5. Enforces fail-closed locking, per-migration atomicity, fast-path checksum
+     verification, and quote/CASE-aware SQL parsing (Wave 3 hardening)
 """
 
 from __future__ import annotations
@@ -906,3 +908,534 @@ class TestWave1Migration084Regressions:
         }
         resurrected = dropped_083 & indexes
         assert not resurrected, f"Runtime ensure_*_schema resurrected 083-dropped indexes: {sorted(resurrected)}"
+
+
+class TestWave3MigrationHardening:
+    """Wave 3 Lane B tests: locking, atomicity, checksum gate, 078/050 down, parser."""
+
+    def test_migration_lock_fails_closed_on_timeout(self, tmp_path: Path, monkeypatch):
+        """_migration_lock() must propagate TimeoutError instead of yielding unlocked."""
+        import contextlib
+        import infra.migration_runner as mr
+        import infra.db_path_flock as dpf
+
+        db_path = tmp_path / "locked.db"
+        conn = sqlite3.connect(str(db_path))
+        try:
+            @contextlib.contextmanager
+            def _boom_flock(_path):
+                raise TimeoutError(
+                    f"Could not acquire db_path_flock for {_path} within 30.0s"
+                )
+                yield  # pragma: no cover
+
+            monkeypatch.setattr(dpf, "db_path_flock", _boom_flock)
+            entered = False
+            with pytest.raises(TimeoutError, match="db_path_flock"):
+                with mr._migration_lock(conn):
+                    entered = True
+            assert not entered
+        finally:
+            conn.close()
+
+    def test_migration_lock_noops_for_memory_and_uri_memory(self, monkeypatch):
+        """Non-file DBs (:memory:, URI mode=memory) bypass filesystem locking."""
+        import contextlib
+        import infra.migration_runner as mr
+        import infra.db_path_flock as dpf
+
+        called = False
+
+        @contextlib.contextmanager
+        def _fail_if_called(_path):
+            nonlocal called
+            called = True
+            raise AssertionError("db_path_flock must not be called for non-file DBs")
+            yield  # pragma: no cover
+
+        monkeypatch.setattr(dpf, "db_path_flock", _fail_if_called)
+        assert not mr._is_file_db_path(":memory:")
+        assert not mr._is_file_db_path("")
+        assert not mr._is_file_db_path(None)
+        assert not mr._is_file_db_path("file::memory:?cache=shared")
+        assert not mr._is_file_db_path("file:memdb1?mode=memory&cache=shared")
+
+        for dsn, uri in ((":memory:", False), ("file:w3mem?mode=memory&cache=shared", True)):
+            conn = sqlite3.connect(dsn, uri=uri)
+            try:
+                with mr._migration_lock(conn):
+                    pass
+            finally:
+                conn.close()
+        assert not called
+
+    def test_migrate_down_acquires_lock_and_fails_closed(self, migrated_db_copy, monkeypatch):
+        """migrate_down() acquires _migration_lock and aborts without changing version on lock timeout."""
+        import contextlib
+        import infra.db_path_flock as dpf
+
+        conn, _ = migrated_db_copy
+
+        @contextlib.contextmanager
+        def _boom_flock(_path):
+            raise TimeoutError(f"Could not acquire db_path_flock for {_path} within 30.0s")
+            yield  # pragma: no cover
+
+        monkeypatch.setattr(dpf, "db_path_flock", _boom_flock)
+        with pytest.raises(TimeoutError, match="db_path_flock"):
+            migrate_down(conn, target_version=83)
+        assert _get_schema_version(conn) == SCHEMA_VERSION
+
+    def test_migrate_down_detects_fk_violations(self, migrated_db_copy):
+        """migrate_down() runs post-rollback PRAGMA foreign_key_check and raises RuntimeError on violations."""
+        conn, _ = migrated_db_copy
+        conn.execute("PRAGMA foreign_keys = OFF")
+        conn.execute(
+            "INSERT INTO kg_edges (id, source_id, target_id, relation, tenant_id) "
+            "VALUES (901, 99999, 99998, 'orphan', 't1')"
+        )
+        conn.commit()
+        conn.execute("PRAGMA foreign_keys = ON")
+
+        with pytest.raises(RuntimeError, match="Post-rollback integrity check FAILED"):
+            migrate_down(conn, target_version=83)
+
+    def test_mid_chain_migration_failure_is_atomic_per_migration(self, tmp_path: Path, monkeypatch):
+        """If migration N fails after M < N succeeded, schema_version=M and checksums=..M."""
+        import json
+        import infra.migration_runner as mr
+
+        mig_dir = tmp_path / "migs"
+        mig_dir.mkdir()
+        (mig_dir / "000_init.sql").write_text(
+            "CREATE TABLE t0 (id INTEGER PRIMARY KEY);\n", encoding="utf-8"
+        )
+        (mig_dir / "001_add_t1.sql").write_text(
+            "CREATE TABLE t1 (id INTEGER PRIMARY KEY, val TEXT);\n"
+            "INSERT INTO t1 (id, val) VALUES (1, 'once');\n",
+            encoding="utf-8",
+        )
+        (mig_dir / "002_broken.sql").write_text(
+            "CREATE TABLE t2_partial (id INTEGER PRIMARY KEY);\n"
+            "INVALID SQL SYNTAX BOOM;\n",
+            encoding="utf-8",
+        )
+
+        monkeypatch.setattr(mr, "MIGRATIONS_DIR", mig_dir)
+        monkeypatch.setattr(mr, "SCHEMA_VERSION", 2)
+        monkeypatch.setattr(mr, "SCHEMA_STABLE", True)
+
+        conn = sqlite3.connect(str(tmp_path / "mid_fail.db"))
+        try:
+            with pytest.raises(sqlite3.OperationalError):
+                mr.run_migrations(conn)
+
+            # 000 and 001 are committed WITH schema_version=1 and checksums {"0", "1"}.
+            # 002 rolled back completely (no t2_partial, no checksum "2").
+            assert _get_schema_version(conn) == 1
+            raw_cs = conn.execute("SELECT checksums FROM schema_version WHERE id=1").fetchone()[0]
+            cs = json.loads(raw_cs)
+            assert set(cs.keys()) == {"0", "1"}
+            tables = _get_tables(conn)
+            assert {"t0", "t1"}.issubset(tables)
+            assert "t2_partial" not in tables
+
+            # Fix 002 and retry: 001 must NOT re-run (t1 still has 1 row, no duplicate insert error).
+            (mig_dir / "002_broken.sql").write_text(
+                "CREATE TABLE t2_ok (id INTEGER PRIMARY KEY);\n", encoding="utf-8"
+            )
+            mr.run_migrations(conn)
+            assert _get_schema_version(conn) == 2
+            assert conn.execute("SELECT COUNT(*) FROM t1").fetchone()[0] == 1
+            assert "t2_ok" in _get_tables(conn)
+            cs_after = json.loads(
+                conn.execute("SELECT checksums FROM schema_version WHERE id=1").fetchone()[0]
+            )
+            assert set(cs_after.keys()) == {"0", "1", "2"}
+        finally:
+            conn.close()
+
+    def test_run_schema_setup_fast_path_detects_tampered_checksum(self, tmp_path: Path):
+        """OWASP A08-002: run_schema_setup() fast-path detects tampered schema_version.checksums."""
+        import json
+        from infra.db_migrations import run_schema_setup
+
+        db_path = tmp_path / "tamper.db"
+        conn = sqlite3.connect(str(db_path))
+        try:
+            run_schema_setup(conn)
+            assert _get_schema_version(conn) == SCHEMA_VERSION
+
+            cs = json.loads(
+                conn.execute("SELECT checksums FROM schema_version WHERE id=1").fetchone()[0]
+            )
+            cs["0"] = "0" * 64
+            conn.execute(
+                "UPDATE schema_version SET checksums = ? WHERE id = 1", (json.dumps(cs),)
+            )
+            conn.commit()
+
+            with pytest.raises(RuntimeError, match="checksum verification FAILED"):
+                run_schema_setup(conn)
+        finally:
+            conn.close()
+
+    def test_run_schema_setup_fast_path_query_only_safe(self, tmp_path: Path):
+        """Fast-path run_schema_setup() performs no write DDL on a PRAGMA query_only=ON connection."""
+        from infra.db_migrations import run_schema_setup
+
+        db_path = tmp_path / "ro_fast.db"
+        conn = sqlite3.connect(str(db_path))
+        try:
+            run_schema_setup(conn)
+            conn.execute("PRAGMA query_only = ON")
+            run_schema_setup(conn)
+            assert _get_schema_version(conn) == SCHEMA_VERSION
+        finally:
+            conn.close()
+
+    def test_run_schema_setup_never_mutates_global_schema_stable(self, tmp_path: Path):
+        """run_schema_setup() uses a contextvar bypass instead of flipping global SCHEMA_STABLE."""
+        import infra.migration_runner as mr
+        from infra.db_migrations import run_schema_setup
+
+        observed: list[bool] = []
+        orig_run = mr.run_migrations
+
+        def _spy_run(c, dry_run=False):
+            observed.append(mr.SCHEMA_STABLE)
+            return orig_run(c, dry_run=dry_run)
+
+        from unittest import mock
+
+        with mock.patch.object(mr, "run_migrations", side_effect=_spy_run):
+            conn = sqlite3.connect(str(tmp_path / "fresh_stable.db"))
+            try:
+                run_schema_setup(conn)
+            finally:
+                conn.close()
+        assert observed == [True]
+        assert mr.SCHEMA_STABLE is True
+
+    def test_078_down_preserves_multitenant_entities_and_fks_from_v84(self, migrated_db_copy):
+        """Rolling back v84->v77 preserves multi-tenant same-name entities, FKs, centrality, and 6 indexes."""
+        conn, _ = migrated_db_copy
+        conn.execute(
+            "INSERT INTO kg_entities (id, name, entity_type, fingerprint, tenant_id, centrality) VALUES "
+            "(701, 'Redis', 'technology', 'fp-redis-t1', 't1', 0.4), "
+            "(702, 'Redis', 'technology', 'fp-redis-t2', 't2', 0.8)"
+        )
+        conn.execute(
+            "INSERT INTO kg_edges (id, source_id, target_id, relation, tenant_id) "
+            "VALUES (801, 701, 702, 'replicates', 't1')"
+        )
+        conn.commit()
+
+        migrate_down(conn, target_version=77)
+        assert _get_schema_version(conn) == 77
+        rows = conn.execute(
+            "SELECT id, name, entity_type, fingerprint, tenant_id FROM kg_entities ORDER BY id"
+        ).fetchall()
+        assert rows == [
+            (701, "Redis", "technology", "fp-redis-t1", "t1"),
+            (702, "Redis", "technology", "fp-redis-t2", "t2"),
+        ]
+        assert "centrality" in _get_columns(conn, "kg_entities")
+        indexes = {
+            r[0]
+            for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='kg_entities'"
+            ).fetchall()
+        }
+        assert {
+            "idx_kg_entities_name",
+            "idx_kg_entities_type",
+            "idx_kg_entities_community_id",
+            "idx_kg_entities_betweenness",
+            "idx_kg_entities_fingerprint",
+            "idx_kg_entities_centrality",
+        }.issubset(indexes)
+        assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+
+        # Re-upgrade v77 -> v84 succeeds cleanly with both entities and FK intact.
+        run_migrations(conn)
+        assert _get_schema_version(conn) == SCHEMA_VERSION
+        assert conn.execute("SELECT COUNT(*) FROM kg_entities WHERE id IN (701, 702)").fetchone()[0] == 2
+        assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+
+    def test_078_down_from_exact_v78_preserves_multitenant_entities(self, migrated_db_copy):
+        """Rolling back exact v78 (no centrality column) -> v77 restores UNIQUE(fingerprint), centrality, and 6 indexes."""
+        import json
+        import hashlib
+        import infra.migration_runner as mr
+
+        conn, _ = migrated_db_copy
+        migrate_down(conn, target_version=77)
+        assert _get_schema_version(conn) == 77
+
+        # Apply ONLY migration 078 SQL (simulating an exact v78 DB where centrality was dropped).
+        path_078 = mr.MIGRATIONS_DIR / "078_end_to_end_tenant_scoping.sql"
+        conn.execute("PRAGMA foreign_keys = OFF")
+        with conn:
+            for stmt in mr._parse_sql_file(path_078):
+                m = mr._ADD_COLUMN_RE.match(stmt)
+                if m and mr._column_exists(conn, m.group(1), m.group(2)):
+                    continue
+                conn.execute(stmt)
+            cs = json.loads(
+                conn.execute("SELECT checksums FROM schema_version WHERE id=1").fetchone()[0]
+            )
+            cs["78"] = hashlib.sha256(path_078.read_bytes()).hexdigest()
+            conn.execute(
+                "UPDATE schema_version SET version = 78, checksums = ? WHERE id = 1",
+                (json.dumps(cs),),
+            )
+        conn.execute("PRAGMA foreign_keys = ON")
+        assert "centrality" not in _get_columns(conn, "kg_entities")
+
+        conn.execute(
+            "INSERT INTO kg_entities (id, name, entity_type, fingerprint, tenant_id) VALUES "
+            "(711, 'Redis', 'technology', 'fp-v78-t1', 't1'), "
+            "(712, 'Redis', 'technology', 'fp-v78-t2', 't2')"
+        )
+        conn.execute(
+            "INSERT INTO kg_edges (id, source_id, target_id, relation, tenant_id) "
+            "VALUES (811, 711, 712, 'peers_with', 't1')"
+        )
+        conn.commit()
+
+        migrate_down(conn, target_version=77)
+        assert _get_schema_version(conn) == 77
+        assert conn.execute("SELECT COUNT(*) FROM kg_entities WHERE id IN (711, 712)").fetchone()[0] == 2
+        assert "centrality" in _get_columns(conn, "kg_entities")
+        assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+        # UNIQUE(fingerprint) is enforced: duplicate fingerprint fails even with different name.
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(
+                "INSERT INTO kg_entities (name, entity_type, fingerprint, tenant_id) "
+                "VALUES ('Other', 'technology', 'fp-v78-t1', 't3')"
+            )
+
+    def test_050_down_preserves_kg_entities_fts_and_triggers(self, migrated_db_copy):
+        """050.down.sql recreates kg_entities_fts, repopulates rows, and restores all 3 sync triggers."""
+        conn, _ = migrated_db_copy
+        migrate_down(conn, target_version=50)
+        assert _get_schema_version(conn) == 50
+
+        conn.execute(
+            "INSERT INTO kg_entities (id, name, entity_type, fingerprint, tenant_id) "
+            "VALUES (551, 'PostgresAlpha', 'database', 'fp-pg-551', 'default')"
+        )
+        conn.commit()
+
+        migrate_down(conn, target_version=49)
+        assert _get_schema_version(conn) == 49
+        assert "tenant_id" not in _get_columns(conn, "kg_entities")
+        assert "tenant_id" not in _get_columns(conn, "kg_facts")
+        assert "kg_entities_fts" in _get_tables(conn)
+
+        triggers = {
+            r[0]
+            for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='trigger' AND tbl_name='kg_entities'"
+            ).fetchall()
+        }
+        assert {"kg_entities_fts_ai", "kg_entities_fts_ad", "kg_entities_fts_au"}.issubset(triggers)
+        assert conn.execute(
+            "SELECT rowid FROM kg_entities_fts WHERE kg_entities_fts MATCH 'PostgresAlpha'"
+        ).fetchall() == [(551,)]
+
+        # Triggers stay synced on INSERT, UPDATE, and DELETE after rollback.
+        conn.execute(
+            "INSERT INTO kg_entities (id, name, entity_type, fingerprint) "
+            "VALUES (552, 'ValkeyBeta', 'cache', 'fp-vk-552')"
+        )
+        conn.execute("UPDATE kg_entities SET name = 'PostgresGamma' WHERE id = 551")
+        conn.execute("DELETE FROM kg_entities WHERE id = 552")
+        conn.commit()
+        assert conn.execute(
+            "SELECT rowid FROM kg_entities_fts WHERE kg_entities_fts MATCH 'PostgresGamma'"
+        ).fetchall() == [(551,)]
+        assert conn.execute(
+            "SELECT rowid FROM kg_entities_fts WHERE kg_entities_fts MATCH 'ValkeyBeta'"
+        ).fetchall() == []
+        conn.execute("INSERT INTO kg_entities_fts(kg_entities_fts) VALUES('integrity-check')")
+
+    def test_run_schema_setup_upgrade_handles_non_json_metadata(self, migrated_db_copy):
+        """run_schema_setup() upgrades v83 DBs containing '' and malformed JSON metadata cleanly."""
+        from infra.db_migrations import run_schema_setup
+
+        conn, _ = migrated_db_copy
+        migrate_down(conn, target_version=83)
+        conn.execute("DROP INDEX IF EXISTS idx_memories_project")
+        conn.execute(
+            "INSERT INTO memories (id, content, source_file, created_at, updated_at, observed_at, tenant_id, metadata) VALUES "
+            "('m/w3-empty', 'e', 'm/w3-empty.md', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z', 't1', ''), "
+            "('m/w3-bad', 'b', 'm/w3-bad.md', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z', 't1', 'not-json')"
+        )
+        conn.commit()
+
+        run_schema_setup(conn)
+        assert _get_schema_version(conn) == SCHEMA_VERSION
+        assert conn.execute("SELECT metadata FROM memories WHERE id='m/w3-empty'").fetchone() == (None,)
+        assert conn.execute("SELECT metadata FROM memories WHERE id='m/w3-bad'").fetchone() == ("not-json",)
+
+    def test_parse_sql_file_quotes_comments_and_case_in_trigger(self, tmp_path: Path):
+        """_parse_sql_file() preserves '--' and '/* */' inside quotes and handles CASE...END in triggers."""
+        from infra.migration_runner import _parse_sql_file
+
+        sql_file = tmp_path / "sample.sql"
+        sql_file.write_text(
+            "-- header comment\n"
+            "/* block\n"
+            "   comment */\n"
+            "INSERT INTO t (\"col--name\", v) VALUES ('a--b', '/* keep */');\n"
+            "INSERT INTO t (v) VALUES ('it''s--ok'); -- trailing comment\n"
+            "CREATE TRIGGER trg AFTER INSERT ON t BEGIN\n"
+            "  UPDATE t SET v = CASE WHEN NEW.v = 'x;y' THEN 'yes' ELSE 'no' END WHERE id = NEW.id;\n"
+            "  INSERT INTO log (msg) VALUES ('done--1');\n"
+            "END;\n",
+            encoding="utf-8",
+        )
+        stmts = _parse_sql_file(sql_file)
+        assert len(stmts) == 3
+        assert "'a--b'" in stmts[0]
+        assert "'/* keep */'" in stmts[0]
+        assert '"col--name"' in stmts[0]
+        assert "'it''s--ok'" in stmts[1]
+        assert "trailing comment" not in stmts[1]
+        assert stmts[2].startswith("CREATE TRIGGER trg")
+        assert "CASE WHEN NEW.v = 'x;y' THEN 'yes' ELSE 'no' END" in stmts[2]
+        assert "'done--1'" in stmts[2]
+        assert stmts[2].endswith("END")
+
+    def test_078_down_duplicate_fingerprint_fails_loudly_and_rolls_back_intact(self, migrated_db_copy):
+        """078.down.sql raises IntegrityError on duplicate fingerprints and leaves v78 intact."""
+        conn, _ = migrated_db_copy
+        migrate_down(conn, target_version=78)
+        assert _get_schema_version(conn) == 78
+
+        conn.execute(
+            "INSERT INTO kg_entities (id, name, entity_type, fingerprint, tenant_id) "
+            "VALUES (721, 'SharedA', 'tech', 'fp-dup-78', 't1')"
+        )
+        conn.execute(
+            "INSERT INTO kg_entities (id, name, entity_type, fingerprint, tenant_id) "
+            "VALUES (722, 'SharedB', 'tech', 'fp-dup-78', 't2')"
+        )
+        conn.commit()
+
+        with pytest.raises(sqlite3.IntegrityError):
+            migrate_down(conn, target_version=77)
+
+        assert _get_schema_version(conn) == 78
+        assert conn.execute("PRAGMA foreign_keys").fetchone() == (1,)
+        rows = conn.execute(
+            "SELECT id, tenant_id FROM kg_entities WHERE fingerprint = 'fp-dup-78' ORDER BY id"
+        ).fetchall()
+        assert rows == [(721, "t1"), (722, "t2")]
+
+    def test_078_down_restores_tenant_index_and_fts_triggers(self, migrated_db_copy):
+        """078.down.sql restores idx_kg_entities_tenant and kg_entities_fts_{ai,ad,au} triggers."""
+        conn, _ = migrated_db_copy
+        migrate_down(conn, target_version=77)
+        assert _get_schema_version(conn) == 77
+
+        indexes = {
+            r[0]
+            for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='kg_entities'"
+            ).fetchall()
+        }
+        assert "idx_kg_entities_tenant" in indexes
+
+        triggers = {
+            r[0]
+            for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='trigger' AND tbl_name='kg_entities'"
+            ).fetchall()
+        }
+        assert {"kg_entities_fts_ai", "kg_entities_fts_ad", "kg_entities_fts_au"}.issubset(triggers)
+
+        conn.execute(
+            "INSERT INTO kg_entities (id, name, entity_type, fingerprint, tenant_id) "
+            "VALUES (731, 'RollbackAlpha', 'service', 'fp-rb-731', 't1')"
+        )
+        conn.execute("UPDATE kg_entities SET name = 'RollbackBeta' WHERE id = 731")
+        conn.commit()
+        assert conn.execute(
+            "SELECT rowid FROM kg_entities_fts WHERE kg_entities_fts MATCH 'RollbackBeta'"
+        ).fetchall() == [(731,)]
+        conn.execute("DELETE FROM kg_entities WHERE id = 731")
+        conn.commit()
+        assert conn.execute(
+            "SELECT rowid FROM kg_entities_fts WHERE kg_entities_fts MATCH 'RollbackBeta'"
+        ).fetchall() == []
+
+    def test_parse_sql_file_preserves_whitespace_newlines_begin_and_identifiers(self, tmp_path: Path):
+        """_parse_sql_file() preserves spaces/newlines inside quotes and splits standalone BEGIN;."""
+        from infra.migration_runner import _parse_sql_file
+
+        sql_file = tmp_path / "ws.sql"
+        sql_file.write_text(
+            "BEGIN;\n"
+            "INSERT INTO `my  table` ([my  col], \"dbl  col\", v)\n"
+            "VALUES ('a   b\nc\t\td', 'x  y', 1);\n"
+            "COMMIT;\n",
+            encoding="utf-8",
+        )
+        stmts = _parse_sql_file(sql_file)
+        assert len(stmts) == 3
+        assert stmts[0] == "BEGIN"
+        assert "`my  table`" in stmts[1]
+        assert "[my  col]" in stmts[1]
+        assert '"dbl  col"' in stmts[1]
+        assert "'a   b\nc\t\td'" in stmts[1]
+        assert "'x  y'" in stmts[1]
+        assert stmts[2] == "COMMIT"
+
+    def test_run_migrations_computes_pending_under_lock(self, tmp_path: Path, monkeypatch):
+        """run_migrations() acquires _migration_lock before backfill, checksum gate, and pending calc."""
+        import contextlib
+        import infra.migration_runner as mr
+
+        db_path = tmp_path / "lock_order.db"
+        conn = sqlite3.connect(str(db_path))
+        events: list[str] = []
+
+        @contextlib.contextmanager
+        def _trace_lock(_c):
+            events.append("lock_enter")
+            yield
+            events.append("lock_exit")
+
+        orig_backfill = mr._backfill_empty_checksums
+        orig_enforce = mr._enforce_checksum_integrity
+        orig_applied = mr._get_applied_migrations
+
+        def _trace_backfill(c):
+            events.append("backfill")
+            return orig_backfill(c)
+
+        def _trace_enforce(c):
+            events.append("enforce")
+            return orig_enforce(c)
+
+        def _trace_applied(c):
+            events.append("applied")
+            return orig_applied(c)
+
+        monkeypatch.setattr(mr, "_migration_lock", _trace_lock)
+        monkeypatch.setattr(mr, "_backfill_empty_checksums", _trace_backfill)
+        monkeypatch.setattr(mr, "_enforce_checksum_integrity", _trace_enforce)
+        monkeypatch.setattr(mr, "_get_applied_migrations", _trace_applied)
+        try:
+            mr.run_migrations(conn)
+        finally:
+            conn.close()
+
+        assert events[0] == "lock_enter"
+        assert events.index("backfill") > 0
+        assert events.index("enforce") > 0
+        assert events.index("applied") > 0
+        assert events[-1] == "lock_exit"

@@ -877,28 +877,64 @@ def list_share_candidates(
         from infra.db import open_db
         # Read path (write=False) avoids the singleton sqlite_write_queue
         # writer thread, which can stall behind an in-flight save session.
+        # Because write=False is truly read-only (PRAGMA query_only=ON), never
+        # run DDL (_ensure_shared_table) or DELETE (_purge_expired_shared) here;
+        # instead tolerate a missing shared_memories table and filter expired
+        # rows in the LEFT JOIN predicate.
+        this_mod = sys.modules[__name__]
+        ttl_days = this_mod._SHARED_POOL_TTL_DAYS
+        ttl_cutoff = (time.time() - (ttl_days * 86400)) if ttl_days > 0 else 0.0
         with open_db(Path(db), pooled=True, write=False) as conn:
-            _ensure_shared_table(conn)
-            _purge_expired_shared(conn)
-            rows = conn.execute(
-                """
-                SELECT m.id, m.content, m.category, m.tags,
-                       COALESCE(m.importance, 3), COALESCE(m.fitness_score, 1.0)
-                FROM memories m
-                LEFT JOIN shared_memories s ON s.source_note_id = m.id
-                    AND s.tenant_id = ?
-                WHERE m.deleted_at IS NULL
-                  AND m.tenant_id IN (?, 'default')
-                  AND (m.category IS NULL OR m.category NOT IN ('sessions', 'tests'))
-                  AND COALESCE(m.importance, 3) >= ?
-                  AND COALESCE(m.fitness_score, 1.0) >= ?
-                  AND s.id IS NULL
-                ORDER BY COALESCE(m.importance, 3) DESC,
-                         COALESCE(m.fitness_score, 1.0) DESC
-                LIMIT ?
-                """,
-                (tenant_id, tenant_id, min_importance, min_fitness, limit),
-            ).fetchall()
+            has_shared = (
+                conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                    (_SHARED_TABLE,),
+                ).fetchone()
+                is not None
+            )
+            if has_shared:
+                join_ttl = " AND s.shared_at >= ?" if ttl_cutoff > 0 else ""
+                params: tuple[Any, ...] = (
+                    (tenant_id, ttl_cutoff, tenant_id, min_importance, min_fitness, limit)
+                    if ttl_cutoff > 0
+                    else (tenant_id, tenant_id, min_importance, min_fitness, limit)
+                )
+                rows = conn.execute(
+                    f"""
+                    SELECT m.id, m.content, m.category, m.tags,
+                           COALESCE(m.importance, 3), COALESCE(m.fitness_score, 1.0)
+                    FROM memories m
+                    LEFT JOIN {_SHARED_TABLE} s ON s.source_note_id = m.id
+                        AND s.tenant_id = ?{join_ttl}
+                    WHERE m.deleted_at IS NULL
+                      AND m.tenant_id IN (?, 'default')
+                      AND (m.category IS NULL OR m.category NOT IN ('sessions', 'tests'))
+                      AND COALESCE(m.importance, 3) >= ?
+                      AND COALESCE(m.fitness_score, 1.0) >= ?
+                      AND s.id IS NULL
+                    ORDER BY COALESCE(m.importance, 3) DESC,
+                             COALESCE(m.fitness_score, 1.0) DESC
+                    LIMIT ?
+                    """,
+                    params,
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT m.id, m.content, m.category, m.tags,
+                           COALESCE(m.importance, 3), COALESCE(m.fitness_score, 1.0)
+                    FROM memories m
+                    WHERE m.deleted_at IS NULL
+                      AND m.tenant_id IN (?, 'default')
+                      AND (m.category IS NULL OR m.category NOT IN ('sessions', 'tests'))
+                      AND COALESCE(m.importance, 3) >= ?
+                      AND COALESCE(m.fitness_score, 1.0) >= ?
+                    ORDER BY COALESCE(m.importance, 3) DESC,
+                             COALESCE(m.fitness_score, 1.0) DESC
+                    LIMIT ?
+                    """,
+                    (tenant_id, min_importance, min_fitness, limit),
+                ).fetchall()
             return [
                 {
                     "id": r[0],

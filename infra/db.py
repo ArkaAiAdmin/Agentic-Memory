@@ -180,6 +180,14 @@ def _resolve_cache_size() -> int:
     return -16384
 
 
+def _has_memories_table(conn: Any) -> bool:
+    """Return True if the attached database contains a ``memories`` table."""
+    row = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='memories'"
+    ).fetchone()
+    return row is not None
+
+
 def _is_journal_db_path(path: str | Path) -> bool:
     return Path(path).name == "journal.db"
 
@@ -225,6 +233,12 @@ class _ConnectionPool:
         # 2 FDs per request until EMFILE killed the whole process.
         # NOTE: sqlite3.Connection is not weak-referenceable on Python 3.14,
         # so owner-thread pruning is used instead of a WeakValueDictionary.
+        # Dedicated read-only pool so query_only=ON connections never collide
+        # with writable connections in self._pool.
+        self._ro_pool: OrderedDict[tuple[str, int, str], sqlite3.Connection] = OrderedDict()
+        self._ro_conn_key: dict[int, tuple[str, int, str]] = {}
+        self._ro_depth: dict[tuple[str, int, str], int] = {}
+        self._ro_inodes: dict[tuple[str, int, str], int] = {}
         self._journal_conns: dict[int, tuple[threading.Thread, sqlite3.Connection]] = {}
 
     def _revalidate_loop(self) -> None:
@@ -249,6 +263,25 @@ class _ConnectionPool:
                         try:
                             conn.close()
                             logger.info("db pool: evicted connection for %s in background due to inode drift", key[0])
+                        except Exception:
+                            pass
+                ro_keys = list(self._ro_pool.keys())
+                for rkey in ro_keys:
+                    if rkey not in self._ro_pool:
+                        continue
+                    rconn = self._ro_pool[rkey]
+                    stored_ino = self._ro_inodes.get(rkey, 0)
+                    cur_ino = self._inode_of(rkey[0]) if stored_ino else 0
+                    if self._ro_depth.get(rkey, 0) == 0 and (
+                        (stored_ino and cur_ino and stored_ino != cur_ino)
+                        or not os.path.exists(rkey[0])
+                    ):
+                        self._ro_pool.pop(rkey, None)
+                        self._ro_conn_key.pop(id(rconn), None)
+                        self._ro_depth.pop(rkey, None)
+                        self._ro_inodes.pop(rkey, None)
+                        try:
+                            rconn.close()
                         except Exception:
                             pass
 
@@ -381,6 +414,7 @@ class _ConnectionPool:
         """Close all pooled connections. Used by test fixtures."""
         with self._lock:
             to_close = list(self._pool.values())
+            ro_to_close = list(self._ro_pool.values())
             self._pool.clear()
             self._conn_key.clear()
             self._pooled_ids.clear()
@@ -389,8 +423,17 @@ class _ConnectionPool:
             self._inodes.clear()
             self._tenant_stack.clear()
             self._active_by_path_thread.clear()
+            self._ro_pool.clear()
+            self._ro_conn_key.clear()
+            self._ro_depth.clear()
+            self._ro_inodes.clear()
         for conn in to_close:
             self._optimize_and_close(conn, "clear()")
+        for rconn in ro_to_close:
+            try:
+                rconn.close()
+            except Exception:
+                pass
         self._close_journal_conns()
 
     def _ensure_full_schema(self, conn: AnyConnection) -> None:
@@ -432,15 +475,10 @@ class _ConnectionPool:
         # run_schema_setup raises. Previously the code used a bare
         # .acquire()/.release() pair that would leak the lock on any
         # exception raised between them.
-        if path_lock:
-            with path_lock:
-                # Re-check after acquiring: another thread may have
-                # already completed migrations for this path.
-                # run_schema_setup maintains its own _MIGRATIONS_DONE
-                # cache keyed by id(conn); we don't need a duplicate
-                # mirror here. The pool's _migrated set is sufficient.
-                if migrated_key in self._migrated:
-                    return
+        def _run_schema_with_retry() -> None:
+            import time as _time
+
+            for _retry in range(3):
                 try:
                     if db_path and Path(db_path).name == "journal.db":
                         from infra.write_journal import _ensure_journal_schema_on_conn
@@ -450,11 +488,29 @@ class _ConnectionPool:
                         from infra.db_migrations import run_schema_setup
 
                         run_schema_setup(conn)
+                    break
+                except sqlite3.OperationalError as _oe:
+                    if "locked" in str(_oe).lower() and _retry < 2:
+                        _time.sleep(0.1 * (2 ** _retry))
+                        continue
+                    raise
+
+        if path_lock:
+            with path_lock:
+                # Re-check after acquiring: another thread may have
+                # already completed migrations for this path.
+                # The pool's _migrated set is sufficient.
+                if migrated_key in self._migrated:
+                    return
+                try:
+                    _run_schema_with_retry()
 
                     # Perform one-shot startup checkpoint if needed
                     if db_path and Path(db_path).name != "journal.db":
-                        _maybe_checkpoint_on_startup(Path(db_path).parent)
+                        _maybe_checkpoint_on_startup(Path(db_path))
                     self._migrated.add(migrated_key)
+                except (TimeoutError, RuntimeError, sqlite3.Error):
+                    raise
                 except Exception as exc:
                     logger.warning(
                         "_ensure_full_schema failed: %s", exc
@@ -464,10 +520,10 @@ class _ConnectionPool:
             if migrated_key in self._migrated:
                 return
             try:
-                from infra.db_migrations import run_schema_setup
-
-                run_schema_setup(conn)
+                _run_schema_with_retry()
                 self._migrated.add(migrated_key)
+            except (TimeoutError, RuntimeError, sqlite3.Error):
+                raise
             except Exception as exc:
                 logger.warning("db: schema ensure_failed: %s", exc)
 
@@ -670,7 +726,11 @@ class _ConnectionPool:
 
         # Run full schema & tenant view DDL outside self._lock; fail closed on view error.
         if is_new_conn:
-            self._ensure_full_schema(bind_conn)
+            try:
+                self._ensure_full_schema(bind_conn)
+            except Exception:
+                self._evict_and_close_conn(key, bind_conn)
+                raise
         if not _is_journal_db_path(path):
             try:
                 _setup_tenant_view(bind_conn, bind_tenant, fail_closed=True)
@@ -678,6 +738,166 @@ class _ConnectionPool:
                 self._evict_and_close_conn(key, bind_conn)
                 raise
         return bind_conn
+
+    def get_readonly(
+        self,
+        path: str | Path,
+        timeout: float = 30.0,
+        tenant_id: str | None = None,
+    ) -> sqlite3.Connection:
+        """Return a true read-only (``mode=ro`` + ``PRAGMA query_only=ON``) pooled connection.
+
+        Stored in ``_ro_pool`` completely separate from writable ``_pool`` so a
+        ``query_only=1`` handle can never be returned to a writable caller.
+        """
+        validated = _validate_db_path(path)
+        resolved = str(Path(validated).resolve())
+        current_thread = threading.current_thread().ident or 0
+        effective_tenant = (
+            str(tenant_id).strip()
+            if tenant_id is not None and str(tenant_id).strip()
+            else "default"
+        )
+        key = (resolved, current_thread, effective_tenant)
+        evicted: list[sqlite3.Connection] = []
+        conn: sqlite3.Connection | None = None
+
+        with self._lock:
+            existing = self._ro_pool.get(key)
+            if existing is not None:
+                stale = False
+                try:
+                    existing.execute("SELECT 1")
+                except Exception:
+                    stale = True
+                if not stale:
+                    stored_ino = self._ro_inodes.get(key, 0)
+                    cur_ino = self._inode_of(resolved) if stored_ino else 0
+                    if (
+                        (stored_ino and cur_ino and stored_ino != cur_ino)
+                        or not os.path.exists(resolved)
+                    ):
+                        stale = True
+                if stale:
+                    # Detach without closing immediately if an outer re-entrant
+                    # caller still holds this handle; put_readonly() will close it.
+                    in_use = self._ro_depth.get(key, 0) > 0
+                    self._ro_pool.pop(key, None)
+                    self._ro_conn_key.pop(id(existing), None)
+                    self._ro_depth.pop(key, None)
+                    self._ro_inodes.pop(key, None)
+                    if not in_use:
+                        evicted.append(existing)
+                else:
+                    self._ro_depth[key] = self._ro_depth.get(key, 0) + 1
+                    self._ro_pool.move_to_end(key)
+                    conn = existing
+
+            if conn is None:
+                # Reuse an idle RO handle for the same (path, tenant) across threads.
+                for other_key in list(self._ro_pool.keys()):
+                    if (
+                        other_key[0] == resolved
+                        and other_key[2] == effective_tenant
+                        and self._ro_depth.get(other_key, 0) == 0
+                    ):
+                        cand = self._ro_pool.pop(other_key)
+                        cand_ino = self._ro_inodes.pop(other_key, 0)
+                        self._ro_conn_key.pop(id(cand), None)
+                        self._ro_depth.pop(other_key, None)
+                        cand_stale = False
+                        try:
+                            cand.execute("SELECT 1")
+                        except Exception:
+                            cand_stale = True
+                        cur_ino = self._inode_of(resolved) if not cand_stale else 0
+                        if not cand_stale and (
+                            (cand_ino and cur_ino and cand_ino != cur_ino)
+                            or not os.path.exists(resolved)
+                        ):
+                            cand_stale = True
+                        if cand_stale:
+                            evicted.append(cand)
+                            continue
+                        self._ro_pool[key] = cand
+                        self._ro_pool.move_to_end(key)
+                        self._ro_conn_key[id(cand)] = key
+                        self._ro_depth[key] = 1
+                        self._ro_inodes[key] = cur_ino or cand_ino or self._inode_of(resolved)
+                        conn = cand
+                        break
+
+            if conn is None:
+                for cand_key in list(self._ro_pool.keys()):
+                    if len(self._pool) + len(self._ro_pool) < self._max_size:
+                        break
+                    if self._ro_depth.get(cand_key, 0) > 0:
+                        continue
+                    cand = self._ro_pool.pop(cand_key)
+                    self._ro_conn_key.pop(id(cand), None)
+                    self._ro_depth.pop(cand_key, None)
+                    self._ro_inodes.pop(cand_key, None)
+                    evicted.append(cand)
+
+        for old_conn in evicted:
+            try:
+                old_conn.close()
+            except Exception:
+                pass
+
+        if conn is not None:
+            conn.execute(f"PRAGMA busy_timeout={int(timeout * 1000)}")
+            return conn
+
+        ro_uri = f"{Path(resolved).as_uri()}?mode=ro"
+        new_conn = sqlite3.connect(ro_uri, uri=True, timeout=timeout, check_same_thread=False)
+        try:
+            new_conn.execute(f"PRAGMA busy_timeout={int(timeout * 1000)}")
+            new_conn.execute(f"PRAGMA cache_size={_resolve_cache_size()}")
+            new_conn.execute("PRAGMA temp_store=MEMORY")
+            mmap_bytes = _resolve_mmap_size()
+            if mmap_bytes > 0:
+                try:
+                    new_conn.execute(f"PRAGMA mmap_size={int(mmap_bytes)}")
+                except sqlite3.OperationalError as e:
+                    logger.debug("mmap_size=%d not applied for ro %s: %s", mmap_bytes, resolved, e)
+            if not _is_journal_db_path(resolved) and _has_memories_table(new_conn):
+                _setup_tenant_view(new_conn, effective_tenant, fail_closed=True)
+            new_conn.execute("PRAGMA query_only=ON")
+        except Exception:
+            try:
+                new_conn.close()
+            except Exception:
+                pass
+            raise
+
+        with self._lock:
+            self._ro_pool[key] = new_conn
+            self._ro_pool.move_to_end(key)
+            self._ro_conn_key[id(new_conn)] = key
+            self._ro_depth[key] = 1
+            self._ro_inodes[key] = self._inode_of(resolved)
+        return new_conn
+
+    def put_readonly(self, conn: sqlite3.Connection) -> None:
+        """Return a read-only connection to ``_ro_pool`` without commit or optimize."""
+        conn_id = id(conn)
+        close_now = False
+        with self._lock:
+            key = self._ro_conn_key.get(conn_id)
+            if key is not None and self._ro_pool.get(key) is conn:
+                d = self._ro_depth.get(key, 0)
+                if d > 1:
+                    self._ro_depth[key] = d - 1
+                else:
+                    self._ro_depth[key] = 0
+            else:
+                close_now = True
+        if close_now:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
     def put(self, conn: AnyConnection) -> None:
         """Return a pooled connection for reuse. Resets tenant view outside lock on idle return."""
@@ -762,6 +982,8 @@ class _ConnectionPool:
     def close(self, path: str) -> None:
         """Close and remove the pooled connection for *path*."""
         to_close: list[sqlite3.Connection] = []
+        ro_to_close: list[sqlite3.Connection] = []
+        resolved_path = str(Path(path).resolve()) if path != ":memory:" else path
         with self._lock:
             for key in list(self._pool):
                 if key[0] == path:
@@ -780,13 +1002,26 @@ class _ConnectionPool:
             for pt_key in list(self._active_by_path_thread):
                 if pt_key[0] == path:
                     self._active_by_path_thread.pop(pt_key, None)
+            for rkey in list(self._ro_pool):
+                if rkey[0] == resolved_path or rkey[0] == path:
+                    rconn = self._ro_pool.pop(rkey)
+                    self._ro_conn_key.pop(id(rconn), None)
+                    self._ro_depth.pop(rkey, None)
+                    self._ro_inodes.pop(rkey, None)
+                    ro_to_close.append(rconn)
         for conn in to_close:
             self._optimize_and_close(conn, "clear_by_path")
+        for rconn in ro_to_close:
+            try:
+                rconn.close()
+            except Exception:
+                pass
 
     def close_all(self) -> None:
         """Close every pooled connection."""
         with self._lock:
             to_close = list(self._pool.values())
+            ro_to_close = list(self._ro_pool.values())
             self._pool.clear()
             self._conn_key.clear()
             self._pooled_ids.clear()
@@ -795,8 +1030,17 @@ class _ConnectionPool:
             self._inodes.clear()
             self._tenant_stack.clear()
             self._active_by_path_thread.clear()
+            self._ro_pool.clear()
+            self._ro_conn_key.clear()
+            self._ro_depth.clear()
+            self._ro_inodes.clear()
         for conn in to_close:
             self._optimize_and_close(conn, "close_all")
+        for rconn in ro_to_close:
+            try:
+                rconn.close()
+            except Exception:
+                pass
         self._close_journal_conns()
 
     def get_state(self) -> dict:
@@ -804,9 +1048,11 @@ class _ConnectionPool:
         with self._lock:
             active = sum(1 for depth in self._depth.values() if depth > 0)
             idle = len(self._pool) - active
+            ro_active = sum(1 for depth in self._ro_depth.values() if depth > 0)
+            ro_idle = len(self._ro_pool) - ro_active
             return {
-                "active": active,
-                "idle": idle,
+                "active": active + ro_active,
+                "idle": idle + ro_idle,
                 "max_size": self._max_size,
             }
 
@@ -1090,7 +1336,7 @@ def open_db(
 
 
     path = Path(_validate_db_path(path))
-    if str(path) != ":memory:":
+    if write and str(path) != ":memory:":
         try:
             if not path.exists():
                 path.touch(mode=0o600)
@@ -1152,46 +1398,29 @@ def open_db(
                 pass
         return
 
-    if not write and not pooled:
-        pooled = True
-
-    # Write path returns above (line ~840); only read/pooled reaches here.
-    # db_path_flock is engaged per-command by the write queue for write sessions.
-    with nullcontext():
+    # Write path returns above; only read-only reaches here.
+    # For file-backed DBs, open a true read-only connection (mode=ro URI +
+    # PRAGMA query_only=ON) with zero chmod, zero write DDL, zero commit,
+    # and zero PRAGMA optimize. Read-only pooled connections live in a
+    # separate _ro_pool so query_only=1 handles never mix with writable ones.
+    if str(path) != ":memory:":
         if pooled:
-            conn = connection_pool.get(str(path), timeout=timeout, tenant_id=tenant_id)
+            conn = connection_pool.get_readonly(str(path), timeout=timeout, tenant_id=tenant_id)
             original_row_factory = conn.row_factory
-            exc_info = None
             try:
                 if row_factory is not None:
                     conn.row_factory = row_factory
                 yield conn
-            except BaseException as exc:
-                exc_info = exc
-                raise
             finally:
                 conn.row_factory = original_row_factory
-                safe_close_db(conn, should_commit=(exc_info is None))
+                connection_pool.put_readonly(conn)
             return
-        conn = sqlite3.connect(str(path), timeout=timeout)
-        exc_info = None
+        ro_uri = f"{path.resolve().as_uri()}?mode=ro"
+        conn = sqlite3.connect(ro_uri, uri=True, timeout=timeout)
         try:
             conn.execute(f"PRAGMA busy_timeout = {int(timeout * 1000)};")
-            conn.execute("PRAGMA foreign_keys=ON")
-            conn.execute("PRAGMA wal_autocheckpoint=500")
             conn.execute(f"PRAGMA cache_size={_resolve_cache_size()}")
-            conn.execute("PRAGMA analysis_limit=400")
             conn.execute("PRAGMA temp_store=MEMORY")
-            if not write and path.exists():
-                try:
-                    conn.execute("PRAGMA query_only=ON")
-                except sqlite3.OperationalError:
-                    pass
-            try:
-                conn.execute("PRAGMA journal_mode = WAL")
-            except sqlite3.OperationalError as e:
-                logging.getLogger(__name__).debug(f"WAL not enabled on {path}: {e}")
-            # S4.1 (2026-06-23): apply mmap_size for non-pooled path too.
             _mmap = _resolve_mmap_size()
             if _mmap > 0:
                 try:
@@ -1200,26 +1429,37 @@ def open_db(
                     logging.getLogger(__name__).debug(
                         f"mmap_size={_mmap} not applied on {path}: {e}"
                     )
+            if not _is_journal_db_path(path) and _has_memories_table(conn):
+                t_id = tenant_id or "default"
+                _setup_tenant_view(conn, t_id, fail_closed=True)
+            conn.execute("PRAGMA query_only=ON")
             if row_factory is not None:
                 conn.row_factory = row_factory
-            skip_ddl = not write and path.exists() and path.stat().st_size > 0
-            if not skip_ddl:
-                if _is_journal_db_path(path):
-                    from infra.write_journal import _ensure_journal_schema_on_conn
-
-                    _ensure_journal_schema_on_conn(conn)
-                else:
-                    run_schema_setup(conn)
-                    _maybe_checkpoint_on_startup(path)
-            if not _is_journal_db_path(path):
-                t_id = tenant_id or "default"
-                _setup_tenant_view(conn, t_id)
             yield conn
-        except BaseException as exc:
-            exc_info = exc
-            raise
         finally:
-            safe_close_db(conn, should_commit=(exc_info is None))
+            try:
+                conn.close()
+            except Exception:
+                pass
+        return
+
+    with nullcontext():
+        conn = sqlite3.connect(":memory:", timeout=timeout)
+        try:
+            conn.execute(f"PRAGMA busy_timeout = {int(timeout * 1000)};")
+            conn.execute("PRAGMA foreign_keys=ON")
+            conn.execute("PRAGMA temp_store=MEMORY")
+            if row_factory is not None:
+                conn.row_factory = row_factory
+            run_schema_setup(conn)
+            _setup_tenant_view(conn, tenant_id or "default")
+            conn.execute("PRAGMA query_only=ON")
+            yield conn
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 def count_rows(db_dir: Path) -> int:

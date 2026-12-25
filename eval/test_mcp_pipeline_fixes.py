@@ -262,7 +262,10 @@ class TestOpSkillsWrappedBypass:
         import sqlite3
         db = tmp_path / "memory.db"
         conn = sqlite3.connect(str(db))
-        conn.execute("CREATE TABLE IF NOT EXISTS memories (id TEXT PRIMARY KEY)")
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS memories ("
+            "id TEXT PRIMARY KEY, content TEXT, updated_at TEXT, deleted_at TEXT)"
+        )
         conn.close()
 
         monkeypatch.setenv("MEMORY_DB_PATH", str(db))

@@ -971,7 +971,11 @@ class TestWave2DR1Fixes(TestCase):
                 self.assertEqual(batch_resp["applied"], 0)
                 self.assertEqual(batch_resp["results"][0]["status"], 403)
                 conn = sqlite3.connect(str(db_path))
-                self.assertEqual(conn.execute("SELECT COUNT(*) FROM kg_facts").fetchone()[0], 0)
+                has_kg = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='kg_facts'"
+                ).fetchone()
+                if has_kg:
+                    self.assertEqual(conn.execute("SELECT COUNT(*) FROM kg_facts").fetchone()[0], 0)
                 conn.close()
 
                 # Authorized call passes mcp_authorize and invokes enqueue_audit.

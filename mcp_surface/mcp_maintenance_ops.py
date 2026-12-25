@@ -770,7 +770,7 @@ def _op_extract_skills(
     try:
         from infra.db import open_db
         db_path = _resolve_db_path()
-        with open_db(db_path, write=False) as conn:
+        with open_db(db_path, write=not dry_run) as conn:
             from mcp_surface.mcp_maintenance import memory_extract_skills
             fn = memory_extract_skills
             while hasattr(fn, "__wrapped__"):

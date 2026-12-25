@@ -29,6 +29,7 @@ import logging
 
 import argparse
 import contextlib
+import contextvars
 import hashlib
 import json
 import os
@@ -59,21 +60,119 @@ def _get_db_path_from_conn(conn: "AnyConnection") -> Path | str | None:
     return None
 
 
+def _is_file_db_path(db_path: Path | str | None) -> bool:
+    """Return True when db_path refers to an on-disk SQLite database file."""
+    if db_path is None:
+        return False
+    raw = str(db_path).strip()
+    if not raw or raw == ":memory:":
+        return False
+    lowered = raw.lower()
+    if lowered.startswith("file:") and (":memory:" in lowered or "mode=memory" in lowered):
+        return False
+    return True
+
+
+def _is_query_only(conn: "AnyConnection") -> bool:
+    """Return True if the connection has PRAGMA query_only enabled."""
+    try:
+        row = conn.execute("PRAGMA query_only").fetchone()
+        return bool(row and row[0])
+    except Exception:
+        return False
+
+
+def _disable_foreign_keys(conn: "AnyConnection", *, context: str) -> None:
+    """Disable PRAGMA foreign_keys outside a transaction and verify it took effect."""
+    if getattr(conn, "in_transaction", False):
+        raise RuntimeError(
+            f"{context}: cannot disable PRAGMA foreign_keys while a transaction is active"
+        )
+    conn.execute("PRAGMA foreign_keys = OFF")
+    row = conn.execute("PRAGMA foreign_keys").fetchone()
+    if row is not None and row[0] != 0:
+        raise RuntimeError(
+            f"{context}: SQLite refused to disable PRAGMA foreign_keys (value={row[0]})"
+        )
+
+
+def _enable_foreign_keys(conn: "AnyConnection", *, context: str) -> None:
+    """Re-enable PRAGMA foreign_keys safely and verify it took effect."""
+    try:
+        if getattr(conn, "in_transaction", False):
+            logger.error(
+                "%s attempted to re-enable PRAGMA foreign_keys while a transaction is active; "
+                "SQLite will ignore the PRAGMA",
+                context,
+            )
+        conn.execute("PRAGMA foreign_keys = ON")
+        row = conn.execute("PRAGMA foreign_keys").fetchone()
+        if row is not None and row[0] != 1:
+            logger.error(
+                "%s failed to re-enable PRAGMA foreign_keys (still %s, in_transaction=%s)",
+                context,
+                row[0],
+                getattr(conn, "in_transaction", False),
+            )
+    except Exception as e:
+        logger.warning("%s failed to re-enable PRAGMA foreign_keys: %s", context, e)
+
+
+def _commit_if_in_transaction(conn: "AnyConnection") -> None:
+    """Commit any open transaction before toggling connection-level PRAGMAs."""
+    if getattr(conn, "in_transaction", False):
+        conn.commit()
+
+
+@contextlib.contextmanager
+def _migration_savepoint(conn: "AnyConnection", name: str):
+    """Wrap a migration step in an explicit SQLite SAVEPOINT.
+
+    Python's sqlite3 legacy isolation_level="" mode does not emit BEGIN before
+    DDL (CREATE/DROP/ALTER TABLE), so ``with conn:`` alone can leave partial DDL
+    committed when a later statement in the same migration fails. A SAVEPOINT
+    forces both DDL and DML into a single atomic rollback boundary.
+    """
+    sp = re.sub(r"[^A-Za-z0-9_]", "_", name)
+    was_in_txn = bool(getattr(conn, "in_transaction", False))
+    conn.execute(f"SAVEPOINT {sp}")
+    try:
+        yield
+    except BaseException:
+        try:
+            conn.execute(f"ROLLBACK TO SAVEPOINT {sp}")
+        except Exception as rb_err:
+            logger.debug("ROLLBACK TO SAVEPOINT %s failed: %s", sp, rb_err)
+        try:
+            conn.execute(f"RELEASE SAVEPOINT {sp}")
+        except Exception as rel_err:
+            logger.debug("RELEASE SAVEPOINT %s after rollback failed: %s", sp, rel_err)
+        if not was_in_txn and getattr(conn, "in_transaction", False):
+            try:
+                conn.rollback()
+            except Exception as rbc_err:
+                logger.debug("rollback after SAVEPOINT %s failed: %s", sp, rbc_err)
+        raise
+    else:
+        conn.execute(f"RELEASE SAVEPOINT {sp}")
+        _commit_if_in_transaction(conn)
+
+
 @contextlib.contextmanager
 def _migration_lock(conn: "AnyConnection | None" = None):
-    """Acquire exclusive migration lock per DB path for single-writer safety."""
+    """Acquire exclusive migration lock per DB path for single-writer safety.
+
+    Fails closed: TimeoutError, flock contention, and acquisition errors always
+    propagate. Only non-file databases (:memory:, empty path, URI mode=memory)
+    proceed without a filesystem lock.
+    """
     db_path = _get_db_path_from_conn(conn) if conn is not None else None
-    if db_path and str(db_path) != ":memory:":
-        try:
-            from infra.db_path_flock import db_path_flock
-            with db_path_flock(Path(db_path)):
-                yield
-            return
-        except Exception as e:
-            if "flock" in str(e).lower() or "lock" in type(e).__name__.lower():
-                logger.warning("Migration db_path_flock acquisition notice: %s", e)
-            else:
-                raise
+    if _is_file_db_path(db_path):
+        from infra.db_path_flock import db_path_flock
+
+        with db_path_flock(Path(db_path)):  # type: ignore[arg-type]
+            yield
+        return
     yield
 
 # Current schema version. Bump when adding new migrations.
@@ -178,6 +277,43 @@ SCHEMA_VERSION = 84
 # new migration is committed.
 SCHEMA_STABLE = True  # Set to False when adding new migrations
 
+# Thread/async-local bypass used by run_schema_setup() instead of mutating
+# the process-global SCHEMA_STABLE flag.
+_ALLOW_UNSTABLE_CTX: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "_ALLOW_UNSTABLE_CTX", default=False
+)
+
+
+@contextlib.contextmanager
+def _bypass_schema_stable():
+    """Temporarily allow migrations > SCHEMA_VERSION for the current context only."""
+    token = _ALLOW_UNSTABLE_CTX.set(True)
+    try:
+        yield
+    finally:
+        _ALLOW_UNSTABLE_CTX.reset(token)
+
+
+# In-memory cache of on-disk migration SHA256 hashes keyed by
+# (resolved_path_str, mtime_ns, size). Never skips comparing against the DB's
+# stored schema_version.checksums, so tampering is always detected.
+_FILE_HASH_CACHE: dict[tuple[str, int, int], str] = {}
+
+
+def _hash_migration_file(path: Path) -> str:
+    """Return SHA256 hex digest of a migration file, cached by (path, mtime_ns, size)."""
+    st = path.stat()
+    cache_key = (str(path.resolve()), st.st_mtime_ns, st.st_size)
+    cached = _FILE_HASH_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    # Keep cache bounded if many temp files are hashed during tests.
+    if len(_FILE_HASH_CACHE) > 512:
+        _FILE_HASH_CACHE.clear()
+    _FILE_HASH_CACHE[cache_key] = digest
+    return digest
+
 
 
 # Regex to detect ALTER TABLE ... ADD COLUMN statements for pre-flight skip.
@@ -204,66 +340,175 @@ def _column_exists(conn: "AnyConnection", table: str, column: str) -> bool:
 def _parse_sql_file(path: Path) -> list[str]:
     """Parse a .sql file into a list of executable statements.
 
-    Strips single-line comments and empty lines, then splits on
-    semicolons that are *not* inside a CREATE TRIGGER ... BEGIN ... END
-    block.  The previous implementation naively split on every ";"
-    character, which broke ``CREATE TRIGGER`` statements whose body
-    legitimately contains semicolons (e.g. embedded INSERT statements)
-    — the half-baked body would then be run as malformed SQL and
-    silently fail.
+    Quote- and comment-aware SQLite statement splitter:
+      - Preserves ``--``, ``/* ... */``, and exact whitespace/newlines inside
+        single-quoted string literals (handling escaped ``''``) and quoted
+        identifiers (``"..."``, `` `...` ``, and ``[...]``).
+      - Strips line comments (``-- ...``) and block comments (``/* ... */``)
+        and collapses whitespace only outside quotes.
+      - Tracks ``BEGIN ... END`` only inside ``CREATE [TEMP|TEMPORARY] TRIGGER``
+        statements (never standalone transaction ``BEGIN;``), plus
+        ``CASE ... END`` nesting.
     """
     content = path.read_text(encoding="utf-8")
-    # Strip single-line comments first; SQL doesn't allow block comments
-    # inline with multi-line tables outside of triggers, but we'll be
-    # defensive and cope with them too.
-    raw_lines = []
-    for line in content.splitlines():
-        stripped = line.strip()
-        if not stripped or stripped.startswith("--"):
-            continue
-        if "--" in stripped:
-            stripped = stripped[: stripped.index("--")].strip()
-        if stripped:
-            raw_lines.append(stripped)
-    full_text = " ".join(raw_lines)
-
-    # Tokenize: walk character-by-character, but only treat a ";" as a
-    # statement terminator if we're not currently inside a BEGIN ... END
-    # block (trigger bodies).
     statements: list[str] = []
     buf: list[str] = []
-    depth = 0  # BEGIN ... END nesting depth
+    block_stack: list[str] = []
+    stmt_keywords: list[str] = []
+    pending_space = False
     i = 0
-    n = len(full_text)
-    in_single = (
-        False  # SQLite doesn't really use single-quoted identifiers; track for safety
-    )
+    n = len(content)
+    in_single = False
+    in_double = False
+    in_backtick = False
+    in_bracket = False
+
+    def _flush_space() -> None:
+        nonlocal pending_space
+        if pending_space and buf:
+            buf.append(" ")
+        pending_space = False
+
+    def _is_create_trigger() -> bool:
+        if len(stmt_keywords) < 2 or stmt_keywords[0] != "CREATE":
+            return False
+        if stmt_keywords[1] == "TRIGGER":
+            return True
+        return (
+            len(stmt_keywords) >= 3
+            and stmt_keywords[1] in ("TEMP", "TEMPORARY")
+            and stmt_keywords[2] == "TRIGGER"
+        )
+
     while i < n:
-        ch = full_text[i]
-        # Track BEGIN/END keyword boundaries (whitespace-delimited).
-        if not in_single and ch.isalpha():
+        ch = content[i]
+
+        if in_single:
+            buf.append(ch)
+            if ch == "'":
+                if i + 1 < n and content[i + 1] == "'":
+                    buf.append("'")
+                    i += 2
+                    continue
+                in_single = False
+            i += 1
+            continue
+
+        if in_double:
+            buf.append(ch)
+            if ch == '"':
+                if i + 1 < n and content[i + 1] == '"':
+                    buf.append('"')
+                    i += 2
+                    continue
+                in_double = False
+            i += 1
+            continue
+
+        if in_backtick:
+            buf.append(ch)
+            if ch == "`":
+                if i + 1 < n and content[i + 1] == "`":
+                    buf.append("`")
+                    i += 2
+                    continue
+                in_backtick = False
+            i += 1
+            continue
+
+        if in_bracket:
+            buf.append(ch)
+            if ch == "]":
+                in_bracket = False
+            i += 1
+            continue
+
+        # Line comment outside quotes.
+        if ch == "-" and i + 1 < n and content[i + 1] == "-":
+            nl = content.find("\n", i + 2)
+            if nl == -1:
+                break
+            if buf:
+                pending_space = True
+            i = nl + 1
+            continue
+
+        # Block comment outside quotes.
+        if ch == "/" and i + 1 < n and content[i + 1] == "*":
+            end_comment = content.find("*/", i + 2)
+            if end_comment == -1:
+                break
+            if buf:
+                pending_space = True
+            i = end_comment + 2
+            continue
+
+        if ch in (" ", "\t", "\r", "\n"):
+            if buf:
+                pending_space = True
+            i += 1
+            continue
+
+        if ch == "'":
+            _flush_space()
+            in_single = True
+            buf.append(ch)
+            i += 1
+            continue
+
+        if ch == '"':
+            _flush_space()
+            in_double = True
+            buf.append(ch)
+            i += 1
+            continue
+
+        if ch == "`":
+            _flush_space()
+            in_backtick = True
+            buf.append(ch)
+            i += 1
+            continue
+
+        if ch == "[":
+            _flush_space()
+            in_bracket = True
+            buf.append(ch)
+            i += 1
+            continue
+
+        if ch.isalpha() or ch == "_":
+            _flush_space()
             j = i
-            while j < n and (full_text[j].isalpha() or full_text[j] == "_"):
+            while j < n and (content[j].isalnum() or content[j] == "_"):
                 j += 1
-            word = full_text[i:j].upper()
-            if word == "BEGIN":
-                depth += 1
-            elif word == "END":
-                depth = max(0, depth - 1)
-            buf.append(full_text[i:j])
+            word = content[i:j].upper()
+            if len(stmt_keywords) < 3:
+                stmt_keywords.append(word)
+            if word == "BEGIN" and _is_create_trigger():
+                block_stack.append("BEGIN")
+            elif word == "CASE":
+                block_stack.append("CASE")
+            elif word == "END" and block_stack:
+                block_stack.pop()
+            buf.append(content[i:j])
             i = j
             continue
-        if not in_single and ch == ";" and depth == 0:
+
+        if ch == ";" and not block_stack:
             stmt = "".join(buf).strip()
             if stmt:
                 statements.append(stmt)
             buf = []
+            stmt_keywords = []
+            pending_space = False
             i += 1
             continue
+
+        _flush_space()
         buf.append(ch)
-        if ch == "'":
-            in_single = not in_single
         i += 1
+
     tail = "".join(buf).strip()
     if tail:
         statements.append(tail)
@@ -465,7 +710,7 @@ def verify_checksums(conn: AnyConnection) -> list[tuple[int, str, str, str]]:
         path = available.get(num)
         if path is None:
             continue
-        actual_hash = hashlib.sha256(path.read_bytes()).hexdigest()
+        actual_hash = _hash_migration_file(path)
         if actual_hash != stored_hash:
             mismatches.append((num, path.name, stored_hash, actual_hash))
     return mismatches
@@ -512,45 +757,20 @@ def run_migrations(conn: AnyConnection, dry_run: bool = False) -> None:
        5. Apply pending ones in order
        6. Update schema_version to current SCHEMA_VERSION
     """
-    # Step 1: Ensure schema_version table exists
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS schema_version ("
-        "  id      INTEGER PRIMARY KEY CHECK (id = 1),"
-        "  version INTEGER NOT NULL"
-        "  )"
-    )
-    # Step 2 is now handled by migrations/000_base_schema.sql (base tables
-    # and KG tables). The numbered migrations below it assume those tables
-    # are already present.
-    _ensure_checksums_column(conn)
-    _backfill_empty_checksums(conn)
-
-    # Step 2: Read applied migrations
-    applied = _get_applied_migrations(conn)
-
-    # Step 3: Integrity gate — refuse to apply further migrations if any
-    # already-applied migration file's SHA256 no longer matches the stored
-    # checksum (OWASP A08-002).
-    _enforce_checksum_integrity(conn)
-
-    # Step 4: Discover available migrations
-    available = _get_available_migrations()
-
-    # Step 5: Filter to pending
-    pending = [(num, path) for num, path in available if num not in applied]
-
-    if not pending:
-        return
-
-    if SCHEMA_STABLE and any(num > SCHEMA_VERSION for num, _ in pending):
-        offending = sorted({num for num, _ in pending if num > SCHEMA_VERSION})
-        raise RuntimeError(
-            f"Schema is locked at v{SCHEMA_VERSION} (SCHEMA_STABLE=True). "
-            f"Cannot apply migration(s) > {SCHEMA_VERSION}: {offending}. "
-            "Set SCHEMA_STABLE = False in migration_runner.py to add new migrations."
-        )
-
     if dry_run:
+        applied = _get_applied_migrations(conn)
+        _enforce_checksum_integrity(conn)
+        available = _get_available_migrations()
+        pending = [(num, path) for num, path in available if num not in applied]
+        if not pending:
+            return
+        if SCHEMA_STABLE and not _ALLOW_UNSTABLE_CTX.get() and any(num > SCHEMA_VERSION for num, _ in pending):
+            offending = sorted({num for num, _ in pending if num > SCHEMA_VERSION})
+            raise RuntimeError(
+                f"Schema is locked at v{SCHEMA_VERSION} (SCHEMA_STABLE=True). "
+                f"Cannot apply migration(s) > {SCHEMA_VERSION}: {offending}. "
+                "Set SCHEMA_STABLE = False in migration_runner.py to add new migrations."
+            )
         logger.info("[DRY RUN] Would apply %d migration(s):", len(pending))
         for num, path in pending:
             stmts = _parse_sql_file(path)
@@ -561,22 +781,59 @@ def run_migrations(conn: AnyConnection, dry_run: bool = False) -> None:
         logger.info("  schema_version would advance to %d", SCHEMA_VERSION)
         return
 
-    # Step 6: Apply pending migrations, each in its own transaction
+    # Step 1-6: Acquire exclusive lock before any schema_version write,
+    # checksum backfill, integrity check, or pending calculation so concurrent
+    # startups cannot compute stale pending lists (P1-1).
     with _migration_lock(conn):
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS schema_version ("
+            "  id      INTEGER PRIMARY KEY CHECK (id = 1),"
+            "  version INTEGER NOT NULL"
+            "  )"
+        )
+        _ensure_checksums_column(conn)
+        _backfill_empty_checksums(conn)
+
+        # Read applied migrations and enforce SHA256 integrity gate (OWASP A08-002).
+        _enforce_checksum_integrity(conn)
+        applied = _get_applied_migrations(conn)
+
+        available = _get_available_migrations()
+        pending = [(num, path) for num, path in available if num not in applied]
+
+        if not pending:
+            _commit_if_in_transaction(conn)
+            return
+
+        if SCHEMA_STABLE and not _ALLOW_UNSTABLE_CTX.get() and any(num > SCHEMA_VERSION for num, _ in pending):
+            offending = sorted({num for num, _ in pending if num > SCHEMA_VERSION})
+            raise RuntimeError(
+                f"Schema is locked at v{SCHEMA_VERSION} (SCHEMA_STABLE=True). "
+                f"Cannot apply migration(s) > {SCHEMA_VERSION}: {offending}. "
+                "Set SCHEMA_STABLE = False in migration_runner.py to add new migrations."
+            )
+
+        # Commit any pending setup/backfill transaction (e.g. _backfill_empty_checksums)
+        # so SQLite honors PRAGMA foreign_keys = OFF.
+        _commit_if_in_transaction(conn)
         try:
-            # NOTE (M49): PRAGMA foreign_keys = OFF inside a transaction is a
-            # no-op in SQLite. To truly disable FK enforcement, the
-            # pragma must be set outside an active transaction.
-            if not getattr(conn, "in_transaction", False):
-                try:
-                    conn.execute("PRAGMA foreign_keys = OFF")
-                except Exception:
-                    pass
+            _disable_foreign_keys(conn, context="run_migrations")
             deferred: set[int] = set()  # migrations with forward-ref failures
+            allow_deferred = os.getenv("MEMORY_ALLOW_DEFERRED_MIGRATIONS") == "1"
+            checksums = _get_checksums(conn)
+            ver_row = conn.execute(
+                "SELECT version FROM schema_version WHERE id=1"
+            ).fetchone()
+            current_version = int(ver_row[0]) if ver_row and ver_row[0] is not None else 0
+            any_applied = False
             for num, path in pending:
                 logger.info("Applying migration %03d: %s", num, path.name)
                 statements = _parse_sql_file(path)
-                with conn:
+                file_checksum = hashlib.sha256(path.read_bytes()).hexdigest()
+                was_deferred = False
+                next_checksums = dict(checksums)
+                next_version = max(current_version, min(SCHEMA_VERSION, num))
+                with _migration_savepoint(conn, f"ami_mig_up_{num}"):
                     max_passes = max(len(statements), 1)
                     remaining_statements = list(statements)
                     for pass_idx in range(max_passes):
@@ -634,7 +891,8 @@ def run_migrations(conn: AnyConnection, dry_run: bool = False) -> None:
                             break
 
                     if remaining_statements:
-                        if os.getenv("MEMORY_ALLOW_DEFERRED_MIGRATIONS") == "1":
+                        if allow_deferred:
+                            was_deferred = True
                             deferred.add(num)
                             logger.warning(
                                 "Migration %03d statement deferred (forward-ref: %d statement(s) unresolved)",
@@ -648,34 +906,33 @@ def run_migrations(conn: AnyConnection, dry_run: bool = False) -> None:
                                 + "\n".join(f"  - {s}" for s in remaining_statements)
                                 + "\nEnsure all referenced tables and columns exist in prior migrations or 000_base_schema.sql."
                             )
+                    else:
+                        # Persist version and checksum atomically with this migration's DDL.
+                        next_checksums[str(num)] = file_checksum
+                        conn.execute(
+                            "CREATE TABLE IF NOT EXISTS schema_version ("
+                            "  id INTEGER PRIMARY KEY CHECK (id = 1),"
+                            "  version INTEGER NOT NULL"
+                            ")"
+                        )
+                        _ensure_checksums_column(conn)
+                        conn.execute(
+                            "INSERT OR REPLACE INTO schema_version (id, version, checksums) VALUES (1, ?, ?)",
+                            (next_version, json.dumps(next_checksums)),
+                        )
 
-            if deferred and os.getenv("MEMORY_ALLOW_DEFERRED_MIGRATIONS") != "1":
+                if not was_deferred:
+                    checksums = next_checksums
+                    current_version = next_version
+                    any_applied = True
+
+            if deferred and not allow_deferred:
                 raise RuntimeError(
                     f"Migration execution finished with {len(deferred)} unresolved deferred migration(s): {sorted(deferred)}. "
                     "Refusing to update schema_version. Set MEMORY_ALLOW_DEFERRED_MIGRATIONS=1 to override."
                 )
 
-            # Build checksums for newly applied migrations, then write
-            # version + checksums to schema_version. Exclude deferred
-            # and unattempted migrations so they re-run on next startup.
-            applied = {num for num, _ in pending} - deferred
-            checksums = _get_checksums(conn)
-            for num, path in pending:
-                if num not in deferred:
-                    checksums[str(num)] = hashlib.sha256(path.read_bytes()).hexdigest()
-
-            if applied:
-                highest_applied = max(applied)
-                if deferred:
-                    target_version = highest_applied
-                else:
-                    max_pending = max((num for num, _ in pending), default=SCHEMA_VERSION)
-                    target_version = min(SCHEMA_VERSION, max_pending)
-                with conn:
-                    conn.execute(
-                        "INSERT OR REPLACE INTO schema_version (id, version, checksums) VALUES (1, ?, ?)",
-                        (target_version, json.dumps(checksums)),
-                    )
+            if any_applied:
                 try:
                     from save.pipeline import clear_pragma_cache
 
@@ -715,10 +972,7 @@ def run_migrations(conn: AnyConnection, dry_run: bool = False) -> None:
             logger.error("Migration failed: %s", e)
             raise
         finally:
-            try:
-                conn.execute("PRAGMA foreign_keys = ON")
-            except Exception as e:
-                logger.warning("run_migrations failed: %s", e)
+            _enable_foreign_keys(conn, context="run_migrations")
 
 
 def migrate_down(conn: AnyConnection, target_version: int, dry_run: bool = False) -> None:
@@ -726,8 +980,9 @@ def migrate_down(conn: AnyConnection, target_version: int, dry_run: bool = False
 
     Applies down-migrations in reverse order (highest to lowest) for
     all migrations that are > target_version and have a corresponding
-    .down.sql file.  Updates schema_version to target_version on
-    success.  Wraps the whole sequence in a transaction.
+    .down.sql file. Acquires ``_migration_lock(conn)``, commits each
+    down-migration together with its updated ``schema_version`` and
+    checksums atomically, and runs post-rollback ``PRAGMA foreign_key_check``.
     """
     # Ensure schema_version table exists
     conn.execute(
@@ -740,14 +995,8 @@ def migrate_down(conn: AnyConnection, target_version: int, dry_run: bool = False
 
     applied = _get_applied_migrations(conn)
     down_migrations = _get_down_migrations()
-    # Build a map for quick lookup
     down_map = {num: path for num, path in down_migrations}
 
-    # Determine which migrations to roll back.
-    # Use >= when target_version < 0 (roll back everything including base).
-    # Use > for all other cases, EXCEPT target_version == 0 where we also
-    # include migration 0 itself (the base schema) so a "rollback to 0"
-    # truly means "undo all migrations including the base tables".
     to_rollback = sorted(
         [
             num
@@ -776,52 +1025,80 @@ def migrate_down(conn: AnyConnection, target_version: int, dry_run: bool = False
         logger.info("  schema_version would regress to %d", target_version)
         return
 
-    try:
-        # NOTE (M49): PRAGMA foreign_keys = OFF inside a transaction is a
-        # no-op in SQLite.  See run_migrations() for details.
+    with _migration_lock(conn):
+        # Commit any pending setup transaction so SQLite honors PRAGMA foreign_keys = OFF.
+        _commit_if_in_transaction(conn)
         try:
-            conn.execute("PRAGMA foreign_keys = OFF")
-        except Exception:
-            pass
-        with conn:
-            for num in to_rollback:
+            _disable_foreign_keys(conn, context="migrate_down")
+            # Re-read applied/checksums under lock to avoid stale snapshots.
+            applied = _get_applied_migrations(conn)
+            to_rollback = sorted(
+                [
+                    num
+                    for num in applied
+                    if (num > target_version or (target_version == 0 and num == 0))
+                    and num in down_map
+                ],
+                reverse=True,
+            )
+            if not to_rollback:
+                return
+
+            checksums = _get_checksums(conn)
+            for idx, num in enumerate(to_rollback):
                 path = down_map[num]
                 logger.info("Applying down-migration %03d: %s", num, path.name)
                 statements = _parse_sql_file(path)
-                for stmt in statements:
-                    conn.execute(stmt)
+                next_checksums = dict(checksums)
+                next_checksums.pop(str(num), None)
+                if idx == len(to_rollback) - 1:
+                    step_version = target_version
+                else:
+                    step_version = max(target_version, max(0, num - 1))
+                with _migration_savepoint(conn, f"ami_mig_down_{num}"):
+                    for stmt in statements:
+                        conn.execute(stmt)
 
-            # Remove checksums for rolled-back migrations, then write
-            # version + checksums to schema_version.  Recreate the table
-            # if a down-migration (e.g. 001) dropped it.
-            conn.execute(
-                "CREATE TABLE IF NOT EXISTS schema_version ("
-                "  id INTEGER PRIMARY KEY CHECK (id = 1),"
-                "  version INTEGER NOT NULL"
-                ")"
-            )
-            _ensure_checksums_column(conn)
-            checksums = _get_checksums(conn)
-            for num in to_rollback:
-                checksums.pop(str(num), None)
-            conn.execute(
-                "INSERT OR REPLACE INTO schema_version (id, version, checksums) VALUES (1, ?, ?)",
-                (target_version, json.dumps(checksums)),
-            )
-        try:
-            from save.pipeline import clear_pragma_cache
+                    # Recreate schema_version if a down-migration (e.g. 001) dropped it.
+                    conn.execute(
+                        "CREATE TABLE IF NOT EXISTS schema_version ("
+                        "  id INTEGER PRIMARY KEY CHECK (id = 1),"
+                        "  version INTEGER NOT NULL"
+                        ")"
+                    )
+                    _ensure_checksums_column(conn)
+                    conn.execute(
+                        "INSERT OR REPLACE INTO schema_version (id, version, checksums) VALUES (1, ?, ?)",
+                        (step_version, json.dumps(next_checksums)),
+                    )
+                checksums = next_checksums
 
-            clear_pragma_cache()
-        except Exception as exc:
-            logger.debug("clear_pragma_cache after migrate_down skipped: %s", exc)
-    except Exception as e:
-        logger.error("Down-migration failed: %s", e)
-        raise
-    finally:
-        try:
-            conn.execute("PRAGMA foreign_keys = ON")
+            try:
+                from save.pipeline import clear_pragma_cache
+
+                clear_pragma_cache()
+            except Exception as exc:
+                logger.debug("clear_pragma_cache after migrate_down skipped: %s", exc)
+
+            # Post-rollback integrity audit: verify foreign key integrity.
+            try:
+                fk_errors = conn.execute("PRAGMA foreign_key_check").fetchall()
+                if fk_errors:
+                    logger.error(
+                        "Post-rollback foreign_key_check detected %d violation(s): %s",
+                        len(fk_errors),
+                        fk_errors,
+                    )
+                    raise RuntimeError(
+                        f"Post-rollback integrity check FAILED: {len(fk_errors)} foreign key violation(s) detected: {fk_errors[:5]}"
+                    )
+            except sqlite3.OperationalError:
+                pass
         except Exception as e:
-            logger.warning("migrate_down failed: %s", e)
+            logger.error("Down-migration failed: %s", e)
+            raise
+        finally:
+            _enable_foreign_keys(conn, context="migrate_down")
 
 
 if __name__ == "__main__":

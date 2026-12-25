@@ -21,6 +21,55 @@ from typing import Any, Callable, Optional, Union, cast
 logger = logging.getLogger(__name__)
 
 
+def _leading_sql_keyword(sql: str) -> str:
+    """Return the uppercased first SQL keyword, skipping whitespace, comments, and leading ';'."""
+    s = sql.lstrip()
+    while s:
+        if s.startswith("--"):
+            nl = s.find("\n")
+            s = s[nl + 1 :].lstrip() if nl != -1 else ""
+        elif s.startswith("/*"):
+            end = s.find("*/", 2)
+            s = s[end + 2 :].lstrip() if end != -1 else ""
+        elif s.startswith(";"):
+            s = s[1:].lstrip()
+        else:
+            break
+    if not s:
+        return ""
+    for i, ch in enumerate(s):
+        if ch.isspace() or ch in ("(", ";"):
+            return s[:i].upper()
+    return s.upper()
+
+
+def _is_rollback_to_savepoint(sql: str) -> bool:
+    """Return True for ``ROLLBACK [TRANSACTION] TO [SAVEPOINT] <name>``."""
+    s = sql.lstrip()
+    while s:
+        if s.startswith("--"):
+            nl = s.find("\n")
+            s = s[nl + 1 :].lstrip() if nl != -1 else ""
+        elif s.startswith("/*"):
+            end = s.find("*/", 2)
+            s = s[end + 2 :].lstrip() if end != -1 else ""
+        elif s.startswith(";"):
+            s = s[1:].lstrip()
+        else:
+            break
+    tokens = s.replace(";", " ").split()
+    if len(tokens) < 3 or tokens[0].upper() != "ROLLBACK":
+        return False
+    second = tokens[1].upper()
+    if second == "TO":
+        return True
+    return second == "TRANSACTION" and len(tokens) >= 4 and tokens[2].upper() == "TO"
+
+
+_NON_TXN_START_KEYWORDS = frozenset({"PRAGMA", "COMMIT", "END", "ROLLBACK", "RELEASE"})
+_TXN_END_KEYWORDS = frozenset({"COMMIT", "END", "ROLLBACK"})
+
+
 class _DummyCursor:
     """Lightweight cursor shim for custom row_factory callables (avoids :memory: DB)."""
 
@@ -206,20 +255,33 @@ class ProxyConnection:
 
         return get_include_global()
 
-    def execute(self, sql: str, params: Any = ()) -> ProxyCursor:
-        self._check_dead()
-        if sql.strip().upper().startswith("BEGIN"):
-            self._in_txn = True
-            return ProxyCursor(None, [], None, None)
-        self._cmd_queue.put(("execute", (sql, params), self._caller_include_global()))
-        timeout = float(os.environ.get("MEMORY_WRITE_QUEUE_RESP_TIMEOUT_S", "30.0"))
+    def _recv_resp(self, timeout: float) -> tuple[str, Any]:
         try:
-            status, res = self._resp_queue.get(timeout=timeout)
+            msg = self._resp_queue.get(timeout=timeout)
         except queue.Empty:
             raise sqlite3.OperationalError("Write queue response timeout")
+        if isinstance(msg, tuple) and len(msg) == 3:
+            status, res, in_txn = msg
+            self._in_txn = bool(in_txn)
+        else:
+            status, res = msg
+        return status, res
+
+    def execute(self, sql: str, params: Any = ()) -> ProxyCursor:
+        self._check_dead()
+        lead_kw = _leading_sql_keyword(sql)
+        if lead_kw == "BEGIN":
+            self._in_txn = True
+            return ProxyCursor(None, [], None, None)
+        caller_tid = threading.get_ident()
+        self._cmd_queue.put(("execute", (sql, params), self._caller_include_global(), caller_tid))
+        timeout = float(os.environ.get("MEMORY_WRITE_QUEUE_RESP_TIMEOUT_S", "30.0"))
+        status, res = self._recv_resp(timeout)
         if status == "error":
             raise res
-        self._in_txn = True
+        if lead_kw in _TXN_END_KEYWORDS and not _is_rollback_to_savepoint(sql):
+            if res is None:
+                self._in_txn = False
         lastrowid, rowcount, fetchall_data, description = res
         if self.row_factory and fetchall_data:
             if self.row_factory is sqlite3.Row and description:
@@ -235,15 +297,12 @@ class ProxyConnection:
 
     def executemany(self, sql: str, params_seq: Any) -> ProxyCursor:
         self._check_dead()
-        self._cmd_queue.put(("executemany", (sql, list(params_seq)), self._caller_include_global()))
+        caller_tid = threading.get_ident()
+        self._cmd_queue.put(("executemany", (sql, list(params_seq)), self._caller_include_global(), caller_tid))
         timeout = float(os.environ.get("MEMORY_WRITE_QUEUE_RESP_TIMEOUT_S", "30.0"))
-        try:
-            status, res = self._resp_queue.get(timeout=timeout)
-        except queue.Empty:
-            raise sqlite3.OperationalError("Write queue response timeout")
+        status, res = self._recv_resp(timeout)
         if status == "error":
             raise res
-        self._in_txn = True
         lastrowid, rowcount, _, description = res
         return ProxyCursor(description, [], lastrowid, rowcount)
 
@@ -254,15 +313,12 @@ class ProxyConnection:
         executing script statements. Take care when calling on an active session.
         """
         self._check_dead()
-        self._cmd_queue.put(("executescript", sql_script, self._caller_include_global()))
+        caller_tid = threading.get_ident()
+        self._cmd_queue.put(("executescript", sql_script, self._caller_include_global(), caller_tid))
         timeout = float(os.environ.get("MEMORY_WRITE_QUEUE_RESP_TIMEOUT_S", "30.0"))
-        try:
-            status, res = self._resp_queue.get(timeout=timeout)
-        except queue.Empty:
-            raise sqlite3.OperationalError("Write queue response timeout")
+        status, res = self._recv_resp(timeout)
         if status == "error":
             raise res
-        self._in_txn = True
         return self
 
     def create_function(
@@ -274,12 +330,10 @@ class ProxyConnection:
         deterministic: bool = False,
     ) -> None:
         self._check_dead()
-        self._cmd_queue.put(("create_function", (name, num_params, func, deterministic)))
+        caller_tid = threading.get_ident()
+        self._cmd_queue.put(("create_function", (name, num_params, func, deterministic), False, caller_tid))
         timeout = float(os.environ.get("MEMORY_WRITE_QUEUE_RESP_TIMEOUT_S", "30.0"))
-        try:
-            status, res = self._resp_queue.get(timeout=timeout)
-        except queue.Empty:
-            raise sqlite3.OperationalError("Write queue response timeout")
+        status, res = self._recv_resp(timeout)
         if status == "error":
             raise res
 
@@ -287,29 +341,23 @@ class ProxyConnection:
         if self._closed:
             return
         self._check_dead()
-        self._cmd_queue.put(("commit", None))
+        caller_tid = threading.get_ident()
+        self._cmd_queue.put(("commit", None, False, caller_tid))
         timeout = float(os.environ.get("MEMORY_WRITE_QUEUE_RESP_TIMEOUT_S", "30.0"))
-        try:
-            status, res = self._resp_queue.get(timeout=timeout)
-        except queue.Empty:
-            raise sqlite3.OperationalError("Write queue response timeout")
+        status, res = self._recv_resp(timeout)
         if status == "error":
             raise res
-        self._in_txn = False
 
     def rollback(self) -> None:
         if self._closed:
             return
         self._check_dead()
-        self._cmd_queue.put(("rollback", None))
+        caller_tid = threading.get_ident()
+        self._cmd_queue.put(("rollback", None, False, caller_tid))
         timeout = float(os.environ.get("MEMORY_WRITE_QUEUE_RESP_TIMEOUT_S", "30.0"))
-        try:
-            status, res = self._resp_queue.get(timeout=timeout)
-        except queue.Empty:
-            raise sqlite3.OperationalError("Write queue response timeout")
+        status, res = self._recv_resp(timeout)
         if status == "error":
             raise res
-        self._in_txn = False
 
     def close(self) -> None:
         if self._closed:
@@ -372,19 +420,26 @@ class SQLiteWriteQueue:
                 conn.execute("PRAGMA busy_timeout=30000")
                 conn.execute("PRAGMA foreign_keys=ON")
                 conn.execute("PRAGMA wal_autocheckpoint=500")
-                # Run schema setup and create tenant_id function for CRDT support
-                for _retry in range(3):
-                    try:
-                        from infra.db_migrations import run_schema_setup
-                        run_schema_setup(conn)
-                        break
-                    except sqlite3.OperationalError as _oe:
-                        if "locked" in str(_oe).lower() and _retry < 2:
-                            time.sleep(0.1 * (2 ** _retry))
-                        else:
+                # Run schema setup and create tenant_id function for CRDT support.
+                # Retry only transient SQLite lock contention; propagate
+                # non-transient migration/checksum/integrity errors.
+                try:
+                    for _retry in range(3):
+                        try:
+                            from infra.db_migrations import run_schema_setup
+                            run_schema_setup(conn)
                             break
+                        except sqlite3.OperationalError as _oe:
+                            if "locked" in str(_oe).lower() and _retry < 2:
+                                time.sleep(0.1 * (2 ** _retry))
+                                continue
+                            raise
+                except Exception:
+                    try:
+                        conn.close()
                     except Exception:
-                        break
+                        pass
+                    raise
                 t_id = os.environ.get("MEMORY_CRON_TENANT_ID") or os.environ.get("MEMORY_TENANT_ID") or "default"
                 try:
                     from infra.db import _setup_tenant_view
@@ -451,7 +506,8 @@ class SQLiteWriteQueue:
             session_id = next(self._session_counter)
         with self._pending_lock:
             self._pending_futures.add(future)
-        self._queue.put((Path(db_path), "session", (cmd_queue, resp_queue, session_id), future))
+        caller_tid = threading.get_ident()
+        self._queue.put((Path(db_path), "session", (cmd_queue, resp_queue, session_id, caller_tid), future))
         # Configurable timeout via environment variable (default 60s)
         session_timeout = (
             float(os.environ.get("MEMORY_WRITE_QUEUE_SESSION_TIMEOUT", "15.0"))
@@ -516,107 +572,172 @@ class SQLiteWriteQueue:
 
             db_path, task_type, payload, future = task
             try:
-                from infra.db_path_flock import db_path_flock
+                from infra.db_path_flock import (
+                    acquire_db_path_flock,
+                    db_path_flock,
+                    delegated_flock_owner,
+                    release_db_path_flock,
+                )
 
                 if task_type == "session":
-                    if len(payload) == 3:
+                    session_caller_tid: int | None = None
+                    if len(payload) == 4:
+                        cmd_queue, resp_queue, session_id, session_caller_tid = payload
+                    elif len(payload) == 3:
                         cmd_queue, resp_queue, session_id = payload
                     else:
                         cmd_queue, resp_queue = payload
                         session_id = id(cmd_queue)
+                    with delegated_flock_owner(session_caller_tid):
+                        with db_path_flock(db_path):
+                            conn = self._get_or_create_session_conn(session_id, db_path)
                     self._session_cmd_queues[session_id] = cmd_queue
-                    with db_path_flock(db_path):
-                        conn = self._get_or_create_session_conn(session_id, db_path)
                     try:
                         if not future.done():
                             future.set_result(True)
                     except Exception as e:
                         if not future.done():
                             future.set_exception(e)
+                        self._close_session(session_id)
                         self._session_cmd_queues.pop(session_id, None)
                         continue
 
+                    # Hold db_path_flock continuously from BEGIN IMMEDIATE (or
+                    # transaction start) through commit/rollback/close so lock
+                    # order remains file-lock-first, then DB transaction (Rule 9).
+                    # Record exact token and owner tid so interleaved/delegated
+                    # acquires never corrupt release ordering.
+                    txn_flock_held = False
+                    txn_flock_token: str | None = None
+                    txn_flock_owner: int | None = None
+
+                    def _acquire_txn_flock(owner_tid: int | None) -> None:
+                        nonlocal txn_flock_held, txn_flock_token, txn_flock_owner
+                        if not txn_flock_held:
+                            txn_flock_token = acquire_db_path_flock(
+                                db_path,
+                                owner_tid=owner_tid,
+                                delegate_tid=owner_tid,
+                            )
+                            txn_flock_owner = owner_tid
+                            txn_flock_held = True
+
+                    def _release_txn_flock() -> None:
+                        nonlocal txn_flock_held, txn_flock_token, txn_flock_owner
+                        if txn_flock_held:
+                            tok = txn_flock_token
+                            owner = txn_flock_owner
+                            txn_flock_held = False
+                            txn_flock_token = None
+                            txn_flock_owner = None
+                            release_db_path_flock(db_path, token=tok, owner_tid=owner)
+
                     idle_timeout_env = float(os.environ.get("MEMORY_WRITE_QUEUE_IDLE_S", "300.0"))
                     idle_deadline = time.time() + idle_timeout_env
-                    while True:
-                        if self._shutdown.is_set():
-                            with db_path_flock(db_path):
-                                if conn.in_transaction:
-                                    try:
-                                        conn.rollback()
-                                    except Exception:
-                                        pass
-                                self._close_session(session_id)
-                            self._session_cmd_queues.pop(session_id, None)
-                            try:
-                                resp_queue.put_nowait(("error", sqlite3.OperationalError("Write queue shutting down")))
-                            except Exception:
-                                pass
-                            break
-                        remaining = idle_deadline - time.time()
-                        if remaining <= 0:
-                            with db_path_flock(db_path):
-                                if conn.in_transaction:
-                                    try:
-                                        conn.rollback()
-                                    except Exception:
-                                        pass
-                                self._close_session(session_id)
-                            self._session_cmd_queues.pop(session_id, None)
-                            break
-                        try:
-                            cmd = cmd_queue.get(timeout=min(0.5, max(remaining, 0.1)))
-                        except queue.Empty:
-                            continue
-
-                        idle_deadline = time.time() + idle_timeout_env
-
-                        if cmd is None:
-                            with db_path_flock(db_path):
+                    try:
+                        while True:
+                            if self._shutdown.is_set():
                                 try:
-                                    conn.commit()
+                                    if conn.in_transaction:
+                                        try:
+                                            conn.rollback()
+                                        except Exception:
+                                            pass
+                                    self._close_session(session_id)
+                                finally:
+                                    _release_txn_flock()
+                                try:
+                                    resp_queue.put_nowait(("error", sqlite3.OperationalError("Write queue shutting down"), False))
                                 except Exception:
+                                    pass
+                                break
+                            remaining = idle_deadline - time.time()
+                            if remaining <= 0:
+                                try:
+                                    if conn.in_transaction:
+                                        try:
+                                            conn.rollback()
+                                        except Exception:
+                                            pass
+                                    self._close_session(session_id)
+                                finally:
+                                    _release_txn_flock()
+                                break
+                            try:
+                                cmd = cmd_queue.get(timeout=min(0.5, max(remaining, 0.1)))
+                            except queue.Empty:
+                                continue
+
+                            idle_deadline = time.time() + idle_timeout_env
+
+                            if cmd is None:
+                                try:
                                     try:
-                                        conn.rollback()
+                                        if conn.in_transaction:
+                                            conn.commit()
                                     except Exception:
-                                        pass
-                                self._close_session(session_id)
-                            self._session_cmd_queues.pop(session_id, None)
-                            try:
-                                resp_queue.put(("success", None), timeout=1.0)
-                            except Exception:
-                                pass
-                            break
+                                        try:
+                                            conn.rollback()
+                                        except Exception:
+                                            pass
+                                    self._close_session(session_id)
+                                finally:
+                                    _release_txn_flock()
+                                try:
+                                    resp_queue.put(("success", None, False), timeout=1.0)
+                                except Exception:
+                                    pass
+                                break
 
-                        if len(cmd) == 3:
-                            action, act_payload, req_include_global = cmd
-                        else:
-                            action, act_payload = cmd
-                            req_include_global = False
-                        with db_path_flock(db_path):
-                            try:
-                                if action in ("execute", "executemany", "executescript"):
-                                    from infra.db import get_include_global, set_include_global
+                            cmd_caller_tid: int | None = None
+                            if len(cmd) == 4:
+                                action, act_payload, req_include_global, cmd_caller_tid = cmd
+                            elif len(cmd) == 3:
+                                action, act_payload, req_include_global = cmd
+                            else:
+                                action, act_payload = cmd
+                                req_include_global = False
 
-                                    prev_include_global = get_include_global()
-                                    set_include_global(bool(req_include_global))
-                                    try:
-                                        if action == "execute":
-                                            sql, params = act_payload
-                                            if not conn.in_transaction and not sql.strip().upper().startswith("BEGIN"):
-                                                for _retry in range(5):
-                                                    try:
-                                                        conn.execute("BEGIN IMMEDIATE")
-                                                        break
-                                                    except sqlite3.OperationalError as _oe:
-                                                        if "locked" in str(_oe).lower() and _retry < 4:
-                                                            time.sleep(0.05 * (2 ** _retry))
-                                                        else:
-                                                            raise
-                                            cursor = conn.execute(sql, params)
-                                            res_rows = cursor.fetchall()
-                                            resp_queue.put(
-                                                (
+                            try:
+                                with delegated_flock_owner(cmd_caller_tid):
+                                    if action in ("execute", "executemany", "executescript"):
+                                        from infra.db import get_include_global, set_include_global
+
+                                        prev_include_global = get_include_global()
+                                        set_include_global(bool(req_include_global))
+                                        pending_resp: tuple[str, Any, bool] | None = None
+                                        try:
+                                            if action == "execute":
+                                                sql, params = act_payload
+                                                lead_kw = _leading_sql_keyword(sql)
+                                                is_pragma = lead_kw == "PRAGMA"
+                                                if is_pragma:
+                                                    # Do NOT open BEGIN IMMEDIATE for PRAGMA
+                                                    # statements (SQLite ignores PRAGMA
+                                                    # foreign_keys = OFF inside a transaction).
+                                                    if txn_flock_held:
+                                                        cursor = conn.execute(sql, params)
+                                                        res_rows = cursor.fetchall()
+                                                    else:
+                                                        with db_path_flock(db_path):
+                                                            cursor = conn.execute(sql, params)
+                                                            res_rows = cursor.fetchall()
+                                                else:
+                                                    if not conn.in_transaction and lead_kw not in _NON_TXN_START_KEYWORDS:
+                                                        _acquire_txn_flock(cmd_caller_tid)
+                                                        if lead_kw != "BEGIN":
+                                                            for _retry in range(5):
+                                                                try:
+                                                                    conn.execute("BEGIN IMMEDIATE")
+                                                                    break
+                                                                except sqlite3.OperationalError as _oe:
+                                                                    if "locked" in str(_oe).lower() and _retry < 4:
+                                                                        time.sleep(0.05 * (2 ** _retry))
+                                                                    else:
+                                                                        raise
+                                                    cursor = conn.execute(sql, params)
+                                                    res_rows = cursor.fetchall()
+                                                pending_resp = (
                                                     "success",
                                                     (
                                                         cursor.lastrowid,
@@ -624,15 +745,24 @@ class SQLiteWriteQueue:
                                                         res_rows,
                                                         cursor.description,
                                                     ),
+                                                    bool(conn.in_transaction),
                                                 )
-                                            )
-                                        elif action == "executemany":
-                                            sql, params_seq = act_payload
-                                            if not conn.in_transaction and not sql.strip().upper().startswith("BEGIN"):
-                                                conn.execute("BEGIN IMMEDIATE")
-                                            cursor = conn.executemany(sql, params_seq)
-                                            resp_queue.put(
-                                                (
+                                            elif action == "executemany":
+                                                sql, params_seq = act_payload
+                                                lead_kw = _leading_sql_keyword(sql)
+                                                if not conn.in_transaction and lead_kw != "BEGIN":
+                                                    _acquire_txn_flock(cmd_caller_tid)
+                                                    for _retry in range(5):
+                                                        try:
+                                                            conn.execute("BEGIN IMMEDIATE")
+                                                            break
+                                                        except sqlite3.OperationalError as _oe:
+                                                            if "locked" in str(_oe).lower() and _retry < 4:
+                                                                time.sleep(0.05 * (2 ** _retry))
+                                                            else:
+                                                                raise
+                                                cursor = conn.executemany(sql, params_seq)
+                                                pending_resp = (
                                                     "success",
                                                     (
                                                         cursor.lastrowid,
@@ -640,45 +770,77 @@ class SQLiteWriteQueue:
                                                         [],
                                                         cursor.description,
                                                     ),
+                                                    bool(conn.in_transaction),
                                                 )
-                                            )
-                                        else:
-                                            sql_script = act_payload
-                                            conn.executescript(sql_script)
-                                            resp_queue.put(("success", (None, None, [], None)))
-                                    finally:
-                                        set_include_global(prev_include_global)
-                                elif action == "create_function":
-                                    fn_name, num_params, fn_cb, deterministic = act_payload
-                                    conn.create_function(
-                                        fn_name,
-                                        num_params,
-                                        fn_cb,
-                                        deterministic=deterministic,
-                                    )
-                                    resp_queue.put(("success", None))
-                                elif action == "commit":
-                                    if conn.in_transaction:
-                                        conn.commit()
-                                    resp_queue.put(("success", None))
-                                elif action == "rollback":
-                                    if conn.in_transaction:
-                                        conn.rollback()
-                                    resp_queue.put(("success", None))
-                                elif action == "close":
-                                    if conn.in_transaction:
+                                            else:
+                                                sql_script = act_payload
+                                                _acquire_txn_flock(cmd_caller_tid)
+                                                conn.executescript(sql_script)
+                                                pending_resp = (
+                                                    "success",
+                                                    (None, None, [], None),
+                                                    bool(conn.in_transaction),
+                                                )
+                                        finally:
+                                            set_include_global(prev_include_global)
+                                            if not conn.in_transaction:
+                                                _release_txn_flock()
+                                        if pending_resp is not None:
+                                            resp_queue.put(pending_resp)
+                                    elif action == "create_function":
+                                        fn_name, num_params, fn_cb, deterministic = act_payload
+                                        conn.create_function(
+                                            fn_name,
+                                            num_params,
+                                            fn_cb,
+                                            deterministic=deterministic,
+                                        )
+                                        resp_queue.put(("success", None, bool(conn.in_transaction)))
+                                    elif action == "commit":
                                         try:
-                                            conn.commit()
-                                        except Exception:
-                                            try:
+                                            if conn.in_transaction:
+                                                conn.commit()
+                                        finally:
+                                            if not conn.in_transaction:
+                                                _release_txn_flock()
+                                        resp_queue.put(("success", None, bool(conn.in_transaction)))
+                                    elif action == "rollback":
+                                        try:
+                                            if conn.in_transaction:
                                                 conn.rollback()
-                                            except Exception:
-                                                pass
-                                    self._close_session(session_id)
-                                    resp_queue.put(("success", None))
-                                    break
+                                        finally:
+                                            if not conn.in_transaction:
+                                                _release_txn_flock()
+                                        resp_queue.put(("success", None, bool(conn.in_transaction)))
+                                    elif action == "close":
+                                        try:
+                                            if conn.in_transaction:
+                                                try:
+                                                    conn.commit()
+                                                except Exception:
+                                                    try:
+                                                        conn.rollback()
+                                                    except Exception:
+                                                        pass
+                                            self._close_session(session_id)
+                                        finally:
+                                            _release_txn_flock()
+                                        resp_queue.put(("success", None, False))
+                                        break
                             except Exception as q_exc:
-                                resp_queue.put(("error", q_exc))
+                                in_txn = False
+                                try:
+                                    in_txn = bool(conn.in_transaction)
+                                except Exception:
+                                    in_txn = False
+                                if not in_txn:
+                                    _release_txn_flock()
+                                resp_queue.put(("error", q_exc, in_txn))
+                    finally:
+                        self._session_cmd_queues.pop(session_id, None)
+                        _release_txn_flock()
+                        if session_id in self._sessions:
+                            self._close_session(session_id)
 
                 else:
                     lock_ctx = db_path_flock(db_path)

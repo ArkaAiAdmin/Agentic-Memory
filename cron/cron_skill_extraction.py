@@ -74,9 +74,14 @@ def _existing_skill_hashes(conn: AnyConnection) -> dict:
     the memory_extract_skills MCP tool whose connection comes from
     the pool with no row_factory configured).
     """
-    rows = conn.execute(
-        "SELECT id, content_hash, updated_at FROM memory_skills WHERE content_hash IS NOT NULL"
-    ).fetchall()
+    try:
+        rows = conn.execute(
+            "SELECT id, content_hash, updated_at FROM memory_skills WHERE content_hash IS NOT NULL"
+        ).fetchall()
+    except sqlite3.OperationalError as e:
+        if "no such table" in str(e).lower():
+            return {}
+        raise
     return {r[1]: (r[0], r[2]) for r in rows}
 
 
@@ -135,7 +140,8 @@ def run_extraction(
     P0 fix #5: passes the memory's category to ``is_skill_worthy`` so
     the lower-threshold detector can apply the per-category bias.
     """
-    ensure_skill_schema(conn)  # safety net; migration is canonical
+    if not dry_run:
+        ensure_skill_schema(conn)  # safety net; migration is canonical
     try:
         db_cnt_row = conn.execute("SELECT COUNT(*) FROM memory_skills").fetchone()
         db_cnt = db_cnt_row[0] if db_cnt_row else 0
