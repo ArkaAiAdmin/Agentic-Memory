@@ -36,6 +36,7 @@ __all__ = [
     "cleanup_memory_relations",
     "remove_kg_relations_for_note",
     "remove_backlinks_for_note",
+    "remove_backlinks_selective",
     "remove_chunks_and_embeddings_for_note",
 ]
 
@@ -107,6 +108,74 @@ def remove_backlinks_for_note(
         return 0
     deleted = cur.rowcount if cur.rowcount is not None else 0
     return int(deleted)
+
+
+def remove_backlinks_selective(
+    conn: AnyConnection,
+    note_id: str,
+    preserve_targets: set,
+    tenant_id: str | None = None,
+) -> int:
+    """Delete backlinks for *note_id* whose ``target_id`` is not in *preserve_targets*.
+
+    Used during UPDATE-style saga rollback so pre-existing backlinks survive
+    while newly inserted backlinks written during the failed saga are removed
+    (Rule 14).
+    """
+    if not preserve_targets:
+        return remove_backlinks_for_note(conn, note_id, tenant_id=tenant_id)
+    if not _table_exists(conn, "backlinks"):
+        return 0
+    slug = note_id.split("/", 1)[1] if "/" in note_id else note_id
+    has_tenant = tenant_id is not None and _has_column(conn, "backlinks", "tenant_id")
+    try:
+        sel_sql = "SELECT source_id, target_id FROM backlinks WHERE source_id IN (?, ?)"
+        sel_params: list[object] = [note_id, slug]
+        if has_tenant:
+            sel_sql += " AND tenant_id = ?"
+            sel_params.append(tenant_id)
+        rows = conn.execute(sel_sql, sel_params).fetchall()
+    except sqlite3.OperationalError as exc:
+        logger.warning("remove_backlinks_selective(%s) select: %r", note_id, exc)
+        return 0
+
+    to_delete_by_source: dict[str, list[str]] = {}
+    null_sources: set[str] = set()
+    for src, tgt in rows:
+        if tgt not in preserve_targets:
+            src_key = str(src)
+            if tgt is None:
+                null_sources.add(src_key)
+            else:
+                to_delete_by_source.setdefault(src_key, []).append(str(tgt))
+
+    deleted = 0
+    for src in null_sources:
+        del_sql = "DELETE FROM backlinks WHERE source_id = ? AND target_id IS NULL"
+        del_params: list[object] = [src]
+        if has_tenant:
+            del_sql += " AND tenant_id = ?"
+            del_params.append(tenant_id)
+        try:
+            cur = conn.execute(del_sql, del_params)
+            deleted += int(cur.rowcount or 0)
+        except sqlite3.OperationalError as exc:
+            logger.warning("remove_backlinks_selective(%s) delete null: %r", note_id, exc)
+
+    for src, targets in to_delete_by_source.items():
+        for chunk in _iter_chunks(targets, 900):
+            ph = ",".join("?" for _ in chunk)
+            del_sql = f"DELETE FROM backlinks WHERE source_id = ? AND target_id IN ({ph})"
+            del_params = [src, *chunk]
+            if has_tenant:
+                del_sql += " AND tenant_id = ?"
+                del_params.append(tenant_id)
+            try:
+                cur = conn.execute(del_sql, del_params)
+                deleted += int(cur.rowcount or 0)
+            except sqlite3.OperationalError as exc:
+                logger.warning("remove_backlinks_selective(%s) delete: %r", note_id, exc)
+    return deleted
 
 
 def _iter_chunks(items: list | set | tuple, size: int = 900):
@@ -412,6 +481,7 @@ def remove_kg_facts_selective(
     note_id: str,
     preserve_ids: set,
     tenant_id: str | None = None,
+    preserve_backlink_targets: set | None = None,
 ) -> dict[str, int]:
     """Remove kg_facts for note_id, preserving rows whose IDs are in preserve_ids.
 
@@ -479,13 +549,20 @@ def remove_kg_facts_selective(
         logger.warning("remove_kg_facts_selective(%s): %r", note_id, exc)
 
     # UPDATE-style saga rollback: note still survives when preserve_ids is non-empty,
-    # so keep its memory-typed entity, edges, and backlinks intact (only drop new facts).
+    # so keep its memory-typed entity, edges, and pre-existing backlinks intact.
+    # When preserve_backlink_targets is explicitly provided (saga UPDATE rollback),
+    # still drop newly added backlinks that were not in the pre-update snapshot.
     if preserve_ids:
         counts["kg_edges"] = 0
         counts["kg_entities"] = 0
         counts["kg_entity_crdt_append"] = 0
         counts["kg_edge_crdt_append"] = 0
-        counts["backlinks"] = 0
+        if preserve_backlink_targets is not None:
+            counts["backlinks"] = remove_backlinks_selective(
+                conn, note_id, preserve_backlink_targets, tenant_id=tenant_id
+            )
+        else:
+            counts["backlinks"] = 0
         return counts
 
     # Collect memory-typed entities before deleting CRDT append rows or entities.
@@ -541,7 +618,12 @@ def remove_kg_facts_selective(
             except Exception as exc:
                 logger.warning("remove_kg_facts_selective(%s) kg_entities: %r", note_id, exc)
 
-    counts["backlinks"] = remove_backlinks_for_note(conn, note_id, tenant_id=tenant_id)
+    if preserve_backlink_targets is not None:
+        counts["backlinks"] = remove_backlinks_selective(
+            conn, note_id, preserve_backlink_targets, tenant_id=tenant_id
+        )
+    else:
+        counts["backlinks"] = remove_backlinks_for_note(conn, note_id, tenant_id=tenant_id)
     return counts
 
 

@@ -849,6 +849,7 @@ class _SaveMemoryParams:
     pre_existing_chunk_ids: set = field(default_factory=set)
     pre_existing_embedding_ids: set = field(default_factory=set)
     pre_existing_kg_fact_ids: set = field(default_factory=set)
+    pre_existing_backlink_targets: Optional[set] = None
     # Sprint 1.1 hardening: full pre-image of the memories row so an
     # UPDATE rollback restores every column, not just content/tags.
     initial_row: Optional[dict] = None
@@ -922,6 +923,8 @@ def _cleanup_dependent_rows(
     preserve_chunk_ids: Optional[set] = None,
     preserve_embedding_ids: Optional[set] = None,
     preserve_kg_fact_ids: Optional[set] = None,
+    preserve_backlink_targets: Optional[set] = None,
+    tenant_id: Optional[str] = None,
 ) -> None:
     """Best-effort cleanup of kg_facts / kg_edges / backlinks rows for *note_id*.
 
@@ -959,9 +962,15 @@ def _cleanup_dependent_rows(
     # Actual cleanup operations (best-effort per-operation)
     try:
         if preserve_kg_fact_ids is not None:
-            fns["remove_kg_facts_selective"](conn, note_id, preserve_kg_fact_ids)
+            fns["remove_kg_facts_selective"](
+                conn,
+                note_id,
+                preserve_kg_fact_ids,
+                tenant_id=tenant_id,
+                preserve_backlink_targets=preserve_backlink_targets,
+            )
         else:
-            fns["cleanup_memory_relations"](conn, note_id)
+            fns["cleanup_memory_relations"](conn, note_id, tenant_id=tenant_id)
     except Exception as exc:
         logger.warning("saga undo: cleanup_memory_relations for %s: %r", note_id, exc)
 
@@ -1160,7 +1169,9 @@ def _build_save_memory_steps(
     pre_existing_chunk_ids = set()
     pre_existing_embedding_ids = set()
     pre_existing_kg_fact_ids = set()
+    pre_existing_backlink_targets: Optional[set] = None
     if pre_existing is not None:
+        pre_existing_backlink_targets = set()
         try:
             rows = conn.execute(
                 "SELECT id FROM memory_chunks WHERE parent_id = ?", (note_id,)
@@ -1182,6 +1193,24 @@ def _build_save_memory_steps(
             pre_existing_kg_fact_ids = {r[0] for r in rows}
         except Exception:
             pass
+        try:
+            slug = note_id.split("/", 1)[1] if "/" in note_id else note_id
+            bl_cols = {r[1] for r in conn.execute("PRAGMA table_info(backlinks)").fetchall()}
+            if "tenant_id" in bl_cols:
+                rows = conn.execute(
+                    "SELECT target_id FROM backlinks WHERE source_id IN (?, ?) AND tenant_id = ?",
+                    (note_id, slug, tenant_id),
+                ).fetchall()
+            elif bl_cols:
+                rows = conn.execute(
+                    "SELECT target_id FROM backlinks WHERE source_id IN (?, ?)",
+                    (note_id, slug),
+                ).fetchall()
+            else:
+                rows = []
+            pre_existing_backlink_targets = {r[0] for r in rows}
+        except Exception:
+            pre_existing_backlink_targets = set()
 
     params = _SaveMemoryParams(
         note_id=note_id,
@@ -1195,6 +1224,7 @@ def _build_save_memory_steps(
         pre_existing_chunk_ids=pre_existing_chunk_ids,
         pre_existing_embedding_ids=pre_existing_embedding_ids,
         pre_existing_kg_fact_ids=pre_existing_kg_fact_ids,
+        pre_existing_backlink_targets=pre_existing_backlink_targets,
         initial_row=_capture_full_row(conn, note_id) if pre_existing is not None else None,
         tenant_id=tenant_id,
     )
@@ -1225,6 +1255,8 @@ def _build_save_memory_steps(
                 preserve_chunk_ids=params.pre_existing_chunk_ids,
                 preserve_embedding_ids=params.pre_existing_embedding_ids,
                 preserve_kg_fact_ids=params.pre_existing_kg_fact_ids,
+                preserve_backlink_targets=params.pre_existing_backlink_targets,
+                tenant_id=params.tenant_id,
             )
         else:
             _delete_memory_row(params.conn, params.note_id, params.tenant_id)
@@ -1232,7 +1264,9 @@ def _build_save_memory_steps(
             # between the INSERT and the failure point.  Without this
             # the saga rollback would leave orphan kg_facts / kg_edges
             # / backlinks rows.
-            _cleanup_dependent_rows(params.conn, params.note_id)
+            _cleanup_dependent_rows(
+                params.conn, params.note_id, tenant_id=params.tenant_id
+            )
 
     def _do_vec_key() -> int:
         # The user-supplied callable is responsible for picking a

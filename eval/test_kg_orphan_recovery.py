@@ -369,11 +369,12 @@ class TestSagaRollbackCleansOrphans(_KgTestBase):
         )
 
     def test_undo_upsert_update_path_cleans_kg_rows(self) -> None:
-        """UPDATE-style rollback (pre-existing row) also cleans up."""
+        """UPDATE-style rollback preserves pre-existing facts/backlinks and
+        cleans up facts/backlinks newly written during the failed saga."""
         from infra.saga import _build_save_memory_steps, Saga, SagaError
 
-        # Pre-existing memory: set initial content + tags so the
-        # pre-existing branch fires.
+        # Pre-existing memory + pre-existing fact and backlink captured
+        # before the saga starts.
         with open_db(self.db_path) as conn:
             conn.execute(
                 "INSERT INTO memories (id, content, source_file, created_at, "
@@ -388,19 +389,28 @@ class TestSagaRollbackCleansOrphans(_KgTestBase):
                     json.dumps(["orig"]),
                 ),
             )
-        # Simulate a saga that updated the row then failed in the
-        # file step.  An intermediate hook wrote kg_facts + backlinks
-        # for this note.
         self._seed_fact("a", "b", "lessons/foo")
-        self._seed_backlink("lessons/foo", "lessons/bar")
+        self._seed_backlink("lessons/foo", "lessons/preexisting")
 
         with open_db(self.db_path) as conn:
+            def do_upsert_db():
+                # Simulate rows written mid-saga before step 2 fails.
+                conn.execute(
+                    "INSERT INTO kg_facts (subject, predicate, object, source_memory) "
+                    "VALUES (?, ?, ?, ?)",
+                    ("new_a", "related_to", "new_b", "lessons/foo"),
+                )
+                conn.execute(
+                    "INSERT INTO backlinks (source_id, target_id) VALUES (?, ?)",
+                    ("lessons/foo", "lessons/bar"),
+                )
+
             steps, _params, _hooks = _build_save_memory_steps(
                 conn=conn,
                 note_id="lessons/foo",
                 file_path=self.tmp / "lessons" / "foo.md",
                 db_path=self.db_path,
-                do_upsert_db=lambda: None,
+                do_upsert_db=do_upsert_db,
                 do_write_vec_key=lambda: (_ for _ in ()).throw(
                     RuntimeError("simulated failure")
                 ),
@@ -417,15 +427,23 @@ class TestSagaRollbackCleansOrphans(_KgTestBase):
             ).fetchone()
         self.assertIsNotNone(row)
         self.assertEqual(row[0], "original content")
-        # UPDATE-style rollback: pre-existing kg_facts are preserved
-        # (they existed before the saga), but backlinks are always
-        # cleaned up by _cleanup_dependent_rows.
+        # UPDATE-style rollback: pre-existing kg_facts and backlinks are
+        # preserved; rows newly added during the failed saga are removed.
         self.assertEqual(
             self._count("kg_facts", "source_memory = ?", ("lessons/foo",)),
             1,
-            "pre-existing kg_facts must be preserved on UPDATE rollback",
+            "only pre-existing kg_facts must be preserved on UPDATE rollback",
         )
-        self.assertEqual(self._count("backlinks", "source_id = ?", ("lessons/foo",)), 0)
+        self.assertEqual(
+            self._count("backlinks", "source_id = ? AND target_id = ?", ("lessons/foo", "lessons/preexisting")),
+            1,
+            "pre-existing backlink must be preserved on UPDATE rollback",
+        )
+        self.assertEqual(
+            self._count("backlinks", "source_id = ? AND target_id = ?", ("lessons/foo", "lessons/bar")),
+            0,
+            "newly added backlink from failed UPDATE saga must be cleaned up",
+        )
 
 
 class TestFindKgOrphans(_KgTestBase):
