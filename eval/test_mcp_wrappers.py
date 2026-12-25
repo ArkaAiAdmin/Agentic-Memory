@@ -33,8 +33,25 @@ def _setup_test_env(tmpdir: str):
         )
 
 
+def _save_env() -> dict[str, str | None]:
+    return {
+        "MEMORY_DB_PATH": os.environ.get("MEMORY_DB_PATH"),
+        "MEMORY_LOCAL_DIR": os.environ.get("MEMORY_LOCAL_DIR"),
+    }
+
+
+def _restore_env(saved: dict[str, str | None]) -> None:
+    for key, val in saved.items():
+        if val is not None:
+            os.environ[key] = val
+        else:
+            os.environ.pop(key, None)
+
+
 class TestMcpOkfWrapper(unittest.TestCase):
     def setUp(self):
+        self._saved_env = _save_env()
+        self.addCleanup(_restore_env, self._saved_env)
         self.tmpdir = tempfile.mkdtemp(prefix="mcp_okf_test_")
         _setup_test_env(self.tmpdir)
 
@@ -42,9 +59,6 @@ class TestMcpOkfWrapper(unittest.TestCase):
         import shutil
 
         shutil.rmtree(self.tmpdir, ignore_errors=True)
-        # Clean up env
-        os.environ.pop("MEMORY_DB_PATH", None)
-        os.environ.pop("MEMORY_LOCAL_DIR", None)
 
     def test_memory_okf_export_db_not_found(self):
         """When DB doesn't exist, returns an error string."""
@@ -85,6 +99,8 @@ class TestMcpOkfWrapper(unittest.TestCase):
 
 class TestMcpProfileWrapper(unittest.TestCase):
     def setUp(self):
+        self._saved_env = _save_env()
+        self.addCleanup(_restore_env, self._saved_env)
         self.tmpdir = tempfile.mkdtemp(prefix="mcp_profile_test_")
         _setup_test_env(self.tmpdir)
 
@@ -92,8 +108,6 @@ class TestMcpProfileWrapper(unittest.TestCase):
         import shutil
 
         shutil.rmtree(self.tmpdir, ignore_errors=True)
-        os.environ.pop("MEMORY_DB_PATH", None)
-        os.environ.pop("MEMORY_LOCAL_DIR", None)
 
     def test_memory_profile_stats(self):
         """memory_profile_stats returns a JSON-serializable dict."""
@@ -110,6 +124,8 @@ class TestMcpProfileWrapper(unittest.TestCase):
 
 class TestMcpQualityWrapper(unittest.TestCase):
     def setUp(self):
+        self._saved_env = _save_env()
+        self.addCleanup(_restore_env, self._saved_env)
         self.tmpdir = tempfile.mkdtemp(prefix="mcp_quality_test_")
         _setup_test_env(self.tmpdir)
 
@@ -117,8 +133,6 @@ class TestMcpQualityWrapper(unittest.TestCase):
         import shutil
 
         shutil.rmtree(self.tmpdir, ignore_errors=True)
-        os.environ.pop("MEMORY_DB_PATH", None)
-        os.environ.pop("MEMORY_LOCAL_DIR", None)
 
     def test_memory_quality_stats(self):
         """memory_quality_stats returns a JSON-serializable dict."""
@@ -134,6 +148,8 @@ class TestMcpQualityWrapper(unittest.TestCase):
 
 class TestMcpSafetyWrapper(unittest.TestCase):
     def setUp(self):
+        self._saved_env = _save_env()
+        self.addCleanup(_restore_env, self._saved_env)
         self.tmpdir = tempfile.mkdtemp(prefix="mcp_safety_test_")
         _setup_test_env(self.tmpdir)
 
@@ -141,8 +157,6 @@ class TestMcpSafetyWrapper(unittest.TestCase):
         import shutil
 
         shutil.rmtree(self.tmpdir, ignore_errors=True)
-        os.environ.pop("MEMORY_DB_PATH", None)
-        os.environ.pop("MEMORY_LOCAL_DIR", None)
 
     def test_memory_scan_injection_clean(self):
         """memory_scan_injection on clean text returns safe result."""
@@ -163,6 +177,8 @@ class TestMcpSafetyWrapper(unittest.TestCase):
 
 class TestMcpCtrDriftWrapper(unittest.TestCase):
     def setUp(self):
+        self._saved_env = _save_env()
+        self.addCleanup(_restore_env, self._saved_env)
         self.tmpdir = tempfile.mkdtemp(prefix="mcp_drift_test_")
         _setup_test_env(self.tmpdir)
 
@@ -170,8 +186,6 @@ class TestMcpCtrDriftWrapper(unittest.TestCase):
         import shutil
 
         shutil.rmtree(self.tmpdir, ignore_errors=True)
-        os.environ.pop("MEMORY_DB_PATH", None)
-        os.environ.pop("MEMORY_LOCAL_DIR", None)
 
     def test_memory_check_concept_drift(self):
         """memory_check_concept_drift returns a dict."""
@@ -187,6 +201,8 @@ class TestMcpCtrDriftWrapper(unittest.TestCase):
 
 class TestMcpRetentionWrapper(unittest.TestCase):
     def setUp(self):
+        self._saved_env = _save_env()
+        self.addCleanup(_restore_env, self._saved_env)
         self.tmpdir = tempfile.mkdtemp(prefix="mcp_retention_test_")
         _setup_test_env(self.tmpdir)
 
@@ -194,8 +210,6 @@ class TestMcpRetentionWrapper(unittest.TestCase):
         import shutil
 
         shutil.rmtree(self.tmpdir, ignore_errors=True)
-        os.environ.pop("MEMORY_DB_PATH", None)
-        os.environ.pop("MEMORY_LOCAL_DIR", None)
 
     def test_memory_retention_stats(self):
         """memory_retention_stats returns a dict."""

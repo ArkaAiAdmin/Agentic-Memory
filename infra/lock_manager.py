@@ -222,6 +222,8 @@ class FlockLockManager(LockManager):
         self.base_path = str(base_path)
         self._lock_fds: dict[str, int] = {}
         self._lock_tokens: dict[str, set[str]] = {}
+        self._lock_token_owners: dict[str, dict[str, int]] = {}
+        self._lock_token_delegates: dict[str, dict[str, int]] = {}
         self._lock_owners: dict[str, int] = {}
         self._lock_delegates: dict[str, int] = {}
         self._lock_depths: dict[str, int] = {}
@@ -288,9 +290,12 @@ class FlockLockManager(LockManager):
                     return False, ""
                 token = str(uuid.uuid4())
                 self._lock_tokens.setdefault(lock_name, set()).add(token)
+                self._lock_token_owners.setdefault(lock_name, {})[token] = tid
                 self._lock_depths[lock_name] = self._lock_depths.get(lock_name, 0) + 1
-                if delegate_tid is not None and delegate_tid != self._lock_owners.get(lock_name):
-                    self._lock_delegates.setdefault(lock_name, delegate_tid)
+                if delegate_tid is not None:
+                    self._lock_token_delegates.setdefault(lock_name, {})[token] = delegate_tid
+                    if delegate_tid != self._lock_owners.get(lock_name):
+                        self._lock_delegates.setdefault(lock_name, delegate_tid)
                 return True, token
             path = self._lock_file(lock_name)
             fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o644)
@@ -304,10 +309,16 @@ class FlockLockManager(LockManager):
             token = str(uuid.uuid4())
             self._lock_fds[lock_name] = fd
             self._lock_tokens[lock_name] = {token}
+            self._lock_token_owners[lock_name] = {token: tid}
             self._lock_owners[lock_name] = tid
-            if delegate_tid is not None and delegate_tid != tid:
-                self._lock_delegates[lock_name] = delegate_tid
+            if delegate_tid is not None:
+                self._lock_token_delegates[lock_name] = {token: delegate_tid}
+                if delegate_tid != tid:
+                    self._lock_delegates[lock_name] = delegate_tid
+                else:
+                    self._lock_delegates.pop(lock_name, None)
             else:
+                self._lock_token_delegates.pop(lock_name, None)
                 self._lock_delegates.pop(lock_name, None)
             self._lock_depths[lock_name] = 1
             return True, token
@@ -334,11 +345,45 @@ class FlockLockManager(LockManager):
             ):
                 return False
             tokens.discard(lease_token)
+            token_owners = self._lock_token_owners.get(lock_name)
+            if token_owners is not None:
+                token_owners.pop(lease_token, None)
+            token_delegates = self._lock_token_delegates.get(lock_name)
+            if token_delegates is not None:
+                token_delegates.pop(lease_token, None)
+                if not token_delegates:
+                    self._lock_token_delegates.pop(lock_name, None)
+                    token_delegates = None
             depth = self._lock_depths.get(lock_name, 1) - 1
             if depth > 0 and tokens:
                 self._lock_depths[lock_name] = depth
+                cur_owner = self._lock_owners.get(lock_name)
+                if token_owners and cur_owner not in token_owners.values():
+                    new_owner = next(iter(token_owners.values()))
+                    self._lock_owners[lock_name] = new_owner
+                    cur_owner = new_owner
+                remaining_delegate = None
+                if token_delegates:
+                    cur_delegate = self._lock_delegates.get(lock_name)
+                    if (
+                        cur_delegate is not None
+                        and cur_delegate != cur_owner
+                        and cur_delegate in token_delegates.values()
+                    ):
+                        remaining_delegate = cur_delegate
+                    else:
+                        for d in token_delegates.values():
+                            if d != cur_owner:
+                                remaining_delegate = d
+                                break
+                if remaining_delegate is not None:
+                    self._lock_delegates[lock_name] = remaining_delegate
+                else:
+                    self._lock_delegates.pop(lock_name, None)
                 return True
             self._lock_tokens.pop(lock_name, None)
+            self._lock_token_owners.pop(lock_name, None)
+            self._lock_token_delegates.pop(lock_name, None)
             self._lock_fds.pop(lock_name, None)
             self._lock_owners.pop(lock_name, None)
             self._lock_delegates.pop(lock_name, None)

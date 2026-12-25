@@ -643,3 +643,444 @@ class TestWriteQueueDelegationAndSavepointHardening:
             assert proxy.in_transaction is False
         finally:
             proxy.close()
+
+    def test_ro_list_skills_absent_empty_and_populated(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        from infra.db import connection_pool, open_db
+        from mcp_surface.mcp_maintenance_ops import _op_list_skills
+        from skill_extractor import ensure_skill_schema, list_skills
+
+        # 1. memory_skills table absent
+        db_absent = tmp_path / "skills_absent.db"
+        conn = sqlite3.connect(str(db_absent))
+        conn.execute("CREATE TABLE memories (id TEXT PRIMARY KEY)")
+        conn.close()
+        monkeypatch.setenv("MEMORY_DB_PATH", str(db_absent))
+        try:
+            with patch(
+                "skill_extractor.ensure_skill_schema",
+                side_effect=AssertionError("ensure_skill_schema must not be called by _op_list_skills"),
+            ):
+                res_absent = _op_list_skills(limit=10)
+            assert "No skills extracted yet" in res_absent
+            assert "error" not in res_absent.lower()
+        finally:
+            connection_pool.close(str(db_absent))
+
+        # 2. memory_skills table exists and is empty
+        db_skills = tmp_path / "skills_present.db"
+        _create_minimal_db(db_skills)
+        with open_db(db_skills, write=True) as wconn:
+            ensure_skill_schema(wconn)
+            wconn.commit()
+        monkeypatch.setenv("MEMORY_DB_PATH", str(db_skills))
+        try:
+            with patch(
+                "skill_extractor.ensure_skill_schema",
+                side_effect=AssertionError("ensure_skill_schema must not be called by _op_list_skills"),
+            ):
+                res_empty = _op_list_skills(limit=10)
+            assert "No skills extracted yet" in res_empty
+            assert "error" not in res_empty.lower()
+
+            # 3. memory_skills table populated
+            with open_db(db_skills, write=True) as wconn:
+                wconn.execute(
+                    "INSERT INTO memory_skills (name, topic, description, hit_count, created_at, updated_at, fitness_score) "
+                    "VALUES ('ro-skill', 'ops', 'Verify RO listing', 7, 1700000000.0, 1700000000.0, 1.0)"
+                )
+                wconn.commit()
+            res_pop = _op_list_skills(limit=10)
+            assert "ro-skill" in res_pop
+            assert "hits=7" in res_pop
+            assert "Verify RO listing" in res_pop
+        finally:
+            connection_pool.close(str(db_skills))
+
+        # 4. Non-"no such table" OperationalError must be re-raised by list_skills
+        from unittest.mock import MagicMock
+
+        broken_conn = MagicMock(spec=sqlite3.Connection)
+        broken_conn.execute.side_effect = sqlite3.OperationalError("database is locked")
+
+        with pytest.raises(sqlite3.OperationalError, match="database is locked"):
+            list_skills(broken_conn)
+
+    def test_flock_inverted_release_promotes_delegated_owner(self, tmp_path: Path) -> None:
+        from infra.lock_manager import FlockLockManager
+
+        db_path = tmp_path / "inverted_delegate.db"
+        key = str(db_path)
+        mgr = FlockLockManager(db_path)
+
+        w_tid = threading.get_ident()
+        c1_ready = threading.Event()
+        w_released = threading.Event()
+        c1_done = threading.Event()
+        c1_res: dict[str, object] = {}
+        c1_tid_holder: list[int] = []
+
+        # Worker W acquires lock with delegate_tid=C1 after C1 starts and reports tid.
+        c1_tid_ready = threading.Event()
+
+        def caller_c1() -> None:
+            c1_tid_holder.append(threading.get_ident())
+            c1_tid_ready.set()
+            c1_ready.wait(timeout=5.0)
+            ok2, tok2 = mgr.acquire_lock(key, "c1-reenter", allow_delegate=True)
+            c1_res["acquire"] = (ok2, bool(tok2))
+            c1_tid_ready.clear()
+            c1_ready.clear()
+            # Signal W to release t1 before C1 releases t2.
+            c1_done.set()
+            w_released.wait(timeout=5.0)
+            c1_res["renew_after_w_release"] = mgr.renew_lock(key, tok2)
+            ok3, tok3 = mgr.acquire_lock(key, "c1-nested-after-promotion")
+            c1_res["reenter_after_promotion"] = (ok3, bool(tok3))
+            c1_res["release_nested"] = mgr.release_lock(key, tok3) if ok3 else False
+            c1_res["release_t2"] = mgr.release_lock(key, tok2) if ok2 else False
+
+        t_c1 = threading.Thread(target=caller_c1)
+        t_c1.start()
+        assert c1_tid_ready.wait(timeout=5.0)
+        c1_tid = c1_tid_holder[0]
+
+        ok1, tok1 = mgr.acquire_lock(key, "worker", delegate_tid=c1_tid)
+        assert ok1 is True and tok1
+        c1_ready.set()
+        assert c1_done.wait(timeout=5.0)
+
+        # W releases t1 BEFORE C1 releases t2 -> owner must promote to C1, delegate cleared.
+        assert mgr.release_lock(key, tok1) is True
+        assert mgr.is_locked(key) is True
+        assert mgr._lock_owners[key] == c1_tid
+        assert key not in mgr._lock_delegates
+
+        # W without owner_tid=C1 (even with allow_delegate=True) must be denied.
+        assert mgr.acquire_lock(key, "w-unauth") == (False, "")
+        assert mgr.acquire_lock(key, "w-stale-delegate", allow_delegate=True) == (False, "")
+
+        # Sibling C2 (and W acting for C2) must be denied.
+        c2_res: dict[str, object] = {}
+
+        def sibling_c2() -> None:
+            c2_tid = threading.get_ident()
+            c2_res["c2_direct"] = mgr.acquire_lock(key, "c2-direct")
+            c2_res["c2_allow_delegate"] = mgr.acquire_lock(key, "c2-del", allow_delegate=True)
+            c2_res["w_for_c2"] = mgr.acquire_lock(key, "w-for-c2", owner_tid=c2_tid)
+
+        t_c2 = threading.Thread(target=sibling_c2)
+        t_c2.start()
+        t_c2.join(timeout=5.0)
+        assert c2_res == {
+            "c2_direct": (False, ""),
+            "c2_allow_delegate": (False, ""),
+            "w_for_c2": (False, ""),
+        }
+        assert mgr.acquire_lock(key, "w-for-wrong-owner", owner_tid=w_tid) == (False, "")
+
+        # W acting explicitly on behalf of C1 is still authorized.
+        ok_w_c1, tok_w_c1 = mgr.acquire_lock(key, "w-for-c1", owner_tid=c1_tid)
+        assert ok_w_c1 is True
+        assert mgr.release_lock(key, tok_w_c1, owner_tid=c1_tid) is True
+
+        # Let C1 verify renew/re-enter/release.
+        w_released.set()
+        t_c1.join(timeout=5.0)
+        assert c1_res == {
+            "acquire": (True, True),
+            "renew_after_w_release": True,
+            "reenter_after_promotion": (True, True),
+            "release_nested": True,
+            "release_t2": True,
+        }
+        assert mgr.is_locked(key) is False
+        assert key not in mgr._lock_token_owners
+
+        # After C1 releases t2, W can freely acquire again.
+        ok_after, tok_after = mgr.acquire_lock(key, "w-after")
+        assert ok_after is True
+        assert mgr.release_lock(key, tok_after) is True
+
+    def test_ro_pool_three_level_nested_replacement(self, tmp_path: Path) -> None:
+        from infra.db import _ConnectionPool
+
+        db_path = tmp_path / "ro_nested3.db"
+        _create_minimal_db(db_path)
+        pool = _ConnectionPool(max_size=4)
+        try:
+            outer = pool.get_readonly(str(db_path), tenant_id="t1")
+            middle = pool.get_readonly(str(db_path), tenant_id="t1")
+            assert middle is outer
+
+            replacement = tmp_path / "ro_nested3_new.db"
+            _create_minimal_db(replacement)
+            os.replace(replacement, db_path)
+
+            inner = pool.get_readonly(str(db_path), tenant_id="t1")
+            assert inner is not outer
+            assert pool._ro_detached_depth.get(id(outer)) == 2
+
+            pool.put_readonly(inner)
+            assert pool._ro_detached_depth.get(id(outer)) == 2
+
+            # Exiting middle must NOT close outer.
+            pool.put_readonly(middle)
+            assert pool._ro_detached_depth.get(id(outer)) == 1
+            assert outer.execute("SELECT COUNT(*) FROM memories").fetchone() == (2,)
+
+            # Exiting outer must close outer and clear detached tracking.
+            pool.put_readonly(outer)
+            assert id(outer) not in pool._ro_detached_depth
+            assert id(outer) not in pool._ro_detached_conns
+            with pytest.raises(sqlite3.ProgrammingError):
+                outer.execute("SELECT 1")
+        finally:
+            pool.close_all()
+
+    def test_flock_inverted_release_c1_first_preserves_delegate(self, tmp_path: Path) -> None:
+        from infra.lock_manager import FlockLockManager
+
+        db_path = tmp_path / "inverted_c1_first.db"
+        key = str(db_path)
+        mgr = FlockLockManager(db_path)
+
+        c1_ready = threading.Event()
+        w_acquired = threading.Event()
+        c1_released = threading.Event()
+        c1_checked = threading.Event()
+        c1_res: dict[str, object] = {}
+        c1_tid_holder: list[int] = []
+        c1_state: dict[str, object] = {}
+
+        def caller_c1() -> None:
+            c1_tid = threading.get_ident()
+            c1_tid_holder.append(c1_tid)
+            ok1, tok1 = mgr.acquire_lock(key, "c1-outer")
+            c1_res["acquire_t1"] = (ok1, bool(tok1))
+            c1_ready.set()
+            assert w_acquired.wait(timeout=5.0)
+            # C1 releases t1 FIRST while W holds t2 with delegate_tid=C1.
+            c1_res["release_t1"] = mgr.release_lock(key, tok1)
+            c1_released.set()
+            assert c1_checked.wait(timeout=5.0)
+            # C1 must still be authorized via allow_delegate=True (no deadlock).
+            ok3, tok3 = mgr.acquire_lock(key, "c1-reenter", allow_delegate=True)
+            c1_res["reenter_after_c1_release"] = (ok3, bool(tok3))
+            c1_res["release_t3"] = mgr.release_lock(key, tok3, allow_delegate=True) if ok3 else False
+            c1_state["released_t3"] = True
+
+        t_c1 = threading.Thread(target=caller_c1)
+        t_c1.start()
+        assert c1_ready.wait(timeout=5.0)
+        c1_tid = c1_tid_holder[0]
+
+        # Worker W re-enters using owner_tid=C1, delegate_tid=C1 (db_write_queue path).
+        ok2, tok2 = mgr.acquire_lock(key, "worker", owner_tid=c1_tid, delegate_tid=c1_tid)
+        assert ok2 is True and tok2
+        w_acquired.set()
+        assert c1_released.wait(timeout=5.0)
+
+        w_tid = threading.get_ident()
+        assert mgr.is_locked(key) is True
+        assert mgr._lock_owners[key] == w_tid
+        assert mgr._lock_delegates.get(key) == c1_tid
+
+        # Sibling C2 (and W acting for C2) must still be denied.
+        c2_res: dict[str, object] = {}
+
+        def sibling_c2() -> None:
+            c2_tid = threading.get_ident()
+            c2_res["c2_direct"] = mgr.acquire_lock(key, "c2-direct")
+            c2_res["c2_allow_delegate"] = mgr.acquire_lock(key, "c2-del", allow_delegate=True)
+            c2_res["w_for_c2"] = mgr.acquire_lock(key, "w-for-c2", owner_tid=c2_tid)
+
+        t_c2 = threading.Thread(target=sibling_c2)
+        t_c2.start()
+        t_c2.join(timeout=5.0)
+        assert c2_res == {
+            "c2_direct": (False, ""),
+            "c2_allow_delegate": (False, ""),
+            "w_for_c2": (False, ""),
+        }
+
+        c1_checked.set()
+        t_c1.join(timeout=5.0)
+        assert c1_res == {
+            "acquire_t1": (True, True),
+            "release_t1": True,
+            "reenter_after_c1_release": (True, True),
+            "release_t3": True,
+        }
+        assert c1_state.get("released_t3") is True
+
+        # W acquires an undelegated token t4, then releases t2 -> delegate must clear
+        # because no remaining token delegates to C1.
+        ok4, tok4 = mgr.acquire_lock(key, "worker-no-delegate")
+        assert ok4 is True and tok4
+        assert mgr.release_lock(key, tok2) is True
+        assert key not in mgr._lock_delegates
+        assert key not in mgr._lock_token_delegates
+
+        c1_after_clear: list[tuple[bool, str]] = []
+
+        def caller_c1_denied() -> None:
+            c1_after_clear.append(mgr.acquire_lock(key, "c1-stale", allow_delegate=True))
+
+        t_c1_denied = threading.Thread(target=caller_c1_denied)
+        t_c1_denied.start()
+        t_c1_denied.join(timeout=5.0)
+        assert c1_after_clear == [(False, "")]
+
+        assert mgr.release_lock(key, tok4) is True
+        assert mgr.is_locked(key) is False
+        assert key not in mgr._lock_token_owners
+        assert key not in mgr._lock_token_delegates
+        assert key not in mgr._lock_delegates
+
+    def test_ro_pool_detached_cleanup_and_state(self, tmp_path: Path) -> None:
+        from infra.db import _ConnectionPool
+
+        # 1. close(path) closes only detached handles matching path + get_state() counts them.
+        db_a = tmp_path / "detached_a.db"
+        db_b = tmp_path / "detached_b.db"
+        _create_minimal_db(db_a)
+        _create_minimal_db(db_b)
+        pool = _ConnectionPool(max_size=4)
+        try:
+            outer_a = pool.get_readonly(str(db_a), tenant_id="t1")
+            outer_b = pool.get_readonly(str(db_b), tenant_id="t1")
+
+            repl_a = tmp_path / "detached_a_new.db"
+            repl_b = tmp_path / "detached_b_new.db"
+            _create_minimal_db(repl_a)
+            _create_minimal_db(repl_b)
+            os.replace(repl_a, db_a)
+            os.replace(repl_b, db_b)
+
+            inner_a = pool.get_readonly(str(db_a), tenant_id="t1")
+            inner_b = pool.get_readonly(str(db_b), tenant_id="t1")
+            assert inner_a is not outer_a
+            assert inner_b is not outer_b
+            assert id(outer_a) in pool._ro_detached_conns
+            assert id(outer_b) in pool._ro_detached_conns
+
+            pool.put_readonly(inner_a)
+            pool.put_readonly(inner_b)
+            state = pool.get_state()
+            assert state["active"] == 2
+            assert state["idle"] == 2
+
+            pool.close(str(db_a))
+            assert id(outer_a) not in pool._ro_detached_depth
+            assert id(outer_a) not in pool._ro_detached_conns
+            with pytest.raises(sqlite3.ProgrammingError):
+                outer_a.execute("SELECT 1")
+            # Unrelated detached handle must remain open and tracked.
+            assert id(outer_b) in pool._ro_detached_conns
+            assert outer_b.execute("SELECT COUNT(*) FROM memories").fetchone() == (2,)
+            # Unwinding outer_a after close(path) must be safe.
+            pool.put_readonly(outer_a)
+
+            # 2. close_all() closes remaining detached handles and clears tracking.
+            pool.close_all()
+            assert pool._ro_detached_depth == {}
+            assert pool._ro_detached_conns == {}
+            with pytest.raises(sqlite3.ProgrammingError):
+                outer_b.execute("SELECT 1")
+            pool.put_readonly(outer_b)
+
+            # 3. clear() closes detached handles and clears tracking.
+            outer_c = pool.get_readonly(str(db_a), tenant_id="t1")
+            repl_c = tmp_path / "detached_a_new2.db"
+            _create_minimal_db(repl_c)
+            os.replace(repl_c, db_a)
+            inner_c = pool.get_readonly(str(db_a), tenant_id="t1")
+            assert inner_c is not outer_c
+            assert id(outer_c) in pool._ro_detached_conns
+            pool.clear()
+            assert pool._ro_detached_depth == {}
+            assert pool._ro_detached_conns == {}
+            with pytest.raises(sqlite3.ProgrammingError):
+                outer_c.execute("SELECT 1")
+            pool.put_readonly(inner_c)
+            pool.put_readonly(outer_c)
+        finally:
+            pool.close_all()
+
+    def test_list_share_candidates_ttl_cutoff_modes(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        from types import SimpleNamespace
+
+        import memory_sharing
+        from infra.db import connection_pool, open_db
+
+        db_path = tmp_path / "share_ttl.db"
+        _create_minimal_db(db_path)
+        now = time.time()
+        with open_db(db_path, write=True) as conn:
+            conn.execute(
+                """INSERT INTO memories
+                   (id, content, source_file, importance, fitness_score,
+                    created_at, updated_at, observed_at, tenant_id)
+                   VALUES
+                   ('n_unshared', 'u', 'u.md', 5, 0.9, '2026-01-01', '2026-01-01', '2026-01-01', 'default'),
+                   ('n_fresh', 'f', 'f.md', 5, 0.9, '2026-01-01', '2026-01-01', '2026-01-01', 'default'),
+                   ('n_expired', 'e', 'e.md', 5, 0.9, '2026-01-01', '2026-01-01', '2026-01-01', 'default'),
+                   ('n_neg_exp', 'ne', 'ne.md', 5, 0.9, '2026-01-01', '2026-01-01', '2026-01-01', 'default'),
+                   ('n_neg_fresh', 'nf', 'nf.md', 5, 0.9, '2026-01-01', '2026-01-01', '2026-01-01', 'default')"""
+            )
+            conn.execute(
+                """CREATE TABLE IF NOT EXISTS shared_memories (
+                       id TEXT PRIMARY KEY,
+                       agent_id TEXT NOT NULL,
+                       content TEXT NOT NULL,
+                       category TEXT,
+                       tags TEXT,
+                       shared_at REAL NOT NULL,
+                       source_note_id TEXT,
+                       metadata TEXT,
+                       target_agent_id TEXT DEFAULT NULL,
+                       shared_with TEXT DEFAULT NULL,
+                       tenant_id TEXT NOT NULL DEFAULT 'default'
+                   )"""
+            )
+            neg_cutoff = 100.0 - (30 * 86400)
+            conn.executemany(
+                """INSERT INTO shared_memories
+                   (id, agent_id, content, shared_at, source_note_id, tenant_id)
+                   VALUES (?, 'agent-a', 'shared', ?, ?, 'default')""",
+                [
+                    ("s_fresh", now - 60.0, "n_fresh"),
+                    ("s_expired", now - (40 * 86400), "n_expired"),
+                    ("s_neg_exp", neg_cutoff - 10.0, "n_neg_exp"),
+                    ("s_neg_fresh", neg_cutoff + 10.0, "n_neg_fresh"),
+                ],
+            )
+            conn.commit()
+
+        monkeypatch.setattr(memory_sharing, "MULTI_AGENT_ENABLED", True, raising=False)
+        try:
+            # (a) TTL disabled (ttl_days <= 0): ttl_cutoff is None, all previously shared stay excluded.
+            monkeypatch.setattr(memory_sharing, "_SHARED_POOL_TTL_DAYS", 0, raising=False)
+            res_disabled = memory_sharing.list_share_candidates(db_path=str(db_path))
+            ids_disabled = {r["id"] for r in res_disabled}
+            assert ids_disabled == {"n_unshared"}
+
+            # (b) Positive TTL with positive cutoff: expired re-enters, fresh stays excluded.
+            monkeypatch.setattr(memory_sharing, "_SHARED_POOL_TTL_DAYS", 30, raising=False)
+            res_pos = memory_sharing.list_share_candidates(db_path=str(db_path))
+            ids_pos = {r["id"] for r in res_pos}
+            assert "n_unshared" in ids_pos
+            assert "n_expired" in ids_pos
+            assert "n_fresh" not in ids_pos
+
+            # (c) Positive TTL with ttl_cutoff <= 0.0: filter stays active (expired negative row
+            # re-enters while fresh negative row stays excluded).
+            monkeypatch.setattr(memory_sharing, "time", SimpleNamespace(time=lambda: 100.0))
+            res_neg = memory_sharing.list_share_candidates(db_path=str(db_path))
+            ids_neg = {r["id"] for r in res_neg}
+            assert "n_unshared" in ids_neg
+            assert "n_neg_exp" in ids_neg
+            assert "n_neg_fresh" not in ids_neg
+            assert "n_fresh" not in ids_neg
+        finally:
+            connection_pool.close(str(db_path))

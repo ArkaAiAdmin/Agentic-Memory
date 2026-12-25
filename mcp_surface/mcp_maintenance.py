@@ -753,9 +753,8 @@ def memory_list_skills(conn, limit: int = 50) -> str:
     description so it's easy to spot good vs bad extractions.
     """
     try:
-        from skill_extractor import ensure_skill_schema, list_skills
+        from skill_extractor import list_skills
 
-        ensure_skill_schema(conn)
         skills = list_skills(conn, limit=max(1, min(int(limit or 50), 500)))
         if not skills:
             return "No skills extracted yet. Run `memory_extract_skills` to populate."

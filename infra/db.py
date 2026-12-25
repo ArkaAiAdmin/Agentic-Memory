@@ -238,6 +238,8 @@ class _ConnectionPool:
         self._ro_pool: OrderedDict[tuple[str, int, str], sqlite3.Connection] = OrderedDict()
         self._ro_conn_key: dict[int, tuple[str, int, str]] = {}
         self._ro_depth: dict[tuple[str, int, str], int] = {}
+        self._ro_detached_depth: dict[int, int] = {}
+        self._ro_detached_conns: dict[int, tuple[str, sqlite3.Connection]] = {}
         self._ro_inodes: dict[tuple[str, int, str], int] = {}
         self._journal_conns: dict[int, tuple[threading.Thread, sqlite3.Connection]] = {}
 
@@ -414,7 +416,9 @@ class _ConnectionPool:
         """Close all pooled connections. Used by test fixtures."""
         with self._lock:
             to_close = list(self._pool.values())
-            ro_to_close = list(self._ro_pool.values())
+            ro_to_close = list(self._ro_pool.values()) + [
+                d_conn for _d_path, d_conn in self._ro_detached_conns.values()
+            ]
             self._pool.clear()
             self._conn_key.clear()
             self._pooled_ids.clear()
@@ -426,6 +430,8 @@ class _ConnectionPool:
             self._ro_pool.clear()
             self._ro_conn_key.clear()
             self._ro_depth.clear()
+            self._ro_detached_depth.clear()
+            self._ro_detached_conns.clear()
             self._ro_inodes.clear()
         for conn in to_close:
             self._optimize_and_close(conn, "clear()")
@@ -780,13 +786,16 @@ class _ConnectionPool:
                         stale = True
                 if stale:
                     # Detach without closing immediately if an outer re-entrant
-                    # caller still holds this handle; put_readonly() will close it.
-                    in_use = self._ro_depth.get(key, 0) > 0
+                    # caller still holds this handle; put_readonly() will close it
+                    # once all nested holders return it.
+                    stale_depth = self._ro_depth.pop(key, 0)
                     self._ro_pool.pop(key, None)
                     self._ro_conn_key.pop(id(existing), None)
-                    self._ro_depth.pop(key, None)
                     self._ro_inodes.pop(key, None)
-                    if not in_use:
+                    if stale_depth > 0:
+                        self._ro_detached_depth[id(existing)] = stale_depth
+                        self._ro_detached_conns[id(existing)] = (resolved, existing)
+                    else:
                         evicted.append(existing)
                 else:
                     self._ro_depth[key] = self._ro_depth.get(key, 0) + 1
@@ -892,7 +901,13 @@ class _ConnectionPool:
                 else:
                     self._ro_depth[key] = 0
             else:
-                close_now = True
+                dd = self._ro_detached_depth.get(conn_id, 0)
+                if dd > 1:
+                    self._ro_detached_depth[conn_id] = dd - 1
+                else:
+                    self._ro_detached_depth.pop(conn_id, None)
+                    self._ro_detached_conns.pop(conn_id, None)
+                    close_now = True
         if close_now:
             try:
                 conn.close()
@@ -1009,6 +1024,11 @@ class _ConnectionPool:
                     self._ro_depth.pop(rkey, None)
                     self._ro_inodes.pop(rkey, None)
                     ro_to_close.append(rconn)
+            for d_id, (d_path, d_conn) in list(self._ro_detached_conns.items()):
+                if d_path == resolved_path or d_path == path:
+                    self._ro_detached_conns.pop(d_id, None)
+                    self._ro_detached_depth.pop(d_id, None)
+                    ro_to_close.append(d_conn)
         for conn in to_close:
             self._optimize_and_close(conn, "clear_by_path")
         for rconn in ro_to_close:
@@ -1021,7 +1041,9 @@ class _ConnectionPool:
         """Close every pooled connection."""
         with self._lock:
             to_close = list(self._pool.values())
-            ro_to_close = list(self._ro_pool.values())
+            ro_to_close = list(self._ro_pool.values()) + [
+                d_conn for _d_path, d_conn in self._ro_detached_conns.values()
+            ]
             self._pool.clear()
             self._conn_key.clear()
             self._pooled_ids.clear()
@@ -1033,6 +1055,8 @@ class _ConnectionPool:
             self._ro_pool.clear()
             self._ro_conn_key.clear()
             self._ro_depth.clear()
+            self._ro_detached_depth.clear()
+            self._ro_detached_conns.clear()
             self._ro_inodes.clear()
         for conn in to_close:
             self._optimize_and_close(conn, "close_all")
@@ -1048,8 +1072,9 @@ class _ConnectionPool:
         with self._lock:
             active = sum(1 for depth in self._depth.values() if depth > 0)
             idle = len(self._pool) - active
-            ro_active = sum(1 for depth in self._ro_depth.values() if depth > 0)
-            ro_idle = len(self._ro_pool) - ro_active
+            ro_pool_active = sum(1 for depth in self._ro_depth.values() if depth > 0)
+            ro_idle = len(self._ro_pool) - ro_pool_active
+            ro_active = ro_pool_active + len(self._ro_detached_depth)
             return {
                 "active": active + ro_active,
                 "idle": idle + ro_idle,

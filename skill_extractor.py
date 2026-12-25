@@ -33,6 +33,7 @@ logger = logging.getLogger(__name__)
 
 import json
 import re
+import sqlite3
 import time
 from pathlib import Path
 from typing import Optional
@@ -1089,15 +1090,20 @@ def list_skills(conn: AnyConnection, limit: int = 50) -> list[dict]:
     from the list but not deleted (they can recover if reinforced).
     """
 
-    rows = conn.execute(
-        """SELECT id, name, topic, description, hit_count, last_used_at,
-                  created_at, fitness_score
-           FROM memory_skills
-           WHERE fitness_score >= 0.2 OR fitness_score IS NULL
-           ORDER BY hit_count DESC, created_at DESC
-           LIMIT ?""",
-        (limit,),
-    ).fetchall()
+    try:
+        rows = conn.execute(
+            """SELECT id, name, topic, description, hit_count, last_used_at,
+                      created_at, fitness_score
+               FROM memory_skills
+               WHERE fitness_score >= 0.2 OR fitness_score IS NULL
+               ORDER BY hit_count DESC, created_at DESC
+               LIMIT ?""",
+            (limit,),
+        ).fetchall()
+    except sqlite3.OperationalError as e:
+        if "no such table" in str(e).lower():
+            return []
+        raise
     return [
         {
             "id": r[0],

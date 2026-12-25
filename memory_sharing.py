@@ -883,7 +883,7 @@ def list_share_candidates(
         # rows in the LEFT JOIN predicate.
         this_mod = sys.modules[__name__]
         ttl_days = this_mod._SHARED_POOL_TTL_DAYS
-        ttl_cutoff = (time.time() - (ttl_days * 86400)) if ttl_days > 0 else 0.0
+        ttl_cutoff = (time.time() - (ttl_days * 86400)) if ttl_days > 0 else None
         with open_db(Path(db), pooled=True, write=False) as conn:
             has_shared = (
                 conn.execute(
@@ -893,10 +893,10 @@ def list_share_candidates(
                 is not None
             )
             if has_shared:
-                join_ttl = " AND s.shared_at >= ?" if ttl_cutoff > 0 else ""
+                join_ttl = " AND s.shared_at >= ?" if ttl_cutoff is not None else ""
                 params: tuple[Any, ...] = (
                     (tenant_id, ttl_cutoff, tenant_id, min_importance, min_fitness, limit)
-                    if ttl_cutoff > 0
+                    if ttl_cutoff is not None
                     else (tenant_id, tenant_id, min_importance, min_fitness, limit)
                 )
                 rows = conn.execute(
