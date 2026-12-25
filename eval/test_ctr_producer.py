@@ -164,6 +164,10 @@ def test_ctr_feedback_db_migrated_to_interaction(tmp_path):
     db_path = _make_db(tmp_path)
     query_id, memory_id = _recall(db_path, "gamma")
 
+    from search.phases.telemetry import flush_telemetry_buffer
+
+    flush_telemetry_buffer(db_path)
+
     from search.orchestrator import record_ctr_feedback_db
 
     record_ctr_feedback_db(str(db_path), memory_id=memory_id, query_id=query_id, action="returned")

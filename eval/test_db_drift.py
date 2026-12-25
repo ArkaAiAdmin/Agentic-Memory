@@ -840,8 +840,18 @@ class TestSyncInvariant(unittest.TestCase):
             ("test/drifted-2", "content with FTS"),
         )
         conn.commit()
-        # Delete the second FTS entry to create drift (simulate corruption)
-        conn.execute("DELETE FROM memories_fts WHERE id = ?", ("test/drifted-2",))
+        # Remove the second entry via the valid external-content FTS5 delete
+        # command to simulate index drift without corrupting SQLite pages.
+        row = conn.execute(
+            "SELECT rowid, id, content, tags, category FROM memories WHERE id = ?",
+            ("test/drifted-2",),
+        ).fetchone()
+        assert row is not None
+        conn.execute(
+            "INSERT INTO memories_fts(memories_fts, rowid, id, content, tags, category) "
+            "VALUES ('delete', ?, ?, ?, ?, ?)",
+            row,
+        )
         conn.commit()
         result = check_sync_invariant(conn)
         drifted = get_drifted_subsystems(result)

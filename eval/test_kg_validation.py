@@ -121,9 +121,23 @@ class TestEntityExtraction(KGTestBase):
             "Switzerland. Dr. Jane Smith from MIT will lead it with OpenAI."
         )
 
+        # Inject a deterministic stub spaCy callable so the real
+        # kg_extract -> ner_spacy.augment_entities union, mapping, dedup, and
+        # garbage-filter path is exercised even without the optional spaCy wheel.
+        def _stub_spacy_nlp(_text: str):
+            return SimpleNamespace(
+                ents=[
+                    SimpleNamespace(text="Zurich", label_="GPE"),
+                    SimpleNamespace(text="Switzerland", label_="GPE"),
+                    SimpleNamespace(text="Google", label_="ORG"),
+                    SimpleNamespace(text="2026-12-25", label_="DATE"),
+                ]
+            )
+
         with mock.patch.object(_li, "get_config", return_value=spoof):
             regex_only = extract_entities(text, min_occurrences=1)
-        with mock.patch.object(_li, "get_config", return_value=strue):
+        with mock.patch.object(_li, "get_config", return_value=strue), \
+             mock.patch("knowledge_graph.ner_spacy._get_spacy_model", return_value=_stub_spacy_nlp):
             with_spacy = extract_entities(text, min_occurrences=1)
 
         regex_names = {e[0] for e in regex_only}
@@ -139,9 +153,12 @@ class TestEntityExtraction(KGTestBase):
             len(regex_only), len(with_spacy),
             "spaCy NER added nothing — augmentation not wired",
         )
-        # Spot-check a regex (Google) and a spaCy-only (Zurich) entity.
+        # Spot-check a regex (Google) and a spaCy-only (Zurich) entity,
+        # plus garbage filtering (ISO date excluded) and case-insensitive dedup.
         self.assertIn("Google", spacy_names)
         self.assertIn("Zurich", spacy_names)
+        self.assertNotIn("2026-12-25", spacy_names)
+        self.assertEqual([e[0].lower() for e in with_spacy].count("google"), 1)
 
     def test_index_kg_entities_in_db(self):
         """index_kg_for_memory writes entities to kg_entities table."""

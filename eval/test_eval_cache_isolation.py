@@ -7,7 +7,8 @@ import shutil
 import tempfile
 from pathlib import Path
 
-from infra.cache import clear_all_caches, _search_cache
+import infra.cache as _cache_mod
+from infra.cache import clear_all_caches
 from search.orchestrator import search_memories, _cache_store_result
 from search.rerankers import _ce_score_cache, _li_content_cache
 from eval._fixtures import bootstrap_temp_db_clean
@@ -16,20 +17,19 @@ from eval._fixtures import bootstrap_temp_db_clean
 def test_clear_all_caches():
     """Verify that clear_all_caches resets all sub-module caches."""
     with _search_cache_lock_ref():
-        _search_cache["dummy_key"] = (1.0, {"_inode": 123})
+        _cache_mod._search_cache["dummy_key"] = (1.0, {"_inode": 123})
     _ce_score_cache["dummy_ce"] = (1.0, [0.5])
     _li_content_cache["dummy_mid"] = (123, ["tok"], [{ "ng" }])
 
     clear_all_caches()
 
-    assert len(_search_cache) == 0
+    assert len(_cache_mod._search_cache) == 0
     assert len(_ce_score_cache) == 0
     assert len(_li_content_cache) == 0
 
 
 def _search_cache_lock_ref():
-    from infra.cache import _search_cache_lock
-    return _search_cache_lock
+    return _cache_mod._search_cache_lock
 
 
 def test_inode_stamping_and_invalidation():

@@ -282,7 +282,7 @@ class TestRebuildPreservesSubsystems:
 
         from rebuild_vec_index import rebuild_vec_index
 
-        rebuild_vec_index(self.db_path)
+        rebuild_vec_index(self.db_path, allow_mock=True)
 
         db = sqlite3.connect(str(self.db_path))
         count = db.execute("SELECT COUNT(*) FROM memory_vec_keys").fetchone()[0]
@@ -307,7 +307,7 @@ class TestRebuildPreservesSubsystems:
 
         from rebuild_vec_index import rebuild_vec_index
 
-        rebuild_vec_index(self.db_path)
+        rebuild_vec_index(self.db_path, allow_mock=True)
 
         db = sqlite3.connect(str(self.db_path))
         count = db.execute("SELECT COUNT(*) FROM memory_vec_idx").fetchone()[0]

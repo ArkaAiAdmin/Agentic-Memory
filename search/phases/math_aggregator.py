@@ -904,7 +904,12 @@ def extract_and_aggregate_quantities(query: str, candidates: list) -> str | None
 
         # 8. Distinct session count fallback for 'how many <noun>'
         if unit_name and "how many" in query_lower:
-            target_noun_words = [w for w in re.findall(r"\w+", unit_name) if len(w) > 2 and w not in {"total", "different", "distinct", "many", "how", "item", "items"}]
+            target_noun_words = [
+                w.rstrip("s")
+                for w in re.findall(r"\w+", unit_name)
+                if len(w.rstrip("s")) > 2
+                and w not in {"total", "different", "distinct", "many", "how", "item", "items"}
+            ]
             matching_cids = set()
             for c in candidates[:25]:
                 cid = c[0] if isinstance(c, (list, tuple)) and len(c) > 0 else str(id(c))

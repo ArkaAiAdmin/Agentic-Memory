@@ -81,21 +81,28 @@ class TestSearchPrecisionFixes(unittest.TestCase):
 
     def test_chunk_fts_rrf_merges_chunk_only_hits(self):
         """_hybrid_fusion incorporates chunk-level FTS hits via RRF alongside doc FTS and semantic."""
+        from eval._fixtures import bootstrap_temp_db_clean
+
         tmpdir = tempfile.mkdtemp()
         db_path = Path(tmpdir) / "memory.db"
+        bootstrap_temp_db_clean(db_path)
         conn = sqlite3.connect(str(db_path))
-
-        conn.execute("CREATE TABLE memories (id TEXT PRIMARY KEY, content TEXT, source_file TEXT, "
-                     "tags TEXT, category TEXT, created_at TEXT, updated_at TEXT, "
-                     "observed_at TEXT, pinned INTEGER DEFAULT 0, importance INTEGER, "
-                     "tenant_id TEXT, fitness REAL DEFAULT 0.5, access_count INTEGER DEFAULT 0, "
-                     "metadata TEXT DEFAULT '{}', last_accessed TEXT)")
-        conn.execute("INSERT OR IGNORE INTO memories VALUES "
-                     "('doc/fts-hit', 'document about sigmoid activation', '', '[]', 'test', "
-                     "'2026-07-13', '2026-07-13', '2026-07-13', 0, 3, 'default', 0.5, 0, '{}', NULL)")
-        conn.execute("INSERT OR IGNORE INTO memories VALUES "
-                     "('doc/chunk-only', 'another document', '', '[]', 'test', "
-                     "'2026-07-13', '2026-07-13', '2026-07-13', 0, 3, 'default', 0.5, 0, '{}', NULL)")
+        conn.execute(
+            "INSERT OR IGNORE INTO memories "
+            "(id, content, source_file, tags, category, created_at, updated_at, "
+            "observed_at, pinned, importance, tenant_id, fitness_score, access_count, "
+            "metadata, last_accessed) "
+            "VALUES ('doc/fts-hit', 'document about sigmoid activation', '', '[]', 'test', "
+            "'2026-07-13', '2026-07-13', '2026-07-13', 0, 3, 'default', 0.5, 0, '{}', NULL)"
+        )
+        conn.execute(
+            "INSERT OR IGNORE INTO memories "
+            "(id, content, source_file, tags, category, created_at, updated_at, "
+            "observed_at, pinned, importance, tenant_id, fitness_score, access_count, "
+            "metadata, last_accessed) "
+            "VALUES ('doc/chunk-only', 'another document', '', '[]', 'test', "
+            "'2026-07-13', '2026-07-13', '2026-07-13', 0, 3, 'default', 0.5, 0, '{}', NULL)"
+        )
         conn.commit()
         conn.close()
 
@@ -108,7 +115,7 @@ class TestSearchPrecisionFixes(unittest.TestCase):
         def fake_fetch_by_ids(db, ids, table="tenant_memories", columns=None, extra_filter="", extra_params=()):
             result = {}
             for mid in ids:
-                row = db.execute("SELECT id, content, source_file, tags, created_at, fitness, "
+                row = db.execute("SELECT id, content, source_file, tags, created_at, fitness_score, "
                                  "importance, pinned, last_accessed, metadata, access_count "
                                  "FROM memories WHERE id=?", (mid,)).fetchone()
                 if row:
@@ -319,9 +326,9 @@ class TestSearchPrecisionFixes(unittest.TestCase):
         tmpdir = tempfile.mkdtemp()
         db_path = Path(tmpdir) / "memory.db"
         conn = sqlite3.connect(str(db_path))
-        conn.execute("CREATE TABLE kg_entities (id TEXT PRIMARY KEY, name TEXT, entity_type TEXT, mentions INTEGER DEFAULT 1)")
+        conn.execute("CREATE TABLE kg_entities (id TEXT PRIMARY KEY, name TEXT, entity_type TEXT, mentions INTEGER DEFAULT 1, tenant_id TEXT NOT NULL DEFAULT 'default')")
         conn.execute("CREATE VIRTUAL TABLE kg_entities_fts USING fts5(name, entity_type, content='kg_entities', content_rowid='rowid')")
-        conn.execute("INSERT INTO kg_entities (rowid, id, name, entity_type) VALUES (1, 'e1', 'ServiceNow', 'system')")
+        conn.execute("INSERT INTO kg_entities (rowid, id, name, entity_type, tenant_id) VALUES (1, 'e1', 'ServiceNow', 'system', 'default')")
         conn.execute("INSERT INTO kg_entities_fts (rowid, name, entity_type) VALUES (1, 'ServiceNow', 'system')")
         conn.commit()
 

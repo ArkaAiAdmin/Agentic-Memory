@@ -287,6 +287,7 @@ class _ConnectionPool:
             ro_row = conn.execute("PRAGMA query_only").fetchone()
             is_query_only = bool(ro_row and ro_row[0])
             if not is_query_only:
+                conn.execute("PRAGMA busy_timeout=500")
                 conn.execute("PRAGMA analysis_limit=400")
                 conn.execute("PRAGMA optimize")
         except Exception:

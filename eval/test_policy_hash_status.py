@@ -21,8 +21,18 @@ class TestPolicyHashStatus(unittest.TestCase):
         configure_rate_limits()
         self._rl_patcher = patch("infra.infrastructure.rate_limit_check", return_value=True)
         self._rl_patcher.start()
+        self._cache_load_patcher = patch(
+            "mcp_surface.mcp_maintenance_policy_hash.load_peer_cache", return_value={}
+        )
+        self._cache_load_patcher.start()
+        self._cache_persist_patcher = patch(
+            "mcp_surface.mcp_maintenance_policy_hash.persist_peer_cache"
+        )
+        self._cache_persist_patcher.start()
 
     def tearDown(self):
+        self._cache_persist_patcher.stop()
+        self._cache_load_patcher.stop()
         self._rl_patcher.stop()
 
     def _call(self, **kwargs):
@@ -32,7 +42,14 @@ class TestPolicyHashStatus(unittest.TestCase):
         return memory_maintenance("policy_hash_status", **kwargs)
 
     def test_no_peers_returns_empty_summary(self):
-        with patch.dict(os.environ, _clean_memory_env(), clear=False):
+        class _NoPeerSyncManager:
+            def status(self):
+                return {"peers": []}
+
+        fake_sync = type("sync", (), {"SyncManager": _NoPeerSyncManager})()
+        with patch.dict(os.environ, _clean_memory_env(), clear=False), patch.dict(
+            sys.modules, {"sync": fake_sync}
+        ):
             out = json.loads(self._call())
         self.assertEqual(out["summary"]["total_peers"], 0)
 

@@ -171,11 +171,11 @@ class TestPoolInodeTracking(unittest.TestCase):
         finally:
             self.pool.put(conn2)
 
-    def _key_for(self, path: str) -> tuple:
-        """Get the pool's internal key for *path* on the current thread."""
+    def _key_for(self, path: str, tenant_id: str = "default") -> tuple[str, int, str]:
+        """Get the pool's internal key for *(path, thread, tenant_id)* on the current thread."""
         import threading
 
-        return (path, threading.current_thread().ident or 0)
+        return (path, threading.current_thread().ident or 0, tenant_id)
 
 
 if __name__ == "__main__":

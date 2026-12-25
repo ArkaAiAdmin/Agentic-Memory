@@ -48,15 +48,29 @@ safety_wiring: bool = True
 
 # The actual LRU cache instance.  Importable and directly mutated by
 # search/save/clear paths in search_pipeline, save_pipeline, etc.
-_search_cache: OrderedDict = OrderedDict()
-_search_cache_lock = threading.RLock()
-_fts5_cache_cleared: bool = False
+# Preserve existing container/lock identity across importlib.reload() so
+# callers holding references to _search_cache stay synchronized.
+_prev_search_cache = globals().get("_search_cache")
+_search_cache: OrderedDict = (
+    _prev_search_cache if _prev_search_cache is not None else OrderedDict()
+)
+_prev_search_cache_lock = globals().get("_search_cache_lock")
+_search_cache_lock: threading.RLock = (
+    _prev_search_cache_lock if _prev_search_cache_lock is not None else threading.RLock()
+)
+_fts5_cache_cleared: bool = bool(globals().get("_fts5_cache_cleared", False))
 
 # Reverse index: maps note_id → set of cache_keys whose result includes
 # that note.  Used for selective invalidation on single-note writes so
 # the full cache is not cleared on every save.
-_cache_note_index: dict[str, set[str]] = {}
-_cache_note_index_lock = threading.Lock()
+_prev_cache_note_index = globals().get("_cache_note_index")
+_cache_note_index: dict[str, set[str]] = (
+    _prev_cache_note_index if _prev_cache_note_index is not None else {}
+)
+_prev_cache_note_index_lock = globals().get("_cache_note_index_lock")
+_cache_note_index_lock: threading.Lock = (
+    _prev_cache_note_index_lock if _prev_cache_note_index_lock is not None else threading.Lock()
+)
 
 
 # ---------------------------------------------------------------------------

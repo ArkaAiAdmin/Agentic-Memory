@@ -19,6 +19,7 @@ Run:
 import json
 import os
 import sys
+import tempfile
 import time
 import unittest
 from pathlib import Path
@@ -107,7 +108,7 @@ class TestAPIServerContract(unittest.TestCase):
             cls._saved_env[k] = os.environ.get(k)
             os.environ[k] = v
 
-        cls._tmp = Path("/tmp") / f"am_api_test_{os.getpid()}"
+        cls._tmp = Path(tempfile.mkdtemp(prefix="am_api_test_"))
         cls._db_path = cls._tmp / "memory.db"
 
         # Point the coordination save-lock hook (and any other env-resolved
@@ -116,6 +117,10 @@ class TestAPIServerContract(unittest.TestCase):
         # on the running daemon's write lock.
         cls._saved_env["MEMORY_DB_PATH"] = os.environ.get("MEMORY_DB_PATH")
         os.environ["MEMORY_DB_PATH"] = str(cls._db_path)
+        cls._global_dir = cls._tmp / "global"
+        cls._global_dir.mkdir(parents=True, exist_ok=True)
+        cls._saved_env["GLOBAL_MEM_DIR"] = os.environ.get("GLOBAL_MEM_DIR")
+        os.environ["GLOBAL_MEM_DIR"] = str(cls._global_dir)
 
         _bootstrap_db(cls._db_path)
 
@@ -225,7 +230,14 @@ class TestAPIServerContract(unittest.TestCase):
         result = _fetch("POST", f"{self._url_base}/api/v1/memories/session/start", {
             "query": "what am I working on",
         })
-        self.assertIn("result", result)
+        for key in ("session_id", "context", "active_threads", "recent_memories", "project_facts"):
+            self.assertIn(key, result)
+        self.assertIsInstance(result["session_id"], str)
+        self.assertTrue(result["session_id"])
+        self.assertIsInstance(result["context"], str)
+        self.assertIsInstance(result["active_threads"], list)
+        self.assertIsInstance(result["recent_memories"], list)
+        self.assertIsInstance(result["project_facts"], list)
 
     # ── POST /api/v1/tools/call with memory_recall_context ─────────────────
  

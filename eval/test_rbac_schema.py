@@ -82,6 +82,17 @@ def _index_names(db_path: Path) -> set[str]:
         ).fetchall()}
 
 
+def _has_index_leading_col(db_path: Path, table: str, leading_col: str) -> bool:
+    """Return True if any index on ``table`` has ``leading_col`` as column 0."""
+    with sqlite3.connect(str(db_path)) as conn:
+        for idx_row in conn.execute(f"PRAGMA index_list({table})").fetchall():
+            idx_name = idx_row[1]
+            cols = conn.execute(f'PRAGMA index_info("{idx_name}")').fetchall()
+            if cols and cols[0][2] == leading_col:
+                return True
+    return False
+
+
 def _table_sql(db_path: Path, table: str) -> str:
     """Return the CREATE TABLE SQL for a table."""
     with sqlite3.connect(str(db_path)) as conn:
@@ -163,8 +174,10 @@ class TestRBACSchema:
         )
 
     def test_role_bindings_index_principal(self, db_path: Path):
-        idxs = _index_names(db_path)
-        assert any("role_bindings" in i and "principal" in i for i in idxs)
+        assert _has_index_leading_col(db_path, "role_bindings", "principal_id"), (
+            "Expected covering index on role_bindings with leading column principal_id "
+            "(migration 083 dropped duplicate idx_role_bindings_principal in favor of UNIQUE autoindex)"
+        )
 
     def test_role_bindings_index_role(self, db_path: Path):
         idxs = _index_names(db_path)
@@ -196,8 +209,10 @@ class TestRBACSchema:
         )
 
     def test_policies_index_role(self, db_path: Path):
-        idxs = _index_names(db_path)
-        assert any("policies" in i and "role" in i for i in idxs)
+        assert _has_index_leading_col(db_path, "policies", "role_id"), (
+            "Expected covering index on policies with leading column role_id "
+            "(migration 083 dropped duplicate idx_policies_role in favor of UNIQUE autoindex)"
+        )
 
     def test_policies_index_resource(self, db_path: Path):
         idxs = _index_names(db_path)
@@ -243,8 +258,10 @@ class TestRBACSchema:
         )
 
     def test_acl_overrides_index_principal(self, db_path: Path):
-        idxs = _index_names(db_path)
-        assert any("acl_overrides" in i and "principal" in i for i in idxs)
+        assert _has_index_leading_col(db_path, "acl_overrides", "principal_id"), (
+            "Expected covering index on acl_overrides with leading column principal_id "
+            "(migration 083 dropped duplicate idx_acl_overrides_principal in favor of UNIQUE autoindex)"
+        )
 
     def test_principal_roles_audit_exists(self, db_path: Path):
         tables = _table_names(db_path)

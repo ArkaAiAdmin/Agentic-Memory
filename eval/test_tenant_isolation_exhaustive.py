@@ -1015,12 +1015,13 @@ class TestCRDTIsolation:
     """CRDT operations respect tenant boundaries."""
 
     def test_concurrent_detected(self, db_path: Path):
-        from crdt.crdt_merge import concurrent
+        from crdt.vv_utils import vv_concurrent as concurrent
         assert concurrent({"a": 5, "b": 0}, {"a": 0, "b": 3})
         assert concurrent({"a": 0, "b": 3}, {"a": 5, "b": 0})
 
     def test_dominance_detected(self, db_path: Path):
-        from crdt.crdt_merge import dominates, concurrent
+        from crdt.crdt_merge import dominates
+        from crdt.vv_utils import vv_concurrent as concurrent
         assert dominates({"a": 10, "b": 3}, {"a": 5, "b": 2})
         assert not dominates({"a": 5, "b": 2}, {"a": 10, "b": 3})
         assert not concurrent({"a": 10, "b": 3}, {"a": 5, "b": 2})
@@ -1115,23 +1116,24 @@ class TestCRDTIsolation:
             conn.commit()
 
     def test_same_version_no_conflict(self, db_path: Path):
-        from crdt.crdt_merge import concurrent, dominates
+        from crdt.crdt_merge import dominates
+        from crdt.vv_utils import vv_concurrent as concurrent
         vv = {"a": 5, "b": 3}
-        # Equal vectors: neither dominates, implementation treats as concurrent
+        # Equal vectors: neither dominates, vv_concurrent returns False for identical VVs
         assert not dominates(vv, vv), "Same vector should not dominate itself"
-        # concurrent() returns True when neither dominates (including equal vectors)
-        assert isinstance(concurrent(vv, vv), bool)
+        assert not concurrent(vv, vv), "Identical vectors should not be concurrent"
 
     def test_crdt_concurrent_edits_both_higher(self, db_path: Path):
         """Two agents each incremented their own counter — should be concurrent."""
-        from crdt.crdt_merge import concurrent
+        from crdt.vv_utils import vv_concurrent as concurrent
         vv_a = {"a": 10, "b": 3}
         vv_b = {"a": 8, "b": 5}
         assert concurrent(vv_a, vv_b), "Expected concurrent"
 
     def test_crdt_empty_vectors(self, db_path: Path):
         """Empty version vectors are the same state — not concurrent."""
-        from crdt.crdt_merge import concurrent, dominates
+        from crdt.crdt_merge import dominates
+        from crdt.vv_utils import vv_concurrent as concurrent
         assert not concurrent({}, {}), "Empty vectors should not be concurrent"
         assert not dominates({}, {}), "Empty vectors should not dominate"
 

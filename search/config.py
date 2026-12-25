@@ -75,20 +75,21 @@ def _coerce_float(value: Any, default: float) -> float:
         return default
 
 
-def _build_search_config() -> SearchConfig:
+def _build_search_config(cfg: object = None) -> SearchConfig:
     """Construct a ``SearchConfig`` from the live ``MemoryConfig``.
 
     Preserves the exact fallback semantics of the legacy ``_get_*`` getters:
     a missing/unreadable field falls back to its canonical default rather
     than raising.
     """
-    try:
-        from infra._lazy_imports import get_config
+    if cfg is None:
+        try:
+            from infra._lazy_imports import get_config
 
-        cfg = get_config()
-    except Exception as e:  # pragma: no cover - defensive
-        logger.warning("get_config() unavailable; using SearchConfig defaults: %s", e)
-        return SearchConfig()
+            cfg = get_config()
+        except Exception as e:  # pragma: no cover - defensive
+            logger.warning("get_config() unavailable; using SearchConfig defaults: %s", e)
+            return SearchConfig()
 
     # rerank_weights: empty/None -> default dict (mirrors _get_rerank_weights).
     rerank_weights = _DEFAULT_RERANK_WEIGHTS
@@ -156,7 +157,7 @@ def _build_search_config() -> SearchConfig:
 
 
 _cache: Optional[SearchConfig] = None
-_cache_cfg_id: Optional[int] = None
+_cache_cfg_ref: object = None
 _lock = threading.Lock()
 
 
@@ -164,24 +165,24 @@ def get_search_config() -> SearchConfig:
     """Return the process-wide ``SearchConfig``.
 
     Rebuilds only when the underlying ``MemoryConfig`` singleton changes
-    (its ``id``), which covers test re-patching and any future hot-reload.
-    In production ``get_config()`` is a stable singleton, so this returns a
-    cached instance after the first call.
+    (by object identity while retaining a reference to prevent CPython
+    ``id()`` reuse across ephemeral test configs), which covers test
+    re-patching and any future hot-reload. In production ``get_config()``
+    is a stable singleton, so this returns a cached instance after the
+    first call.
     """
-    global _cache, _cache_cfg_id
+    global _cache, _cache_cfg_ref
     try:
         from infra._lazy_imports import get_config
 
         cfg = get_config()
-        cfg_id = id(cfg)
     except Exception:
         cfg = None
-        cfg_id = None
-    if _cache is None or cfg_id != _cache_cfg_id:
+    if _cache is None or cfg is not _cache_cfg_ref:
         with _lock:
-            if _cache is None or cfg_id != _cache_cfg_id:
-                _cache = _build_search_config()
-                _cache_cfg_id = cfg_id
+            if _cache is None or cfg is not _cache_cfg_ref:
+                _cache = _build_search_config(cfg)
+                _cache_cfg_ref = cfg
     return _cache
 
 
@@ -191,13 +192,14 @@ def reload_search_config() -> SearchConfig:
     Call this from the config hot-reload path so the cached view tracks a
     reloaded ``MemoryConfig``.
     """
-    global _cache, _cache_cfg_id
+    global _cache, _cache_cfg_ref
     with _lock:
-        _cache = _build_search_config()
         try:
             from infra._lazy_imports import get_config
 
-            _cache_cfg_id = id(get_config())
+            cfg = get_config()
         except Exception:
-            _cache_cfg_id = None
+            cfg = None
+        _cache = _build_search_config(cfg)
+        _cache_cfg_ref = cfg
     return _cache

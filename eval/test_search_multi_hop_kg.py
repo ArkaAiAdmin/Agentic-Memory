@@ -51,6 +51,16 @@ CREATE TABLE IF NOT EXISTS kg_edges (
 );
 """
 
+_KG_FACTS_DDL = """
+CREATE TABLE IF NOT EXISTS kg_facts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    subject_entity_id INTEGER,
+    object_entity_id INTEGER,
+    source_memory TEXT,
+    invalid_at TEXT
+);
+"""
+
 _MEMORIES_DDL = """
 CREATE TABLE IF NOT EXISTS memories (
     id                  TEXT PRIMARY KEY,
@@ -87,6 +97,7 @@ def _make_db() -> sqlite3.Connection:
     conn.execute("PRAGMA foreign_keys=OFF")  # simpler for test setup
     conn.executescript(_KG_ENTITIES_DDL)
     conn.executescript(_KG_EDGES_DDL)
+    conn.executescript(_KG_FACTS_DDL)
     conn.executescript(_MEMORIES_DDL)
     conn.execute(
         "CREATE TEMP VIEW IF NOT EXISTS tenant_memories AS SELECT * FROM memories"
@@ -156,6 +167,19 @@ def _seed_memories(conn: sqlite3.Connection, eid: dict[str, int]) -> None:
             "INSERT INTO memories (id, content, source_file, tags, created_at, updated_at, observed_at, category) "
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             (mid, content, source, tags, now, now, now, category),
+        )
+    entity_to_mem = [
+        ("python", "lessons/python-basics"),
+        ("sqlite", "lessons/sqlite-guide"),
+        ("database", "lessons/database-design"),
+        ("testing", "lessons/testing-pytest"),
+        ("async", "lessons/async-programming"),
+    ]
+    for ename, mid in entity_to_mem:
+        conn.execute(
+            "INSERT INTO kg_facts (subject_entity_id, object_entity_id, source_memory, invalid_at) "
+            "VALUES (?, NULL, ?, NULL)",
+            (eid[ename], mid),
         )
     conn.commit()
 

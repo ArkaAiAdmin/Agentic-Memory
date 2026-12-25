@@ -92,29 +92,54 @@ class TestAnswerRerankCache:
         return conn
 
     def test_cache_hit(self, tmp_path):
-        import hashlib
-        from search.answer_rerank import answer_rerank, _ensure_cache_schema
+        import pytest
+        from search.answer_rerank import (
+            answer_rerank,
+            clear_answer_rerank_cache,
+            _ensure_cache_schema,
+            _resolve_model_id,
+            _scoped_query_hash,
+        )
+        clear_answer_rerank_cache()
         conn = self._make_db(tmp_path)
         _ensure_cache_schema(conn)
 
-        # Pre-populate cache — use same hash as source (sha256 hex[:16])
+        class _StubModel:
+            model_name = "stub-reranker-v1"
+
+            def __init__(self):
+                self.calls = 0
+
+            def predict(self, *args, **kwargs):
+                self.calls += 1
+                return [0.0]
+
+        model = _StubModel()
         query = "test query"
-        query_hash = hashlib.sha256(query.encode()).hexdigest()[:16]
+        content = "content here"
+        query_hash = _scoped_query_hash(query, "default", _resolve_model_id(model))
         conn.execute(
             "INSERT INTO answer_rerank_cache (memory_id, query_hash, score, snippet, created_at) "
             "VALUES (?, ?, ?, ?, ?)",
-            ("mem1", query_hash, 0.9, "cached snippet", time.time()),
+            ("mem1", query_hash, 0.9, content, time.time()),
         )
         conn.commit()
 
         # Create a candidate item (12-tuple)
-        item = ("mem1", "content here", "f.md", "[]", "2024-01-01T00:00:00+00:00", 1, 0.5, 0.5, 3, 0, None, None)
-        result = answer_rerank(conn, "test query", [item])
+        item = ("mem1", content, "f.md", "[]", "2024-01-01T00:00:00+00:00", 1, 0.5, 0.5, 3, 0, None, None)
+        result = answer_rerank(
+            conn,
+            query,
+            [item],
+            db_path=tmp_path / "test.db",
+            model=model,
+            tenant_id="default",
+        )
 
-        # Should use cached score (0.9) blended with original (0.5)
+        # Must hit DB precompute cache without invoking model.predict
+        assert model.calls == 0
         assert len(result) == 1
-        score = result[0][6]
-        assert score > 0.5  # Blend should increase score
+        assert result[0][6] == pytest.approx(0.5 * 0.7 + 0.9 * 0.3)
 
     def test_clear_stale_cache(self, tmp_path):
         from search.answer_rerank import clear_stale_cache, _ensure_cache_schema

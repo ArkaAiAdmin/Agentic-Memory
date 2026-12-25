@@ -210,19 +210,23 @@ class TestMemoryMcpUsesSafeCloseDb(unittest.TestCase):
         )
 
     def test_memory_mcp_imports_safe_close_db(self):
-        """memory_mcp.py must import safe_close_db from memory_common."""
-        import re
+        """memory_mcp.py must expose safe_close_db from infra.memory_common."""
+        import memory_mcp
 
-        memory_mcp_path = Path(INSTALL_DIR) / "memory_mcp.py"
-        with open(memory_mcp_path, "r") as f:
-            source = f.read()
-        match = re.search(
-            r"from\s+(?:infra\.)?memory_common\s+import\s+[^)]*\bsafe_close_db\b",
-            source,
+        self.assertIn(
+            "safe_close_db",
+            memory_mcp._LAZY_EXPORTS,
+            "memory_mcp._LAZY_EXPORTS must register safe_close_db",
         )
-        self.assertIsNotNone(
-            match,
-            "memory_mcp.py must import safe_close_db from memory_common",
+        self.assertEqual(
+            memory_mcp._LAZY_EXPORTS["safe_close_db"],
+            ("infra.memory_common", "safe_close_db"),
+            "memory_mcp must lazy-load safe_close_db from infra.memory_common",
+        )
+        self.assertIs(
+            memory_mcp.safe_close_db,
+            memory_common.safe_close_db,
+            "memory_mcp.safe_close_db must resolve to infra.memory_common.safe_close_db",
         )
 
 

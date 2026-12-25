@@ -133,7 +133,7 @@ class Maintenance:
         try:
             tier_script = GLOBAL_SCRIPTS_DIR / "tier_migration.py"
             if tier_script.exists():
-                cmd = [sys.executable, str(tier_script)]
+                cmd = [sys.executable, str(tier_script), str(self._memory_dir)]
                 if dry_run:
                     cmd.append("--dry-run")
                 r = subprocess.run(

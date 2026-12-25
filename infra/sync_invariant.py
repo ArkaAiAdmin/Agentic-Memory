@@ -71,6 +71,51 @@ def _check_subsystem(
         }
 
 
+def _is_external_content_memories_fts(conn: AnyConnection) -> bool:
+    """Return True if ``memories_fts`` is configured with external content."""
+    try:
+        row = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='memories_fts'"
+        ).fetchone()
+        if not row or not row[0]:
+            return False
+        create_sql = str(row[0]).lower()
+        return (
+            "content=memories" in create_sql
+            or "content='memories'" in create_sql
+            or 'content="memories"' in create_sql
+        )
+    except Exception as e:
+        logger.warning("_is_external_content_memories_fts failed: %s", e)
+        return False
+
+
+def _table_exists(conn: AnyConnection, name: str) -> bool:
+    try:
+        row = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)
+        ).fetchone()
+        return row is not None
+    except Exception:
+        return False
+
+
+def _get_fts_indexed_count(conn: AnyConnection) -> int:
+    """Return the actual count of documents indexed in ``memories_fts``.
+
+    For external-content FTS5, ``SELECT COUNT(*) FROM memories_fts`` queries
+    the backing ``memories`` table and masks index drift. Query the shadow
+    ``memories_fts_docsize`` table (one row per indexed doc) instead, with
+    ``memories_fts_idx`` as fallback.
+    """
+    if _is_external_content_memories_fts(conn):
+        if _table_exists(conn, "memories_fts_docsize"):
+            return _count(conn, "SELECT COUNT(*) FROM memories_fts_docsize")
+        if _table_exists(conn, "memories_fts_idx"):
+            return _count(conn, "SELECT COUNT(*) FROM memories_fts_idx")
+    return _count(conn, "SELECT COUNT(*) FROM memories_fts")
+
+
 def _detect_reverse_ghosts(conn: AnyConnection) -> dict:
     """Detect subsystem entries pointing to deleted or missing memories.
 
@@ -80,13 +125,22 @@ def _detect_reverse_ghosts(conn: AnyConnection) -> dict:
     ghosts = {}
 
     # FTS ghosts: entries in memories_fts for soft-deleted memories
-    # FTS id column stores the memory id (TEXT), match against memories.id
     try:
-        ghosts["fts"] = _count(
-            conn,
-            "SELECT COUNT(*) FROM memories_fts "
-            "WHERE id IN (SELECT id FROM memories WHERE deleted_at IS NOT NULL)",
-        )
+        if _is_external_content_memories_fts(conn) and _table_exists(
+            conn, "memories_fts_docsize"
+        ):
+            ghosts["fts"] = _count(
+                conn,
+                "SELECT COUNT(*) FROM memories_fts_docsize d "
+                "JOIN memories m ON m.rowid = d.id "
+                "WHERE m.deleted_at IS NOT NULL",
+            )
+        else:
+            ghosts["fts"] = _count(
+                conn,
+                "SELECT COUNT(*) FROM memories_fts "
+                "WHERE id IN (SELECT id FROM memories WHERE deleted_at IS NOT NULL)",
+            )
     except Exception as e:
         logger.warning("_detect_reverse_ghosts failed: %s", e)
         ghosts["fts"] = 0
@@ -154,7 +208,7 @@ def check_sync_invariant(conn: AnyConnection) -> dict:
         return {"overall": "empty", "total_memories": 0, "subsystems": {}}
 
     # FTS index
-    fts_count = _count(conn, "SELECT COUNT(*) FROM memories_fts")
+    fts_count = _get_fts_indexed_count(conn)
 
     # Embeddings
     emb_count = _count(conn, "SELECT COUNT(*) FROM memory_embeddings")

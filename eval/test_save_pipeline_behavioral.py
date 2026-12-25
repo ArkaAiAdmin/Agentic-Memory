@@ -400,6 +400,7 @@ class TestPatchMemoryEndToEnd(SavePipelineFixture, unittest.TestCase):
             db_path=self.db_path,
             note_id=self.note_id,
             deletions=["Original sentence. "],
+            tenant_id="default",
         )
         self.assertIsInstance(result, str)
         self.assertNotIn("error", result.lower())
@@ -420,6 +421,7 @@ class TestPatchMemoryEndToEnd(SavePipelineFixture, unittest.TestCase):
             db_path=self.db_path,
             note_id=self.note_id,
             additions=["New paragraph added here."],
+            tenant_id="default",
         )
         self.assertIsInstance(result, str)
         self.assertNotIn("error", result.lower())
@@ -440,6 +442,7 @@ class TestPatchMemoryEndToEnd(SavePipelineFixture, unittest.TestCase):
             note_id=self.note_id,
             additions=["Added."],
             rationale="Revised for clarity",
+            tenant_id="default",
         )
         self.assertIsInstance(result, str)
         self.assertNotIn("error", result.lower())
@@ -455,6 +458,7 @@ class TestPatchMemoryEndToEnd(SavePipelineFixture, unittest.TestCase):
             db_path=self.db_path,
             note_id=self.note_id,
             deletions=["This text does not exist in the note."],
+            tenant_id="default",
         )
         self.assertIsInstance(result, str)
         self.assertIn("error", result.lower())

@@ -303,7 +303,7 @@ class TestRebuildVecIndex:
     def test_empty_db(self, tmp_path):
         """Rebuild on empty DB returns zero stats."""
         db_path = _create_test_db(tmp_path)
-        result = rebuild_vec_index(db_path)
+        result = rebuild_vec_index(db_path, allow_mock=True)
         assert result["n_memories"] == 0
         assert result["n_indexed"] == 0
 
@@ -317,7 +317,7 @@ class TestRebuildVecIndex:
         conn.commit()
         conn.close()
 
-        result = rebuild_vec_index(db_path)
+        result = rebuild_vec_index(db_path, allow_mock=True)
         assert result["n_memories"] == 5
         assert result["n_indexed"] == 5
         assert result["dim"] > 0
@@ -349,8 +349,8 @@ class TestRebuildVecIndex:
         conn.commit()
         conn.close()
 
-        r1 = rebuild_vec_index(db_path)
-        r2 = rebuild_vec_index(db_path)
+        r1 = rebuild_vec_index(db_path, allow_mock=True)
+        r2 = rebuild_vec_index(db_path, allow_mock=True)
         assert r1["n_indexed"] == r2["n_indexed"]
         assert r1["dim"] == r2["dim"]
 
@@ -375,12 +375,12 @@ class TestRebuildVecIndex:
         conn.close()
 
         with pytest.raises(RuntimeError, match="memories.*table.*missing"):
-            rebuild_vec_index(db_path)
+            rebuild_vec_index(db_path, allow_mock=True)
 
     def test_stats_keys(self, tmp_path):
         """Result dict contains all expected keys."""
         db_path = _create_test_db(tmp_path)
-        result = rebuild_vec_index(db_path)
+        result = rebuild_vec_index(db_path, allow_mock=True)
         expected_keys = {
             "n_memories",
             "n_indexed",

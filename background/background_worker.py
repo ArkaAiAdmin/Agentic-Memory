@@ -441,8 +441,10 @@ _ALLOWED_SCRIPT_FLAGS: dict[str, frozenset[str]] = {
     "cron/cron_backup_validate.py": _DEFAULT_ALLOWED_SCRIPT_FLAGS,
     "cron/cron_integrity_check.py": _DEFAULT_ALLOWED_SCRIPT_FLAGS,
     "cron/cron_compact.py": _DEFAULT_ALLOWED_SCRIPT_FLAGS,
+    "cron/cron_cleanup_auto_logs.py": _DEFAULT_ALLOWED_SCRIPT_FLAGS | {"--max-age-days"},
+    "cron/cron_embedding_recompute.py": _DEFAULT_ALLOWED_SCRIPT_FLAGS | {"--once"},
 }
-_FLAGS_WITH_VALUE: frozenset[str] = frozenset({"--limit", "--date", "--days", "--since"})
+_FLAGS_WITH_VALUE: frozenset[str] = frozenset({"--limit", "--date", "--days", "--since", "--max-age-days"})
 _MAX_SCRIPT_ARGS = 64
 _MAX_SCRIPT_ARG_LEN = 4096
 _MAX_SCRIPT_TIMEOUT_S = 3600

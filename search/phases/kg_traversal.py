@@ -351,11 +351,21 @@ def _text_multi_hop_traversal(
                 return []
             _query_budget[0] -= 1
             try:
-                fts_rows = db.execute(
-                    f"SELECT m.id, m.content FROM memories_fts f JOIN {tgt_table} m ON f.rowid = m.rowid "
-                    "WHERE memories_fts MATCH ? AND m.deleted_at IS NULL LIMIT ?",
-                    (f'"{clean}"', limit),
-                ).fetchall()
+                if tgt_table == "memories":
+                    fts_rows = db.execute(
+                        "SELECT m.id, m.content FROM memories_fts f "
+                        "JOIN memories m ON f.rowid = m.rowid "
+                        "WHERE memories_fts MATCH ? AND m.deleted_at IS NULL LIMIT ?",
+                        (f'"{clean}"', limit),
+                    ).fetchall()
+                else:
+                    fts_rows = db.execute(
+                        f"SELECT m.id, m.content FROM memories_fts f "
+                        f"JOIN memories base ON f.rowid = base.rowid "
+                        f"JOIN {tgt_table} m ON m.id = base.id "
+                        "WHERE memories_fts MATCH ? AND m.deleted_at IS NULL LIMIT ?",
+                        (f'"{clean}"', limit),
+                    ).fetchall()
                 return fts_rows or []
             except Exception:
                 return []

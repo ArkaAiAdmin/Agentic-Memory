@@ -449,7 +449,7 @@ class TestCoordinationHook(unittest.TestCase):
         sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
         import importlib
         mod = importlib.import_module("hooks.memory-coordination")
-        with patch.object(mod, "_get_conn", return_value=self.conn):
+        with patch.object(mod, "_get_db_path", return_value=Path(self.db_path)):
             output = mod._on_session_start("agent-a", "proj-1")
             self.assertIsInstance(output, str)
 
@@ -464,7 +464,7 @@ class TestCoordinationHook(unittest.TestCase):
         sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
         import importlib
         mod = importlib.import_module("hooks.memory-coordination")
-        with patch.object(mod, "_get_conn", return_value=self.conn):
+        with patch.object(mod, "_get_db_path", return_value=Path(self.db_path)):
             output = mod._on_session_end("agent-a", "proj-1")
             self.assertIn("Released", output)
 
@@ -485,7 +485,7 @@ class TestCoordinationHook(unittest.TestCase):
         sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
         import importlib
         mod = importlib.import_module("hooks.memory-coordination")
-        with patch.object(mod, "_get_conn", return_value=self.conn):
+        with patch.object(mod, "_get_db_path", return_value=Path(self.db_path)):
             output = mod._on_session_end("agent-a", "proj-1")
             # Should NOT contain "Completed" — tasks are left as-is
             self.assertNotIn("Completed", output)

@@ -169,6 +169,7 @@ class TestCtrQueryId(unittest.TestCase):
         os.remove(db)
 
     def test_search_emits_returned_ctr_event(self):
+        from search.phases.telemetry import flush_telemetry_buffer
         from search_pipeline import search_memories
 
         db = _temp_db()
@@ -176,6 +177,7 @@ class TestCtrQueryId(unittest.TestCase):
         r = search_memories(
             db_path=db, query="test ctr event", limit=2, deep_rerank=False
         )
+        flush_telemetry_buffer(db)
         conn = sqlite3.connect(db)
         try:
             row = conn.execute(
@@ -906,6 +908,8 @@ class TestPragmaCacheInvalidationOnSave(unittest.TestCase):
         # Clear any pre-existing entry for this key.
         with _sp._pragma_cache_lock:
             _sp._pragma_cache.pop(self.cache_key, None)
+            _sp._pragma_cache_inodes.pop(self.cache_key, None)
+            _sp._pragma_cache_schema_versions.pop(self.cache_key, None)
         # Bootstrap a fresh DB with the full schema.
         from infra.migration_runner import run_migrations
         from infra.memory_common import open_db
@@ -919,72 +923,72 @@ class TestPragmaCacheInvalidationOnSave(unittest.TestCase):
 
         with _sp._pragma_cache_lock:
             _sp._pragma_cache.pop(self.cache_key, None)
+            _sp._pragma_cache_inodes.pop(self.cache_key, None)
+            _sp._pragma_cache_schema_versions.pop(self.cache_key, None)
         _sh.rmtree(self.tmpdir, ignore_errors=True)
 
     def test_save_memory_invalidates_cache_before_schema_read(self) -> None:
-        """save_memory must clear the pragma cache for its db_path
-        BEFORE any schema-feature read inside the save pipeline.
-
-        Without this, an in-flight save that started before a
-        migration would use the stale column list — silent data
-        loss.  We patch _detect_schema_features to capture the
-        cache state at the moment it's called; the fix guarantees
-        the cache is empty at that point.
+        """P-018: save_memory reuses the pragma cache while the DB inode and
+        schema_version are unchanged, and invalidates it BEFORE the first
+        schema-feature read when the DB file is replaced (new inode).
         """
+        import shutil as _sh
         import save_pipeline as _sp
         from save_pipeline import save_memory, _detect_schema_features
         from unittest.mock import patch
 
-        # 1. Warm the cache so it's clearly populated.
+        # 1. Warm the cache and capture the original inode.
         _detect_schema_features(self.db_path)
+        _sp._invalidate_pragma_cache_if_replaced(self.db_path)
         self.assertIn(self.cache_key, _sp._pragma_cache)
+        orig_ino = os.stat(str(self.db_path)).st_ino
 
-        # 2. Patch _detect_schema_features to record the cache
-        #    state at the moment it's first called.
-        seen_cache_state: dict = {}
-
-        def spy_detect(db_path, conn=None):
-            with _sp._pragma_cache_lock:
-                seen_cache_state["empty"] = self.cache_key not in _sp._pragma_cache
-            # Call the real implementation so the save proceeds.
-            return (
-                _detect_schema_features.__wrapped__(db_path, conn=conn)
-                if hasattr(_detect_schema_features, "__wrapped__")
-                else _sp._detect_schema_features(db_path, conn=conn)
-            )
-
-        # The spy pattern: capture the cache state at every call.
         original = _sp._detect_schema_features
 
-        def capturing_detect(db_path, conn=None):
-            with _sp._pragma_cache_lock:
-                seen_cache_state.setdefault("calls", []).append(
-                    self.cache_key in _sp._pragma_cache
+        def _run_save_and_record(slug: str) -> tuple[str, list[bool]]:
+            seen: list[bool] = []
+
+            def capturing_detect(db_path, conn=None):
+                with _sp._pragma_cache_lock:
+                    seen.append(self.cache_key in _sp._pragma_cache)
+                return original(db_path, conn=conn)
+
+            with patch.object(_sp, "_detect_schema_features", capturing_detect):
+                res = save_memory(
+                    content=f"scenario 5 test content ({slug})",
+                    category="lessons",
+                    title_slug=slug,
+                    tags=["test"],
+                    pinned=False,
+                    is_global=False,
+                    safety_wiring=False,
+                    db_path=str(self.db_path),
                 )
-            return original(db_path, conn=conn)
+            return res, seen
 
-        with patch.object(_sp, "_detect_schema_features", capturing_detect):
-            result = save_memory(
-                content="scenario 5 test content",
-                category="lessons",
-                title_slug="scenario5-test",
-                tags=["test"],
-                pinned=False,
-                is_global=False,
-                safety_wiring=False,
-                db_path=str(self.db_path),
-            )
-
-        self.assertIsInstance(result, str)
-        self.assertFalse(result.startswith("Error"), f"save failed: {result}")
-        # The first call to _detect_schema_features during the save
-        # must see the cache EMPTY — that's the fix.
+        # 2. Same inode / schema_version: pragma cache is REUSED.
+        res_same, seen_same = _run_save_and_record("scenario5-same-inode")
+        self.assertIsInstance(res_same, str)
+        self.assertFalse(res_same.startswith("Error"), f"save failed: {res_same}")
         self.assertTrue(
-            seen_cache_state.get("calls", [None])[0] is False,
-            f"save_memory must invalidate the pragma cache BEFORE the "
-            f"first schema-feature read.  Cache state at first call: "
-            f"{seen_cache_state}.  An in-flight save that started before "
-            f"a migration would otherwise use the stale column list.",
+            seen_same and seen_same[0] is True,
+            f"Expected cache reuse on unchanged inode, got: {seen_same}",
+        )
+
+        # 3. Replace DB file atomically so inode changes, then re-save.
+        replacement = self.tmpdir / "memory_replacement.db"
+        _sh.copyfile(self.db_path, replacement)
+        os.replace(replacement, self.db_path)
+        new_ino = os.stat(str(self.db_path)).st_ino
+        self.assertNotEqual(orig_ino, new_ino, "expected replaced DB to have a new inode")
+
+        res_replaced, seen_replaced = _run_save_and_record("scenario5-new-inode")
+        self.assertIsInstance(res_replaced, str)
+        self.assertFalse(res_replaced.startswith("Error"), f"save failed: {res_replaced}")
+        self.assertTrue(
+            seen_replaced and seen_replaced[0] is False,
+            f"save_memory must invalidate the pragma cache BEFORE the first "
+            f"schema-feature read after inode change. Seen: {seen_replaced}",
         )
 
     def test_save_memory_does_not_affect_other_paths(self) -> None:

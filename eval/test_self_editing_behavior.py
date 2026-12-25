@@ -59,6 +59,7 @@ class TestPatchHistory:
         result = patch_memory(
             db_path=Path(db_path_str), note_id="lessons/patch-test",
             additions=["\n## Added section"], rationale="adding more detail",
+            tenant_id="default",
         )
         assert "error" not in result.lower(), f"patch failed: {result}"
 

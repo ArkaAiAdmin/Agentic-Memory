@@ -199,13 +199,17 @@ class TestDocumentationAccuracy(unittest.TestCase):
                        "search() must return error string when model is None")
 
     def test_quirk11_pool_is_per_path(self):
-        """Quirk 11: pool maps (path, thread_ident)->connection, not thread-local."""
+        """Quirk 11: pool maps (path, thread_ident, tenant_id)->connection, not thread-local."""
         db_path = INSTALL_DIR / "infra" / "db.py"
         source = db_path.read_text()
-        # The pool should use a dict with tuple keys, not threading.local
-        self.assertIn("dict[tuple[str, int], sqlite3.Connection]", source,
-                       "Pool should be dict[tuple[str, int], Connection], not thread-local")
-        self.assertNotIn("threading.local", source.split("_ConnectionPool")[1].split("class")[0],
+        # The pool should use a dict/OrderedDict with 3-tuple keys, not threading.local
+        self.assertIn(
+            "OrderedDict[tuple[str, int, str], sqlite3.Connection]",
+            source,
+            "Pool should be OrderedDict[tuple[str, int, str], Connection], not thread-local",
+        )
+        pool_body = source.split("\nclass _ConnectionPool:", 1)[1].split("\nclass ", 1)[0]
+        self.assertNotIn("threading.local", pool_body,
                           "Pool should NOT use threading.local")
 
 

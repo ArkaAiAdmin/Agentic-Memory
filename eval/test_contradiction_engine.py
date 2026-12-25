@@ -44,10 +44,9 @@ class TestResolveCandidateContradictions:
             _make_candidate("m2", "Alice resides in NYC"),
         ]
         result = resolve_candidate_contradictions(candidates, "where does Alice live")
-        # Both have same location "NYC" — no demotion
+        # Both have same location "NYC" — no demotion and no unprovoked boost (P2 contract)
         scores = [float(r[6]) for r in result if len(r) > 6 and r[6] is not None]
-        # At least one should have a boosted score from first-seen state
-        assert any(s > 1.0 for s in scores)
+        assert all(s == pytest.approx(1.0) for s in scores)
 
     """Location contradictions — newer wins."""
 
@@ -67,8 +66,10 @@ class TestResolveCandidateContradictions:
         ]
         result = resolve_candidate_contradictions(candidates, "where does Alice live")
         r_dict = {r[0]: float(r[6]) for r in result if len(r) > 6 and r[6] is not None}
-        # m1 should be demoted to 0.001
-        assert r_dict["m1"] == pytest.approx(0.001)
+        # P2 proportional resolution: older conflicting entry demoted to score * 0.5 (2.5), newer boosted to score * 1.25 (6.25)
+        assert r_dict["m1"] == pytest.approx(2.5)
+        assert r_dict["m2"] == pytest.approx(6.25)
+        assert r_dict["m2"] > r_dict["m1"]
 
     """Employer contradictions."""
 
@@ -209,8 +210,8 @@ class TestResolveCandidateContradictions:
         ]
         result = resolve_candidate_contradictions(candidates, "location")
         r_dict = {r[0]: float(r[6]) for r in result if len(r) > 6 and r[6] is not None}
-        # m1 matches location pattern, first seen: abs(1.0) * 5.0 + 5.0 = 10.0
-        assert r_dict["m1"] == pytest.approx(10.0)
+        # m1 matches location pattern, first seen: P2 keeps score unchanged (no unprovoked 5x+5 inflation)
+        assert r_dict["m1"] == pytest.approx(1.0)
 
     def test_conflicting_newer_gets_10x_plus_10(self):
         candidates = [
@@ -219,5 +220,6 @@ class TestResolveCandidateContradictions:
         ]
         result = resolve_candidate_contradictions(candidates, "location")
         r_dict = {r[0]: float(r[6]) for r in result if len(r) > 6 and r[6] is not None}
-        # m2 (newer): abs(5.0) * 10.0 + 10.0 = 60.0
-        assert r_dict["m2"] == pytest.approx(60.0)
+        # P2 proportional resolution: newer conflicting entry boosted by 1.25x (6.25), older demoted by 0.5x (2.5)
+        assert r_dict["m2"] == pytest.approx(6.25)
+        assert r_dict["m1"] == pytest.approx(2.5)

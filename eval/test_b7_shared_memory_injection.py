@@ -18,43 +18,8 @@ def _fresh_db() -> Path:
 
 
 def _ensure_schema(db: Path) -> None:
-    with sqlite3.connect(str(db)) as conn:
-        conn.executescript("""
-            CREATE TABLE IF NOT EXISTS memories (
-                id TEXT PRIMARY KEY,
-                content TEXT NOT NULL,
-                category TEXT,
-                tags TEXT DEFAULT '[]',
-                tier TEXT,
-                created_at TEXT,
-                updated_at TEXT,
-                observed_at TEXT,
-                source_file TEXT,
-                deleted_at TEXT,
-                metadata TEXT,
-                access_count INTEGER DEFAULT 1,
-                last_accessed TEXT,
-                fitness_score REAL DEFAULT 0.5,
-                importance INTEGER DEFAULT 3,
-                importance_score REAL DEFAULT 0.5,
-                pinned INTEGER DEFAULT 0,
-                repo_id TEXT,
-                valid_from TEXT,
-                valid_to TEXT,
-                superseded_by TEXT,
-                hash TEXT
-            );
-            CREATE TABLE IF NOT EXISTS shared_memories (
-                id TEXT PRIMARY KEY,
-                agent_id TEXT,
-                content TEXT,
-                category TEXT,
-                tags TEXT,
-                source_note_id TEXT,
-                metadata TEXT,
-                shared_at REAL
-            );
-        """)
+    from eval._fixtures import bootstrap_temp_db_clean
+    bootstrap_temp_db_clean(db)
 
 
 def _seed_shared(db: Path, content: str, source_agent: str = "untrusted_peer") -> None:

@@ -349,7 +349,7 @@ def build_complete_index(db_path: Path):
             shutil.rmtree(scratch, ignore_errors=True)
     from rebuild_vec_index import rebuild_vec_index
 
-    rebuild_vec_index(str(db_path))
+    rebuild_vec_index(str(db_path), allow_mock=True)
 
 
 # ---------------------------------------------------------------------------

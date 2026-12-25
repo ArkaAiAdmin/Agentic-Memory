@@ -135,10 +135,12 @@ class TestWireEfficiency(unittest.TestCase):
         cls.old_rerank = os.environ.get("MEMORY_RERANKER_DISABLED")
         cls.old_journal = os.environ.get("MEMORY_WRITE_JOURNAL_ENABLED")
         cls.old_rate = os.environ.get("MEMORY_API_RATE_LIMIT")
+        cls.old_auth_mode = os.environ.get("MEMORY_AUTH_MODE")
         os.environ["MEMORY_DB_PATH"] = str(cls.db_path)
         os.environ["MEMORY_RERANKER_DISABLED"] = "true"
         os.environ["MEMORY_WRITE_JOURNAL_ENABLED"] = "0"
         os.environ["MEMORY_API_RATE_LIMIT"] = "0"
+        os.environ["MEMORY_AUTH_MODE"] = "open"
 
         connection_pool.clear()
         bootstrap_temp_db_clean(cls.db_path)
@@ -161,6 +163,7 @@ class TestWireEfficiency(unittest.TestCase):
             ("MEMORY_RERANKER_DISABLED", cls.old_rerank),
             ("MEMORY_WRITE_JOURNAL_ENABLED", cls.old_journal),
             ("MEMORY_API_RATE_LIMIT", cls.old_rate),
+            ("MEMORY_AUTH_MODE", cls.old_auth_mode),
         ):
             if v is not None:
                 os.environ[k] = v

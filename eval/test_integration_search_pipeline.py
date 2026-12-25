@@ -35,7 +35,7 @@ import json
 import os
 import sys
 import time
-from datetime import datetime, timezone, timedelta, datetime as _dt2
+from datetime import datetime, timezone, timedelta
 from pathlib import Path
 
 import pytest
@@ -155,8 +155,8 @@ except ImportError:
 def tmp_db(tmp_path, monkeypatch):
     mem_dir = tmp_path / "memory"
     mem_dir.mkdir(parents=True)
-    monkeypatch.setattr("memory_common.GLOBAL_MEM_DIR", mem_dir)
-    monkeypatch.setattr("infrastructure.GLOBAL_MEM_DIR", mem_dir)
+    monkeypatch.setattr("infra.memory_common.GLOBAL_MEM_DIR", mem_dir)
+    monkeypatch.setattr("infra.infrastructure.GLOBAL_MEM_DIR", mem_dir)
     db_path = mem_dir / "memory.db"
     bootstrap_temp_db_clean(db_path)
     return db_path
@@ -806,37 +806,10 @@ class TestAccessCountTracking:
         result = search_memories(tmp_db, "access tracking test", safety_wiring=False)
         ids = [r["id"] for r in result["results"]]
         if note_id in ids:
-            # P1-12 fix: last_accessed update is enqueued to background
-            # queue, not written synchronously. Drain the queue before
-            # asserting by repeatedly dequeue+complete until empty.
-            from background.background_queue import (
-                init_task_queue,
-                dequeue_task,
-                complete_task,
-            )
+            # last_accessed updates are buffered asynchronously in telemetry.
+            from search.phases.telemetry import flush_telemetry_buffer
 
-            _qc = connection_pool.get(str(tmp_db), timeout=30.0)
-            try:
-                init_task_queue(_qc)
-                for _ in range(20):
-                    _task = dequeue_task(_qc, task_type="last_accessed_update")
-                    if _task is None:
-                        break
-                    _tid = _task["id"]
-                    _ids = (_task.get("payload") or {}).get("note_ids") or []
-                    if _ids:
-                        _ph = ",".join("?" for _ in _ids)
-                        _qc.execute(
-                            "UPDATE memories SET last_accessed = ? "
-                            f"WHERE id IN ({_ph})",
-                            [_dt2.now().isoformat(timespec="seconds")] + _ids,
-                        )
-                    complete_task(_qc, _tid)
-                _qc.commit()
-            except Exception:
-                pass
-            finally:
-                safe_close_db(_qc)
+            flush_telemetry_buffer(tmp_db)
 
             conn2 = connection_pool.get(str(tmp_db), timeout=30.0)
             try:

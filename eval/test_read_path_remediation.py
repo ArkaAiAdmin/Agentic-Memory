@@ -121,7 +121,7 @@ class TestReadPathRemediation(unittest.TestCase):
             pool._inode_of = lambda path: inode_val
 
             conn = pool.get(db_file, timeout=1.0)
-            key = (db_file, threading.get_ident())
+            key = (db_file, threading.get_ident(), "default")
             self.assertIn(key, pool._pool)
             self.assertEqual(pool._inodes.get(key), 12345)
 

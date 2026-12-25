@@ -1050,12 +1050,18 @@ class TestSyncInvariant:
         for i in range(10):
             _insert_test_memory(db, f"test/drift-{i}", f"Drifted content {i}.")
         db.commit()
-        # Remove 5 FTS entries to create 50% drift
+        # Remove 5 FTS entries using the valid external-content FTS5 delete
+        # command to create 50% drift without corrupting SQLite pages.
         for i in range(5):
-            db.execute(
-                "DELETE FROM memories_fts WHERE rowid = "
-                "(SELECT rowid FROM memories WHERE id = ?)",
+            row = db.execute(
+                "SELECT rowid, id, content, tags, category FROM memories WHERE id = ?",
                 (f"test/drift-{i}",),
+            ).fetchone()
+            assert row is not None
+            db.execute(
+                "INSERT INTO memories_fts(memories_fts, rowid, id, content, tags, category) "
+                "VALUES ('delete', ?, ?, ?, ?, ?)",
+                row,
             )
         db.commit()
         db.close()

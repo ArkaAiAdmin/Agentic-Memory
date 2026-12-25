@@ -110,7 +110,7 @@ class TestAutoSaveSkillExtraction(unittest.TestCase):
         os.environ["MEMORY_DB_PATH"] = str(self.db_path)
         from eval._fixtures import bootstrap_temp_db_clean
         bootstrap_temp_db_clean(self.db_path)
-        (self.tmpdir / "memory" / "sessions").mkdir(parents=True, exist_ok=True)
+        (self.tmpdir / "memory" / "lessons").mkdir(parents=True, exist_ok=True)
 
     def tearDown(self):
         import shutil
@@ -120,21 +120,21 @@ class TestAutoSaveSkillExtraction(unittest.TestCase):
             del os.environ["MEMORY_DB_PATH"]
 
     def test_upsert_memory_extracts_skill(self):
-        # _upsert_memory needs a DB with the full schema. We can let it create
-        # the table, but it expects `repo_id` and possibly temporal columns.
-        # We bootstrap by calling save_memory once to create the schema, then
-        # call _upsert_memory for the procedural note.
+        # _upsert_memory needs a DB with the full schema. We bootstrap by
+        # calling save_memory once to create the schema, then call
+        # _upsert_memory for a procedural note in a skill-eligible category
+        # (sessions/ is intentionally vetoed to prevent session-dump floods).
         db_path = self.tmpdir / "memory.db"
         save_memory(
             content="bootstrap",
-            category="sessions",
+            category="lessons",
             title_slug="bootstrap",
             safety_wiring=False,
         )
         # _upsert_memory uses get_db_path() which resolves MEMORY_DB_PATH
         ok = _upsert_memory(
-            note_id="sessions/install-postgresql",
-            source_file="sessions/install-postgresql.md",
+            note_id="lessons/install-postgresql",
+            source_file="lessons/install-postgresql.md",
             content=_PROC,
             tags_json='["postgres"]',
             now_iso="2026-06-17T00:00:00",
@@ -149,13 +149,13 @@ class TestAutoSaveSkillExtraction(unittest.TestCase):
         db_path = self.tmpdir / "memory.db"
         save_memory(
             content="bootstrap",
-            category="sessions",
+            category="lessons",
             title_slug="bootstrap",
             safety_wiring=False,
         )
         ok = _upsert_memory(
-            note_id="sessions/postgresql-fact",
-            source_file="sessions/postgresql-fact.md",
+            note_id="lessons/postgresql-fact",
+            source_file="lessons/postgresql-fact.md",
             content=_FACT,
             tags_json='["postgres"]',
             now_iso="2026-06-17T00:00:00",

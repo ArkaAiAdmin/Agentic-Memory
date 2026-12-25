@@ -392,6 +392,17 @@ def is_skill_worthy(content: str, category: str = "") -> bool:
     # 3. Regex Heuristics fallback
     strong = sum(1 for p in _STRONG_PROCEDURAL_PATTERNS if p.search(content))
     weak = sum(1 for p in _WEAK_PROCEDURAL_PATTERNS if p.search(content))
+    # When ONNX runtime is unavailable, compensate by recognizing prose with
+    # multiple distinct procedural keywords from the classifier vocabulary
+    # (e.g., setup + run + docker + deploy) while keeping casual prose rejected.
+    if onnx_res is None:
+        onnx_vocab_hits = {
+            w
+            for w in re.findall(r"\b\w+\b", content.lower())
+            if w in ("run", "install", "setup", "configure", "git", "make", "docker", "build", "deploy")
+        }
+        if len(onnx_vocab_hits) >= 3:
+            weak += 1
     # Category-based bias: lessons/ and projects/ are procedurally
     # skewed in this codebase, so they get a half-signal boost.
     cat = (category or "").lower().strip()

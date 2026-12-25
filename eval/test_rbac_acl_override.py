@@ -258,12 +258,19 @@ class TestRBACACLOverride:
         assert count == 0, "Cascade delete should remove ACL overrides"
 
     def test_override_index_principal(self, db_path: Path):
-        """Index on acl_overrides.principal_id should exist."""
+        """Covering index on acl_overrides with leading column principal_id should exist."""
         with sqlite3.connect(str(db_path)) as conn:
-            idxs = {r[0] for r in conn.execute(
-                "SELECT name FROM sqlite_master WHERE type='index'"
-            ).fetchall()}
-        assert any("acl_overrides" in i and "principal" in i for i in idxs)
+            found = False
+            for idx_row in conn.execute("PRAGMA index_list(acl_overrides)").fetchall():
+                idx_name = idx_row[1]
+                cols = conn.execute(f'PRAGMA index_info("{idx_name}")').fetchall()
+                if cols and cols[0][2] == "principal_id":
+                    found = True
+                    break
+        assert found, (
+            "Expected covering index on acl_overrides with leading column principal_id "
+            "(migration 083 dropped duplicate idx_acl_overrides_principal in favor of UNIQUE autoindex)"
+        )
 
 
 # ===================================================================

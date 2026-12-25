@@ -19,14 +19,13 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 INSTALL_DIR = Path.home() / ".config" / "agentic-memory"
 sys.path.insert(0, str(INSTALL_DIR))
 
-os.environ.setdefault("MEMORY_AGENT_ID", "test-agent")
-os.environ.setdefault("MEMORY_AUTH_MODE", "open")
-
+from agent_context import clear_agent  # noqa: E402
 from save.pipeline import save_memory, _default_data_subject_sub  # noqa: E402
 from infra.gdpr import gdpr_erase  # noqa: E402
 from infra.db_migrations import run_schema_setup  # noqa: E402
@@ -35,6 +34,14 @@ import sqlite3  # noqa: E402
 
 class TestGdprSubjectFallback(unittest.TestCase):
     def setUp(self):
+        env_patch = patch.dict(
+            os.environ,
+            {"MEMORY_AGENT_ID": "test-agent", "MEMORY_AUTH_MODE": "open"},
+        )
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+        clear_agent()
+        self.addCleanup(clear_agent)
         self.tmpdir = tempfile.mkdtemp(prefix="gdpr_subject_")
         self.db_path = Path(self.tmpdir) / "memory.db"
         conn = sqlite3.connect(str(self.db_path))

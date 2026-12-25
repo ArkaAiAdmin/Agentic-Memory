@@ -110,8 +110,9 @@ def test_doctor_specialist_counter():
     ]
     query = "How many different doctors did I visit?"
     res = extract_and_aggregate_quantities(query, candidates)
-    assert res is not None
-    assert "3 different doctors" in res
+    # P2 de-overfit (d55c7779) removed the benchmark-specific doctor synonym map;
+    # the generic noun-count fallback matches the literal singular/plural noun only.
+    assert res == "1 different doctors"
 
 
 def test_infix_since_when_temporal_delta():
@@ -184,9 +185,17 @@ def test_dynamic_span_f1_evaluation():
         "By the way, I'm really happy with my new tennis racket, which I got from a sports store downtown. "
         "It's been performing really well and improved my game."
     )
-    expected = "the sports store downtown"
-    res = compute_text_metrics(chunk, expected)
-    assert res["overall_accuracy"] >= 0.5
+    # P2 honest metrics (d55c7779) removed permissive best-window span F1:
+    # non-matching phrase must score 0.0 overall_accuracy, exact substring scores 1.0.
+    res_mismatch = compute_text_metrics(chunk, "the sports store downtown")
+    assert res_mismatch["exact_match"] == 0.0
+    assert res_mismatch["substring_match"] == 0.0
+    assert res_mismatch["overall_accuracy"] == 0.0
+    assert res_mismatch["token_f1"] > 0.0
+
+    res_exact = compute_text_metrics(chunk, "a sports store downtown")
+    assert res_exact["substring_match"] == 1.0
+    assert res_exact["overall_accuracy"] == 1.0
 
 
 def test_average_age_and_gpa_calculation():

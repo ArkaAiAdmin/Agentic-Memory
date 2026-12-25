@@ -82,15 +82,19 @@ class TestVersionVector(unittest.TestCase):
         self.assertFalse(kg_crdt.vv_dominates(a, a))
 
     def test_concurrent(self) -> None:
+        from crdt.vv_utils import vv_concurrent
+
         a = {"a": 2, "b": 0}
         b = {"a": 0, "b": 1}
-        self.assertTrue(kg_crdt.vv_concurrent(a, b))
-        self.assertFalse(kg_crdt.vv_concurrent(a, a))
+        self.assertTrue(vv_concurrent(a, b))
+        self.assertFalse(vv_concurrent(a, a))
 
     def test_merge_takes_max(self) -> None:
+        from crdt.vv_utils import vv_join
+
         a = {"a": 2, "b": 1}
         b = {"a": 1, "b": 3}
-        self.assertEqual(kg_crdt.vv_merge(a, b), {"a": 2, "b": 3})
+        self.assertEqual(vv_join(a, b), {"a": 2, "b": 3})
 
 
 class TestEntityCRDTProperties(unittest.TestCase):

@@ -11,7 +11,7 @@ def _make_test_db() -> sqlite3.Connection:
     conn.execute('PRAGMA foreign_keys = ON')
     conn.execute("""
         CREATE TABLE memories (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            id TEXT PRIMARY KEY,
             note_id TEXT UNIQUE NOT NULL,
             content TEXT,
             tags TEXT DEFAULT '[]',
@@ -19,6 +19,7 @@ def _make_test_db() -> sqlite3.Connection:
             source_file TEXT DEFAULT '',
             pinned INTEGER DEFAULT 0,
             is_global INTEGER DEFAULT 0,
+            tenant_id TEXT NOT NULL DEFAULT 'default',
             metadata TEXT DEFAULT '{}',
             created_at TEXT DEFAULT (datetime('now')),
             updated_at TEXT DEFAULT (datetime('now')),
@@ -88,8 +89,8 @@ def _make_test_db() -> sqlite3.Connection:
 def _insert_memory(conn, note_id, content='test content', tags='[]'):
     """Insert a memory row."""
     conn.execute(
-        'INSERT INTO memories (note_id, content, tags) VALUES (?, ?, ?)',
-        (note_id, content, tags)
+        'INSERT INTO memories (id, note_id, content, tags) VALUES (?, ?, ?, ?)',
+        (note_id, note_id, content, tags)
     )
 
 

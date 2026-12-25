@@ -255,14 +255,24 @@ class TestInstrumentedPhaseFunctions(unittest.TestCase):
 
     def test_record_last_accessed_calls_phase_inc_on_bad_db(self):
         import search.phases.envelope as env_mod
+        import search.phases.telemetry as tel_mod
+        from unittest.mock import patch
+
         original_inc = env_mod._phase_inc
         calls = []
         env_mod._phase_inc = lambda phase, err=None: calls.append((phase, type(err).__name__ if err else None))
-        _record_last_accessed(_tcast(_AnyConn, "not_a_db"), [{"id": "x"}])
-        env_mod._phase_inc = original_inc
+        try:
+            with patch.object(
+                tel_mod,
+                "enqueue_last_accessed",
+                side_effect=RuntimeError("enqueue boom"),
+            ):
+                _record_last_accessed(_tcast(_AnyConn, None), [{"id": "x"}], db_path=PROD_DB)
+        finally:
+            env_mod._phase_inc = original_inc
         self.assertTrue(
-            any("record_last_accessed" in c[0] for c in calls),
-            f"Expected record_last_accessed phase call, got: {calls}",
+            any("record_last_accessed" in c[0] and c[1] == "RuntimeError" for c in calls),
+            f"Expected record_last_accessed RuntimeError phase call, got: {calls}",
         )
 
 

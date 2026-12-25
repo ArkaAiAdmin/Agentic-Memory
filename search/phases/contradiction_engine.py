@@ -16,7 +16,7 @@ logger = logging.getLogger(__name__)
 _STATE_PATTERNS = [
     ("location", re.compile(r"\b(moved to|moved from .* to|living in|lives in|resides in|location is|relocated to|back in)\s+([A-Z][a-z]+(?:\s*(?:[A-Z][a-z]+|Texas|UK|US|USA))*)\b", re.IGNORECASE)),
     ("employer", re.compile(r"\b(works at|working at|employed by|joined|job at|role as|working remotely for)\s+([A-Z][a-z]+(?:\s+[A-Z][a-z]+)*)", re.IGNORECASE)),
-    ("database", re.compile(r"\b(?:primary database|database choice|database|adopted)(?:\s+(?:choice|from)\s+[A-Za-z0-9]+)*(?:\s+to)?\s+([A-Z][a-zA-Z0-9]+)\b", re.IGNORECASE)),
+    ("database", re.compile(r"\b(?:(?:primary database|database choice|database|adopted)(?:\s+(?:choice|from)\s+[A-Za-z0-9]+)*(?:\s+to)?\s+([A-Z][a-zA-Z0-9]+)|([A-Z][a-zA-Z0-9]+)\s+as\s+(?:our\s+|the\s+)?primary\s+database)\b", re.IGNORECASE)),
 ]
 
 

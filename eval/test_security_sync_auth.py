@@ -22,6 +22,27 @@ sys.path.insert(0, str(INSTALL_DIR))
 class TestSyncServerAuthBypassFix(unittest.TestCase):
     """SEC-1 (2026-06-27): auth bypass when MEMORY_SYNC_TOKEN is unset."""
 
+    def setUp(self):
+        self._saved_sync_mods = {
+            name: mod
+            for name, mod in sys.modules.items()
+            if name == "sync_server"
+            or name.startswith("sync_server.")
+            or name == "infra.sync_server"
+            or name.startswith("infra.sync_server.")
+        }
+
+    def tearDown(self):
+        for name in list(sys.modules):
+            if (
+                name == "sync_server"
+                or name.startswith("sync_server.")
+                or name == "infra.sync_server"
+                or name.startswith("infra.sync_server.")
+            ):
+                del sys.modules[name]
+        sys.modules.update(self._saved_sync_mods)
+
     def _make_handler(self, host="127.0.0.1", token_env="MEMORY_SYNC_TOKEN"):
         """Import fresh _SyncHandler and return an instance with the given host."""
         # We patch the environment before importing/loading the module, clearing both sync & api token
@@ -113,6 +134,27 @@ class TestSyncServerAuthBypassFix(unittest.TestCase):
 
 class TestSyncServerHmacDeadCode(unittest.TestCase):
     """Verify _check_hmac has no unreachable return statements after the fix."""
+
+    def setUp(self):
+        self._saved_sync_mods = {
+            name: mod
+            for name, mod in sys.modules.items()
+            if name == "sync_server"
+            or name.startswith("sync_server.")
+            or name == "infra.sync_server"
+            or name.startswith("infra.sync_server.")
+        }
+
+    def tearDown(self):
+        for name in list(sys.modules):
+            if (
+                name == "sync_server"
+                or name.startswith("sync_server.")
+                or name == "infra.sync_server"
+                or name.startswith("infra.sync_server.")
+            ):
+                del sys.modules[name]
+        sys.modules.update(self._saved_sync_mods)
 
     def test_check_hmac_no_double_return(self):
         """SEC-4 fix: unreachable return True removed from _check_hmac.

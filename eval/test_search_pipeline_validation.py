@@ -600,7 +600,8 @@ class TestRecencyWeight(unittest.TestCase):
         recent_ts = datetime.now(timezone.utc).isoformat()
         old_ts = "2020-01-01T00:00:00+00:00"
         base_score = 0.5
-        row = lambda ts: (None, None, None, None, ts, None, base_score, None, None, None)
+        def row(ts):
+            return (None, None, None, None, ts, None, base_score, None, None, None)
         w1 = _apply_temporal_decay([row(recent_ts), row(old_ts)], decay_weight=0.1, as_of=now_ts)
         w2 = _apply_temporal_decay([row(recent_ts), row(old_ts)], decay_weight=0.2, as_of=now_ts)
         diff = w2[0][6] - w2[1][6] - (w1[0][6] - w1[1][6])
@@ -836,13 +837,15 @@ class TestConnectionPoolThreadAffinity(unittest.TestCase):
         self.assertNotEqual(id1, results.get("conn2_id"))
 
     def test_owner_thread_recorded(self):
-        """pool.get() should store connection under (path, thread_ident) key."""
+        """pool.get() should store connection under (path, thread_ident, tenant_id) key."""
         db_str = str(self.db_path)
         conn = connection_pool.get(db_str, timeout=5.0)
         current_tid = threading.current_thread().ident or 0
-        key = (db_str, current_tid)
+        key = (db_str, current_tid, "default")
         self.assertIn(
-            key, connection_pool._pool, "pool should contain (path, thread_ident) key"
+            key,
+            connection_pool._pool,
+            "pool should contain (path, thread_ident, tenant_id) key",
         )
         self.assertIs(
             connection_pool._pool[key],

@@ -78,8 +78,11 @@ def _setup_test_env(tmpdir: str):
     os.environ["MEMORY_DB_PATH"] = str(db_path)
     os.environ["MEMORY_WRITE_JOURNAL_ENABLED"] = "0"
 
-    mock_paths = lambda: (tmp, tmp, tmp)
-    mock_resolve = lambda **_: tmp
+    def mock_paths():
+        return (tmp, tmp, tmp)
+
+    def mock_resolve(**_):
+        return tmp
 
     if orig_mem_common_paths is not None:
         memory_common.get_memory_paths = mock_paths
@@ -154,7 +157,7 @@ def _restore_test_env(
 
 
 def _delete_note_direct(db_path, note_id):
-    """Delete a note directly via DB."""
+    """Delete a note directly via DB (memories_au trigger updates FTS5)."""
     with open_db(db_path) as db:
         now = now_iso()
         db.execute(
@@ -162,13 +165,6 @@ def _delete_note_direct(db_path, note_id):
             (now, now, note_id),
         )
         db.commit()
-        row = db.execute("SELECT rowid FROM memories WHERE id=?", (note_id,)).fetchone()
-        if row:
-            try:
-                db.execute("DELETE FROM memories_fts WHERE rowid=?", (row[0],))
-                db.commit()
-            except Exception:
-                pass
         fpath = db.execute(
             "SELECT source_file FROM memories WHERE id=?", (note_id,)
         ).fetchone()
@@ -182,23 +178,18 @@ def _delete_note_direct(db_path, note_id):
 
 
 def _hard_delete_direct(db_path, note_id):
-    """Hard delete a note."""
+    """Hard delete a note (memories_ad trigger updates FTS5)."""
     with open_db(db_path) as db:
         row = db.execute(
             "SELECT rowid, source_file FROM memories WHERE id=?", (note_id,)
         ).fetchone()
-        if row:
+        if row and row[1]:
             try:
-                db.execute("DELETE FROM memories_fts WHERE rowid=?", (row[0],))
+                p = Path(row[1])
+                if p.is_absolute() and p.exists():
+                    os.remove(row[1])
             except Exception:
                 pass
-            if row[1]:
-                try:
-                    p = Path(row[1])
-                    if p.is_absolute() and p.exists():
-                        os.remove(row[1])
-                except Exception:
-                    pass
         db.execute("DELETE FROM memories WHERE id=?", (note_id,))
         db.commit()
 

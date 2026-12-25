@@ -15,6 +15,7 @@ Run:
 import json
 import os
 import sys
+import tempfile
 import time
 import unittest
 from pathlib import Path
@@ -107,8 +108,16 @@ class TestFullChainSmoke(unittest.TestCase):
             cls._saved_env[k] = os.environ.get(k)
             os.environ[k] = v
 
-        cls._tmp = Path("/tmp") / f"am_smoke_{os.getpid()}"
+        cls._tmp = Path(tempfile.mkdtemp(prefix="am_smoke_"))
         cls._db_path = cls._tmp / "memory.db"
+        cls._global_dir = cls._tmp / "global"
+        cls._global_dir.mkdir(parents=True, exist_ok=True)
+        for k, v in {
+            "MEMORY_DB_PATH": str(cls._db_path),
+            "GLOBAL_MEM_DIR": str(cls._global_dir),
+        }.items():
+            cls._saved_env[k] = os.environ.get(k)
+            os.environ[k] = v
 
         _bootstrap_db(cls._db_path)
 
@@ -229,11 +238,18 @@ class TestFullChainSmoke(unittest.TestCase):
     # ── 4. Session endpoints ────────────────────────────────────────────
 
     def test_session_start_briefing(self) -> None:
-        """Session start returns a briefing string."""
+        """Session start returns structured briefing isolated to the temp DB."""
         result = _fetch("POST", f"{self._url_base}/api/v1/memories/session/start", {
             "query": "what am I working on",
         })
-        self.assertIn("result", result)
+        for key in ("session_id", "context", "active_threads", "recent_memories", "project_facts"):
+            self.assertIn(key, result)
+        self.assertIsInstance(result["session_id"], str)
+        self.assertTrue(result["session_id"])
+        self.assertIsInstance(result["context"], str)
+        self.assertIsInstance(result["active_threads"], list)
+        self.assertIsInstance(result["recent_memories"], list)
+        self.assertIsInstance(result["project_facts"], list)
 
     # ── 5. Memory recall_context ────────────────────────────────────────
 

@@ -42,7 +42,13 @@ CREATE VIEW tenant_memories AS
 SELECT id, content, source_file, tags, created_at, deleted_at,
        fitness_score, importance, pinned, metadata, last_accessed,
        access_count, score, supersedes, category, tenant_id
-FROM memories WHERE tenant_id = 'default'
+FROM memories WHERE tenant_id = 'default';
+CREATE VIRTUAL TABLE memories_fts USING fts5(
+    content, tags, content='memories', content_rowid='rowid'
+);
+CREATE TRIGGER memories_ai AFTER INSERT ON memories BEGIN
+    INSERT INTO memories_fts(rowid, content, tags) VALUES (new.rowid, new.content, new.tags);
+END;
 """
 
 _KG_SCHEMA = """

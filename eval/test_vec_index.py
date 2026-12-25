@@ -126,7 +126,7 @@ class TestBuildIndex(_VecIndexTestBase):
         es.wait_for_model()
         expected_dim = int(es.model.dim)
 
-        stats = rebuild_vec_index.rebuild_vec_index(self.db_path)
+        stats = rebuild_vec_index.rebuild_vec_index(self.db_path, allow_mock=True)
         self.assertEqual(stats["n_memories"], 5)
         self.assertEqual(stats["n_indexed"], 5)
         self.assertEqual(stats["n_skipped"], 0)
@@ -157,7 +157,7 @@ class TestBuildIndex(_VecIndexTestBase):
             ("lessons/b", "second memory about quantization"),
             ("lessons/c", "third memory about cosine similarity"),
         ])
-        rebuild_vec_index.rebuild_vec_index(self.db_path)
+        rebuild_vec_index.rebuild_vec_index(self.db_path, allow_mock=True)
         idx, dim, metric, dtype = _load_index_from_db(self.db_path)
         self.assertEqual(len(idx), 3)
         from infra.embedding_search import get_embedding_search
@@ -173,13 +173,13 @@ class TestIdempotent(_VecIndexTestBase):
             ("lessons/x", "x memory"),
             ("lessons/y", "y memory"),
         ])
-        rebuild_vec_index.rebuild_vec_index(self.db_path)
+        rebuild_vec_index.rebuild_vec_index(self.db_path, allow_mock=True)
         _insert_memories(self.db_path, [
             ("lessons/x", "x memory"),
             ("lessons/y", "y memory"),
             ("lessons/z", "z memory"),
         ])
-        stats = rebuild_vec_index.rebuild_vec_index(self.db_path)
+        stats = rebuild_vec_index.rebuild_vec_index(self.db_path, allow_mock=True)
         self.assertEqual(stats["n_indexed"], 3)
         with memory_common.open_db(self.db_path, timeout=5.0) as conn:
             self.assertEqual(
@@ -195,11 +195,11 @@ class TestIdempotent(_VecIndexTestBase):
             ("lessons/one", "alpha"),
             ("lessons/two", "beta"),
         ])
-        rebuild_vec_index.rebuild_vec_index(self.db_path)
+        rebuild_vec_index.rebuild_vec_index(self.db_path, allow_mock=True)
         with memory_common.open_db(self.db_path, timeout=5.0) as conn:
             with conn:
                 conn.execute("DELETE FROM memories WHERE id='lessons/one'")
-        rebuild_vec_index.rebuild_vec_index(self.db_path)
+        rebuild_vec_index.rebuild_vec_index(self.db_path, allow_mock=True)
         with memory_common.open_db(self.db_path, timeout=5.0) as conn:
             ids = {
                 r[0] for r in conn.execute("SELECT memory_id FROM memory_vec_keys").fetchall()
@@ -210,7 +210,7 @@ class TestIdempotent(_VecIndexTestBase):
 class TestEdgeCases(_VecIndexTestBase):
     def test_empty_db_no_memories(self):
         """memories table exists but has 0 rows. Should early-return cleanly."""
-        stats = rebuild_vec_index.rebuild_vec_index(self.db_path)
+        stats = rebuild_vec_index.rebuild_vec_index(self.db_path, allow_mock=True)
         self.assertEqual(stats["n_memories"], 0)
         self.assertEqual(stats["n_indexed"], 0)
         with memory_common.open_db(self.db_path, timeout=5.0) as conn:
@@ -230,7 +230,7 @@ class TestEdgeCases(_VecIndexTestBase):
             with conn:
                 conn.execute("DROP TABLE memories")
         with self.assertRaises(RuntimeError) as cm:
-            rebuild_vec_index.rebuild_vec_index(self.db_path)
+            rebuild_vec_index.rebuild_vec_index(self.db_path, allow_mock=True)
         self.assertIn("memories", str(cm.exception))
         self.assertIn("rebuild_index.py", str(cm.exception))
 
@@ -239,7 +239,7 @@ class TestKeyDerivation(_VecIndexTestBase):
     def test_md5_keys_unique_for_distinct_ids(self):
         items = [(f"lessons/k_{i:02d}", f"content {i}") for i in range(20)]
         _insert_memories(self.db_path, items)
-        rebuild_vec_index.rebuild_vec_index(self.db_path)
+        rebuild_vec_index.rebuild_vec_index(self.db_path, allow_mock=True)
         with memory_common.open_db(self.db_path, timeout=5.0) as conn:
             keys = [r[0] for r in conn.execute("SELECT key FROM memory_vec_keys").fetchall()]
         self.assertEqual(len(keys), 20)
@@ -255,7 +255,7 @@ class TestKeyDerivation(_VecIndexTestBase):
             ("lessons/ccc", "memory C"),
         ]
         _insert_memories(self.db_path, items)
-        rebuild_vec_index.rebuild_vec_index(self.db_path)
+        rebuild_vec_index.rebuild_vec_index(self.db_path, allow_mock=True)
         with memory_common.open_db(self.db_path, timeout=5.0) as conn:
             rows = conn.execute(
                 "SELECT k.key, k.memory_id FROM memory_vec_keys k "
@@ -275,7 +275,7 @@ class TestConcurrency(_VecIndexTestBase):
         try:
             fcntl.flock(held.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             with self.assertRaises(BlockingIOError):
-                rebuild_vec_index.rebuild_vec_index(self.db_path)
+                rebuild_vec_index.rebuild_vec_index(self.db_path, allow_mock=True)
         finally:
             fcntl.flock(held.fileno(), fcntl.LOCK_UN)
             held.close()

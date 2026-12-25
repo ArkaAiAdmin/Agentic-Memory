@@ -412,6 +412,15 @@ def _reset_between_modules(mod_path: str) -> None:
                 except Exception:
                     pass
 
+    cache_mod = sys.modules.get("infra.cache")
+    if cache_mod is not None:
+        clear_all = getattr(cache_mod, "clear_all_caches", None)
+        if callable(clear_all):
+            try:
+                clear_all()
+            except Exception:
+                pass
+
     orch_mod = sys.modules.get("search.orchestrator")
     if orch_mod is not None:
         clear_orch = getattr(orch_mod, "clear_orchestrator_caches", None)
@@ -420,6 +429,19 @@ def _reset_between_modules(mod_path: str) -> None:
                 clear_orch()
             except Exception:
                 pass
+
+    for cfg_name in ("infra.config", "config", "background.config"):
+        sub_cfg = sys.modules.get(cfg_name)
+        if sub_cfg is not None:
+            reset_fn = getattr(sub_cfg, "reset_config", None)
+            if callable(reset_fn):
+                try:
+                    reset_fn()
+                except Exception:
+                    pass
+            toml_cache = getattr(sub_cfg, "_TOML_CACHE", None)
+            if isinstance(toml_cache, dict):
+                toml_cache.clear()
 
     # 2. Snapshot-restore the FULL os.environ dict captured after conftest init.
     base_env = _capture_base_env()

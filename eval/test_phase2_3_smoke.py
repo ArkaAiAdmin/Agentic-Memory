@@ -9,7 +9,6 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).parent))
-os.environ.setdefault("AUTO_SAVE_TOOL_ALLOWLIST", "*")
 
 import background.auto_save as _as
 from background.tool_complete import _normalize_for_dedup, _tool_complete_inner
@@ -28,7 +27,8 @@ def make_db() -> tuple[Path, sqlite3.Connection, Path]:
             observed_at TEXT, valid_from TEXT, valid_to TEXT,
             superseded_by TEXT, deleted_at TEXT, metadata TEXT,
             fitness_score REAL DEFAULT 0, importance_score REAL DEFAULT 0,
-            tier TEXT DEFAULT 'warm', repo_id TEXT
+            tier TEXT DEFAULT 'warm', repo_id TEXT,
+            tenant_id TEXT NOT NULL DEFAULT 'default'
         );
         CREATE TABLE IF NOT EXISTS user_access_log (
             note_id TEXT, access_ts REAL, source TEXT
@@ -67,9 +67,10 @@ def test_sessions_default():
     orig_db_path = _as.get_db_path
     _as.get_db_path = lambda: db
     try:
-        with patch("infra._lazy_imports.save_memory",
-                   side_effect=lambda *a, **kw: _fake_save_memory(conn, *a, **kw),
-                   create=True):
+        with patch.dict(os.environ, {"AUTO_SAVE_TOOL_ALLOWLIST": "*"}), \
+                patch("infra._lazy_imports.save_memory",
+                      side_effect=lambda *a, **kw: _fake_save_memory(conn, *a, **kw),
+                      create=True):
             r = _tool_complete_inner(
                 "Read", '{"path": "README.md"}', "result",
                 "2026-07-03T10:00:00", category="sessions", importance=1, conn=conn,
@@ -97,9 +98,10 @@ def test_lessons_draft():
     orig_db_path = _as.get_db_path
     _as.get_db_path = lambda: db
     try:
-        with patch("infra._lazy_imports.save_memory",
-                   side_effect=lambda *a, **kw: _fake_save_memory(conn, *a, **kw),
-                   create=True):
+        with patch.dict(os.environ, {"AUTO_SAVE_TOOL_ALLOWLIST": "*"}), \
+                patch("infra._lazy_imports.save_memory",
+                      side_effect=lambda *a, **kw: _fake_save_memory(conn, *a, **kw),
+                      create=True):
             r = _tool_complete_inner(
                 "Write", '{"path": "foo.py", "content": "x"}', "3 lines",
                 "2026-07-03T10:00:01", category="lessons", importance=1,

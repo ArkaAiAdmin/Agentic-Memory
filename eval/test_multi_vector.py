@@ -175,7 +175,7 @@ class TestChunkANNBuildAndSearch(unittest.TestCase):
             es.index_chunk_embeddings_batch(conn, chunk_dicts)
             conn.commit()
 
-            stats = rebuild_chunk_vec_index(tmp, force=True)
+            stats = rebuild_chunk_vec_index(tmp, force=True, allow_mock=True)
             assert stats["n_indexed"] == len(chunks)
             assert stats["serialized_bytes"] > 0
 
@@ -210,7 +210,7 @@ class TestChunkANNBuildAndSearch(unittest.TestCase):
             ]
             es.index_chunk_embeddings_batch(conn, chunk_dicts)
             conn.commit()
-            rebuild_chunk_vec_index(tmp, force=True)
+            rebuild_chunk_vec_index(tmp, force=True, allow_mock=True)
 
             results = es.search_chunks(conn, "alpha", limit=5, db_path=str(tmp))
             assert isinstance(results, list)
