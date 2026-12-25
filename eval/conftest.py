@@ -142,16 +142,29 @@ def _is_prod_db_target(db_arg) -> bool:
     """Return True if db_arg resolves inside a live prod or repo memory/data dir."""
     if not db_arg:
         return False
+    from urllib.parse import parse_qs, unquote, urlparse
+
     db_str = str(db_arg)
     if db_str == ":memory:" or db_str.startswith("file::memory:"):
         return False
+    path_str = db_str
+    if db_str.startswith("file:"):
+        parsed = urlparse(db_str)
+        if parsed.netloc not in ("", "localhost"):
+            return False
+        if "memory" in parse_qs(parsed.query).get("mode", ()):
+            return False
+        path_str = unquote(parsed.path)
+        if not path_str:
+            return False
     try:
-        resolved = Path(db_str).expanduser().resolve()
+        resolved = Path(path_str).expanduser().resolve()
     except Exception:
         return False
     for protected in (
         _DEFAULT_PROD_CONFIG_DIR / "data",
         _DEFAULT_PROD_CONFIG_DIR / "memory",
+        Path.home() / "Library" / "Application Support" / "AgenticMemory" / "data",
         _REPO_ROOT_RESOLVED / "memory",
         _REPO_ROOT_RESOLVED / "data",
     ):

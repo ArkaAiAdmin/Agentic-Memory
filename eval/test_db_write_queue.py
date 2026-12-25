@@ -15,7 +15,7 @@ sys.path.insert(0, os.path.expandvars("$HOME/.config/agentic-memory") or os.path
 
 from infra.db import open_db
 from infra.db_write_queue import sqlite_write_queue  # noqa: E402
-from eval._wait_until import wait_until  # noqa: E402
+from eval._wait_until import wait_until
 
 
 # 2026-07-08: bound the idle timeout so a forgotten/abandoned session
@@ -137,7 +137,8 @@ class TestWriteQueueSessionTimeout:
 
             # The competing write must succeed, and within ~idle_timeout + slack.
             assert result.get("status") == "ok", f"competing write failed: {result}"
-            elapsed = float(result.get("elapsed", 999.0))  # type: ignore[arg-type]
+            raw_elapsed = result.get("elapsed")
+            elapsed = float(raw_elapsed) if isinstance(raw_elapsed, (int, float)) else 999.0
             assert elapsed < 3.0, (
                 f"lock held too long ({elapsed:.2f}s) — idle timeout not releasing"
             )

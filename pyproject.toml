@@ -90,6 +90,9 @@ dev = [
     "pytest-xdist>=3.0.0",
     "ruff>=0.8.0",
     "mypy>=1.10.0",
+    "build>=1.0.0",
+    "setuptools>=64.0",
+    "wheel>=0.40.0",
 ]
 docs = [
     "mkdocs>=1.6.0",
@@ -442,7 +445,7 @@ ignore_missing_imports = true
 ]
 
 [tool.ruff.lint]
-select = ["E722"]
+select = ["E722", "F821"]
 
 [tool.pytest.ini_options]
 testpaths = ["eval", "tests"]

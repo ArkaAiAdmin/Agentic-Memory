@@ -419,5 +419,45 @@ class TestProdDBGuardedMixin(unittest.TestCase):
             td.cleanup()
 
 
+class TestIsProdDbTarget(unittest.TestCase):
+    """Ensure _is_prod_db_target blocks SQLite file: URIs and App Support DBs."""
+
+    @staticmethod
+    def _load_predicate():
+        from importlib import import_module
+
+        conftest_path = Path(__file__).resolve().parent / "conftest.py"
+        loaded = sys.modules.get("conftest")
+        if loaded is not None and Path(getattr(loaded, "__file__", "")).resolve() == conftest_path:
+            return loaded._is_prod_db_target
+        return import_module("eval.conftest")._is_prod_db_target
+
+    def test_blocks_file_uris_and_app_support_paths(self):
+        from urllib.parse import quote
+
+        is_prod = self._load_predicate()
+        home = Path.home()
+        config_mem_db = home / ".config" / "agentic-memory" / "memory" / "memory.db"
+        app_support_db = (
+            home / "Library" / "Application Support" / "AgenticMemory" / "data" / "memory.db"
+        )
+        repo_mem_db = _WORKTREE / "memory" / "memory.db"
+
+        self.assertTrue(is_prod(f"file:{quote(str(config_mem_db), safe='/')}?mode=ro"))
+        self.assertTrue(is_prod(str(app_support_db)))
+        self.assertTrue(is_prod(f"file:{quote(str(app_support_db), safe='/')}?mode=ro"))
+        self.assertTrue(is_prod(f"file://localhost{quote(str(repo_mem_db), safe='/')}?mode=ro"))
+
+    def test_allows_in_memory_and_temp_targets(self):
+        is_prod = self._load_predicate()
+        with tempfile.TemporaryDirectory(prefix="ami_non_prod_") as td:
+            temp_db = Path(td) / "test.db"
+            self.assertFalse(is_prod(":memory:"))
+            self.assertFalse(is_prod("file::memory:?cache=shared"))
+            self.assertFalse(is_prod("file:memdb1?mode=memory&cache=shared"))
+            self.assertFalse(is_prod(str(temp_db)))
+            self.assertFalse(is_prod(f"file:{temp_db}?mode=ro"))
+
+
 if __name__ == "__main__":
     unittest.main()

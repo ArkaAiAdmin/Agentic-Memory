@@ -221,9 +221,16 @@ def _const_str(node: ast.AST) -> str | None:
     return None
 
 
-def _collect_local_string_map(tree: ast.AST) -> dict[str, str]:
-    locals_map: dict[str, str] = {}
-    for node in ast.walk(tree):
+def _collect_local_string_map(scope: ast.AST) -> dict[str, set[str]]:
+    """Accumulate literal string assignments directly owned by one AST scope."""
+    locals_map: dict[str, set[str]] = {}
+
+    def _visit(node: ast.AST) -> None:
+        if (
+            isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+            and node is not scope
+        ):
+            return
         if (
             isinstance(node, ast.Assign)
             and len(node.targets) == 1
@@ -231,20 +238,85 @@ def _collect_local_string_map(tree: ast.AST) -> dict[str, str]:
         ):
             s = _const_str(node.value)
             if s is not None:
-                locals_map[node.targets[0].id] = s
+                locals_map.setdefault(node.targets[0].id, set()).add(s)
+        elif (
+            isinstance(node, ast.AnnAssign)
+            and isinstance(node.target, ast.Name)
+            and node.value is not None
+        ):
+            s = _const_str(node.value)
+            if s is not None:
+                locals_map.setdefault(node.target.id, set()).add(s)
+        for child in ast.iter_child_nodes(node):
+            _visit(child)
+
+    _visit(scope)
     return locals_map
 
 
-def _extract_sql_arg(call: ast.Call, locals_map: dict[str, str]) -> str | None:
+def _collect_shared_names(scope: ast.AST) -> set[str]:
+    """Return names declared global or nonlocal directly within one AST scope."""
+    shared: set[str] = set()
+
+    def _visit(node: ast.AST) -> None:
+        if (
+            isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+            and node is not scope
+        ):
+            return
+        if isinstance(node, (ast.Global, ast.Nonlocal)):
+            shared.update(node.names)
+        for child in ast.iter_child_nodes(node):
+            _visit(child)
+
+    _visit(scope)
+    return shared
+
+
+def _collect_call_string_maps(tree: ast.AST) -> dict[ast.Call, dict[str, set[str]]]:
+    """Map every AST Call node to its enclosing scope's literal string bindings."""
+    call_maps: dict[ast.Call, dict[str, set[str]]] = {}
+
+    def _walk_scope(scope: ast.AST, inherited: dict[str, set[str]]) -> None:
+        local = _collect_local_string_map(scope)
+        shared = _collect_shared_names(scope)
+        merged = {k: set(v) for k, v in inherited.items()}
+        for name, vals in local.items():
+            if name in shared and name in merged:
+                merged[name].update(vals)
+            else:
+                merged[name] = set(vals)
+
+        def _assign_calls(node: ast.AST) -> None:
+            if (
+                isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+                and node is not scope
+            ):
+                _walk_scope(node, merged)
+                return
+            if isinstance(node, ast.Call):
+                call_maps[node] = merged
+            for child in ast.iter_child_nodes(node):
+                _assign_calls(child)
+
+        _assign_calls(scope)
+
+    _walk_scope(tree, {})
+    return call_maps
+
+
+def _extract_sql_args(
+    call: ast.Call, locals_map: dict[str, set[str]]
+) -> list[str]:
     if not call.args:
-        return None
+        return []
     arg = call.args[0]
     s = _const_str(arg)
     if s is not None:
-        return s
+        return [s]
     if isinstance(arg, ast.Name) and arg.id in locals_map:
-        return locals_map[arg.id]
-    return None
+        return sorted(locals_map[arg.id])
+    return []
 
 
 def _call_name(call: ast.Call) -> str:
@@ -269,23 +341,23 @@ def _find_content_table_writes_ast(src: str) -> list[str]:
         tree = ast.parse(src)
     except SyntaxError:
         return []
-    locals_map = _collect_local_string_map(tree)
+    call_maps = _collect_call_string_maps(tree)
     offenders: list[str] = []
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
             continue
         if _call_name(node) not in ("execute", "executemany", "executescript"):
             continue
-        sql = _extract_sql_arg(node, locals_map)
-        if not sql:
-            continue
-        normalized = " ".join(sql.split())
-        # Ignore SQLite TEMP trigger definitions that embed UPDATE statements in DDL
-        low = normalized.lower()
-        if low.startswith("create temp trigger") or low.startswith("create trigger"):
-            continue
-        if _CONTENT_WRITE_RE.search(normalized):
-            offenders.append(f"L{node.lineno}: {normalized[:120]}")
+        candidates = _extract_sql_args(node, call_maps.get(node, {}))
+        for sql in candidates:
+            normalized = " ".join(sql.split())
+            # Ignore SQLite TEMP trigger definitions that embed UPDATE statements in DDL
+            low = normalized.lower()
+            if low.startswith("create temp trigger") or low.startswith("create trigger"):
+                continue
+            if _CONTENT_WRITE_RE.search(normalized):
+                offenders.append(f"L{node.lineno}: {normalized[:120]}")
+                break
     return offenders
 
 
@@ -410,6 +482,35 @@ def test_rule1_ast_detector_catches_multiline():
     assert len(hits) == 2, f"Expected 2 multi-line hits, got {hits}"
 
 
+def test_rule1_and_rule4_ast_detectors_resist_shadowing_and_track_annassign():
+    """Self-test: later SELECT in another function/scope cannot hide writes/DDL."""
+    sample_rule1 = (
+        "def writer(conn):\n"
+        "    sql: str = 'UPDATE memories SET content = ? WHERE id = ?'\n"
+        "    conn.execute(sql, ('x', '1'))\n"
+        "    sql = 'SELECT id FROM memories'\n"
+        "def reader(conn):\n"
+        "    sql = 'SELECT id FROM memories'\n"
+        "    conn.execute(sql)\n"
+    )
+    r1_hits = _find_content_table_writes_ast(sample_rule1)
+    assert len(r1_hits) == 1, f"Expected 1 Rule 1 hit without shadowing, got {r1_hits}"
+    assert "L3:" in r1_hits[0]
+
+    sample_rule4 = (
+        "def migrate_bad(conn):\n"
+        "    ddl: str = 'ALTER TABLE memories ADD COLUMN extra TEXT'\n"
+        "    conn.execute(ddl)\n"
+        "    ddl = 'SELECT 1'\n"
+        "def reader(conn):\n"
+        "    ddl = 'SELECT 1'\n"
+        "    conn.execute(ddl)\n"
+    )
+    r4_hits = _find_alter_table_calls_ast(sample_rule4)
+    assert len(r4_hits) == 1, f"Expected 1 Rule 4 hit without shadowing, got {r4_hits}"
+    assert "L3:" in r4_hits[0]
+
+
 # ---------------------------------------------------------------------------
 # Rule 2 — pool get evicts stale connection on missing path
 # ---------------------------------------------------------------------------
@@ -483,17 +584,18 @@ def _find_alter_table_calls_ast(src: str) -> list[str]:
         tree = ast.parse(src)
     except SyntaxError:
         return []
-    locals_map = _collect_local_string_map(tree)
+    call_maps = _collect_call_string_maps(tree)
     hits: list[str] = []
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
             continue
         if _call_name(node) not in ("execute", "executemany", "executescript"):
             continue
-        sql = _extract_sql_arg(node, locals_map)
-        if sql and _ALTER_TABLE_RE.search(sql):
-            normalized = " ".join(sql.split())
-            hits.append(f"L{node.lineno}: {normalized[:120]}")
+        for sql in _extract_sql_args(node, call_maps.get(node, {})):
+            if _ALTER_TABLE_RE.search(sql):
+                normalized = " ".join(sql.split())
+                hits.append(f"L{node.lineno}: {normalized[:120]}")
+                break
     return hits
 
 

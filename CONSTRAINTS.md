@@ -36,27 +36,24 @@ Every row names the command that produces the verdict. Run times refer to local 
 | Dimension | Rule | Checked by | Runs at | Rationale |
 |---|---|---|---|---|
 | Types | 0 mypy errors across configured modules | `./venv/bin/python -m mypy --config-file pyproject.toml` | task end, verify, CI | Catches missing imports, bad signatures, and broken refactors independently of tests. |
-| Lint | 0 ruff errors on configured selector (`E722`; broadening to include `F821` in Wave 0B-2) | `./venv/bin/python -m ruff check . --config pyproject.toml` | every edit, verify, CI | Prevents silent exception swallowing and undefined names. |
+| Lint | 0 ruff errors on configured selector (`E722`, `F821`) | `./venv/bin/python -m ruff check . --config pyproject.toml` | every edit, verify, CI | Prevents silent exception swallowing and undefined names. |
 | Rule guards | Exit 0 (worktrees, TODOs, secrets, `AGENTS.md` contract, read-only doc drift, `_meta.json`, `ts-sdk` drift) | `make verify-rules` | task end, pre-commit, verify, CI | Enforces `AGENTS.md` invariants mechanically before merge. |
+| Rule enforcement (AST) | Exit 0; 0 failures across Rules 1–25 (including AST Rule 1/4 detectors) | `./venv/bin/python -m pytest eval/test_rule_enforcement.py -q --tb=short -p no:cacheprovider --timeout=60` | task end, verify, CI | Blocks raw content-table writes, raw `ALTER TABLE`, and contract regressions. |
 | Doc drift (read-only) | Exit 0 without mutating tracked docs | `./venv/bin/python scripts/doc_drift_check.py` | pre-commit, verify, CI | Compares generated output in a temp dir against tracked docs so drift cannot hide behind self-overwrite. |
-| Tests (`eval/` + `tests/`) | Exit 0; 0 failures, 0 errors; `pytest-timeout` enforced | `./venv/bin/python -m pytest eval/ tests/ -q -m "not slow" --tb=line -p no:cacheprovider --timeout=60` | task end, verify, CI | Exercises both `eval/` and `tests/` suites with hang protection; full crash-safe run uses `./venv/bin/python eval/run_full_suite.py` after Wave 0A-2 lands. |
+| Tests (`eval/` + `tests/`) | Exit 0; 0 failures, 0 errors; `pytest-timeout` enforced | `./venv/bin/python -m pytest eval/ tests/ -q -m "not slow" --tb=line -p no:cacheprovider --timeout=60` | task end, verify, CI | Exercises both `eval/` and `tests/` suites with hang protection; full crash-safe run uses `./venv/bin/python eval/run_full_suite.py`. |
 | Coverage | ≥ 70% on measured package source | `./venv/bin/python -m pytest eval/ tests/ --cov=. --cov-report=term` (`pyproject.toml` `[tool.coverage.report] fail_under = 70`) | CI / release | Matches existing repository coverage threshold without weakening it. |
 | Packaging (wheel) | Exit 0; zero site-packages pollution; includes all runtime subpackages + `migrations/*.sql` | `./venv/bin/python scripts/build_wheel.py --check` | verify, CI, release | Guarantees `pip install` ships a runnable kernel with migrations intact. |
-| Performance | Keep/revert changes only on `>3× σ` delta; `save_memory(..., defer_expensive=True)` `<200 ms` | `./venv/bin/python scripts/perf_bench.py --probe all` (ledger: `docs/PERF_LEDGER.md`, added in Wave 0A-3) | perf waves, Phase gates | Separates real wins from noise and prevents latency regressions (`AGENTS.md` write contract). |
+| Performance | Keep/revert changes only on `>3× σ` delta; `save_memory(..., defer_expensive=True)` `<200 ms` | `./venv/bin/python scripts/perf_bench.py --probe all` (active ledger: `docs/PERF_LEDGER.md`) | perf waves, Phase gates | Separates real wins from noise and prevents latency regressions (`AGENTS.md` write contract). |
 | IDE contract (read-only) | Exit 0 | `./venv/bin/python scripts/gen_ide_memory_tools.py --check` | verify, Phase gates | Detects kernel/IDE tool-surface drift without modifying `ide/`. |
 | Default embeddings | Lightweight `model2vec` (256-dim, no `torch`); heavy ML stays in `[ml]` extra | `./venv/bin/python -c "import tomllib, pathlib; p=tomllib.loads(pathlib.Path('pyproject.toml').read_text())['project']; assert any(d.startswith('model2vec') for d in p['dependencies']); assert not any(d.startswith('torch') for d in p['dependencies']); assert any(d.startswith('torch') for d in p['optional-dependencies']['ml'])"` | CI / packaging | Gate 6=A decision keeps default installs fast and small while preserving optional `[ml]` extras. |
 
 ## Measured, not yet enforced (ratchets — must not worsen)
 
-Baseline observations captured during Phase 0 Wave 0A (`feat/audit-p0-safety-net`). Move each row into "Enforced with numbers" as its remediation wave closes.
+Phase 0 Wave 0A-3 / 0B-1 / 0B-2 targets (`mypy`, `F821`, `eval/test_rule_enforcement.py`, and `docs/PERF_LEDGER.md`) have closed and moved into "Enforced with numbers" above. Remaining tracked ratchets:
 
 | Metric | Baseline (2026-12-25) | Direction | Closure Target |
 |---|---|---|---|
-| `mypy` errors across 232 configured files | 74 errors in 18 files | must fall to 0 | Wave 0B-2 |
-| `ruff check --select F821` undefined names | 20 | must fall to 0 | Wave 0B-2 |
-| `eval/test_rule_enforcement.py` failures | 1 (`belief/belief_lifecycle.py:428` raw `ALTER TABLE`) | must fall to 0 | Wave 0B-1 |
 | `docs/_meta.json` LOC drift fields | 3 (`loc_production`, `loc_test`, `loc_total`) | must stay 0 after `make update-docs` | Wave closeout |
-| `docs/PERF_LEDGER.md` baseline probes | pending Wave 0A-3 | populate, then hold / improve `>3× σ` | Wave 0A-3 / Phase 2 |
 
 ## Exceptions
 

@@ -302,6 +302,31 @@ class TestFindUnindexedMemoriesVecHealth(unittest.TestCase):
             any("dim_mismatch" in r for r in summary["vec_index_health"]["reasons"])
         )
 
+    def test_missing_vec_keys_table_triggers_repair_instead_of_empty(self) -> None:
+        conn = _make_db()
+        conn.execute(
+            "INSERT INTO memories (id, content, created_at) "
+            "VALUES ('lessons/orphan-1', 'body', datetime('now', '-2 hours'))"
+        )
+        conn.execute("DROP TABLE memory_vec_keys")
+        conn.commit()
+
+        result = mod.find_unindexed_memories(conn)
+        self.assertEqual(result, ["lessons/orphan-1"])
+
+    def test_missing_embeddings_and_vec_keys_tables_trigger_repair(self) -> None:
+        conn = _make_db()
+        conn.execute(
+            "INSERT INTO memories (id, content, created_at) "
+            "VALUES ('lessons/orphan-2', 'body', datetime('now', '-2 hours'))"
+        )
+        conn.execute("DROP TABLE memory_embeddings")
+        conn.execute("DROP TABLE memory_vec_keys")
+        conn.commit()
+
+        result = mod.find_unindexed_memories(conn)
+        self.assertEqual(result, ["lessons/orphan-2"])
+
 
 if __name__ == "__main__":
     unittest.main()

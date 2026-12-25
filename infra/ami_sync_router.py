@@ -515,7 +515,10 @@ def _upsert_skill(
                 hit_count        INTEGER DEFAULT 0,
                 fitness_score    REAL DEFAULT 1.0,
                 last_used_at     REAL,
-                epistemic_source TEXT,
+                epistemic_source TEXT NOT NULL DEFAULT 'agent',
+                hit_vector       TEXT DEFAULT '{}',
+                last_used_vector TEXT DEFAULT '{}',
+                logical_clock    INTEGER DEFAULT 0,
                 tenant_id        TEXT NOT NULL DEFAULT 'default',
                 created_at       REAL NOT NULL,
                 updated_at       REAL NOT NULL

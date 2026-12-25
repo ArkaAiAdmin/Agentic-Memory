@@ -1,6 +1,6 @@
-# Agentic Memory Performance Ledger (`docs/PERF_LEDGER.md` Template)
+# Agentic Memory Performance Ledger
 
-> **Promotion Path:** Copy this template to `docs/PERF_LEDGER.md` in Phase 0 (Wave 0A, Lane 0A-3) alongside `scripts/perf_bench.py`. Every Stage 4 performance hypothesis—kept **and** reverted—must log one row here so discarded ideas are never re-run and no noisy complexity enters `main`.
+> **Active Ledger:** Record every Stage 4 performance hypothesis—kept **and** reverted—as one row below alongside `scripts/perf_bench.py` probe output so discarded ideas are never re-run and no noisy complexity enters `main`.
 
 ---
 

@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import logging
 import os
+import sqlite3
 import sys
 from pathlib import Path
 
@@ -228,12 +229,18 @@ def find_unindexed_memories(
         if not eligible_ids:
             return []
 
-        has_embeddings = conn.execute(
-            "SELECT 1 FROM memory_embeddings LIMIT 1"
-        ).fetchone() is not None
-        has_vec_keys = conn.execute(
-            "SELECT 1 FROM memory_vec_keys LIMIT 1"
-        ).fetchone() is not None
+        try:
+            has_embeddings = conn.execute(
+                "SELECT 1 FROM memory_embeddings LIMIT 1"
+            ).fetchone() is not None
+        except sqlite3.OperationalError:
+            has_embeddings = False
+        try:
+            has_vec_keys = conn.execute(
+                "SELECT 1 FROM memory_vec_keys LIMIT 1"
+            ).fetchone() is not None
+        except sqlite3.OperationalError:
+            has_vec_keys = False
 
         if not has_embeddings:
             if has_vec_keys:
