@@ -204,7 +204,9 @@ def _audit_writer_loop() -> None:
     """
     while not _AUDIT_SHUTDOWN.is_set():
         rows: list[Any] = []
-        gen = _AUDIT_GENERATION
+        current_rows: list[Any] = []
+        gen: int | None = None
+        marked = False
         try:
             rows = _drain_due_retries(max_rows=AUDIT_BATCH_MAX_ROWS)
             remaining_cap = AUDIT_BATCH_MAX_ROWS - len(rows)
@@ -216,35 +218,43 @@ def _audit_writer_loop() -> None:
                     )
                 )
             if rows:
+                with _PENDING_COND:
+                    gen = _AUDIT_GENERATION
                 current_rows = [
                     r for r in rows if r.get("_gen") is None or r.get("_gen") == gen
                 ]
                 if current_rows:
                     written = _flush_audit_rows(current_rows, generation=gen)
+                    marked = True
                     _mark_rows_processed(written, generation=gen)
         except Exception as e:
             logger.exception("audit writer loop caught exception, will retry: %s", e)
-            if rows:
-                _mark_rows_processed(len(rows), generation=gen)
+            if current_rows and not marked:
+                _mark_rows_processed(len(current_rows), generation=gen)
     # Final drain on shutdown
     final: list[Any] = []
-    gen = _AUDIT_GENERATION
+    current_final: list[Any] = []
+    gen = None
+    marked = False
     try:
         final = _drain_due_retries(max_rows=AUDIT_BATCH_MAX_ROWS, force=True)
         remaining_cap = AUDIT_BATCH_MAX_ROWS - len(final)
         if remaining_cap > 0:
             final.extend(_drain_queue(max_rows=remaining_cap, timeout=0.0))
         if final:
+            with _PENDING_COND:
+                gen = _AUDIT_GENERATION
             current_final = [
                 r for r in final if r.get("_gen") is None or r.get("_gen") == gen
             ]
             if current_final:
                 written = _flush_audit_rows(current_final, generation=gen)
+                marked = True
                 _mark_rows_processed(written, generation=gen)
     except Exception as e:
         logger.exception("audit final-drain on shutdown failed: %s", e)
-        if final:
-            _mark_rows_processed(len(final), generation=gen)
+        if current_final and not marked:
+            _mark_rows_processed(len(current_final), generation=gen)
 
 
 def _mark_rows_processed(n: int, generation: int | None = None) -> None:

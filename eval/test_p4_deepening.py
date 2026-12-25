@@ -330,3 +330,122 @@ def test_paper_pipeline_2_canonical_module_identity() -> None:
     assert proj_classes
     for name, cls in proj_classes.items():
         assert getattr(shim_proj, name) is cls
+
+
+def test_audit_live_writer_survives_reset_mid_drain(tmp_path: pathlib.Path) -> None:
+    """R2-P1-1: live writer must not drop post-reset rows or strand _PENDING."""
+    import sqlite3
+    import time
+
+    from eval._fixtures import bootstrap_temp_db_clean
+    import infra.audit as audit_mod
+
+    db_path = tmp_path / "memory.db"
+    bootstrap_temp_db_clean(db_path)
+
+    audit_mod.reset_audit_state_for_tests()
+    try:
+        for i in range(5):
+            audit_mod.enqueue_audit(
+                db_path=str(db_path),
+                tool="memory_search",
+                args='{"phase": "pre"}',
+                request_id=f"pre-{i}",
+            )
+            assert audit_mod.flush_audit(timeout=1.0) is True
+            # Let the writer loop back around and block inside _drain_queue().
+            time.sleep(0.005)
+            audit_mod.reset_audit_state_for_tests()
+            audit_mod.enqueue_audit(
+                db_path=str(db_path),
+                tool="memory_save",
+                args='{"phase": "post"}',
+                request_id=f"post-{i}",
+            )
+            assert audit_mod.flush_audit(timeout=1.0) is True, (
+                f"post-reset flush_audit timed out on iteration {i} "
+                f"(pending={audit_mod._PENDING}, gen={audit_mod._AUDIT_GENERATION})"
+            )
+            assert audit_mod._PENDING == 0
+
+        with sqlite3.connect(str(db_path)) as conn:
+            post_ids = {
+                row[0]
+                for row in conn.execute(
+                    "SELECT request_id FROM memory_audit_log WHERE tool = 'memory_save'"
+                ).fetchall()
+            }
+        assert post_ids == {f"post-{i}" for i in range(5)}
+    finally:
+        audit_mod.reset_audit_state_for_tests()
+
+
+def test_audit_writer_loop_exception_decrements_only_current_rows() -> None:
+    """R2-P1-1: writer exception decrements len(current_rows), never stale or pre-filter rows."""
+    import threading
+
+    import infra.audit as audit_mod
+
+    audit_mod._shutdown_audit_thread()
+    audit_mod.reset_audit_state_for_tests()
+    try:
+        cur_gen = audit_mod._AUDIT_GENERATION
+        stale_row = {"_gen": cur_gen - 1, "tool": "memory_search"}
+        current_row = {"_gen": cur_gen, "tool": "memory_save"}
+
+        # Case 1: main-loop exception after current_rows is computed decrements only current_rows.
+        with audit_mod._PENDING_COND:
+            audit_mod._PENDING = 2
+        shutdown_calls = {"n": 0}
+
+        def fake_is_set() -> bool:
+            shutdown_calls["n"] += 1
+            return shutdown_calls["n"] > 1
+
+        fake_shutdown = threading.Event()
+        with (
+            patch.object(audit_mod, "_AUDIT_SHUTDOWN", fake_shutdown),
+            patch.object(fake_shutdown, "is_set", side_effect=fake_is_set),
+            patch.object(audit_mod, "_drain_due_retries", side_effect=[[stale_row], []]),
+            patch.object(audit_mod, "_drain_queue", side_effect=[[current_row], []]),
+            patch.object(audit_mod, "_flush_audit_rows", side_effect=RuntimeError("boom")),
+        ):
+            audit_mod._audit_writer_loop()
+        assert audit_mod._PENDING == 1
+
+        # Case 2: exception before current_rows is computed leaves _PENDING untouched.
+        with audit_mod._PENDING_COND:
+            audit_mod._PENDING = 1
+        shutdown_calls["n"] = 0
+        with (
+            patch.object(audit_mod, "_AUDIT_SHUTDOWN", fake_shutdown),
+            patch.object(fake_shutdown, "is_set", side_effect=fake_is_set),
+            patch.object(audit_mod, "_drain_due_retries", side_effect=[[stale_row], []]),
+            patch.object(audit_mod, "_drain_queue", side_effect=[RuntimeError("drain boom"), []]),
+        ):
+            audit_mod._audit_writer_loop()
+        assert audit_mod._PENDING == 1
+
+        # Case 3: final shutdown drain captures gen after draining and decrements only current_final.
+        with audit_mod._PENDING_COND:
+            audit_mod._PENDING = 2
+        always_set = threading.Event()
+        always_set.set()
+
+        def bump_then_return(*_args, **_kwargs):
+            with audit_mod._PENDING_COND:
+                audit_mod._AUDIT_GENERATION += 1
+                new_gen = audit_mod._AUDIT_GENERATION
+            return [{"_gen": new_gen, "tool": "memory_save"}]
+
+        with (
+            patch.object(audit_mod, "_AUDIT_SHUTDOWN", always_set),
+            patch.object(audit_mod, "_drain_due_retries", return_value=[stale_row]),
+            patch.object(audit_mod, "_drain_queue", side_effect=bump_then_return),
+            patch.object(audit_mod, "_flush_audit_rows", side_effect=RuntimeError("final boom")),
+        ):
+            audit_mod._audit_writer_loop()
+        assert audit_mod._PENDING == 1
+    finally:
+        audit_mod._AUDIT_SHUTDOWN.clear()
+        audit_mod.reset_audit_state_for_tests()
