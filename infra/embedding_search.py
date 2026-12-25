@@ -14,6 +14,7 @@ import math
 import os
 import sqlite3
 import sys
+import tempfile
 import threading
 import time
 import unicodedata
@@ -95,6 +96,7 @@ def reset_embedding_search() -> None:
 
 
 __all__ = [
+    "MOCK_MODEL_REVISION",
     "MODEL_ID",
     "MODEL_REVISION",
     "UNINDEXED_SAFETY_NET_LIMIT",
@@ -129,6 +131,7 @@ if (
 # same weights across machines and reruns, so embedding scores are stable.
 MODEL_ID = "BAAI/bge-base-en-v1.5"
 MODEL_REVISION = "a5beb1e3e68b9ab74eb54cfd186867f64f240e1a"
+MOCK_MODEL_REVISION = "mock-128d"
 # To refresh the pin run:
 #   ~/.config/agentic-memory/venv/bin/python -c "from huggingface_hub import HfApi; print(HfApi().model_info('BAAI/bge-base-en-v1.5').sha)"
 
@@ -317,9 +320,94 @@ def _disable_hf_progress_bars() -> None:
             pass
 
 
+def _is_mock_model(model: Any) -> bool:
+    """Return True if *model* is a synthetic mock embedding model."""
+    if model is None:
+        return False
+    if bool(getattr(model, "is_mock", False)):
+        return True
+    return type(model).__name__ == "_MockEmbeddingModel"
+
+
+def _is_temp_or_memory_db(db_path: str | Path | None) -> bool:
+    """Return True if *db_path* is in-memory or inside a system temp directory."""
+    if not db_path:
+        return False
+    from urllib.parse import parse_qs, unquote, urlparse
+
+    s = str(db_path)
+    if s == ":memory:" or s.startswith("file::memory:"):
+        return True
+    if s.startswith("file:"):
+        parsed = urlparse(s)
+        if "memory" in parse_qs(parsed.query).get("mode", ()):
+            return True
+        s = unquote(parsed.path)
+        if not s:
+            return False
+    try:
+        resolved = Path(s).expanduser().resolve()
+    except Exception:
+        return False
+    temp_roots = [Path(tempfile.gettempdir()).resolve(), Path("/tmp").resolve()]
+    for candidate in (Path("/var/folders"), Path("/private/var/folders")):
+        if candidate.exists():
+            temp_roots.append(candidate.resolve())
+    for root in temp_roots:
+        try:
+            resolved.relative_to(root)
+            return True
+        except ValueError:
+            continue
+    return False
+
+
+def _db_file_path(db) -> str | None:
+    """Return the main SQLite file path for *db*, or ':memory:' for in-memory DBs."""
+    try:
+        rows = db.execute("PRAGMA database_list").fetchall()
+        for _seq, name, file_path in rows:
+            if name == "main":
+                return file_path or ":memory:"
+    except Exception:
+        return None
+    return None
+
+
+def _can_write_model_embeddings(db, model: Any) -> bool:
+    """Refuse writing mock vectors to non-temp DBs unless explicitly opted in."""
+    if not _is_mock_model(model):
+        return True
+    if os.environ.get("MEMORY_ALLOW_MOCK_EMBEDDING_WRITE") == "1":
+        return True
+    db_file = _db_file_path(db)
+    if db_file and _is_temp_or_memory_db(db_file):
+        return True
+    logger.warning(
+        "Refusing to write mock embeddings (%s) to non-temp DB %r "
+        "(set MEMORY_ALLOW_MOCK_EMBEDDING_WRITE=1 to override)",
+        getattr(model, "model_revision", MOCK_MODEL_REVISION),
+        db_file,
+    )
+    return False
+
+
+def _table_has_column(db, table: str, column: str) -> bool:
+    """Return True if *table* contains *column* in the current schema."""
+    try:
+        rows = db.execute(f"PRAGMA table_info({table})").fetchall()
+        return any(r[1] == column for r in rows)
+    except Exception:
+        return False
+
+
 class _MockEmbeddingModel:
+    is_mock: bool = True
+
     def __init__(self, dim: int = 128):
         self.dim = dim
+        self.is_mock = True
+        self.model_revision = MOCK_MODEL_REVISION if dim == 128 else f"mock-{dim}d"
 
     def encode(self, texts, *args, **kwargs):
         import numpy as np
@@ -421,6 +509,12 @@ class EmbeddingSearch:
                 self._query_cache.popitem(last=False)
         return query_vec
 
+    def _effective_model_revision(self) -> str:
+        """Return the active revision tag, never impersonating real weights for mocks."""
+        if _is_mock_model(self.model):
+            return str(getattr(self.model, "model_revision", MOCK_MODEL_REVISION))
+        return str(getattr(self, "_model_revision", MODEL_REVISION))
+
     def _load_model(self, config=None) -> None:
         is_testing = (
             "pytest" in sys.modules
@@ -434,6 +528,7 @@ class EmbeddingSearch:
 
             self.np = np
             self.model = _MockEmbeddingModel(dim=128)
+            self._model_revision = self.model.model_revision
             self.is_transformer = False
             self.loaded = True
             self._model_loaded = True
@@ -707,10 +802,27 @@ class EmbeddingSearch:
                 self._load_model()
             if self.model is None:
                 return
+        if not _can_write_model_embeddings(db, self.model):
+            return
         try:
+            if tenant_id is None:
+                looked_up_tenant = None
+                try:
+                    if _table_has_column(db, "memories", "tenant_id"):
+                        t_row = db.execute(
+                            "SELECT tenant_id FROM memories "
+                            "WHERE id = ? AND deleted_at IS NULL LIMIT 1",
+                            (memory_id,),
+                        ).fetchone()
+                        if t_row and t_row[0]:
+                            looked_up_tenant = t_row[0]
+                except Exception as _te:
+                    logger.debug("Failed to query tenant_id for index_embedding of %s: %s", memory_id, _te)
+                effective_tenant = looked_up_tenant or _resolve_tenant_id(db, None)
+            else:
+                effective_tenant = _resolve_tenant_id(db, tenant_id)
             if not category or not tags or not source_file:
                 try:
-                    effective_tenant = _resolve_tenant_id(db, tenant_id)
                     row = db.execute(
                         "SELECT category, tags, source_file FROM memories "
                         "WHERE id = ? AND deleted_at IS NULL AND tenant_id = ?",
@@ -729,35 +841,65 @@ class EmbeddingSearch:
 
             text = _embed_text_with_context(content, category, tags, source_file)
             chash = _content_hash(text)
-            # P1-1 fix (2026-06-22): the previous version only checked
-            # content_hash, so an upgrade of the embedding model would
-            # not trigger re-embed of unchanged content.  The row stays
-            # with the old (different) model_revision and old dim, but
-            # the search code would use it as if it were the new
-            # model.  Now we require BOTH the content_hash AND the
-            # model_revision to match — model upgrades trigger a
-            # re-embed of all existing rows on the next save.
-            existing = db.execute(
-                "SELECT 1 FROM memory_embeddings "
-                "WHERE content_hash = ? AND model_revision = ?",
-                (chash, getattr(self, "_model_revision", MODEL_REVISION)),
-            ).fetchone()
-            if existing:
-                return
-            vec = self.model.encode([text])[0]
-            db.execute(
-                "INSERT OR REPLACE INTO memory_embeddings "
-                "(memory_id, content_hash, embedding, model_revision, dim, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, ?)",
-                (
-                    memory_id,
-                    chash,
-                    vec.tobytes(),
-                    getattr(self, "_model_revision", MODEL_REVISION),
-                    int(self.model.dim),
-                    time.time(),
-                ),
-            )
+            model_rev = self._effective_model_revision()
+            model_dim = int(self.model.dim)
+            has_tenant_col = _table_has_column(db, "memory_embeddings", "tenant_id")
+            # Require matching memory_id, content_hash, model_revision, dim,
+            # AND tenant_id (when column exists) so stale-dim blobs or stale
+            # tenant tags never satisfy a cache lookup.
+            if has_tenant_col:
+                existing = db.execute(
+                    "SELECT dim, embedding, tenant_id FROM memory_embeddings "
+                    "WHERE memory_id = ? AND content_hash = ? AND model_revision = ?",
+                    (memory_id, chash, model_rev),
+                ).fetchone()
+            else:
+                existing = db.execute(
+                    "SELECT dim, embedding FROM memory_embeddings "
+                    "WHERE memory_id = ? AND content_hash = ? AND model_revision = ?",
+                    (memory_id, chash, model_rev),
+                ).fetchone()
+            if existing is not None:
+                stored_dim, stored_blob = existing[0], existing[1]
+                stored_tenant = existing[2] if has_tenant_col else effective_tenant
+                if (
+                    stored_dim == model_dim
+                    and stored_blob is not None
+                    and len(stored_blob) == model_dim * 4
+                    and (not has_tenant_col or stored_tenant == effective_tenant)
+                ):
+                    return
+            vec = self.np.asarray(self.model.encode([text])[0], dtype=self.np.float32)
+            now = time.time()
+            if has_tenant_col:
+                db.execute(
+                    "INSERT OR REPLACE INTO memory_embeddings "
+                    "(memory_id, content_hash, embedding, model_revision, dim, updated_at, tenant_id) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        memory_id,
+                        chash,
+                        vec.tobytes(),
+                        model_rev,
+                        int(vec.size),
+                        now,
+                        effective_tenant,
+                    ),
+                )
+            else:
+                db.execute(
+                    "INSERT OR REPLACE INTO memory_embeddings "
+                    "(memory_id, content_hash, embedding, model_revision, dim, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    (
+                        memory_id,
+                        chash,
+                        vec.tobytes(),
+                        model_rev,
+                        int(vec.size),
+                        now,
+                    ),
+                )
         except Exception as e:
             logger.warning("index_embedding failed for %s: %s", memory_id, e)
 
@@ -770,6 +912,8 @@ class EmbeddingSearch:
         if not items:
             return 0
         if not self._ensure_model():
+            return 0
+        if not _can_write_model_embeddings(db, self.model):
             return 0
         try:
             import sys
@@ -818,23 +962,63 @@ class EmbeddingSearch:
                 vecs = self.model.encode(texts, batch_size=batch_size, show_progress_bar=len(texts) > 50)
             except TypeError:
                 vecs = self.model.encode(texts)
-            rows = [
-                (
-                    mid,
-                    ch,
-                    np.asarray(vec, dtype=np.float32).tobytes(),
-                    getattr(self, "_model_revision", MODEL_REVISION),
-                    int(self.model.dim),
-                    time.time(),
+            model_rev = self._effective_model_revision()
+            has_tenant_col = _table_has_column(db, "memory_embeddings", "tenant_id")
+            now = time.time()
+            if has_tenant_col:
+                explicit_non_default = bool(tenant_id and tenant_id != "default")
+                fallback_tenant = tenant_id if explicit_non_default else _resolve_tenant_id(db, tenant_id)
+                row_tenants: dict[str, str] = {}
+                if not explicit_non_default:
+                    mids = [mid for mid, _ in items]
+                    for i in range(0, len(mids), 900):
+                        chunk = mids[i : i + 900]
+                        ph = ",".join("?" for _ in chunk)
+                        try:
+                            for mid, m_tid in db.execute(
+                                f"SELECT id, tenant_id FROM memories WHERE id IN ({ph})",
+                                chunk,
+                            ).fetchall():
+                                if m_tid:
+                                    row_tenants[mid] = m_tid
+                        except sqlite3.OperationalError:
+                            break
+                rows = [
+                    (
+                        mid,
+                        ch,
+                        (vec_arr := self.np.asarray(vec, dtype=self.np.float32)).tobytes(),
+                        model_rev,
+                        int(vec_arr.size),
+                        now,
+                        tenant_id if explicit_non_default else (row_tenants.get(mid) or fallback_tenant),
+                    )
+                    for (mid, _content), ch, vec in zip(items, chashes, vecs)
+                ]
+                db.executemany(
+                    "INSERT OR REPLACE INTO memory_embeddings "
+                    "(memory_id, content_hash, embedding, model_revision, dim, updated_at, tenant_id) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    rows,
                 )
-                for (mid, _content), ch, vec in zip(items, chashes, vecs)
-            ]
-            db.executemany(
-                "INSERT OR REPLACE INTO memory_embeddings "
-                "(memory_id, content_hash, embedding, model_revision, dim, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, ?)",
-                rows,
-            )
+            else:
+                rows = [
+                    (
+                        mid,
+                        ch,
+                        (vec_arr := self.np.asarray(vec, dtype=self.np.float32)).tobytes(),
+                        model_rev,
+                        int(vec_arr.size),
+                        now,
+                    )
+                    for (mid, _content), ch, vec in zip(items, chashes, vecs)
+                ]
+                db.executemany(
+                    "INSERT OR REPLACE INTO memory_embeddings "
+                    "(memory_id, content_hash, embedding, model_revision, dim, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    rows,
+                )
             return len(rows)
         except Exception as e:
             logger.warning("index_embeddings_batch failed: %s", e)
@@ -1100,9 +1284,16 @@ class EmbeddingSearch:
         tenant_filter, fetch_tparams = _tenant_where_clause(
             "", effective_tenant, include_global
         )
+        has_mem_tenant = _table_has_column(db, "memories", "tenant_id")
+        has_emb_tenant = _table_has_column(db, "memory_embeddings", "tenant_id")
+        mem_select = (
+            "SELECT id, content, source_file, tags, tenant_id FROM memories "
+            if has_mem_tenant
+            else "SELECT id, content, source_file, tags FROM memories "
+        )
         try:
             mem_rows = db.execute(
-                f"SELECT id, content, source_file, tags FROM memories "
+                f"{mem_select}"
                 f"WHERE id IN ({placeholders}) AND deleted_at IS NULL{tenant_filter}",
                 (*candidate_mids, *fetch_tparams),
             ).fetchall()
@@ -1181,7 +1372,8 @@ class EmbeddingSearch:
                 for k, index_in_items in enumerate(text_to_indices):
                     mid, row, _old_vec, chash = items[index_in_items]
                     items[index_in_items] = (mid, row, fresh[k], chash)
-                    to_save.append((mid, chash, fresh[k], dim))
+                    row_tenant = (row[4] if has_mem_tenant and len(row) > 4 and row[4] else effective_tenant)
+                    to_save.append((mid, chash, fresh[k], dim, row_tenant))
 
         # Check if all items have vectors for exact matmul
         valid = [
@@ -1202,19 +1394,31 @@ class EmbeddingSearch:
                     sim = 1.0 - dist
                 scored.append((sim, row))
 
-        if to_save:
+        if to_save and _can_write_model_embeddings(db, self.model):
             try:
                 now = time.time()
+                model_rev = self._effective_model_revision()
                 with db:
-                    db.executemany(
-                        "INSERT OR REPLACE INTO memory_embeddings "
-                        "(memory_id, content_hash, embedding, model_revision, dim, updated_at) "
-                        "VALUES (?, ?, ?, ?, ?, ?)",
-                        [
-                            (mid, chash, vec.tobytes(), getattr(self, "_model_revision", MODEL_REVISION), dim, now)
-                            for mid, chash, vec, dim in to_save
-                        ],
-                    )
+                    if has_emb_tenant:
+                        db.executemany(
+                            "INSERT OR REPLACE INTO memory_embeddings "
+                            "(memory_id, content_hash, embedding, model_revision, dim, updated_at, tenant_id) "
+                            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                            [
+                                (mid, chash, vec.tobytes(), model_rev, dim, now, row_tid)
+                                for mid, chash, vec, dim, row_tid in to_save
+                            ],
+                        )
+                    else:
+                        db.executemany(
+                            "INSERT OR REPLACE INTO memory_embeddings "
+                            "(memory_id, content_hash, embedding, model_revision, dim, updated_at) "
+                            "VALUES (?, ?, ?, ?, ?, ?)",
+                            [
+                                (mid, chash, vec.tobytes(), model_rev, dim, now)
+                                for mid, chash, vec, dim, _row_tid in to_save
+                            ],
+                        )
             except Exception as e:
                 if isinstance(e, sqlite3.OperationalError) and ("locked" in str(e).lower() or "busy" in str(e).lower()):
                     logger.debug("failed to write embeddings back (database busy/locked): %s", e)
@@ -1261,8 +1465,15 @@ class EmbeddingSearch:
         tenant_clause, tenant_params = _tenant_where_clause(
             "", effective_tenant, include_global
         )
+        has_mem_tenant = _table_has_column(db, "memories", "tenant_id")
+        has_emb_tenant = _table_has_column(db, "memory_embeddings", "tenant_id")
+        mem_select = (
+            "SELECT id, content, source_file, tags, tenant_id FROM memories "
+            if has_mem_tenant
+            else "SELECT id, content, source_file, tags FROM memories "
+        )
         rows = db.execute(
-            f"SELECT id, content, source_file, tags FROM memories "
+            f"{mem_select}"
             f"WHERE deleted_at IS NULL{tenant_clause}",
             tenant_params,
         ).fetchall()
@@ -1286,16 +1497,17 @@ class EmbeddingSearch:
             cached = {}
 
         vectors: list[Any] = []
-        to_save: list[tuple[str, str, Any, int]] = []
+        to_save: list[tuple[str, str, Any, int, str]] = []
         miss_positions: list[int] = []
-        miss_meta: list[tuple[str, str]] = []
+        miss_meta: list[tuple[str, str, str]] = []
         miss_texts: list[str] = []
-        model_rev = getattr(self, "_model_revision", MODEL_REVISION)
+        model_rev = self._effective_model_revision()
         model_dim = int(self.model.dim)
 
         for row in rows:
             mid = row[0]
             content = row[1]
+            row_tenant = (row[4] if has_mem_tenant and len(row) > 4 and row[4] else effective_tenant)
             text = _cache_text(content)
             chash = _content_hash(text)
             entry = cached.get(mid)
@@ -1305,7 +1517,7 @@ class EmbeddingSearch:
                     vectors.append(vec)
                     continue
             miss_positions.append(len(vectors))
-            miss_meta.append((mid, chash))
+            miss_meta.append((mid, chash, row_tenant))
             miss_texts.append(text)
             vectors.append(None)
 
@@ -1314,9 +1526,9 @@ class EmbeddingSearch:
                 encoded_batch = self.model.encode(miss_texts, batch_size=128)
             except TypeError:
                 encoded_batch = self.model.encode(miss_texts)
-            for pos, (mid, chash), vec in zip(miss_positions, miss_meta, encoded_batch):
+            for pos, (mid, chash, row_tenant), vec in zip(miss_positions, miss_meta, encoded_batch):
                 vectors[pos] = vec
-                to_save.append((mid, chash, vec, model_dim))
+                to_save.append((mid, chash, vec, model_dim, row_tenant))
 
         # Single matrix-multiply. We handle the n=1 case explicitly
         # because np.stack of one vector gives shape (1, dim), and the
@@ -1330,7 +1542,7 @@ class EmbeddingSearch:
         # Best-effort save-back. Wrapped in a single transaction so it's
         # fast; failures here are non-fatal because we already have the
         # in-memory vectors for this call.
-        if to_save:
+        if to_save and _can_write_model_embeddings(db, self.model):
             try:
                 now = time.time()
                 try:
@@ -1340,15 +1552,26 @@ class EmbeddingSearch:
                     pass
                 try:
                     with db:
-                        db.executemany(
-                            "INSERT OR REPLACE INTO memory_embeddings "
-                            "(memory_id, content_hash, embedding, model_revision, dim, updated_at) "
-                            "VALUES (?, ?, ?, ?, ?, ?)",
-                            [
-                                (mid, chash, vec.tobytes(), getattr(self, "_model_revision", MODEL_REVISION), dim, now)
-                                for mid, chash, vec, dim in to_save
-                            ],
-                        )
+                        if has_emb_tenant:
+                            db.executemany(
+                                "INSERT OR REPLACE INTO memory_embeddings "
+                                "(memory_id, content_hash, embedding, model_revision, dim, updated_at, tenant_id) "
+                                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                                [
+                                    (mid, chash, vec.tobytes(), model_rev, dim, now, row_tid)
+                                    for mid, chash, vec, dim, row_tid in to_save
+                                ],
+                            )
+                        else:
+                            db.executemany(
+                                "INSERT OR REPLACE INTO memory_embeddings "
+                                "(memory_id, content_hash, embedding, model_revision, dim, updated_at) "
+                                "VALUES (?, ?, ?, ?, ?, ?)",
+                                [
+                                    (mid, chash, vec.tobytes(), model_rev, dim, now)
+                                    for mid, chash, vec, dim, _row_tid in to_save
+                                ],
+                            )
                 finally:
                     try:
                         db.execute("PRAGMA busy_timeout = 30000;")
@@ -1696,18 +1919,21 @@ class EmbeddingSearch:
             return 0
         if not self._ensure_model():
             return 0
+        if not _can_write_model_embeddings(db, self.model):
+            return 0
         try:
             texts = [_chunk_cache_text(c["content"]) for c in chunks]
             chashes = [_chunk_content_hash(t) for t in texts]
             vecs = self.model.encode(texts)
             now = time.time()
+            model_rev = self._effective_model_revision()
             rows = [
                 (
                     c.get("chunk_id"),
                     c["parent_id"],
                     ch,
                     vec.tobytes(),
-                    getattr(self, "_model_revision", MODEL_REVISION),
+                    model_rev,
                     int(self.model.dim),
                     now,
                 )

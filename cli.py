@@ -18,6 +18,7 @@ Usage:
     python cli.py version       — Print installed version, check PyPI
     python cli.py install-mcp   — Register MCP server in harness configs
     python cli.py dashboard     — Launch / stop / check Streamlit dashboard
+    python cli.py auth <cmd>    — Manage RBAC principals and roles
 """
 
 from __future__ import annotations
@@ -47,36 +48,48 @@ def _run(script: str, args: list[str] | None = None) -> None:
 
 def server_main() -> None:
     """Run the MCP server. Auto-bootstraps the config dir on first run."""
+    import argparse
     from pathlib import Path
     from config import GLOBAL_SCRIPTS_DIR
 
-    global_dir: Path = GLOBAL_SCRIPTS_DIR
-    memory_dir: Path = global_dir / "memory"
-    db_path: Path = memory_dir / "memory.db"
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--agent-id", default="", help="Set MEMORY_AGENT_ID")
+    parsed_args, _ = parser.parse_known_args(sys.argv[2:])
+    if parsed_args.agent_id:
+        os.environ["MEMORY_AGENT_ID"] = parsed_args.agent_id
 
-    if not db_path.exists():
-        memory_dir.mkdir(parents=True, exist_ok=True)
-        for sub in [
-            "lessons",
-            "decisions",
-            "preferences",
-            "sessions",
-            "projects",
-            "backups",
-        ]:
-            (memory_dir / sub).mkdir(exist_ok=True)
-        (memory_dir / "MEMORY.md").write_text(
-            "---\ncreated: 2026-01-01T00:00:00\nupdated: 2026-01-01T00:00:00\n"
-            "observed_at: 2026-01-01T00:00:00\ntags: [index, memory-system]\n---\n\n"
-            "# Agentic Memory\n\nSystem populated on first use.\n"
-        )
-        rb: Path = Path(__file__).resolve().parent / "rebuild_index.py"
-        if rb.exists():
-            subprocess.run(
-                [sys.executable, str(rb), str(memory_dir), str(db_path)],
-                capture_output=True,
-                timeout=60,
+    env_db = os.environ.get("MEMORY_DB_PATH", "").strip()
+    if env_db:
+        db_path = Path(env_db)
+        memory_dir = db_path.parent
+    else:
+        global_dir: Path = GLOBAL_SCRIPTS_DIR
+        memory_dir = global_dir / "memory"
+        db_path = memory_dir / "memory.db"
+
+        if not db_path.exists():
+            memory_dir.mkdir(parents=True, exist_ok=True)
+            for sub in [
+                "lessons",
+                "decisions",
+                "preferences",
+                "sessions",
+                "projects",
+                "backups",
+            ]:
+                (memory_dir / sub).mkdir(exist_ok=True)
+            (memory_dir / "MEMORY.md").write_text(
+                "---\ncreated: 2026-01-01T00:00:00\nupdated: 2026-01-01T00:00:00\n"
+                "observed_at: 2026-01-01T00:00:00\ntags: [index, memory-system]\n---\n\n"
+                "# Agentic Memory\n\nSystem populated on first use.\n"
             )
+            rb: Path = Path(__file__).resolve().parent / "rebuild_index.py"
+            if rb.exists():
+                subprocess.run(
+                    [sys.executable, str(rb), str(memory_dir), str(db_path)],
+                    capture_output=True,
+                    timeout=60,
+                )
 
     os.environ.setdefault("MEMORY_DB_PATH", str(db_path))
     import memory_mcp
@@ -84,6 +97,30 @@ def server_main() -> None:
     # Accessing memory_mcp.mcp ensures logging, [rate_limits], full FP-001 tool
     # module registration, and ADMIN_TOOLS/DEPRECATED stripping always run.
     _mcp_app = memory_mcp.mcp
+
+    # Initialize agent context now that MEMORY_AGENT_ID is resolved.
+    agent_id = os.environ.get("MEMORY_AGENT_ID", "")
+    effective_db = os.environ.get("MEMORY_DB_PATH") or str(db_path)
+    try:
+        from agent_context import init_agent
+
+        if agent_id:
+            init_agent(agent_id, db_path=effective_db)
+            logger.info("cli server: initialized agent context for %s", agent_id)
+    except Exception as exc:
+        logger.warning("cli server: failed to initialize agent context: %s", exc)
+
+    # Surface actionable guidance on stderr if closed auth denies memory:read.
+    memory_mcp._check_closed_auth_startup_diagnostic(
+        db_path=effective_db,
+        agent_id=agent_id,
+    )
+
+    # Multi-client stdio MCP is safe by default (WAL + write_journal CQRS).
+    # Singleton lock is opt-in via MEMORY_MCP_SINGLETON=1 so sibling IDE
+    # MCP servers are never blocked or killed.
+    if not memory_mcp._maybe_acquire_mcp_singleton():
+        sys.exit(1)
 
     # Start the optional CRDT sync server as a daemon thread.
     # Also started from memory_mcp.py:__main__ for direct python memory_mcp.py execution.
@@ -1172,8 +1209,16 @@ def api_server_main() -> None:
         server.stop()
 
 
+def auth_cli_main() -> int:
+    """Delegate ``cli.py auth ...`` to ``infra.rbac_cli.auth_main``."""
+    from infra.rbac_cli import auth_main
+
+    return int(auth_main(sys.argv[2:]) or 0)
+
+
 COMMANDS: dict[str, Callable[[], int | None]] = {
     "server": server_main,
+    "auth": auth_cli_main,
     "search": search_main,
     "rebuild": rebuild_main,
     "backfill": backfill_main,

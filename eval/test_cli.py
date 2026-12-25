@@ -34,6 +34,7 @@ class TestCliCommands(unittest.TestCase):
             "install-mcp",
             "dashboard",
             "api",
+            "auth",
         }
         self.assertEqual(set(COMMANDS), expected)
 

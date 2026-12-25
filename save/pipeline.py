@@ -100,7 +100,7 @@ class SaveRequest:
     note_id: str = ""
     context: str = "generic"
     defer_expensive: bool = False
-    tenant_id: str = "default"
+    tenant_id: str | None = None
     epistemic_source: str = "agent"
     belief_status: str = "active"
     asserting_agent_id: str = ""
@@ -1918,7 +1918,36 @@ def _save_memory_core(
     context = req.context
     defer_expensive = req.defer_expensive
     safety_wiring = req.safety_wiring
+    # Defense-in-depth RBAC check — resolve principal_id first so tenant_id
+    # fallback can consult the principal's bound tenant when omitted.
+    principal_id = None
+    try:
+        from agent_context import get_agent
+        _rbac_ctx = get_agent()
+        principal_id = getattr(_rbac_ctx, "principal_id", None) or getattr(_rbac_ctx, "agent_id", None)
+        if not principal_id:
+            from agent_context import _AGENT_CONTEXT
+            principal_id = getattr(_AGENT_CONTEXT, "principal_id", None)
+    except (ImportError, AttributeError):
+        pass
+    if not principal_id:
+        import os
+        principal_id = os.environ.get("MEMORY_AGENT_ID", "default")
+    # Normalize to lowercase — RBAC principals are stored lowercase
+    # but agent_context preserves the original case from MEMORY_AGENT_ID.
+    if principal_id:
+        principal_id = str(principal_id).lower()
+
     tenant_id = req.tenant_id
+    if tenant_id is None:
+        try:
+            from save.journal import _resolve_auth_db_path, _resolve_registered_principal_tenant
+            _auth_db_for_tenant = _resolve_auth_db_path(db_path, is_global)
+            _registered_tenant = _resolve_registered_principal_tenant(principal_id, _auth_db_for_tenant)
+            if _registered_tenant is not None:
+                tenant_id = _registered_tenant
+        except Exception:
+            pass
     if tenant_id is None:
         try:
             from agent_context import get_agent
@@ -1938,23 +1967,6 @@ def _save_memory_core(
     # Defense-in-depth RBAC check
     try:
         from infra.authorizer import mcp_authorize
-        principal_id = None
-        try:
-            from agent_context import get_agent
-            _rbac_ctx = get_agent()
-            principal_id = getattr(_rbac_ctx, "principal_id", None) or getattr(_rbac_ctx, "agent_id", None)
-            if not principal_id:
-                from agent_context import _AGENT_CONTEXT
-                principal_id = getattr(_AGENT_CONTEXT, "principal_id", None)
-        except (ImportError, AttributeError):
-            pass
-        if not principal_id:
-            import os
-            principal_id = os.environ.get("MEMORY_AGENT_ID", "default")
-        # Normalize to lowercase — RBAC principals are stored lowercase
-        # but agent_context preserves the original case from MEMORY_AGENT_ID.
-        if principal_id:
-            principal_id = str(principal_id).lower()
         if not mcp_authorize(principal_id, "write", "memory", db_path):
             return _err(ErrorCode.AUTHORIZATION_DENIED, f"Not authorized for 'write' on 'memory'. Principal '{principal_id or 'anonymous'}' lacks the required role.")
     except Exception as auth_exc:

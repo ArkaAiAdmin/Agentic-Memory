@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import os
 import re
+import sys
 import threading
 from dataclasses import dataclass
 from typing import Optional, cast
@@ -170,6 +171,42 @@ def init_agent(
     return ctx
 
 
+def _is_protected_prod_db_path(db: object) -> bool:
+    """Return True if *db* resolves inside a live prod or repo memory/data dir."""
+    try:
+        from pathlib import Path as _Path
+
+        resolved = _Path(str(db)).expanduser().resolve()
+        repo_root = _Path(__file__).resolve().parent
+        app_support = _Path.home() / "Library" / "Application Support" / "AgenticMemory"
+        cfg_dir = _Path.home() / ".config" / "agentic-memory"
+        for protected in (
+            app_support / "data",
+            app_support / "memory",
+            cfg_dir / "data",
+            cfg_dir / "memory",
+            repo_root / "data",
+            repo_root / "memory",
+        ):
+            try:
+                resolved.relative_to(protected.resolve())
+                return True
+            except ValueError:
+                continue
+    except Exception:
+        return False
+    return False
+
+
+def _skip_prod_write_in_pytest(db: object) -> bool:
+    """Return True when running under pytest against a protected prod DB without opt-in."""
+    if "pytest" not in sys.modules and not os.environ.get("PYTEST_CURRENT_TEST"):
+        return False
+    if os.environ.get("MEMORY_ALLOW_PROD_DB_WRITE", "").strip() == "1":
+        return False
+    return _is_protected_prod_db_path(db)
+
+
 def _persist_agent_registration(
     agent_id: str,
     display_name: str,
@@ -196,6 +233,12 @@ def _persist_agent_registration(
 
             cfg = _get_config()
             db = _Path(str(cfg.db_path))
+        if _skip_prod_write_in_pytest(db):
+            logger.debug(
+                "agent_context: skipped _persist_agent_registration for %s on protected prod DB under pytest",
+                agent_id,
+            )
+            return
         if not db.exists():
             return
         conn = sqlite3.connect(str(db), timeout=5)
@@ -225,12 +268,26 @@ def _auto_register_rbac_principal(
     db_path: Optional[str | object] = None,
     tenant_id: Optional[str] = None,
 ) -> None:
-    """Auto-register agent as an RBAC principal with read+write permissions.
+    """Auto-register agent as an RBAC principal in open mode only.
 
-    Best-effort: silently skips if RBAC tables don't exist yet or the
-    agent is already registered.  Called by init_agent() so every agent
-    that connects gets appropriate permissions without manual DB edits.
+    Strictly enabled only when ``MEMORY_AUTH_MODE == "open"``; every other
+    value (including default ``"closed"``, empty string, or ``"strict"``)
+    disables auto-registration even if ``MEMORY_ALLOW_AUTO_REGISTER_PRINCIPAL=1``
+    is set.  Role grants route through ``infra.rbac.grant_role`` so
+    ``principal_roles_audit`` records every grant.
+
+    Also refuses to open live production DB paths under pytest unless
+    ``MEMORY_ALLOW_PROD_DB_WRITE=1`` is explicitly set.
     """
+    auth_mode = os.environ.get("MEMORY_AUTH_MODE", "closed").strip().lower() or "closed"
+    if auth_mode != "open":
+        logger.debug(
+            "agent_context: RBAC auto-register disabled (auth_mode=%s) for %s",
+            auth_mode,
+            agent_id,
+        )
+        return
+
     principal_id = agent_id.lower()
     effective_tenant = tenant_id or "default"
     try:
@@ -244,6 +301,12 @@ def _auto_register_rbac_principal(
 
             cfg = _get_config()
             db = _Path(str(cfg.db_path))
+        if _skip_prod_write_in_pytest(db):
+            logger.debug(
+                "agent_context: skipped RBAC auto-register for %s on protected prod DB under pytest",
+                principal_id,
+            )
+            return
         if not db.exists():
             return
         conn = sqlite3.connect(str(db), timeout=5)
@@ -261,17 +324,19 @@ def _auto_register_rbac_principal(
                 "VALUES (?, 'agent', ?, ?, datetime('now'), datetime('now'))",
                 (principal_id, display_name, effective_tenant),
             )
-
-            # Bind to memory read+write+delete roles (full agent permissions)
-            for role_id in ('role_memory_read', 'role_memory_write', 'role_memory_delete'):
-                conn.execute(
-                    "INSERT OR IGNORE INTO role_bindings (principal_id, role_id, granted_by) "
-                    "VALUES (?, ?, 'auto-register')",
-                    (principal_id, role_id),
-                )
-
             conn.commit()
-            logger.info("agent_context: auto-registered RBAC principal '%s' with read+write", principal_id)
+
+            # Route grants through infra.rbac.grant_role so principal_roles_audit records them
+            from infra.rbac import grant_role
+
+            for role_id in ("role_memory_read", "role_memory_write", "role_memory_delete"):
+                role_exists = conn.execute(
+                    "SELECT 1 FROM roles WHERE id = ?", (role_id,)
+                ).fetchone()
+                if role_exists:
+                    grant_role(conn, principal_id, role_id, granted_by="auto-register")
+
+            logger.info("agent_context: auto-registered RBAC principal '%s' with read+write+delete", principal_id)
         except sqlite3.OperationalError:
             pass  # RBAC tables don't exist yet (pre-migration)
         finally:

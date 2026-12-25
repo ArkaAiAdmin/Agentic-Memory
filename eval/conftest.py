@@ -138,33 +138,44 @@ def _is_test_caller() -> bool:
         return False
 
 
-def _is_prod_db_target(db_arg) -> bool:
-    """Return True if db_arg resolves inside a live prod or repo memory/data dir."""
+def _parse_sqlite_db_path(db_arg) -> Path | None:
+    """Extract a resolved filesystem Path from a sqlite3 path or file: URI."""
     if not db_arg:
-        return False
+        return None
     from urllib.parse import parse_qs, unquote, urlparse
 
-    db_str = str(db_arg)
+    try:
+        db_str = os.fsdecode(db_arg)
+    except TypeError:
+        return None
     if db_str == ":memory:" or db_str.startswith("file::memory:"):
-        return False
+        return None
     path_str = db_str
     if db_str.startswith("file:"):
         parsed = urlparse(db_str)
         if parsed.netloc not in ("", "localhost"):
-            return False
+            return None
         if "memory" in parse_qs(parsed.query).get("mode", ()):
-            return False
+            return None
         path_str = unquote(parsed.path)
         if not path_str:
-            return False
+            return None
     try:
-        resolved = Path(path_str).expanduser().resolve()
+        return Path(path_str).expanduser().resolve()
     except Exception:
+        return None
+
+
+def _is_prod_db_target(db_arg) -> bool:
+    """Return True if db_arg resolves inside a live prod or repo memory/data dir."""
+    resolved = _parse_sqlite_db_path(db_arg)
+    if resolved is None:
         return False
     for protected in (
         _DEFAULT_PROD_CONFIG_DIR / "data",
         _DEFAULT_PROD_CONFIG_DIR / "memory",
         Path.home() / "Library" / "Application Support" / "AgenticMemory" / "data",
+        Path.home() / "Library" / "Application Support" / "AgenticMemory" / "memory",
         _REPO_ROOT_RESOLVED / "memory",
         _REPO_ROOT_RESOLVED / "data",
     ):
@@ -176,12 +187,69 @@ def _is_prod_db_target(db_arg) -> bool:
     return False
 
 
+def _is_readonly_connect(args, kwargs) -> bool:
+    """Return True only when sqlite3.connect opens a file: URI with mode=ro."""
+    db_arg = args[0] if args else kwargs.get("database")
+    uri_flag = bool(kwargs.get("uri", False) or (len(args) > 7 and args[7]))
+    if not db_arg or not uri_flag:
+        return False
+    from urllib.parse import parse_qs, urlparse
+
+    try:
+        db_str = os.fsdecode(db_arg)
+    except TypeError:
+        return False
+    if not db_str.startswith("file:"):
+        return False
+    parsed = urlparse(db_str)
+    modes = parse_qs(parsed.query).get("mode", ())
+    return bool(modes) and all(m == "ro" for m in modes)
+
+
+def _is_prod_db_write_allowed(db_arg) -> bool:
+    """Allow non-RO prod DB connections only via explicit opt-in or _ProdDBGuarded."""
+    if os.environ.get("MEMORY_ALLOW_PROD_DB_WRITE") == "1":
+        return True
+    target = _parse_sqlite_db_path(db_arg)
+    if target is None:
+        return False
+    frame = sys._getframe(1)
+    depth = 0
+    while frame is not None and depth < 40:
+        self_obj = frame.f_locals.get("self")
+        if self_obj is not None:
+            mro_names = {c.__name__ for c in type(self_obj).__mro__}
+            if "_ProdDBGuarded" in mro_names:
+                guarded = getattr(self_obj, "_guarded_db_path", None)
+                if guarded is not None:
+                    try:
+                        if Path(guarded).expanduser().resolve() == target:
+                            return True
+                    except Exception:
+                        pass
+        frame = frame.f_back
+        depth += 1
+    return False
+
+
 def _ami_patched_connect(*args, **kwargs):
+    db_arg = args[0] if args else kwargs.get("database")
+    # Rule 8 hard guard: block any non-read-only connection (direct or indirect)
+    # targeting a live production or repo memory/data DB unless explicitly guarded.
+    if (
+        _is_prod_db_target(db_arg)
+        and not _is_readonly_connect(args, kwargs)
+        and not _is_prod_db_write_allowed(db_arg)
+    ):
+        raise RuntimeError(
+            f"Rule 8: refusing non-read-only sqlite3.connect to production DB target "
+            f"{db_arg!r} during tests. Use a temp DB, open with uri=True and ?mode=ro, "
+            "or guard the target DB with _ProdDBGuarded."
+        )
     conn = _ami_original_connect(*args, **kwargs)
     # Scope strictly to direct calls from eval/ or tests/ targeting non-prod DBs
     # so missing tenant_memories views/functions in production modules are never
     # silently papered over.
-    db_arg = args[0] if args else kwargs.get("database")
     if not _is_test_caller() or _is_prod_db_target(db_arg):
         return conn
     try:

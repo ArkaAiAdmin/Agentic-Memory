@@ -91,7 +91,7 @@ class TestOKFRoundTrip(unittest.TestCase):
 
         out = self.tmpdir / "out"
         okf_export(self.db_path, out)
-        result = okf_import(out)
+        result = okf_import(out, db_path=self.db_path)
         self.assertEqual(result["imported"], 1)
         self.assertEqual(result["errors"], 0)
 
@@ -110,7 +110,7 @@ class TestOKFRoundTrip(unittest.TestCase):
 
         out = self.tmpdir / "out2"
         okf_export(self.db_path, out)
-        result = okf_import(out)
+        result = okf_import(out, db_path=self.db_path)
         self.assertEqual(result["imported"], 1)
 
         self.conn = sqlite3.connect(str(self.db_path))

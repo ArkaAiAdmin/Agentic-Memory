@@ -19,4 +19,11 @@ export MEMORY_DB_PATH="${MEMORY_DB_PATH:-${CONFIG_ROOT}/memory/memory.db}"
 export MEMORY_LOCAL_DIR="${MEMORY_LOCAL_DIR:-${CONFIG_ROOT}/memory}"
 export PYTHONPATH="${CONFIG_ROOT}:${PYTHONPATH:-}"
 
-exec "${VENV_PY}" "${CONFIG_ROOT}/cli.py" "server"
+# Multiple IDE/agent clients may run separate stdio MCP servers concurrently;
+# SQLite WAL + write_journal CQRS keep multi-client access safe.
+# Set MEMORY_MCP_SINGLETON=1 to enforce the opt-in single-instance lock.
+if [[ $# -gt 0 ]]; then
+    exec "${VENV_PY}" "${CONFIG_ROOT}/cli.py" "server" "$@"
+else
+    exec "${VENV_PY}" "${CONFIG_ROOT}/cli.py" "server"
+fi

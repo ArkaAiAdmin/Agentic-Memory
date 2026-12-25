@@ -8,11 +8,12 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional, cast
 
-from infra.infrastructure import ErrorCode
+from infra.infrastructure import ErrorCode, _err
 
 if TYPE_CHECKING:
     from save.pipeline import SaveRequest
@@ -23,6 +24,117 @@ logger = logging.getLogger(__name__)
 def _p():
     import save.pipeline as _sp
     return _sp
+
+
+def _resolve_journal_principal_id() -> str | None:
+    """Resolve the active caller's normalized RBAC principal_id (matching ``_save_memory_core``)."""
+    principal_id: str | None = None
+    try:
+        from agent_context import get_agent
+        _rbac_ctx = get_agent()
+        principal_id = getattr(_rbac_ctx, "principal_id", None) or getattr(_rbac_ctx, "agent_id", None)
+        if not principal_id:
+            from agent_context import _AGENT_CONTEXT
+            principal_id = getattr(_AGENT_CONTEXT, "principal_id", None)
+    except (ImportError, AttributeError):
+        pass
+    if not principal_id:
+        principal_id = os.environ.get("MEMORY_AGENT_ID", "default")
+    if principal_id:
+        return str(principal_id).lower()
+    return None
+
+
+def _resolve_auth_db_path(db_path: str | None, is_global: bool) -> Path | None:
+    """Resolve the DB path used for RBAC authorization without side effects."""
+    if db_path is not None:
+        return Path(db_path)
+    if is_global:
+        try:
+            from infra.memory_config import get_memory_paths
+            _, _, global_mem = get_memory_paths()
+            return global_mem / "memory.db"
+        except Exception:
+            return None
+    env_db = os.environ.get("MEMORY_DB_PATH")
+    if env_db:
+        return Path(env_db)
+    try:
+        from infra.memory_config import get_memory_paths
+        _, local_mem, _ = get_memory_paths()
+        return local_mem / "memory.db"
+    except Exception:
+        return None
+
+
+def _resolve_registered_principal_tenant(
+    principal_id: str | None,
+    db_path: Path | None,
+) -> str | None:
+    """Return the bound ``tenant_id`` when *principal_id* is registered in ``principals``."""
+    if not principal_id or db_path is None or not db_path.exists():
+        return None
+    try:
+        from infra.db import open_db
+
+        with open_db(db_path, timeout=5.0, write=False) as conn:
+            row = conn.execute(
+                "SELECT tenant_id FROM principals WHERE id = ? LIMIT 1",
+                (principal_id.lower(),),
+            ).fetchone()
+            if row and row[0]:
+                return str(row[0])
+    except Exception as exc:
+        logger.debug("save_memory_journal: tenant lookup skipped for %s: %s", principal_id, exc)
+    return None
+
+
+def _resolve_effective_tenant(
+    req_tenant_id: str | None,
+    principal_id: str | None,
+    db_path_obj: Path | None,
+) -> str:
+    """Resolve tenant_id when caller omitted it: bound principal tenant > agent_id > 'default'."""
+    if req_tenant_id is not None:
+        return req_tenant_id
+    registered_tenant = _resolve_registered_principal_tenant(principal_id, db_path_obj)
+    if registered_tenant is not None:
+        return registered_tenant
+    try:
+        from agent_context import get_agent
+        _ctx = get_agent()
+        if _ctx.agent_id and _ctx.agent_id != "default":
+            return _ctx.agent_id
+    except (ImportError, AttributeError):
+        pass
+    return "default"
+
+
+def _authorize_journal_write(
+    principal_id: str | None,
+    db_path_obj: Path | None,
+    tenant_id: str | None = None,
+) -> str | None:
+    """Authorize ``write`` on ``memory`` matching ``_save_memory_core``.
+
+    Returns an ``_err`` envelope string on denial/error, or ``None`` if allowed.
+    """
+    try:
+        from infra.authorizer import mcp_authorize
+
+        db_arg = str(db_path_obj) if db_path_obj is not None else None
+        if not mcp_authorize(principal_id, "write", "memory", db_arg, tenant_id=tenant_id):
+            return _err(
+                ErrorCode.AUTHORIZATION_DENIED,
+                f"Not authorized for 'write' on 'memory'. Principal '{principal_id or 'anonymous'}' lacks the required role.",
+            )
+        return None
+    except Exception as auth_exc:
+        if os.environ.get("MEMORY_AUTH_FAIL_OPEN", "0") == "1":
+            logger.warning("RBAC auth failed (fail-open mode): %r", auth_exc)
+            return None
+        logger.error("RBAC auth failed (fail-closed mode): %r", auth_exc)
+        return _err(ErrorCode.AUTHORIZATION_DENIED, "Authorization system error.")
 
 
 def _get_journal_path() -> Path:
@@ -59,9 +171,10 @@ def save_memory_journal(
 ) -> str:
     """Write a memory note via the CQRS write journal.
 
-    Validates parameters, enqueues the write to the journal, and returns
-    the pre-allocated note_id immediately.  The actual DB + file write
-    is performed asynchronously by the reconciliation daemon.
+    Validates parameters, authorizes the caller via RBAC, enqueues the write
+    to the journal, and returns the pre-allocated note_id immediately.  The
+    actual DB + file write is performed asynchronously by the reconciliation
+    daemon.
 
     Two calling conventions (same as ``save_memory``):
 
@@ -75,16 +188,6 @@ def save_memory_journal(
     if isinstance(content, _p().SaveRequest):
         req = content
     else:
-        if tenant_id is None:
-            try:
-                from agent_context import get_agent
-                _ctx = get_agent()
-                if _ctx.agent_id and _ctx.agent_id != "default":
-                    tenant_id = _ctx.agent_id
-                else:
-                    tenant_id = "default"
-            except (ImportError, AttributeError):
-                tenant_id = "default"
         req = _p().SaveRequest(
             content=content,
             category=category or "",
@@ -111,6 +214,15 @@ def save_memory_journal(
 
     _start_time = time.time()
 
+    # Defense-in-depth RBAC check BEFORE any filesystem writes or journal enqueue.
+    # Resolve effective_tenant first so mcp_authorize enforces tenant scoping.
+    principal_id = _resolve_journal_principal_id()
+    auth_db_path_obj = _resolve_auth_db_path(req.db_path, req.is_global)
+    effective_tenant = _resolve_effective_tenant(req.tenant_id, principal_id, auth_db_path_obj)
+    auth_err = _authorize_journal_write(principal_id, auth_db_path_obj, tenant_id=effective_tenant)
+    if auth_err is not None:
+        return auth_err
+
     # Validate synchronously — reject bad input immediately
     tags_list, _tags_str = _p()._validate_save_params(req.content, req.category, req.title_slug, req.tags)
     from infra.memory_common import _resolve_tags
@@ -121,14 +233,25 @@ def save_memory_journal(
         req.category, req.title_slug, req.is_global, req.db_path
     )
 
-    _jcoord_file_path = str(file_path)
-    _jcoord_tenant = req.tenant_id or "default"
-    _p()._coordination_update_activity(_jcoord_file_path, "writing", _jcoord_tenant, None)
-
     if req.db_path is not None:
         db_path_obj = Path(req.db_path)
     else:
         db_path_obj = target_base / "memory.db"
+
+    # Re-authorize if _resolve_save_paths resolved a different DB than the pre-check.
+    if auth_db_path_obj is None or db_path_obj.resolve() != auth_db_path_obj.resolve():
+        if req.tenant_id is None:
+            registered_tenant = _resolve_registered_principal_tenant(principal_id, db_path_obj)
+            if registered_tenant is not None:
+                effective_tenant = registered_tenant
+        auth_err = _authorize_journal_write(principal_id, db_path_obj, tenant_id=effective_tenant)
+        if auth_err is not None:
+            return auth_err
+
+    _jcoord_file_path = str(file_path)
+    _jcoord_tenant = effective_tenant or "default"
+    _p()._coordination_update_activity(_jcoord_file_path, "writing", _jcoord_tenant, None)
+
     journal_path = db_path_obj.parent / "journal.db"
 
     # CHANGE 6: resolve the GDPR data-subject tag.  If the caller supplied one
@@ -136,14 +259,9 @@ def save_memory_journal(
     # per-subject erasure is always possible.
     _resolved_data_subject_sub: str | None = req.data_subject_sub
     if not _resolved_data_subject_sub:
-        _principal_id = None
-        try:
-            from agent_context import get_agent
-            _rbac_ctx = get_agent()
-            _principal_id = getattr(_rbac_ctx, "principal_id", None) or getattr(_rbac_ctx, "agent_id", None)
-        except (ImportError, AttributeError):
-            pass
-        _resolved_data_subject_sub = _p()._default_data_subject_sub(req.tenant_id or "default", _principal_id)
+        _resolved_data_subject_sub = _p()._default_data_subject_sub(
+            effective_tenant or "default", principal_id
+        )
     req = _p().SaveRequest(
         content=req.content,
         category=req.category,
@@ -157,7 +275,7 @@ def save_memory_journal(
         note_id=req.note_id,
         context=req.context,
         defer_expensive=req.defer_expensive,
-        tenant_id=req.tenant_id,
+        tenant_id=effective_tenant,
         epistemic_source=req.epistemic_source,
         belief_status=req.belief_status,
         asserting_agent_id=req.asserting_agent_id,
@@ -411,7 +529,7 @@ def _materialize_journal_once(
         importance=int(entry.get("importance", 3)),
         context=entry.get("context", "generic"),
         defer_expensive=bool(entry.get("defer_expensive", 1)),
-        tenant_id=entry.get("tenant_id", "default"),
+        tenant_id=entry.get("tenant_id") or "default",
         epistemic_source=entry.get("epistemic_source", "agent"),
         belief_status=entry.get("belief_status", "active"),
         asserting_agent_id=entry.get("asserting_agent_id", ""),
