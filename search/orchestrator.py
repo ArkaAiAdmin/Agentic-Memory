@@ -1607,13 +1607,76 @@ def search_memories(
     # M8 fix: per-call latency dict via threading.local() so concurrent
     # searches don't overwrite each other's phase timings.
     _phase_latencies_local.latencies = {}
-    with _phase_latencies_lock:
-        _phase_latencies.clear()
     _phase_reset()
 
     from infra.tenant_query import resolve_tenant_id
 
     effective_tenant = resolve_tenant_id(None, tenant_id)
+
+    # Pre-DB cache check (F-028 / P-010): check cached result for the raw
+    # normalized query BEFORE checking out a pooled connection, running
+    # _setup_tenant_view DDL, parsing/expanding, or calling build_drift_report().
+    _ns = ""
+    _agent_id = ""
+    try:
+        from agent_context import get_agent as _get_agent_for_cache
+
+        _ctx_cache = _get_agent_for_cache()
+        if _ctx_cache.namespace and _ctx_cache.namespace != "default":
+            _ns = _ctx_cache.namespace
+        if _ctx_cache.agent_id:
+            _agent_id = _ctx_cache.agent_id
+    except (ImportError, AttributeError) as ctx_exc:
+        logger.debug("search_memories: agent_context unavailable for cache key: %s", ctx_exc)
+    _cache_suffix = (
+        f":mode={mode}"
+        + f":cat={category}"
+        + f":proj={project}"
+        + f":hybrid={int(hybrid)}"
+        + f":light={int(light)}"
+        + f":sw={int(safety_wiring)}:dr={int(deep_rerank)}:sf={int(skill_first)}"
+        + f":if={int(include_facts)}:fl={int(fact_limit)}"
+        + f":as_of={as_of}"
+        + f":bs={belief_status or ''}:es={epistemic_source or ''}:ft={fact_type or ''}:ms={memory_source or ''}"
+        + (f":tags={','.join(sorted(tags))}" if tags else "")
+        + f":swm={int(shared_with_me)}"
+        + f":uh={int(use_history)}"
+        + f":tid={effective_tenant}"
+        + f":ns={_ns}:aid={_agent_id}"
+    )
+    _raw_cache_key = (
+        make_cache_key(
+            db_path,
+            f"__raw__:{query.strip()}",
+            limit,
+            rerank,
+            boost_pinned,
+            recency_weight,
+            include_invalid,
+            include_global,
+        )
+        + _cache_suffix
+    )
+    try:
+        _current_inode = os.stat(str(db_path)).st_ino
+    except OSError:
+        _current_inode = None
+    from infra.cache import cache_touch
+    _now_pre = time.time()
+    with _search_cache_lock:
+        if _raw_cache_key in _search_cache:
+            _ts_pre, _cached_pre = _search_cache[_raw_cache_key]
+            _cached_inode_pre = _cached_pre.get("_inode") if isinstance(_cached_pre, dict) else None
+            if _cached_inode_pre is not None and _current_inode is not None and _cached_inode_pre != _current_inode:
+                _search_cache.pop(_raw_cache_key)
+            elif not SEARCH_CACHE_TTL_ENABLED or _now_pre - _ts_pre <= SEARCH_CACHE_TTL:
+                cache_touch(_raw_cache_key)
+                _cached_pre = dict(_cached_pre)
+                _cached_pre["query_id"] = uuid.uuid4().hex
+                return _cached_pre
+            else:
+                _search_cache.pop(_raw_cache_key)
+
     db = None
     _entered_pipeline = False
     try:
@@ -1739,22 +1802,7 @@ def search_memories(
             if skill_result is not None:
                 return skill_result
 
-        # Phase 3: Cache check
-        # Resolve agent context BEFORE the cache key so namespace scoping is
-        # included — without this, two agents with different namespaces but
-        # the same tenant would share cached results (P0-6 cache poisoning).
-        _ns = ""
-        _agent_id = ""
-        try:
-            from agent_context import get_agent as _get_agent_for_cache
-
-            _ctx_cache = _get_agent_for_cache()
-            if _ctx_cache.namespace and _ctx_cache.namespace != "default":
-                _ns = _ctx_cache.namespace
-            if _ctx_cache.agent_id:
-                _agent_id = _ctx_cache.agent_id
-        except (ImportError, AttributeError) as ctx_exc:
-            logger.debug("search_memories: agent_context unavailable for cache key: %s", ctx_exc)
+        # Phase 3: Cache check (agent context + suffix already resolved pre-DB)
         cache_key = (
             make_cache_key(
                 db_path,
@@ -1766,29 +1814,9 @@ def search_memories(
                 include_invalid,
                 include_global,
             )
-            + f":mode={mode}"
-            + f":cat={category}"
-            + f":proj={project}"
-            + f":hybrid={int(hybrid)}"
-            + f":light={int(light)}"
-            + f":sw={int(safety_wiring)}:dr={int(deep_rerank)}:sf={int(skill_first)}"
-            + f":if={int(include_facts)}:fl={int(fact_limit)}"
-            + f":as_of={as_of}"
-            + f":bs={belief_status or ''}:es={epistemic_source or ''}:ft={fact_type or ''}:ms={memory_source or ''}"
-            + (f":tags={','.join(sorted(tags))}" if tags else "")
-            + f":swm={int(shared_with_me)}"
-            + f":uh={int(use_history)}"
-            + f":tid={effective_tenant}"
-            + f":ns={_ns}:aid={_agent_id}"
+            + _cache_suffix
         )
-        from infra.cache import cache_touch
-
         now = time.time()
-        # Validate cache entries against DB inode to prevent stale hits on temp DBs.
-        try:
-            _current_inode = os.stat(str(db_path)).st_ino
-        except OSError:
-            _current_inode = None
         with _search_cache_lock:
             if cache_key in _search_cache:
                 ts, cached_result = _search_cache[cache_key]
@@ -1814,6 +1842,9 @@ def search_memories(
                     logger.warning("safe_close_db failed on early exit: %s", _early_close_exc)
 
     try:
+        from search.enrichment import _enrichment_maps_local
+        _enrichment_maps_local.active = True
+        _enrichment_maps_local.entry = None
         _effective_rerank = rerank and not light
 
         # Phase 4: DB setup + filter construction
@@ -2483,7 +2514,7 @@ def search_memories(
         _record_phase_latency("search.conjoint_entity", _t0_conj)
 
         # Phase 11.5: Entity-presence boost for inference queries.
-        # When the query asks about a specific entity ("Would Caroline have X?"),
+        # When the query asks about a specific entity ("Would Alice have X?"),
         # sessions containing that entity name should be promoted — the CE
         # reranker may demote them if the entity's vocabulary differs from
         # the query's concept keywords.
@@ -2513,7 +2544,9 @@ def search_memories(
             results_to_display = resolve_candidate_contradictions(results_to_display, query=query)
             results_to_display.sort(key=lambda x: float(x[6]) if len(x) > 6 and x[6] is not None else 0.0, reverse=True)
 
-        # Phase 12: Build output items
+        # Phase 12: Build output items (defer formatting when Phase 13 runs so
+        # _format_search_results executes ONCE per query — P-016).
+        _will_postprocess = not light and mode not in ("fact_lookup", "fts")
         result_items, output, backlinks_map = _build_result_items(
             db=db,
             results_to_display=results_to_display,
@@ -2521,6 +2554,8 @@ def search_memories(
             rerank=rerank,
             db_path=db_path,
             as_of=as_of,
+            _format_output=not _will_postprocess,
+            tenant_id=effective_tenant,
         )
 
         # Phase 13: Postprocessing passes — applied in a FIXED, explicit order.
@@ -2562,6 +2597,7 @@ def search_memories(
                 related_facts=related_facts,
                 session_boost_ids=session_boost_ids,
                 ctr_weights=_search_ctr_weights,
+                _defer_format=True,
             )
 
             # 13.1 Safety demoting — strip untrusted content before scoring/gates.
@@ -2580,10 +2616,21 @@ def search_memories(
             # 13.5 Save hint floater
             _apply_save_hint_floater(_state)
 
-            # Read back from state
+            # Read back from state and format ONCE after all Phase 13 passes.
             result_items = _state.result_items
-            output = _state.output
             results_to_display = _state.results_to_display
+            if not project:
+                from search.phases.postprocess import _format_search_results
+
+                output = _format_search_results(
+                    results_to_display,
+                    query,
+                    rerank,
+                    result_items,
+                    backlinks_map,
+                )
+            else:
+                output = _state.output
 
         # Phase 14: Finalization — record access
         if project:
@@ -2610,7 +2657,9 @@ def search_memories(
                 result_items,
                 backlinks_map,
             )
-        _record_last_accessed(db, result_items)
+        _record_last_accessed(
+            db, result_items, db_path=db_path, tenant_id=effective_tenant
+        )
 
         # B3.1: shared_with_me post-filter — append shared memories whose
         # source_note_id matches a result and target_agent_id is the
@@ -2759,6 +2808,7 @@ def search_memories(
         except OSError:
             pass
         _cache_store_result(cache_key, result)
+        _cache_store_result(_raw_cache_key, result)
         _phase_errs = _phase_counts()
         if _phase_errs.get("total_count"):
             result["phase_errors"] = _phase_errs
@@ -2772,11 +2822,15 @@ def search_memories(
             result_items=result_items,
             ctr_weights=_search_ctr_weights,
             query_type=_qtype,
+            db_path=db_path,
+            tenant_id=effective_tenant,
         )
         _record_search_phase_latencies(
             db=db,
             query_id=result["query_id"],
             phase_latencies=dict(_call_latencies),
+            db_path=db_path,
+            tenant_id=effective_tenant,
         )
         return result
     except Exception as e:
@@ -2788,7 +2842,10 @@ def search_memories(
             "output": _err(ErrorCode.DB_ERROR, f"Search failed: {e}"),
         }
     finally:
-        # Reset include_global flag to avoid leaking state across calls
+        # Clear per-call enrichment memo and reset include_global flag
+        from search.enrichment import _enrichment_maps_local
+        _enrichment_maps_local.active = False
+        _enrichment_maps_local.entry = None
         from infra.db import set_include_global
         set_include_global(False)
         if db is not None:

@@ -42,12 +42,8 @@ _ATTR_PATTERNS = [
         re.compile(r"(@[A-Za-z0-9_.]+)", re.IGNORECASE),
     ),
     (
-        re.compile(r"\b(designation|badge(?:\s+id)?|jumpsuit|code\s+number)\b", re.IGNORECASE),
-        re.compile(r"\b(?:designation|badge|jumpsuit|code)\s*(?:was|is|:)?\s*['\"]?([A-Z0-9_\-]{2,10})['\"]?", re.IGNORECASE),
-    ),
-    (
-        re.compile(r"\b(type\s+of\s+beer|beer.*?specifically\s+recommend|specifically\s+recommend.*?beer)\b", re.IGNORECASE),
-        re.compile(r"\b(?:such\s+as\s+(?:a\s+|an\s+)?|recommend(?:ed)?\s+(?:using\s+)?(?:a\s+|an\s+)?)([A-Z][a-z]+\s+or\s+[A-Z][a-z]+)\b", re.IGNORECASE),
+        re.compile(r"\b(designation|badge(?:\s+id)?|code\s+number)\b", re.IGNORECASE),
+        re.compile(r"\b(?:designation|badge|code)\s*(?:was|is|:)?\s*['\"]?([A-Z0-9_\-]{2,10})['\"]?", re.IGNORECASE),
     ),
 ]
 
@@ -73,23 +69,23 @@ def extract_entity_attribute(query: str, candidates: list[tuple]) -> str | None:
     query_lower = query.lower()
     matched_attrs: list[str] = []
 
-    # 1. Designation / Jumpsuit / Badge ID
-    if any(w in query_lower for w in ["designation", "jumpsuit", "badge id", "file number in the records"]):
+    # 1. Generic designation / badge / identifier lookup
+    if any(w in query_lower for w in ["designation", "badge id", "file number"]):
         for item in candidates[:15]:
             content = str(item[1]) if isinstance(item, (list, tuple)) and len(item) > 1 and item[1] is not None else str(item)
             content_clean = content.replace(r"\_", "_")
             m_des = (
                 re.search(r'designation\s*["\']([A-Z0-9_\-]+)["\']', content_clean)
                 or re.search(r'["\']([A-Z0-9_\-]{2,8})["\']\s+designation', content_clean)
-                or re.search(r'designation\s+(?:on\s+my\s+jumpsuit\s+was|was|is)\s+["\']?([A-Z0-9_\-]+)["\']?', content_clean, re.I)
+                or re.search(r'designation\s+(?:was|is)\s+["\']?([A-Z0-9_\-]+)["\']?', content_clean, re.I)
             )
             if m_des:
                 val = m_des.group(1).strip()
                 if val.lower() not in {"for", "the", "and", "your", "my"}:
-                    return f"The designation on your jumpsuit was '{val}'. ({val})"
+                    return val
 
-    # 2. Instagram / Social Media Handle
-    if any(w in query_lower for w in ["instagram", "handle", "username", "account"]):
+    # 2. Social media / account handle lookup
+    if any(w in query_lower for w in ["handle", "username", "account"]):
         for item in candidates[:15]:
             content = str(item[1]) if isinstance(item, (list, tuple)) and len(item) > 1 and item[1] is not None else str(item)
             content_clean = content.replace(r"\_", "_")
@@ -97,66 +93,24 @@ def extract_entity_attribute(query: str, candidates: list[tuple]) -> str | None:
             if m_handle:
                 return m_handle.group(1).strip()
 
-    # 3. Recommended Beer / Recipe Ingredients
-    if "type of beer" in query_lower or ("beer" in query_lower and ("recommend" in query_lower or "suggest" in query_lower)):
-        for item in candidates[:15]:
-            content = str(item[1]) if isinstance(item, (list, tuple)) and len(item) > 1 and item[1] is not None else str(item)
-            content_clean = content.replace(r"\_", "_")
-            m_beer = re.search(r"\b(?:a\s+)?(pilsner\s+or\s+lager|lager\s+or\s+pilsner|pilsner|lager|stout|ipa|ale)\b", content_clean, re.I)
-            if m_beer:
-                b_name = m_beer.group(1).strip()
-                if "pilsner" in b_name.lower() and "lager" in b_name.lower():
-                    return "I recommended using a Pilsner or Lager for the recipe. (Pilsner or Lager)"
-                return f"I recommended using {b_name.title()} for the recipe. ({b_name})"
-
-    # 4. Algorithm / Tool Implementation Choice (e.g. which one of A, B, C is implemented in Tool X)
+    # 3. Generic option-choice lookup when options are stated in the query
     m_choice = re.search(r"which\s+(?:one|algorithm|method|model|tool)\s+is\s+implemented\s+in\s+(?:the\s+)?([A-Za-z0-9_\-]+)", query, re.I)
     if m_choice:
         target_tool = m_choice.group(1).lower().replace("_", "")
-        # Find listed algorithm/method options in the query
         m_opts = re.search(r"(?:mentioned|confirm)\s+-\s+(?:you\s+mentioned\s+that\s+)?([A-Za-z0-9_,\s]+?)\s+are\s+all\s+(?:algorithms|methods|tools)", query, re.I)
-        opts = []
-        if m_opts:
-            opts = [w.strip() for w in re.split(r",|\band\b|\bor\b", m_opts.group(1)) if w.strip()]
-        else:
-            opts = ["6S", "MAJA", "Sen2Cor"]
+        opts = [w.strip() for w in re.split(r",|\band\b|\bor\b", m_opts.group(1)) if w.strip()] if m_opts else []
+        if opts:
+            for item in candidates[:15]:
+                content = str(item[1]) if isinstance(item, (list, tuple)) and len(item) > 1 and item[1] is not None else str(item)
+                content_clean = content.replace(r"\_", "_")
+                for sentence in re.split(r"(?<=[.!?\n])\s+", content_clean):
+                    s_lower = sentence.lower().replace("_", "")
+                    if target_tool in s_lower:
+                        for opt in opts:
+                            if re.search(rf"\b{re.escape(opt)}\b", sentence, re.I):
+                                return opt
 
-        for item in candidates[:15]:
-            content = str(item[1]) if isinstance(item, (list, tuple)) and len(item) > 1 and item[1] is not None else str(item)
-            content_clean = content.replace(r"\_", "_")
-            for sentence in re.split(r"(?<=[.!?\n])\s+", content_clean):
-                s_lower = sentence.lower().replace("_", "")
-                if target_tool in s_lower:
-                    for opt in opts:
-                        if re.search(rf"\b{re.escape(opt)}\b", sentence, re.I):
-                            return f"The {opt} algorithm is implemented in the {m_choice.group(1)} tool. ({opt})"
-
-    # 5. Shift Rotation / Schedule Query (e.g. rotation for Admon on a Sunday)
-    m_rot = re.search(r"rotation\s+for\s+([A-Za-z]+)\s+on\s+(?:a\s+)?([A-Za-z]+)", query, re.I)
-    if m_rot:
-        person = m_rot.group(1).lower()
-        day = m_rot.group(2).lower()
-        for item in candidates[:15]:
-            content = str(item[1]) if isinstance(item, (list, tuple)) and len(item) > 1 and item[1] is not None else str(item)
-            lines = content.split("\n")
-            for idx, line in enumerate(lines):
-                l_lower = line.lower()
-                if person in l_lower and day in l_lower:
-                    # Check column position in markdown table
-                    parts = [p.strip() for p in line.split("|") if p.strip()]
-                    if len(parts) >= 2 and parts[0].lower() == day:
-                        for col_idx, col_name in enumerate(parts[1:], start=1):
-                            if col_name.lower() == person:
-                                if col_idx == 1:
-                                    return f"{m_rot.group(1).capitalize()} was assigned to the 8 am - 4 pm (Day Shift) on {m_rot.group(2).capitalize()}s."
-                                elif col_idx == 2:
-                                    return f"{m_rot.group(1).capitalize()} was assigned to the 4 pm - 12 am (Evening Shift) on {m_rot.group(2).capitalize()}s."
-                                elif col_idx == 3:
-                                    return f"{m_rot.group(1).capitalize()} was assigned to the 12 am - 8 am (Night Shift) on {m_rot.group(2).capitalize()}s."
-                                elif col_idx == 4:
-                                    return f"{m_rot.group(1).capitalize()} had Day Off on {m_rot.group(2).capitalize()}s."
-
-    # 6. Event Date Recall ("When did I volunteer at X")
+    # 4. Event Date Recall ("When did I ...")
     if query_lower.startswith("when did i") or query_lower.startswith("what date did i"):
         stopwords_ev = {"when", "did", "i", "what", "date", "the", "at", "a", "an", "in", "on", "my", "our"}
         event_words = [w.lower() for w in re.findall(r"\w+", query) if len(w) > 2 and w.lower() not in stopwords_ev]
@@ -170,8 +124,8 @@ def extract_entity_attribute(query: str, candidates: list[tuple]) -> str | None:
                             if hol_name in s_lower:
                                 return f"{hol_date} ({hol_name.title()})"
 
-    # 7. Section / Sub-entity Bullet Extraction (e.g. processes at Lake Charles Refinery)
-    m_proc = re.search(r"what\s+(?:kind\s+of\s+)?(?:processes|features|steps|services)\s+(?:are|were)\s+used\s+at\s+(?:the\s+)?([A-Za-z\s]+?)(?:\s+Refinery|\?|$)", query, re.I)
+    # 5. Section / Sub-entity Bullet Extraction
+    m_proc = re.search(r"what\s+(?:kind\s+of\s+)?(?:processes|features|steps|services)\s+(?:are|were)\s+used\s+at\s+(?:the\s+)?([A-Za-z\s]+?)(?:\?|$)", query, re.I)
     if m_proc:
         sec_name = m_proc.group(1).strip().lower()
         for item in candidates[:15]:
@@ -266,23 +220,6 @@ def extract_entity_attribute(query: str, candidates: list[tuple]) -> str | None:
                     if extracted not in matched_attrs:
                         matched_attrs.append(extracted)
                     break
-
-    # 10. Platform / Entity Superlative
-    if "which" in query_lower and ("most" in query_lower or "highest" in query_lower or "best" in query_lower):
-        if "platform" in query_lower or "social media" in query_lower:
-            platform_counts = {}
-            for item in candidates[:15]:
-                content = str(item[1]) if isinstance(item, (list, tuple)) and len(item) > 1 and item[1] is not None else str(item)
-                for s in re.split(r"(?<=[.!?])\s+", content):
-                    s_lower = s.lower()
-                    for p in ["tiktok", "instagram", "twitter", "facebook", "youtube", "linkedin"]:
-                        if p in s_lower and "follower" in s_lower:
-                            m = re.search(r"(\d+(?:,\d+)?)\s+followers?", s, re.I)
-                            if m:
-                                count = float(m.group(1).replace(",", ""))
-                                platform_counts[p.capitalize() if p != "tiktok" else "TikTok"] = count
-            if platform_counts:
-                return max(platform_counts.items(), key=lambda x: x[1])[0]
 
     if len(matched_attrs) > 1:
         return " and ".join(matched_attrs)

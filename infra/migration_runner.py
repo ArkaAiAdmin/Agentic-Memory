@@ -166,7 +166,9 @@ def _migration_lock(conn: "AnyConnection | None" = None):
 # 042 destroyed idx_memories_active partial index).
 # 2026-12-25: bumped to 82 — align belief_assertions and memory_skills with
 # Rust ami-memory-local v5 schema (Gate 4 = A).
-SCHEMA_VERSION = 82
+# 2026-12-25: bumped to 83 — drop redundant/duplicate indexes and add
+# covering/partial/expression indexes for hot queries (F-027 / P-009 / P-012 / P-019).
+SCHEMA_VERSION = 83
 
 # Schema is locked at the version above. Set to False when a new
 # migration is intentionally added, then back to True once the

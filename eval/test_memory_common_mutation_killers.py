@@ -935,11 +935,10 @@ class TestConnectionPoolMutationKillers(unittest.TestCase):
             conn_a = pool.get(db_a)  # depth[K_A] = 1, K_A in LRU
             pool.get(db_b)  # depth[K_B] = 1, K_B in LRU
             # Pool is now at max (2 conns, both held).
+            tid = threading.current_thread().ident
             self.assertEqual(len(pool._pool), 2)
             self.assertEqual(
-                pool._depth.get(
-                    (db_a, pool._depth and threading.current_thread().ident), 1
-                ),
+                pool._depth.get((db_a, tid, "default")),
                 1,
             )
 
@@ -959,9 +958,9 @@ class TestConnectionPoolMutationKillers(unittest.TestCase):
             self.assertIsNotNone(conn_c)
             # K_B and K_C should be in the pool; K_A evicted.
             self.assertEqual(len(pool._pool), 2)
-            self.assertNotIn((db_a, threading.current_thread().ident), pool._pool)
-            self.assertIn((db_b, threading.current_thread().ident), pool._pool)
-            self.assertIn((db_c, threading.current_thread().ident), pool._pool)
+            self.assertNotIn((db_a, tid, "default"), pool._pool)
+            self.assertIn((db_b, tid, "default"), pool._pool)
+            self.assertIn((db_c, tid, "default"), pool._pool)
         finally:
             pool.close_all()
             for db in [db_a, db_b, db_c]:

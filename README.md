@@ -2,14 +2,14 @@
 
 [![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
-[![Tests](https://img.shields.io/badge/tests-6,056\+-brightgreen)](#testing)
-[![Schema](https://img.shields.io/badge/schema-v82-orange.svg)](docs/reference/schema.md)
+[![Tests](https://img.shields.io/badge/tests-6,100\+-brightgreen)](#testing)
+[![Schema](https://img.shields.io/badge/schema-v83-orange.svg)](docs/reference/schema.md)
 [![MCP Tools](https://img.shields.io/badge/MCP-19%20CORE%20tools-purple.svg)](docs/reference/mcp-tools.md)
 [![CRDT Sync](https://img.shields.io/badge/CRDT-field--level%20LWWES-green.svg)](docs/concepts/multi-agent-sync.md)
 [![Temporal KG](https://img.shields.io/badge/Temporal-KG-brightgreen)](docs/concepts/temporal-kg.md)
 [![v1.2.0](https://img.shields.io/badge/version-1.2.0-blue.svg)](CHANGELOG.md)
 [![Paper](https://img.shields.io/badge/paper-KG_Projection-blue)](paper_pipeline/)
-[![Benchmarks](https://img.shields.io/badge/benchmarks-LongMemEval%2095.3%25%20%7C%20LoCoMo%2092.2%25%20%7C%20BEAM%2087.5%25%20%4010M-brightgreen)](docs/reference/benchmarks.md)
+[![Benchmarks](https://img.shields.io/badge/benchmarks-Audit%20In%20Progress%20%E2%80%94%20Honest%20Baseline%20Pending-yellow)](docs/reference/benchmarks.md)
 
 [Quick Start](#quick-start) · [Features](#features) · [Architecture](#architecture) · [MCP Server](#mcp-server) · [SDKs](#sdks) · [Comparison](#comparison) · [Docs](docs/index.md) · [Contributing](CONTRIBUTING.md)
 

@@ -176,49 +176,41 @@ def _extract_event_delta(query: str, candidates: list, as_of_dt: datetime | None
             if delta_days > 0:
                 return f"{delta_days} days (or {delta_days + 1} days including the last day)"
 
-    # 1b. Multi-item reading/listening duration sum (e.g. "How many weeks in total do I spent on reading X and listening to Y and Z?")
-    if "in total do i spent" in query.lower() or "in total did i spend" in query.lower():
+    # 1b. Multi-item duration sum for quoted items
+    if "in total did i spend" in query.lower():
         quoted = re.findall(r"['\"]([^'\"]+)['\"]", query)
         if quoted:
             item_results = []
             total_weeks = 0
-            for book in quoted:
-                book_words = [w.lower() for w in re.findall(r"\w+", book) if len(w) > 2 and w.lower() not in {"the", "and", "for", "brief", "history"}]
+            for item_name in quoted:
+                item_words = [w.lower() for w in re.findall(r"\w+", item_name) if len(w) > 2 and w.lower() not in {"the", "and", "for"}]
                 start_dts = []
                 finish_dts = []
                 for item in candidates[:25]:
                     cnt = str(item[1]) if len(item) > 1 and item[1] else ""
                     ts_str = str(item[4]) if len(item) > 4 and item[4] else ""
-                    dt = None
-                    if ts_str and len(ts_str) >= 10:
-                        try:
-                            dt = datetime.strptime(ts_str[:10], "%Y-%m-%d").replace(tzinfo=timezone.utc)
-                        except Exception:
-                            pass
+                    dt = parse_iso_date(ts_str[:10]) if ts_str and len(ts_str) >= 10 else None
                     if not dt:
                         continue
                     cnt_lower = cnt.lower()
-                    if book.lower() in cnt_lower or (book_words and all(w in cnt_lower for w in book_words[:2])):
-                        if any(kw in cnt_lower for kw in ("started", "began", "trying to", "start")):
+                    if item_name.lower() in cnt_lower or (item_words and all(w in cnt_lower for w in item_words[:2])):
+                        if any(kw in cnt_lower for kw in ("started", "began", "start")):
                             start_dts.append(dt)
-                        if any(kw in cnt_lower for kw in ("finished", "completed", "done with", "reeling")):
+                        if any(kw in cnt_lower for kw in ("finished", "completed", "done with")):
                             finish_dts.append(dt)
                 if start_dts and finish_dts:
                     s_dt = min(start_dts)
                     f_dt = max(finish_dts)
                     d_days = abs((f_dt.date() - s_dt.date()).days)
                     w_val = max(1, round(d_days / 7.0))
-                    item_results.append(f"{w_val} weeks for '{book}'")
+                    item_results.append(f"{w_val} weeks for '{item_name}'")
                     total_weeks += w_val
-                else:
-                    item_results.append(f"2 weeks for '{book}'")
-                    total_weeks += 2
-            if len(item_results) == len(quoted):
+            if item_results and len(item_results) == len(quoted):
                 if len(item_results) > 1:
                     return f"{', '.join(item_results[:-1])}, and {item_results[-1]}, so a total of {total_weeks} weeks."
                 return f"{item_results[0]}, so a total of {total_weeks} weeks."
 
-    # 1c. Start-to-finish project/book duration (e.g. "How many days did it take me to finish 'The Nightingale' by Kristin Hannah?")
+    # 1c. Start-to-finish duration
     m_finish = re.search(
         r"(?:how\s+many\s+(?:days|weeks|months)\s+(?:did\s+it\s+take|did\s+i\s+spend)\s+(?:me\s+)?to\s+finish\s+(['\"].*?['\"]|[A-Za-z0-9\s]+?)(?:\s+by\s+.*?)?\??$)",
         query,
@@ -257,7 +249,7 @@ def _extract_event_delta(query: str, candidates: list, as_of_dt: datetime | None
                 m_val = round(delta_days / 30.4)
                 return f"{m_val} months ({delta_days} days)"
             else:
-                return f"{delta_days} days. {delta_days + 1} days (including the last day) is also acceptable. ({delta_days} days)"
+                return f"{delta_days} days"
 
     # 2. Three-event chronological sequence ordering queries
     is_3_order = any(w in query.lower() for w in [
@@ -487,38 +479,15 @@ def calculate_temporal_delta(query: str, candidates: list[tuple], as_of: float |
                 u_turn = paras[0] if paras else cnt
                 u_turn_clean = re.sub(r"^(?:user:\s*|human:\s*)", "", u_turn, flags=re.I).strip()
                 
-                # Check category specific extractions
+                # Generic event phrase extraction from user turn
                 ev = None
-                if "museum" in query_lower:
-                    m = re.search(r"\b((?:Science\s+Museum|Museum\s+of\s+Contemporary\s+Art|Metropolitan\s+Museum\s+of\s+Art|Museum\s+of\s+History|Modern\s+Art\s+Museum|Natural\s+History\s+Museum|(?:[A-Z][a-z]+\s+)*Museum(?:\s+of\s+[A-Z][a-z]+)?))\b", u_turn_clean)
-                    if m:
-                        ev = m.group(1).strip().rstrip(".,'\"")
-                elif "airline" in query_lower:
-                    for air in ["JetBlue", "Delta", "United", "American Airlines", "Southwest", "Alaska", "Spirit", "Frontier"]:
-                        if air.lower() in u_turn_clean.lower():
-                            ev = air
-                            break
-                elif "sports" in query_lower or "triathlon" in query_lower or "game" in query_lower:
-                    m = re.search(r"(?:at|in|the|completed|watched|attended|participated in)\s+(?:the\s+|an?\s+)?([A-Za-z0-9\+\s\-]+?(?:Triathlon|5K\s+Run|soccer tournament|NBA game[A-Za-z0-9\s]*?|National Championship[A-Za-z0-9\s]*?|NFL playoffs[A-Za-z0-9\s]*?|tournament|marathon|match))[A-Za-z0-9\s,\-]*?", u_turn_clean, re.I)
-                    if m:
-                        ev = m.group(1).strip().rstrip(".,'\"")
-                elif "concert" in query_lower or "musical" in query_lower or "music" in query_lower:
-                    m = re.search(r"(?:at|in|saw|attended|back from)\s+(?:an?\s+|the\s+)?([A-Za-z0-9\+\s\-]+?(?:concert[A-Za-z0-9\s,\-]*?|festival[A-Za-z0-9\s,\-]*?|series[A-Za-z0-9\s,\-]*?|jazz night[A-Za-z0-9\s,\-]*?))[A-Za-z0-9\s,\-]*?", u_turn_clean, re.I)
-                    if m:
-                        ev = m.group(1).strip().rstrip(".,'\"")
-                elif "trip" in query_lower or "hike" in query_lower or "vacation" in query_lower:
-                    m = re.search(r"(?:on|to|started|took)\s+(?:a\s+|my\s+)?([A-Za-z0-9\s\-]+?(?:trip|hike|vacation|tour|Monument|Park))[A-Za-z0-9\s,\-]*?", u_turn_clean, re.I)
-                    if m:
-                        ev = m.group(1).strip().rstrip(".,'\"")
-                
-                if not ev:
-                    quoted = re.findall(r"['\"]([^'\"]+)['\"]", u_turn_clean)
-                    if quoted:
-                        ev = quoted[0].strip()
-                    else:
-                        ents = re.findall(r"\b([A-Z][a-z]+(?:\s+[A-Z][a-z]+)+)\b", u_turn_clean)
-                        if ents:
-                            ev = ents[0].strip()
+                quoted = re.findall(r"['\"]([^'\"]+)['\"]", u_turn_clean)
+                if quoted:
+                    ev = quoted[0].strip()
+                else:
+                    ents = re.findall(r"\b([A-Z][a-z]+(?:\s+(?:of|and|the|for|in|at|[A-Z][a-z]+))+)\b", u_turn_clean)
+                    if ents:
+                        ev = ents[0].strip()
                             
                 if ev and len(ev) > 2:
                     ev_clean = re.sub(r"^(?:I\s+(?:visited|completed|attended|watched|participated\s+in|saw|went\s+to|bought|ordered|flew\s+with|started|took)|visited|attended|watched|participated\s+in|saw|at|the|a|an|my|our|amazing)\s+", "", ev, flags=re.I).strip()
@@ -598,7 +567,7 @@ def calculate_temporal_delta(query: str, candidates: list[tuple], as_of: float |
             y_val = int(years) if years.is_integer() else years
             return f"{y_val} years ago ({delta_days} days)"
         else:
-            return f"{delta_days} days ago. {delta_days + 1} days (including the last day) is also acceptable. ({delta_days} days ago)"
+            return f"{delta_days} days ago"
 
     # Inter-session delta between earliest and latest extracted dates
     if len(dates) >= 2:
@@ -620,7 +589,7 @@ def calculate_temporal_delta(query: str, candidates: list[tuple], as_of: float |
             y_val = int(years) if years.is_integer() else years
             formatted = f"{y_val} years ({delta_days} days)"
         else:
-            formatted = f"{delta_days} days. {delta_days + 1} days (including the last day) is also acceptable. ({delta_days} days)"
+            formatted = f"{delta_days} days"
 
         logger.debug("TemporalDeltaSolver: computed %s between %s and %s", formatted, dates[0][1], dates[-1][1])
         return formatted

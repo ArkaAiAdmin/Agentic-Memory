@@ -374,25 +374,10 @@ def score_answer(
     abstention auto-pass. Retrieval is measured separately via
     retrieval_hits_* / Recall@k counters.
     """
-    from eval.bench.metrics import compute_text_metrics
+    from eval.bench.metrics import compute_text_metrics, score_abstention
 
-    # Abstention — retrieval-only honesty: success = did NOT hallucinate.
-    # BEAM abstention ideal_response is "no information..." — retrieved chunks never contain
-    # that phrase, so requiring has_abstention makes every abstention fail (0.25).
-    # Honest check: if no non_compliance_sign hallucinated, we correctly abstained.
-    # If explicit abstention phrase present, also pass.
     if ability_type == "abstention" or (expected and "no information" in expected.lower()):
-        ans_lower = answer.lower()
-        has_non_compliance = False
-        if non_compliance_signs:
-            for sign in non_compliance_signs:
-                if sign.lower() in ans_lower:
-                    has_non_compliance = True
-                    break
-        if has_non_compliance:
-            return 0.0
-        # No hallucination → correct abstention. Explicit phrase is bonus but not required for retrieval.
-        return 1.0
+        return score_abstention(answer, non_compliance_signs=non_compliance_signs)
 
     metrics = compute_text_metrics(
         prediction=answer,
@@ -659,7 +644,7 @@ def run_beam_real_eval(
                             retrieval_hits_20 += 1
 
                     retrieved_content = []
-                    context_limit = 20 if ability_type in ("event_ordering", "summarization") else 10
+                    context_limit = 10
                     if retrieved:
                         for mid in retrieved[:context_limit]:
                             row = read_conn.execute(
@@ -668,32 +653,7 @@ def run_beam_real_eval(
                             if row:
                                 retrieved_content.append(row[0])
 
-                    candidates_tuple = [(mid, content, "", "", "") for mid, content in zip(retrieved[:context_limit], retrieved_content)]
                     combined_content = " ".join(retrieved_content)
-
-                    try:
-                        from search.phases.math_aggregator import extract_and_aggregate_quantities
-                        math_sum = extract_and_aggregate_quantities(question_text, candidates_tuple)
-                        if math_sum:
-                            combined_content = f"{math_sum} " + combined_content
-                    except Exception as exc:
-                        logger.debug("Math aggregator phase failed (non-fatal): %s", exc)
-
-                    try:
-                        from search.phases.temporal_delta_solver import calculate_temporal_delta
-                        temp_delta = calculate_temporal_delta(question_text, candidates_tuple)
-                        if temp_delta:
-                            combined_content = f"{temp_delta} " + combined_content
-                    except Exception as exc:
-                        logger.debug("Temporal delta solver phase failed (non-fatal): %s", exc)
-
-                    try:
-                        from search.phases.attribute_extractor import extract_entity_attribute
-                        attr_val = extract_entity_attribute(question_text, candidates_tuple)
-                        if attr_val:
-                            combined_content = f"{attr_val} " + combined_content
-                    except Exception as exc:
-                        logger.debug("Attribute extractor phase failed (non-fatal): %s", exc)
 
                     score = score_answer(
                         combined_content,

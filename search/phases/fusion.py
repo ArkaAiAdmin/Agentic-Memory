@@ -184,9 +184,13 @@ def _hybrid_fusion(
             try:
                 if db_path and Path(db_path).exists():
                     try:
-                        with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0) as thread_conn:
+                        from infra._lazy_imports import connection_pool
+                        thread_conn = connection_pool.get(str(db_path), timeout=5.0, tenant_id=tenant_id)
+                        try:
                             hits = _search_chunks_enhanced(thread_conn, fts_query, limit=limit * 2)
                             return _merge_chunk_hits(hits)
+                        finally:
+                            connection_pool.put(thread_conn)
                     except Exception:
                         pass
                 hits = _search_chunks_enhanced(db, fts_query, limit=limit * 2)
@@ -203,9 +207,13 @@ def _hybrid_fusion(
                 if query_sparse:
                     if db_path and Path(db_path).exists():
                         try:
-                            with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0) as thread_conn:
+                            from infra._lazy_imports import connection_pool
+                            thread_conn = connection_pool.get(str(db_path), timeout=5.0, tenant_id=tenant_id)
+                            try:
                                 splade_results = splade_search(thread_conn, query_sparse, top_k=limit * _overfetch)
                                 return [mid for mid, _ in splade_results]
+                            finally:
+                                connection_pool.put(thread_conn)
                         except Exception:
                             pass
                     splade_results = splade_search(db, query_sparse, top_k=limit * _overfetch)
@@ -306,7 +314,7 @@ def _hybrid_fusion(
 
         if _is_procedure:
             for doc_id in list(rrf.keys()):
-                if doc_id.startswith("consolidated_") or "session" in doc_id:
+                if "session" in doc_id:
                     rrf[doc_id] *= 1.25
 
         # Single-channel rescue: documents appearing in only 1 channel
@@ -331,11 +339,13 @@ def _hybrid_fusion(
                             doc_id, rank, _SINGLE_CHANNEL_FLOOR_SCORE,
                         )
         existing_ids = {r[0]: i for i, r in enumerate(results)}
-        new_hit_ids = []
+        new_hit_ids: list = []
+        new_hit_seen: set = set()
         for hit_id in sem_ranked + chunk_fts_ranked + splade_ranked + (
             chunk_vec_ranked if _CHUNK_VEC_CHANNEL_ENABLED else []
         ):
-            if hit_id and hit_id not in existing_ids and hit_id not in new_hit_ids:
+            if hit_id and hit_id not in existing_ids and hit_id not in new_hit_seen:
+                new_hit_seen.add(hit_id)
                 new_hit_ids.append(hit_id)
         cat_params = (category,) if (category and "m.category = ?" in repo_filter) else ()
         new_hit_rows = _fetch_rows_by_ids(

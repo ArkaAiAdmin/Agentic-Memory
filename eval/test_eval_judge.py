@@ -100,11 +100,11 @@ class TestRubricBaseParser(unittest.TestCase):
         self.assertEqual(score, 0.7)
         self.assertEqual(reasoning, "ok")
 
-    def test_unparseable_returns_half(self):
+    def test_unparseable_raises_value_error(self):
         r = Rubric()
-        score, reasoning = r.parse_response("not json at all")
-        self.assertEqual(score, 0.5)
-        self.assertIn("unparseable", reasoning)
+        with self.assertRaises(ValueError) as ctx:
+            r.parse_response("not json at all")
+        self.assertIn("unparseable", str(ctx.exception))
 
 
 class TestSearchRelevanceRubric(unittest.TestCase):
@@ -229,8 +229,13 @@ class TestJudgeRunner(unittest.TestCase):
 
 
 class TestGetDefaultJudge(unittest.TestCase):
-    def test_returns_stub_by_default(self):
+    def test_raises_when_unconfigured_by_default(self):
         with patch.dict(os.environ, {}, clear=True):
+            with self.assertRaises(RuntimeError):
+                get_default_judge()
+
+    def test_explicit_stub_opt_in(self):
+        with patch.dict(os.environ, {"AGENTIC_MEMORY_JUDGE": "stub"}, clear=True):
             judge = get_default_judge()
         self.assertIsInstance(judge, StubJudge)
 
@@ -243,13 +248,13 @@ class TestGetDefaultJudge(unittest.TestCase):
         self.assertIsInstance(judge, SubprocessJudge)
         self.assertEqual(judge.command, ["cat"])  # type: ignore[attr-defined]
 
-    def test_invalid_json_falls_back_to_stub(self):
+    def test_invalid_json_raises_runtime_error(self):
         with patch.dict(
             os.environ,
             {"AGENTIC_MEMORY_JUDGE_COMMAND": "not json"},
         ):
-            judge = get_default_judge()
-        self.assertIsInstance(judge, StubJudge)
+            with self.assertRaises(RuntimeError):
+                get_default_judge()
 
 
 class TestScoreFrozenDataclass(unittest.TestCase):

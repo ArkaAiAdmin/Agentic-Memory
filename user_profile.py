@@ -12,6 +12,8 @@ import logging
 logger = logging.getLogger(__name__)
 
 import json
+import os
+import threading
 import time
 from collections import Counter
 from pathlib import Path
@@ -33,6 +35,34 @@ __all__ = [
 _ACCESS_WINDOW_DAYS = 90
 _MAX_PROFILE_SIZE = 50
 _RECENCY_HALF_LIFE_DAYS = 30  # days for exponential decay of access weight
+_PROFILE_CACHE_TTL_SEC = 60.0
+_profile_cache_lock = threading.Lock()
+_profile_cache: dict[tuple[str, int | None, int, int], tuple[float, dict]] = {}
+_profile_write_epochs: dict[str, int] = {}
+
+
+def invalidate_user_profile_cache(db_path: str | Path | None = None) -> None:
+    """Bump write epoch and clear cached user profiles (call on profile/DB writes)."""
+    with _profile_cache_lock:
+        if db_path is None:
+            _profile_write_epochs.clear()
+            _profile_cache.clear()
+            return
+        key = str(resolve_db_path(str(db_path)))
+        _profile_write_epochs[key] = _profile_write_epochs.get(key, 0) + 1
+        stale = [k for k in _profile_cache if k[0] == key]
+        for k in stale:
+            _profile_cache.pop(k, None)
+
+
+def _profile_cache_key(db: str, window_days: int) -> tuple[str, int | None, int, int]:
+    resolved = str(resolve_db_path(db))
+    try:
+        inode: int | None = os.stat(resolved).st_ino
+    except OSError:
+        inode = None
+    epoch = _profile_write_epochs.get(resolved, 0)
+    return (resolved, inode, window_days, epoch)
 try:
     from config import get_config as _get_up_cfg
 
@@ -106,6 +136,7 @@ def record_access(
     try:
         future = sqlite_write_queue.enqueue_transaction(Path(db), _run_write)
         future.result(timeout=10.0)
+        invalidate_user_profile_cache(db)
         return True
     except Exception as _e:
         logger.warning("record_access failed: %s", _e)
@@ -145,33 +176,34 @@ def get_user_profile(
             return {"enabled": True, "error": "memory_common not found"}
     db = db_path if db_path is not None else str(local_mem / "memory.db")
 
+    now_mono = time.monotonic()
+    with _profile_cache_lock:
+        cache_key = _profile_cache_key(db, window_days)
+        cached = _profile_cache.get(cache_key)
+        if cached is not None and (now_mono - cached[0]) < _PROFILE_CACHE_TTL_SEC:
+            return dict(cached[1])
+
     try:
         from infra.db import connection_pool
         conn = connection_pool.get(db)
         try:
-            # Ensure table exists
-            conn.execute("""
-                CREATE TABLE IF NOT EXISTS user_profile_access_log (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    note_id TEXT NOT NULL,
-                    source TEXT DEFAULT 'search',
-                    category TEXT,
-                    tags TEXT,
-                    accessed_at REAL NOT NULL
-                )
-            """)
-
             cutoff = time.time() - (window_days * 86400)
-            rows = conn.execute(
-                "SELECT note_id, category, tags, accessed_at "
-                "FROM user_profile_access_log WHERE accessed_at > ?",
-                (cutoff,),
-            ).fetchall()
+            try:
+                rows = conn.execute(
+                    "SELECT note_id, category, tags, accessed_at "
+                    "FROM user_profile_access_log WHERE accessed_at > ?",
+                    (cutoff,),
+                ).fetchall()
+            except Exception as _tbl_exc:
+                if "no such table" in str(_tbl_exc).lower():
+                    rows = []
+                else:
+                    raise
         finally:
             connection_pool.put(conn)
 
         if not rows:
-            return {
+            empty_profile = {
                 "enabled": True,
                 "top_categories": [],
                 "top_tags": [],
@@ -179,10 +211,13 @@ def get_user_profile(
                 "total_accesses": 0,
                 "active_days": 0,
             }
+            with _profile_cache_lock:
+                _profile_cache[cache_key] = (time.monotonic(), empty_profile)
+            return dict(empty_profile)
 
         now = time.time()
-        cat_scores: Counter[str] = Counter()
-        tag_scores: Counter[str] = Counter()
+        cat_scores: dict[str, float] = {}
+        tag_scores: dict[str, float] = {}
         note_counts: Counter[str] = Counter()
         active_days: set[str] = set()
 
@@ -191,11 +226,11 @@ def get_user_profile(
             weight = _decay_weight(days_ago)
 
             if category:
-                cat_scores[category] += weight  # type: ignore
+                cat_scores[category] = cat_scores.get(category, 0.0) + weight
             try:
                 tags = json.loads(tags_json) if tags_json else []
                 for tag in tags:
-                    tag_scores[tag] += weight  # type: ignore
+                    tag_scores[tag] = tag_scores.get(tag, 0.0) + weight
             except (json.JSONDecodeError, TypeError):
                 pass
 
@@ -203,14 +238,17 @@ def get_user_profile(
             day_str = time.strftime("%Y-%m-%d", time.localtime(accessed_at))
             active_days.add(day_str)
 
-        return {
+        profile = {
             "enabled": True,
-            "top_categories": cat_scores.most_common(_MAX_PROFILE_SIZE),
-            "top_tags": tag_scores.most_common(_MAX_PROFILE_SIZE),
+            "top_categories": sorted(cat_scores.items(), key=lambda x: x[1], reverse=True)[:_MAX_PROFILE_SIZE],
+            "top_tags": sorted(tag_scores.items(), key=lambda x: x[1], reverse=True)[:_MAX_PROFILE_SIZE],
             "top_notes": note_counts.most_common(_MAX_PROFILE_SIZE),
             "total_accesses": len(rows),
             "active_days": len(active_days),
         }
+        with _profile_cache_lock:
+            _profile_cache[cache_key] = (time.monotonic(), profile)
+        return dict(profile)
     except Exception as e:
         logger.warning("get_user_profile failed: %s", e)
         return {"enabled": True, "error": str(e)}

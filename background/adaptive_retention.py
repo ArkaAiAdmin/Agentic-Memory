@@ -107,11 +107,11 @@ def ensure_adaptive_schema(conn: AnyConnection) -> None:
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_user_access_note ON user_access_log(note_id)"
     )
-    # TTL cleanup: drop rows older than 90 days to prevent unbounded growth
+    # TTL cleanup: drop rows older than 30 days to prevent unbounded growth (F-009)
     try:
         import time
 
-        cutoff = time.time() - (90 * 86400)
+        cutoff = time.time() - (30 * 86400)
         conn.execute("DELETE FROM user_access_log WHERE access_ts < ?", (cutoff,))
     except sqlite3.OperationalError:
         pass

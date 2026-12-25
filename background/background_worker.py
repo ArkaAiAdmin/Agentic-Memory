@@ -59,8 +59,9 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-# Graceful shutdown flag
+# Graceful shutdown flag + wakeup event for adaptive idle polling (P-019)
 _shutdown = False
+_wakeup_event = threading.Event()
 
 # Shutdown grace period (seconds) — how long to wait for in-flight
 # tasks to finish before force-exiting.
@@ -137,6 +138,7 @@ _BACKGROUND_WORKER_LOCK_FD = None
 def _handle_signal(signum, frame):
     global _shutdown
     _shutdown = True
+    _wakeup_event.set()
     logger.info("worker: received signal %d, shutting down after current task", signum)
 
 
@@ -1463,6 +1465,12 @@ def run_worker(
             return
         else:
             batch_size = _get_effective_batch_size()
+            base_poll_s = max(float(interval), 1.0)
+            max_poll_s = max(
+                base_poll_s,
+                float(os.environ.get("MEMORY_WORKER_IDLE_MAX_INTERVAL", "30")),
+            )
+            idle_poll_s = base_poll_s
             while not _shutdown:
                 batch_processed = 0
                 while batch_processed < batch_size:
@@ -1477,21 +1485,23 @@ def run_worker(
                         _sc(conn)
                 if once:
                     break
-                if batch_processed == 0:
-                    for _ in range(interval):
-                        if _shutdown:
-                            break
+                if batch_processed > 0:
+                    idle_poll_s = base_poll_s
+                else:
+                    # P-019: adaptive event-backed sleep avoids 1s idle checkouts/commits.
+                    try:
+                        check_conn = _worker_conn(db_path)
                         try:
-                            check_conn = _worker_conn(db_path)
-                            try:
-                                if _check_high_priority_pending(check_conn):
-                                    break
-                            finally:
-                                from infra.db import safe_close_db
-                                safe_close_db(check_conn)
-                        except Exception:
-                            pass
-                        time.sleep(1)
+                            if _check_high_priority_pending(check_conn):
+                                idle_poll_s = base_poll_s
+                                continue
+                        finally:
+                            from infra.db import safe_close_db
+                            safe_close_db(check_conn, should_commit=False)
+                    except Exception:
+                        pass
+                    _wakeup_event.wait(timeout=idle_poll_s)
+                    idle_poll_s = min(idle_poll_s * 2.0, max_poll_s)
     finally:
         if _use_proc_sigalrm:
             _proc_sig.alarm(0)

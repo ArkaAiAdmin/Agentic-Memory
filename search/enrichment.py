@@ -23,10 +23,13 @@ from __future__ import annotations
 import json
 import logging
 import re
+import threading
 import time
 from typing import Any, Optional
 
 logger = logging.getLogger(__name__)
+
+_enrichment_maps_local = threading.local()
 
 # -- Imported from search.scoring to avoid duplication --------------------
 from search.scoring import _CONCEPT_BOOST, _CENTRALITY_BOOST_FACTOR
@@ -57,11 +60,22 @@ def _apply_post_rank_metadata(
     """
     if not items:
         return list(items)
+    _maps_key = (str(db_path), tenant_id)
+    _memo_active = bool(getattr(_enrichment_maps_local, "active", False))
+    _cached_maps = getattr(_enrichment_maps_local, "entry", None) if _memo_active else None
     try:
-        concept_map = _load_concept_map(db_path, tenant_id=tenant_id)
-        centrality_map = _load_centrality_map(db_path, tenant_id=tenant_id)
+        if _cached_maps is not None and _cached_maps[0] == _maps_key:
+            concept_map, centrality_map, temporal_priors = _cached_maps[1]
+        else:
+            concept_map = _load_concept_map(db_path, tenant_id=tenant_id)
+            centrality_map = _load_centrality_map(db_path, tenant_id=tenant_id)
+            temporal_priors = _load_temporal_priors(db_path, tenant_id=tenant_id)
+            if _memo_active:
+                _enrichment_maps_local.entry = (
+                    _maps_key,
+                    (concept_map, centrality_map, temporal_priors),
+                )
         jaccard_map = _load_jaccard_map(items, query)
-        temporal_priors = _load_temporal_priors(db_path, tenant_id=tenant_id)
     except Exception as exc:  # pragma: no cover - best-effort envelope
         logger.warning("Enrichment metadata degraded to neutral (best-effort): %s", exc)
         concept_map, centrality_map, jaccard_map, temporal_priors = {}, {}, {}, {}
@@ -214,14 +228,16 @@ def _load_jaccard_map(items: list, query: str) -> dict:
 
 # -- Per-item factor computations (mirror search.scoring exactly) ------------
 
-_concept_factor_cache: dict[tuple[str, str], float] = {}
+_concept_factor_cache: dict[tuple[str, str, int], float] = {}
 
 
 def _concept_factor(item: dict, query: str, concept_map: dict[str, set[int]]) -> float:
     if not concept_map or not query:
         return 1.0
     note_id = item.get("id", "")
-    cache_key = (note_id, query)
+    # Scope cache key by concept_map content signature to avoid cross-DB/cross-tenant hits.
+    map_sig = hash(tuple((cid, frozenset(ents)) for cid, ents in sorted(concept_map.items())))
+    cache_key = (note_id, query, map_sig)
     cached = _concept_factor_cache.get(cache_key)
     if cached is not None:
         return cached

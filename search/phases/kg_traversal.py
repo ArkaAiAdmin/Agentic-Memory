@@ -291,19 +291,6 @@ def _entity_name_to_memory_id(
         except Exception:
             pass
 
-    # 3. Prefix slug lookup fallback (e.g. lessons/sqlite-guide for entity 'sqlite')
-    if not found:
-        try:
-            prefix_rows = db.execute(
-                f"SELECT id FROM memories WHERE (id LIKE ? OR id LIKE ?) AND deleted_at IS NULL LIMIT 3",
-                (f"%/{entity_name}-%", f"%/{entity_name}_%"),
-            ).fetchall()
-            for row in prefix_rows:
-                mid = row[0] if not isinstance(row, sqlite3.Row) else row["id"]
-                if mid and mid not in seen_ids and mid not in found:
-                    found.append(mid)
-        except Exception:
-            pass
     return found
 
 
@@ -354,27 +341,22 @@ def _text_multi_hop_traversal(
                     all_props.append(p)
 
         tgt_table = _target_memories_table(db)
+        _query_budget = [8]
 
         def _fast_find_rows(term: str, limit: int = 10) -> list[tuple[str, str]]:
+            if _query_budget[0] <= 0:
+                return []
             clean = re.sub(r"[^\w\s-]", "", term).strip()
             if not clean or len(clean) < 2:
                 return []
+            _query_budget[0] -= 1
             try:
                 fts_rows = db.execute(
                     f"SELECT m.id, m.content FROM memories_fts f JOIN {tgt_table} m ON f.rowid = m.rowid "
                     "WHERE memories_fts MATCH ? AND m.deleted_at IS NULL LIMIT ?",
                     (f'"{clean}"', limit),
                 ).fetchall()
-                if fts_rows:
-                    return fts_rows
-            except Exception:
-                pass
-            try:
-                like_rows = db.execute(
-                    f"SELECT id, content FROM {tgt_table} WHERE content LIKE ? AND deleted_at IS NULL LIMIT ?",
-                    (f"%{clean}%", limit),
-                ).fetchall()
-                return like_rows or []
+                return fts_rows or []
             except Exception:
                 return []
 

@@ -62,3 +62,5 @@ class PipelineState:
     related_facts: list[dict] = field(default_factory=list)
     session_boost_ids: set = field(default_factory=set)
     ctr_weights: dict | None = None
+    _defer_format: bool = False
+    _output_dirty: bool = False

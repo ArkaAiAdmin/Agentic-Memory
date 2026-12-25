@@ -154,11 +154,34 @@ def answer_rerank(
     if not candidates or not query:
         return candidates
 
-    # Check pre-computed cache first
-    _ensure_cache_schema(conn)
+    use_cache = model is not None
     query_hash = hashlib.sha256(query.encode()).hexdigest()[:16]
+    cached_map: dict[str, tuple[float, str]] = {}
+
+    if use_cache:
+        valid_ids = [
+            item[0]
+            for item in candidates
+            if isinstance(item, (list, tuple)) and len(item) >= 7 and item[0] is not None
+        ]
+        if valid_ids:
+            try:
+                placeholders = ",".join("?" for _ in valid_ids)
+                for mid, c_score, c_snippet in conn.execute(
+                    f"SELECT memory_id, score, snippet FROM {_PRECOMPUTE_TABLE} "
+                    f"WHERE query_hash = ? AND memory_id IN ({placeholders})",
+                    (query_hash, *valid_ids),
+                ).fetchall():
+                    cached_map[mid] = (float(c_score), str(c_snippet))
+            except Exception as _ce:
+                if "no such table" in str(_ce).lower():
+                    _ensure_cache_schema(conn)
+                else:
+                    logger.debug("answer_rerank batch cache lookup failed: %s", _ce)
 
     results = []
+    cache_writes: list[tuple[str, str, float, str, float]] = []
+    now_ts = time.time()
     for item in candidates:
         if not isinstance(item, (list, tuple)) or len(item) < 7:
             results.append(item)
@@ -175,37 +198,31 @@ def answer_rerank(
         else:
             original_score = item[6]
 
-        # Check cache
-        cached = conn.execute(
-            f"SELECT score, snippet FROM {_PRECOMPUTE_TABLE} "
-            "WHERE memory_id = ? AND query_hash = ?",
-            (memory_id, query_hash),
-        ).fetchone()
-
-        if cached:
-            answer_score = cached[0]
-            snippet = cached[1]
+        cached = cached_map.get(memory_id) if use_cache else None
+        if cached is not None:
+            answer_score, snippet = cached
         else:
-            # Extract snippet and score
             snippet = _extract_snippet(content, query)
             answer_score = _score_snippet(query, snippet, model=model)
-
-            # Cache the result
-            try:
-                conn.execute(
-                    f"INSERT OR REPLACE INTO {_PRECOMPUTE_TABLE} "
-                    "(memory_id, query_hash, score, snippet, created_at) "
-                    "VALUES (?, ?, ?, ?, ?)",
-                    (memory_id, query_hash, answer_score, snippet, time.time()),
-                )
-            except Exception:
-                pass  # Best-effort cache
+            if use_cache:
+                cache_writes.append((memory_id, query_hash, answer_score, snippet, now_ts))
 
         # Blend with original score
         blended = original_score * (1.0 - blend) + answer_score * blend
         new_item = list(item)
         new_item[6] = blended
         results.append(tuple(new_item))
+
+    if cache_writes:
+        try:
+            conn.executemany(
+                f"INSERT OR REPLACE INTO {_PRECOMPUTE_TABLE} "
+                "(memory_id, query_hash, score, snippet, created_at) "
+                "VALUES (?, ?, ?, ?, ?)",
+                cache_writes,
+            )
+        except Exception:
+            pass  # Best-effort cache
 
     # Re-sort by updated final_score
     results.sort(

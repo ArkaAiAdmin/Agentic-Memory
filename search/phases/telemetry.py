@@ -1,13 +1,27 @@
-"""Phase 14 Telemetry functions."""
+"""Phase 14 Telemetry functions with bounded async write buffering (F-010 / P-005).
+
+Read searches enqueue telemetry (``last_accessed`` bumps, CTR impressions,
+search interactions, adaptive-retention access logs, and sampled
+``search_phase_stats``) into a bounded in-memory ring buffer so read paths
+execute **zero** synchronous SQLite write commits.  A background daemon thread
+drains the ring in batched transactions (one transaction per ``(db_path,
+tenant_id)``); callers and shutdown hooks can invoke
+:func:`flush_telemetry_buffer` explicitly.
+"""
 
 from __future__ import annotations
 
+import atexit
+import collections
 import json
 import logging
+import os
+import random
 import sqlite3
 import threading
 import time
-from typing import TYPE_CHECKING, Optional
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Optional
 
 from infra.error_counter import increment as _phase_inc
 
@@ -20,12 +34,284 @@ logger = logging.getLogger(__name__)
 _phase_latencies: dict[str, float] = {}
 _phase_latencies_lock = threading.Lock()
 
+# Bounded async telemetry buffer settings.
+_MAX_BUFFER_SIZE = max(64, int(os.environ.get("MEMORY_TELEMETRY_BUFFER_MAX", "4096")))
+_FLUSH_INTERVAL_SEC = max(0.5, float(os.environ.get("MEMORY_TELEMETRY_FLUSH_INTERVAL", "5.0")))
+_PHASE_STATS_SAMPLE_RATE = min(
+    1.0, max(0.0, float(os.environ.get("MEMORY_PHASE_STATS_SAMPLE_RATE", "1.0")))
+)
+
+_buffer_lock = threading.Lock()
+_flush_exec_lock = threading.Lock()
+_telemetry_ring: collections.deque[tuple[str, str, str, tuple[Any, ...]]] = collections.deque(
+    maxlen=_MAX_BUFFER_SIZE
+)
+_flusher_started = False
+_flusher_thread: threading.Thread | None = None
+_flusher_stop = threading.Event()
+
 
 def _record_phase_latency(name: str, start_time: float) -> None:
     """Record elapsed wall-clock latency for *name* into _phase_latencies."""
     elapsed_ms = (time.time() - start_time) * 1000.0
     with _phase_latencies_lock:
         _phase_latencies[name] = elapsed_ms
+
+
+def _infer_db_path(db: AnyConnection | None, db_path: str | Path | None = None) -> str | None:
+    """Resolve the filesystem DB path from an explicit arg or SQLite connection."""
+    if db_path is not None:
+        s = str(db_path)
+        return s if s and s != ":memory:" else None
+    if db is None:
+        return None
+    try:
+        # Check common attributes on pooled/proxy connections first.
+        for attr in ("db_path", "_db_path"):
+            val = getattr(db, attr, None)
+            if val:
+                s = str(val)
+                return s if s != ":memory:" else None
+        row = db.execute("PRAGMA database_list").fetchone()
+        if row and len(row) >= 3 and row[2]:
+            return str(row[2])
+    except Exception:
+        return None
+    return None
+
+
+def _infer_tenant_id(db: AnyConnection | None, tenant_id: str | None = None) -> str:
+    if tenant_id:
+        return tenant_id
+    if db is None:
+        return "default"
+    try:
+        row = db.execute("SELECT tenant_id()").fetchone()
+        if row and row[0]:
+            return str(row[0])
+    except Exception:
+        pass
+    return "default"
+
+
+def _ensure_flusher_started() -> None:
+    global _flusher_started, _flusher_thread
+    if _flusher_started:
+        return
+    with _buffer_lock:
+        if _flusher_started:
+            return
+        _flusher_started = True
+        _flusher_stop.clear()
+
+        def _loop() -> None:
+            while not _flusher_stop.wait(_FLUSH_INTERVAL_SEC):
+                try:
+                    flush_telemetry_buffer()
+                except Exception as exc:
+                    logger.debug("telemetry background flush failed: %s", exc)
+
+        _flusher_thread = threading.Thread(
+            target=_loop, name="telemetry-flusher", daemon=True
+        )
+        _flusher_thread.start()
+
+
+def _enqueue(kind: str, db_path: str, tenant_id: str, payload: tuple[Any, ...]) -> None:
+    """Push one telemetry record into the bounded ring (drops oldest on overflow)."""
+    if not db_path:
+        return
+    _ensure_flusher_started()
+    with _buffer_lock:
+        _telemetry_ring.append((kind, db_path, tenant_id or "default", payload))
+
+
+def get_buffered_count() -> int:
+    """Return the number of currently buffered telemetry events."""
+    with _buffer_lock:
+        return len(_telemetry_ring)
+
+
+def enqueue_last_accessed(
+    db_path: str | Path | None,
+    ids: list[str],
+    now_iso: str,
+    tenant_id: str = "default",
+) -> None:
+    """Buffer a ``last_accessed`` bump batch for async flushing."""
+    if not db_path or not ids:
+        return
+    s = str(db_path)
+    if s == ":memory:":
+        return
+    _enqueue("last_accessed", s, tenant_id or "default", (tuple(ids), now_iso))
+
+
+def flush_telemetry_buffer(db_path: str | Path | None = None) -> int:
+    """Drain buffered telemetry events in one transaction per ``(db_path, tenant_id)``.
+
+    Args:
+        db_path: Optional filter to flush only events targeting this DB path.
+            When ``None``, flushes all buffered DB paths.
+
+    Returns:
+        Number of telemetry events drained and processed.
+    """
+    target_filter = str(Path(db_path).resolve()) if db_path else None
+    batch: list[tuple[str, str, str, tuple[Any, ...]]] = []
+    kept: list[tuple[str, str, str, tuple[Any, ...]]] = []
+    with _buffer_lock:
+        if not _telemetry_ring:
+            return 0
+        while _telemetry_ring:
+            item = _telemetry_ring.popleft()
+            if target_filter is None:
+                batch.append(item)
+            else:
+                try:
+                    item_resolved = str(Path(item[1]).resolve())
+                except OSError:
+                    item_resolved = item[1]
+                if item_resolved == target_filter or item[1] == str(db_path):
+                    batch.append(item)
+                else:
+                    kept.append(item)
+        if kept:
+            _telemetry_ring.extendleft(reversed(kept))
+
+    if not batch:
+        return 0
+
+    # Group by (db_path, tenant_id) to preserve strict tenant isolation and batch writes.
+    grouped: dict[tuple[str, str], list[tuple[str, tuple[Any, ...]]]] = {}
+    for kind, path_str, tenant_id, payload in batch:
+        grouped.setdefault((path_str, tenant_id), []).append((kind, payload))
+
+    flushed = 0
+    # Serialize flushes and use a dedicated short-lived connection per DB path
+    # so the background daemon thread never shares a sqlite3.Connection with
+    # connection_pool.clear() or another thread.
+    with _flush_exec_lock:
+        for (path_str, tenant_id), events in grouped.items():
+            if not Path(path_str).exists():
+                continue
+            conn: sqlite3.Connection | None = None
+            try:
+                conn = sqlite3.connect(path_str, timeout=5.0)
+                conn.execute("PRAGMA busy_timeout = 5000")
+                conn.execute("PRAGMA journal_mode = WAL")
+                conn.create_function("tenant_id", 0, lambda _t=tenant_id: _t)
+                _flush_group(conn, tenant_id, events)
+                conn.commit()
+                flushed += len(events)
+            except Exception as exc:
+                if isinstance(exc, sqlite3.OperationalError) and (
+                    "locked" in str(exc).lower() or "busy" in str(exc).lower()
+                ):
+                    logger.debug("flush_telemetry_buffer skipped (busy/locked): %s", exc)
+                else:
+                    logger.warning("flush_telemetry_buffer failed for %s: %s", path_str, exc)
+            finally:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+    return flushed
+
+
+def _flush_group(
+    db: AnyConnection,
+    tenant_id: str,
+    events: list[tuple[str, tuple[Any, ...]]],
+) -> None:
+    """Apply all grouped telemetry events inside the caller's single transaction."""
+    last_accessed_ids: set[str] = set()
+    latest_iso = ""
+    ctr_rows: list[tuple[Any, ...]] = []
+    interaction_rows: list[tuple[Any, ...]] = []
+    access_events: list[tuple[str, str]] = []
+    phase_rows: list[tuple[Any, ...]] = []
+
+    for kind, payload in events:
+        if kind == "last_accessed":
+            ids_tuple, now_iso = payload
+            last_accessed_ids.update(ids_tuple)
+            if now_iso > latest_iso:
+                latest_iso = now_iso
+        elif kind == "ctr_feedback":
+            ctr_rows.append(payload)
+        elif kind == "search_interaction":
+            interaction_rows.append(payload)
+        elif kind == "access_log":
+            access_events.append((str(payload[0]), str(payload[1])))
+        elif kind == "phase_stats":
+            phase_rows.append(payload)
+
+    if last_accessed_ids:
+        try:
+            from save.pipeline import bump_memory_access_batch
+
+            bump_memory_access_batch(
+                db, sorted(last_accessed_ids), last_accessed=latest_iso, tenant_scoped=True
+            )
+        except Exception as e:
+            _phase_inc("search.record_last_accessed", e)
+            logger.debug("flush last_accessed failed: %s", e)
+
+    if ctr_rows:
+        try:
+            db.executemany(
+                "INSERT INTO memory_ctr_feedback "
+                "(query_id, id, returned_at, source, ranking_params) "
+                "VALUES (?, ?, ?, 'search', ?) "
+                "ON CONFLICT(query_id, id) DO UPDATE SET "
+                "returned_at=excluded.returned_at, "
+                "ranking_params=excluded.ranking_params",
+                ctr_rows,
+            )
+        except Exception as e:
+            _phase_inc("search.telemetry.ctr_feedback", e)
+            logger.debug("flush ctr_feedback failed: %s", e)
+
+    if interaction_rows:
+        try:
+            db.executemany(
+                "INSERT INTO memory_search_interaction "
+                "(query_id, memory_id, action, tenant_id, rank, query_type) "
+                "VALUES (?, ?, 'impression', ?, ?, ?) "
+                "ON CONFLICT(query_id, memory_id, action) "
+                "DO UPDATE SET ts=excluded.ts, rank=excluded.rank, "
+                "query_type=coalesce(excluded.query_type, memory_search_interaction.query_type)",
+                interaction_rows,
+            )
+        except Exception as e:
+            _phase_inc("search.telemetry.search_interaction", e)
+            logger.debug("flush search_interaction failed: %s", e)
+
+    if access_events:
+        try:
+            from adaptive_retention import record_access
+
+            for note_id, source in access_events:
+                if note_id:
+                    record_access(db, note_id, source)
+        except Exception as e:
+            _phase_inc("search.telemetry.adaptive_retention", e)
+            logger.debug("flush adaptive_retention failed: %s", e)
+
+    if phase_rows:
+        try:
+            db.executemany(
+                "INSERT INTO search_phase_stats (query_id, phase_name, latency_ms, created_at) "
+                "VALUES (?, ?, ?, ?)",
+                phase_rows,
+            )
+        except Exception as e:
+            logger.debug("flush search_phase_stats failed: %s", e)
+
+
+atexit.register(flush_telemetry_buffer)
 
 
 def _record_search_telemetry(
@@ -35,120 +321,77 @@ def _record_search_telemetry(
     result_items: list,
     ctr_weights: Optional[dict],
     query_type: Optional[str] = None,
+    db_path: str | Path | None = None,
+    tenant_id: Optional[str] = None,
 ) -> None:
-    """Record CTR feedback and adaptive-retention access events for the result set.
+    """Enqueue CTR feedback, search interaction, and access telemetry asynchronously.
 
-    Two side-effects, both best-effort:
-
-    1. Write a row to ``memory_ctr_feedback`` so the next CTR computation
-       can correlate this query's result set with user-click behavior.
-    2. Write 'impression' rows to ``memory_search_interaction`` for all
-       results so CTR statistics can be aggregated by query type.
-    3. Call ``adaptive_retention.record_access`` for each result row so
-       the per-note fitness decay respects the fresh access.
-
-    All exceptions are swallowed — telemetry is informational, not a
-    precondition for the user seeing results.
+    Performs **zero** synchronous SQLite writes on the read-search connection.
+    Call :func:`flush_telemetry_buffer` to drain immediately (e.g. in tests).
     """
-    if db is None:
+    if not result_items:
         return
-    try:
-        _now = time.time()
-        _ranking = json.dumps({"weights": ctr_weights}) if ctr_weights else "{}"
-        # One impression row per returned result, keyed by (query_id, id),
-        # so a later click/dismiss (record_ctr_feedback_db) can stamp the
-        # same row and compute_channel_weights learns the real signal.
-        # ON CONFLICT preserves clicked_at/dismissed_at across re-impressions.
-        # M25 fix: batch all CTR feedback inserts with executemany().
-        _ctr_params = []
-        for _r in result_items:
-            _rid = _r.get("id") if isinstance(_r, dict) else None
-            if not _rid:
-                continue
-            _ctr_params.append((query_id, _rid, _now, _ranking))
-        if _ctr_params:
-            db.executemany(
-                "INSERT INTO memory_ctr_feedback "
-                "(query_id, id, returned_at, source, ranking_params) "
-                "VALUES (?, ?, ?, 'search', ?) "
-                "ON CONFLICT(query_id, id) DO UPDATE SET "
-                "returned_at=excluded.returned_at, "
-                "ranking_params=excluded.ranking_params",
-                _ctr_params,
-            )
-        db.commit()
-    except Exception as e:
-        _phase_inc("search.telemetry.ctr_feedback", e)
-        if isinstance(e, sqlite3.OperationalError) and ("locked" in str(e).lower() or "busy" in str(e).lower()):
-            logger.debug("record_search_telemetry CTR skipped (database busy/locked): %s", e)
-        else:
-            logger.warning("record_search_telemetry CTR failed: %s", e)
-    try:
-        try:
-            _tenant_row = db.execute("SELECT tenant_id()").fetchone()
-            tenant_id = _tenant_row[0] if _tenant_row else "default"
-        except Exception:
-            tenant_id = "default"
-        # M25 fix: batch search_interaction inserts with executemany().
-        _interaction_params = []
-        for i, r in enumerate(result_items):
-            _interaction_params.append(
-                (query_id, r.get("id"), tenant_id, i + 1, query_type or "general")
-            )
-        if _interaction_params:
-            db.executemany(
-                "INSERT INTO memory_search_interaction "
-                "(query_id, memory_id, action, tenant_id, rank, query_type) "
-                "VALUES (?, ?, 'impression', ?, ?, ?) "
-                "ON CONFLICT(query_id, memory_id, action) "
-                "DO UPDATE SET ts=excluded.ts, rank=excluded.rank, query_type=coalesce(excluded.query_type, memory_search_interaction.query_type)",
-                _interaction_params,
-            )
-        db.commit()
-    except Exception as e:
-        _phase_inc("search.telemetry.search_interaction", e)
-        if isinstance(e, sqlite3.OperationalError) and ("locked" in str(e).lower() or "busy" in str(e).lower()):
-            logger.debug("record_search_telemetry search_interaction skipped (database busy/locked): %s", e)
-        else:
-            logger.warning("record_search_telemetry search_interaction failed: %s", e)
-    try:
-        from adaptive_retention import record_access
+    resolved_path = _infer_db_path(db, db_path)
+    if not resolved_path:
+        return
+    effective_tenant = _infer_tenant_id(db, tenant_id)
+    now_ts = time.time()
+    ranking = json.dumps({"weights": ctr_weights}) if ctr_weights else "{}"
+    qtype = query_type or "general"
 
-        for r in result_items:
-            note_id = r.get("id", "")
-            if note_id:
-                record_access(db, note_id, "search")
-        db.commit()
-    except Exception as e:
-        _phase_inc("search.telemetry.adaptive_retention", e)
-        if isinstance(e, sqlite3.OperationalError) and ("locked" in str(e).lower() or "busy" in str(e).lower()):
-            logger.debug("record_search_telemetry adaptive_retention skipped (database busy/locked): %s", e)
-        else:
-            logger.warning("record_search_telemetry adaptive_retention failed: %s", e)
-
-
-def _record_search_phase_latencies(*, db, query_id: str, phase_latencies: dict[str, float]) -> None:
-    """Persist per-phase latency to the search_phase_stats table.
-
-    Best-effort: never propagates. Writes one row per phase with the
-    latency in milliseconds and a UTC ISO timestamp for aggregation.
-    """
-    try:
-        if not phase_latencies:
-            return
-        now_ts = time.time()
-        rows = [
-            (query_id, name, latency_ms, now_ts)
-            for name, latency_ms in phase_latencies.items()
-        ]
-        db.executemany(
-            "INSERT INTO search_phase_stats (query_id, phase_name, latency_ms, created_at) "
-            "VALUES (?, ?, ?, ?)",
-            rows,
+    for i, item in enumerate(result_items):
+        if not isinstance(item, dict):
+            continue
+        rid = item.get("id")
+        if not rid:
+            continue
+        _enqueue(
+            "ctr_feedback",
+            resolved_path,
+            effective_tenant,
+            (query_id, rid, now_ts, ranking),
         )
-        db.commit()
-    except Exception as e:
-        if isinstance(e, sqlite3.OperationalError) and ("locked" in str(e).lower() or "busy" in str(e).lower()):
-            logger.debug("_record_search_phase_latencies skipped (database busy/locked): %s", e)
-        else:
-            logger.warning("_record_search_phase_latencies failed: %s", e)
+        _enqueue(
+            "search_interaction",
+            resolved_path,
+            effective_tenant,
+            (query_id, rid, effective_tenant, i + 1, qtype),
+        )
+        _enqueue(
+            "access_log",
+            resolved_path,
+            effective_tenant,
+            (rid, "search"),
+        )
+
+
+def _record_search_phase_latencies(
+    *,
+    db: AnyConnection | None,
+    query_id: str,
+    phase_latencies: dict[str, float],
+    db_path: str | Path | None = None,
+    tenant_id: Optional[str] = None,
+) -> None:
+    """Enqueue sampled per-phase latency stats asynchronously.
+
+    Performs **zero** synchronous SQLite writes on the read-search connection.
+    """
+    if not phase_latencies:
+        return
+    if _PHASE_STATS_SAMPLE_RATE <= 0.0:
+        return
+    if _PHASE_STATS_SAMPLE_RATE < 1.0 and random.random() >= _PHASE_STATS_SAMPLE_RATE:
+        return
+    resolved_path = _infer_db_path(db, db_path)
+    if not resolved_path:
+        return
+    effective_tenant = _infer_tenant_id(db, tenant_id)
+    now_ts = time.time()
+    for name, latency_ms in phase_latencies.items():
+        _enqueue(
+            "phase_stats",
+            resolved_path,
+            effective_tenant,
+            (query_id, name, latency_ms, now_ts),
+        )

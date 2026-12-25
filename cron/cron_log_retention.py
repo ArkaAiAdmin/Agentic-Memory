@@ -17,9 +17,12 @@ import argparse
 import json
 import os
 import shutil
+import sqlite3
 import sys
 import time
+from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 try:
     from _flock import acquire_lock_or_exit
@@ -83,6 +86,137 @@ def _parse_ttl_args(raw_ttls: list[str] | None) -> dict[str, int]:
             raise ValueError(f"Invalid days in --ttl {spec!r}: must be > 0")
         overrides[table] = days
     return overrides
+
+
+def _batched_delete_where(
+    conn: sqlite3.Connection,
+    table: str,
+    where_sql: str,
+    params: tuple[object, ...],
+    *,
+    batch_size: int,
+    dry_run: bool,
+    owns_conn: bool,
+) -> tuple[int, int]:
+    """Delete rows matching *where_sql* in bounded rowid batches."""
+    exists = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+        (table,),
+    ).fetchone()
+    if not exists:
+        return 0, 0
+    eligible = int(
+        conn.execute(f"SELECT COUNT(*) FROM {table} WHERE {where_sql}", params).fetchone()[0]
+    )
+    if dry_run or eligible == 0:
+        return eligible, 0
+    chunk_limit = min(max(batch_size, 1), 900)
+    deleted_total = 0
+    while True:
+        rowids = [
+            int(r[0])
+            for r in conn.execute(
+                f"SELECT rowid FROM {table} WHERE {where_sql} LIMIT ?",
+                (*params, chunk_limit),
+            ).fetchall()
+        ]
+        if not rowids:
+            break
+        placeholders = ",".join("?" for _ in rowids)
+        cur = conn.execute(f"DELETE FROM {table} WHERE rowid IN ({placeholders})", rowids)
+        deleted_total += cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
+        if owns_conn:
+            conn.commit()
+        if len(rowids) < chunk_limit:
+            break
+    return eligible, deleted_total
+
+
+def prune_ephemeral_tables(
+    db_path_or_conn: str | Path | sqlite3.Connection,
+    *,
+    dry_run: bool = False,
+    batch_size: int = DEFAULT_BATCH_SIZE,
+    task_queue_hours: int = 24,
+    saga_log_hours: int = 24,
+    user_profile_days: int = 30,
+    now_ts: float | None = None,
+) -> dict[str, dict[str, int]]:
+    """Prune tables not covered by ``infra.telemetry_retention`` (F-009 / P-003).
+
+    Enforces:
+      * ``user_profile_access_log``: rolling ``user_profile_days`` (default 30d).
+      * ``task_queue`` (``completed``/``failed``): rolling ``task_queue_hours`` (default 24h).
+      * ``saga_log`` (completed sagas whose rows are all ``done``/``intent`` with at least one
+        ``done`` row): rolling ``saga_log_hours`` (default 24h).
+    """
+    if not isinstance(db_path_or_conn, sqlite3.Connection):
+        owns_conn = True
+        db_path = Path(db_path_or_conn)
+        if not db_path.exists():
+            return {}
+        conn = sqlite3.connect(str(db_path), timeout=30.0)
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA busy_timeout=30000")
+    else:
+        owns_conn = False
+        conn = db_path_or_conn
+
+    ref_ts = time.time() if now_ts is None else float(now_ts)
+    profile_cutoff = ref_ts - (user_profile_days * 86400.0)
+    task_cutoff_iso = datetime.fromtimestamp(
+        ref_ts - (task_queue_hours * 3600.0), tz=timezone.utc
+    ).strftime("%Y-%m-%d %H:%M:%S")
+    saga_cutoff_iso = datetime.fromtimestamp(
+        ref_ts - (saga_log_hours * 3600.0), tz=timezone.utc
+    ).strftime("%Y-%m-%d %H:%M:%S")
+
+    results: dict[str, dict[str, int]] = {}
+    try:
+        elig, deleted = _batched_delete_where(
+            conn,
+            "user_profile_access_log",
+            "accessed_at < ?",
+            (profile_cutoff,),
+            batch_size=batch_size,
+            dry_run=dry_run,
+            owns_conn=owns_conn,
+        )
+        results["user_profile_access_log"] = {"eligible": elig, "deleted": deleted}
+
+        elig, deleted = _batched_delete_where(
+            conn,
+            "task_queue",
+            "status IN ('completed', 'failed') AND COALESCE(completed_at, started_at, created_at) < ?",
+            (task_cutoff_iso,),
+            batch_size=batch_size,
+            dry_run=dry_run,
+            owns_conn=owns_conn,
+        )
+        results["task_queue_24h"] = {"eligible": elig, "deleted": deleted}
+
+        saga_where = (
+            "ts < ? AND saga_id IN ("
+            "  SELECT saga_id FROM saga_log "
+            "  GROUP BY saga_id "
+            "  HAVING SUM(CASE WHEN status = 'done' THEN 1 ELSE 0 END) > 0 "
+            "     AND SUM(CASE WHEN status NOT IN ('done', 'intent') THEN 1 ELSE 0 END) = 0"
+            ")"
+        )
+        elig, deleted = _batched_delete_where(
+            conn,
+            "saga_log",
+            saga_where,
+            (saga_cutoff_iso,),
+            batch_size=batch_size,
+            dry_run=dry_run,
+            owns_conn=owns_conn,
+        )
+        results["saga_log_done_24h"] = {"eligible": elig, "deleted": deleted}
+        return results
+    finally:
+        if owns_conn:
+            conn.close()
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -154,6 +288,11 @@ def main(argv: list[str] | None = None) -> int:
                 except Exception:
                     pass
 
+    ephemeral_report = prune_ephemeral_tables(
+        db_path,
+        dry_run=args.dry_run,
+        batch_size=args.batch_size,
+    )
     retention_report = run_telemetry_retention(
         db_path,
         dry_run=args.dry_run,
@@ -164,10 +303,24 @@ def main(argv: list[str] | None = None) -> int:
         incremental_vacuum_pages=args.incremental_vacuum,
         vacuum=args.vacuum,
     )
+    audit_gz_report: dict[str, Any] = {
+        "compressed": [],
+        "bytes_before": 0,
+        "bytes_after": 0,
+        "errors": [],
+    }
+    if not explicit_other_db:
+        from infra.audit import compress_rotated_audit_sinks
 
+        audit_gz_report = compress_rotated_audit_sinks(MEMORY_DIR, dry_run=args.dry_run)
+
+    ephemeral_deleted = sum(v.get("deleted", 0) for v in ephemeral_report.values())
     print(
-        f"Log retention: {rotated} files rotated, {pruned_drift} old drift snapshots pruned, "
-        f"telemetry deleted={retention_report.get('total_deleted', 0)} "
+        f"Log retention: {rotated} files rotated, "
+        f"{len(audit_gz_report['compressed'])} audit archives gzipped, "
+        f"{pruned_drift} old drift snapshots pruned, "
+        f"telemetry deleted={retention_report.get('total_deleted', 0)}, "
+        f"ephemeral deleted={ephemeral_deleted} "
         f"(eligible={retention_report.get('total_eligible', 0)}, dry_run={args.dry_run})"
     )
     if args.dry_run:

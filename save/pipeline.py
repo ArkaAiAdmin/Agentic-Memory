@@ -144,7 +144,28 @@ except ImportError:  # FLAVOR_A: optional dependency guard
 
 # Cache for PRAGMA table_info results (per db_path)
 _pragma_cache: dict[str, set] = {}
+_pragma_cache_inodes: dict[str, int] = {}
 _pragma_cache_lock = threading.Lock()
+
+
+def _db_inode(db_path: Path | str) -> int:
+    try:
+        return os.stat(str(db_path)).st_ino
+    except OSError:
+        return 0
+
+
+def _invalidate_pragma_cache_if_replaced(db_path: Path | str) -> None:
+    """Drop cached PRAGMA table_info only when the DB file inode changes."""
+    key = str(db_path)
+    ino = _db_inode(key)
+    with _pragma_cache_lock:
+        prev = _pragma_cache_inodes.get(key)
+        if prev is not None and ino != 0 and prev != ino:
+            _pragma_cache.pop(key, None)
+            _pragma_cache_inodes[key] = ino
+        elif prev is None and ino != 0:
+            _pragma_cache_inodes[key] = ino
 
 # Schema feature sets (B5 consolidation: one source of truth for what
 # the schema *can* do, not six copies of the same PRAGMA walk).
@@ -317,6 +338,7 @@ def clear_pragma_cache():
     """Clear the PRAGMA table_info cache. Call when DB file is replaced."""
     with _pragma_cache_lock:
         _pragma_cache.clear()
+        _pragma_cache_inodes.clear()
 
 
 # ---------------------------------------------------------------------------
@@ -336,18 +358,23 @@ from save.crdt_helpers import (  # noqa: E402, F401
 
 def _ensure_db_exists(db_path: Path):
     """Create the DB and run migrations if it doesn't exist yet."""
-    if not db_path.exists():
+    created = not db_path.exists()
+    if created:
         try:
             with open_db(db_path, timeout=30.0):
                 pass
         except Exception as e:
             logger.error("_ensure_db_exists: could not initialize DB at %s: %s", db_path, e)
             return False
-    # A5 fix: only invalidate pragma cache for this specific db_path,
-    # not all databases (clear_pragma_cache was called unconditionally
-    # on every save, destroying the PRAGMA table_info cache for all DBs).
-    with _pragma_cache_lock:
-        _pragma_cache.pop(str(db_path), None)
+        with _pragma_cache_lock:
+            _pragma_cache.pop(str(db_path), None)
+            ino = _db_inode(db_path)
+            if ino:
+                _pragma_cache_inodes[str(db_path)] = ino
+        return True
+    # P-018: only invalidate pragma cache when the DB file was newly created
+    # or replaced (inode changed), never unconditionally on every save.
+    _invalidate_pragma_cache_if_replaced(db_path)
     return True
 
 
@@ -2509,15 +2536,9 @@ def _save_memory_core(
                 ErrorCode.INVALID_PARAMS,
                 f"db_path parent directory does not exist: {db_path_obj.parent}",
             )
-        # Scenario 5 fix (2026-06-22): invalidate the per-db-path pragma
-        # cache on every save.  Without this, an in-flight save that
-        # started before a migration could write to a column the
-        # migration had just added, using the stale column list.  The
-        # cache lookup is cheap (one dict-pop), and the next call to
-        # ``_detect_schema_features`` re-queries ``PRAGMA table_info``
-        # to refresh.
-        with _pragma_cache_lock:
-            _pragma_cache.pop(str(db_path_obj), None)
+        # P-018: invalidate per-db-path pragma cache only when inode changes
+        # (avoid wiping cached PRAGMA table_info on every save).
+        _invalidate_pragma_cache_if_replaced(db_path_obj)
         # C3: serialize the direct (non-journal) save path with the
         # per-DB-path flock (db_path_flock acquired in open_db).  When the
         # write-journal is disabled, this is the only writer path to

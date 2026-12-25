@@ -115,6 +115,7 @@ TABLES_BY_MIGRATION: dict[int, list[str]] = {
     80: [],  # belief_review tenancy indexes
     81: [],  # ui_state_inventory tenancy column and index
     82: [],  # IDE schema parity (belief_assertions + memory_skills)
+    83: [],  # drop redundant indexes + add covering/partial/expression indexes
 }
 
 # Column checks: for migrations that add specific columns, verify a
@@ -267,9 +268,9 @@ class TestMigrationsForward:
     """Verify full forward migration state (migrated once per module)."""
 
     def test_run_all_migrations_forward(self, migrated_conn):
-        """All migrations 000-082 apply cleanly on a fresh DB."""
+        """All migrations 000-083 apply cleanly on a fresh DB."""
         version = _get_schema_version(migrated_conn)
-        assert SCHEMA_VERSION == 82
+        assert SCHEMA_VERSION == 83
         assert version == SCHEMA_VERSION, (
             f"Expected schema_version={SCHEMA_VERSION} after full forward, got {version}"
         )
@@ -499,11 +500,60 @@ class TestMigrationsRollback:
                     f"Unexpected orphan tables after full rollback to 0: {sorted(tables)}"
                 )
 
-        # Full 000 -> 082 re-apply succeeds cleanly.
+        # Full 000 -> SCHEMA_VERSION re-apply succeeds cleanly.
         run_migrations(conn)
         assert _get_schema_version(conn) == SCHEMA_VERSION
         assert "belief_assertions" in _get_tables(conn)
         assert "memory_ctr_feedback" in _get_tables(conn)
+
+    def test_migration_083_roundtrip_preserves_rows_and_shrinks_indexes(self, migrated_db_copy):
+        """Migration 083 up/down preserves populated rows and reduces total index count."""
+        conn, _ = migrated_db_copy
+        _seed_core_rows(conn)
+        conn.execute(
+            "INSERT INTO search_phase_stats (query_id, phase_name, latency_ms, created_at) "
+            "VALUES ('q-083', 'fts', 1.25, 1700000000.0)"
+        )
+        conn.execute(
+            "INSERT INTO user_profile_access_log (note_id, source, category, tags, accessed_at, tenant_id) "
+            "VALUES ('seed/m1', 'search', 'lessons', '[]', 1700000000.0, 'tenant-a')"
+        )
+        conn.execute(
+            "INSERT INTO saga_log (saga_id, saga_name, step_idx, step_name, status, ts) "
+            "VALUES ('saga-083', 'save', 0, 'write', 'done', '2026-01-01T00:00:00Z')"
+        )
+        conn.commit()
+
+        v83_indexes = {
+            r[0]
+            for r in conn.execute("SELECT name FROM sqlite_master WHERE type='index'").fetchall()
+        }
+        assert "idx_search_phase_stats_created_phase_lat" in v83_indexes
+        assert "idx_st_vocab_covering" in v83_indexes
+        assert "idx_memories_project" in v83_indexes
+        assert "idx_memories_tenant_updated" in v83_indexes
+        assert "idx_belief_assertions_fact" not in v83_indexes
+        assert "idx_audit_log_tenant_id" not in v83_indexes
+
+        migrate_down(conn, target_version=82)
+        assert _get_schema_version(conn) == 82
+        v82_indexes = {
+            r[0]
+            for r in conn.execute("SELECT name FROM sqlite_master WHERE type='index'").fetchall()
+        }
+        assert len(v83_indexes) < len(v82_indexes)
+        assert "idx_belief_assertions_fact" in v82_indexes
+        assert "idx_st_vocab_covering" not in v82_indexes
+        assert conn.execute("SELECT COUNT(*) FROM memories WHERE id='seed/m1'").fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM search_phase_stats WHERE query_id='q-083'").fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM user_profile_access_log WHERE note_id='seed/m1'").fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM saga_log WHERE saga_id='saga-083'").fetchone()[0] == 1
+
+        run_migrations(conn)
+        assert _get_schema_version(conn) == SCHEMA_VERSION
+        assert conn.execute("SELECT COUNT(*) FROM memories WHERE id='seed/m1'").fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM search_phase_stats WHERE query_id='q-083'").fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM saga_log WHERE saga_id='saga-083'").fetchone()[0] == 1
 
     def test_no_down_migration_is_noop(self, migrated_db_copy):
         """If target_version >= current, migrate_down is a no-op."""

@@ -63,7 +63,8 @@ KS = (5, 10, 30, 50)
 
 
 def is_evaluable(entry: dict) -> bool:
-    return not entry["question_id"].endswith("_abs")
+    """Include all questions including abstention (_abs) questions."""
+    return bool(entry.get("question_id"))
 
 
 def load_corpus(path: str, limit: int | None = None) -> list[dict]:
@@ -85,7 +86,7 @@ def load_corpus(path: str, limit: int | None = None) -> list[dict]:
                 obj_str = "".join(current_lines).rstrip().rstrip(",")
                 try:
                     q = json.loads(obj_str)
-                    if not q["question_id"].endswith("_abs"):
+                    if is_evaluable(q):
                         evaluable_questions.append(q)
                         if len(evaluable_questions) >= limit:
                             break
@@ -281,6 +282,8 @@ def run(
     print_stage_banner(2, "Database Ingestion & Multi-Index Building", f"db={db_path.name}")
     print(f"Seeding sessions for {len(evaluable)} questions into DB...")
     conn = sqlite3.connect(str(db_path))
+    expected_unique_rows = 0
+    seen_ns_ids: set[str] = set()
     try:
         for q in evaluable:
             qid = q["question_id"]
@@ -292,27 +295,40 @@ def run(
                 content = _join_turns(sess)
                 if not content.strip():
                     continue
+                ns_id = f"{t_id}:{qid}:{sid}"
+                if ns_id in seen_ns_ids:
+                    raise ValueError(f"Duplicate namespaced session key detected: {ns_id}")
+                seen_ns_ids.add(ns_id)
+                expected_unique_rows += 1
                 observed_at = (
                     _parse_haystack_date(dates[i])
                     if dates and i < len(dates)
                     else datetime.now(timezone.utc).isoformat()
                 )
                 conn.execute(
-                    """INSERT OR REPLACE INTO memories
+                    """INSERT INTO memories
                        (id, content, source_file, category, tags, created_at, updated_at,
                         observed_at, pinned, importance, tenant_id)
                        VALUES (?, ?, ?, 'sessions', '[]', datetime('now'), datetime('now'),
                                ?, 0, 3, ?)""",
-                    (sid, content, f"longmemeval/{sid}", observed_at, t_id),
+                    (ns_id, content, f"longmemeval/{t_id}/{sid}", observed_at, t_id),
                 )
                 try:
                     from search.chunk_index import _qw5_ensure_schema, _qw5_index_chunks_for
                     _qw5_ensure_schema(conn)
-                    _qw5_index_chunks_for(conn, sid, content)
-                except Exception:
-                    pass
+                    _qw5_index_chunks_for(conn, ns_id, content, tenant_id=t_id)
+                except Exception as exc:
+                    logger.debug("Chunk index failed for %s: %s", ns_id, exc)
 
         conn.commit()
+        actual_rows = conn.execute(
+            "SELECT COUNT(*) FROM memories WHERE deleted_at IS NULL"
+        ).fetchone()[0]
+        if actual_rows != expected_unique_rows:
+            raise RuntimeError(
+                f"LongMemEval-S ingestion row-count mismatch: "
+                f"expected {expected_unique_rows} unique rows, found {actual_rows}"
+            )
         try:
             conn.execute("INSERT INTO memories_fts(memories_fts) VALUES('rebuild')")
             conn.commit()
@@ -411,7 +427,8 @@ def run(
         if qid in completed_qids:
             continue
 
-        gold = set(q["answer_session_ids"])
+        tenant_id = f"longmem_{qid}"
+        gold = {f"{tenant_id}:{qid}:{gid}" for gid in q.get("answer_session_ids", [])}
         question = q["question"]
         qtype = q.get("question_type", "general")
 
@@ -428,7 +445,6 @@ def run(
                 except Exception as exc:
                     logger.debug("Failed to parse question date for temporal filter (non-fatal): %s", exc)
 
-            tenant_id = f"longmem_{qid}"
             result = search_memories(
                 query=question,
                 db_path=db_path,

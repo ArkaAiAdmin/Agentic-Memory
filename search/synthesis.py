@@ -139,6 +139,8 @@ def _bb1_synthesize(
     results: list,
     max_sentences: int = _BB1_DEFAULT_MAX_SENTENCES,
     display_scores: Optional[dict] = None,
+    *,
+    allow_heuristic_solvers: bool = False,
 ) -> dict:
     """BB1: build a synthesized answer from the top search results.
 
@@ -257,33 +259,40 @@ def _bb1_synthesize(
             }
         )
     answer_text = "\n\n".join(answer_parts)
-    solver_answers = []
-    try:
-        from search.phases.math_aggregator import extract_and_aggregate_quantities
-        m_sum = extract_and_aggregate_quantities(query, results)
-        if m_sum:
-            solver_answers.append(f"Calculated Total: {m_sum}")
-    except Exception:
-        pass
+    # Gate 2 Option A: experimental heuristic solvers are quarantined behind an
+    # explicit opt-in flag (default OFF for production search).
+    import os as _os
+    _solvers_enabled = allow_heuristic_solvers or (
+        _os.environ.get("MEMORY_HEURISTIC_SOLVERS", "0").lower() in ("1", "true", "yes")
+    )
+    if _solvers_enabled:
+        solver_answers = []
+        try:
+            from search.phases.math_aggregator import extract_and_aggregate_quantities
+            m_sum = extract_and_aggregate_quantities(query, results)
+            if m_sum:
+                solver_answers.append(f"Calculated Total: {m_sum}")
+        except Exception:
+            pass
 
-    try:
-        from search.phases.temporal_delta_solver import calculate_temporal_delta
-        t_delta = calculate_temporal_delta(query, results)
-        if t_delta:
-            solver_answers.append(f"Time Interval: {t_delta}")
-    except Exception:
-        pass
+        try:
+            from search.phases.temporal_delta_solver import calculate_temporal_delta
+            t_delta = calculate_temporal_delta(query, results)
+            if t_delta:
+                solver_answers.append(f"Time Interval: {t_delta}")
+        except Exception:
+            pass
 
-    try:
-        from search.phases.attribute_extractor import extract_entity_attribute
-        attr_v = extract_entity_attribute(query, results)
-        if attr_v:
-            solver_answers.append(f"Attribute Value: {attr_v}")
-    except Exception:
-        pass
+        try:
+            from search.phases.attribute_extractor import extract_entity_attribute
+            attr_v = extract_entity_attribute(query, results)
+            if attr_v:
+                solver_answers.append(f"Attribute Value: {attr_v}")
+        except Exception:
+            pass
 
-    if solver_answers:
-        answer_text = " | ".join(solver_answers) + "\n\n" + answer_text
+        if solver_answers:
+            answer_text = " | ".join(solver_answers) + "\n\n" + answer_text
 
     # Grounded SLM/LLM Synthesis Pass (Phase 14): When local LLM provider is available,
     # generate an exact multi-session factual synthesis from the top retrieved passages.

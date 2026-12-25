@@ -71,3 +71,11 @@ class SuiteSummary:
     results: list[BenchmarkResult] = field(default_factory=list)
     config: dict[str, Any] = field(default_factory=dict)
     error: str | None = None
+    retrieval_metrics: dict[str, float] = field(default_factory=dict)
+    qa_metrics: dict[str, float] = field(default_factory=dict)
+    abstention_metrics: dict[str, float] = field(default_factory=dict)
+    ingestion_mode: str = "fast_fixture"
+    was_cached: bool = False
+    cache_key: str = ""
+    git_sha: str = ""
+    schema_version: int = 0

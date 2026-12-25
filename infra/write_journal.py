@@ -163,9 +163,15 @@ def _get_journal_conn(journal_path: Path, timeout: float = 10.0) -> sqlite3.Conn
             except Exception:
                 pass
             _local.conns.pop(key, None)
+        is_fresh_db = not journal_path.exists() or journal_path.stat().st_size == 0
         new_conn: sqlite3.Connection = sqlite3.connect(
             str(journal_path), timeout=timeout, check_same_thread=False
         )
+        if is_fresh_db:
+            try:
+                new_conn.execute("PRAGMA auto_vacuum = INCREMENTAL")
+            except sqlite3.OperationalError:
+                pass
         new_conn.execute("PRAGMA journal_mode=WAL")
         new_conn.execute("PRAGMA busy_timeout=30000")
         sync_mode = os.environ.get("MEMORY_JOURNAL_SYNCHRONOUS", "NORMAL").upper()
@@ -244,9 +250,13 @@ def init_journal_db(journal_path: Path) -> None:
         _INITIALIZED_JOURNAL_PATHS.add(key)
 
 
-def _init_journal_db_uncached(journal_path: Path) -> None:
-    """Create the write_journal table if not exists. Idempotent."""
-    conn = _get_journal_conn(journal_path)
+def _ensure_journal_schema_on_conn(conn: Any) -> None:
+    """Create ONLY write_journal + journal_failed tables on *conn* (P-018).
+
+    Used both by ``_init_journal_db_uncached`` and by ``infra/db.py`` when
+    short-circuiting ``run_schema_setup()`` on ``journal.db`` so the journal
+    never bloats from 1–2 tables to the full 93-table main schema.
+    """
     conn.execute(
         """CREATE TABLE IF NOT EXISTS write_journal (
             id              INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -275,13 +285,39 @@ def _init_journal_db_uncached(journal_path: Path) -> None:
     )
     conn.execute("CREATE INDEX IF NOT EXISTS idx_journal_status ON write_journal(status)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_journal_agent ON write_journal(agent_id)")
-    # W3/W5/W6: migration-safe schema extensions.  The journal DB is a
-    # separate SQLite file (not the main memory.db, so it is NOT covered
-    # by the numbered SQL migration runner in infra/migration_runner.py).
-    # All journal schema evolution happens here, idempotently, so an older
-    # journal.db transparently gains the new columns on first open.
     _ensure_journal_columns(conn)
     conn.commit()
+
+
+def _ensure_incremental_auto_vacuum(conn: sqlite3.Connection, *, allow_vacuum: bool = True) -> bool:
+    """Ensure ``PRAGMA auto_vacuum = INCREMENTAL`` (mode 2).
+
+    Returns True if incremental auto-vacuum is active after the call.
+    For pre-existing DBs with ``auto_vacuum != 2``, SQLite requires a
+    one-time ``VACUUM`` for the change to take effect.
+    """
+    try:
+        row = conn.execute("PRAGMA auto_vacuum").fetchone()
+        if row and int(row[0]) == 2:
+            return True
+        if conn.in_transaction:
+            conn.commit()
+        conn.execute("PRAGMA auto_vacuum = INCREMENTAL")
+        if allow_vacuum:
+            conn.execute("VACUUM")
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        row = conn.execute("PRAGMA auto_vacuum").fetchone()
+        return bool(row and int(row[0]) == 2)
+    except sqlite3.OperationalError as exc:
+        logger.warning("write_journal: auto_vacuum=INCREMENTAL migration deferred: %s", exc)
+        return False
+
+
+def _init_journal_db_uncached(journal_path: Path) -> None:
+    """Create the write_journal table if not exists. Idempotent."""
+    conn = _get_journal_conn(journal_path)
+    _ensure_journal_schema_on_conn(conn)
+    _ensure_incremental_auto_vacuum(conn, allow_vacuum=True)
     # Size guard: prune applied entries if the DB has grown past the limit.
     _enforce_journal_size_limit(journal_path, conn=conn)
 
@@ -382,17 +418,18 @@ def _enforce_journal_size_limit(
     conn: sqlite3.Connection | None = None,
     size_limit: int = JOURNAL_MAX_SIZE_BYTES,
 ) -> None:
-    """Keep the journal DB under ``size_limit`` by pruning applied entries.
+    """Keep the journal DB under ``size_limit`` by pruning applied entries and reclaiming pages.
 
-    Oldest applied entries are deleted first (safe to drop — they have
-    already been materialized into the main DB by the daemon). This never
-    touches pending/processing rows, so the lock-free enqueue design is
-    preserved. Stops when under ``size_limit`` or when no applied rows
-    remain.
+    Commits inside the batch delete loop so WAL does not balloon, runs
+    ``PRAGMA incremental_vacuum`` + ``PRAGMA wal_checkpoint(TRUNCATE)``,
+    and triggers a single ``VACUUM`` fallback if the DB still exceeds
+    ``size_limit`` before callers reject new enqueues (F-008 / P-002).
     """
     if _journal_file_size(journal_path) <= size_limit:
         return
     local_conn = conn if conn is not None else _get_journal_conn(journal_path)
+    av_row = local_conn.execute("PRAGMA auto_vacuum").fetchone()
+    incremental_active = bool(av_row and int(av_row[0]) == 2)
     deleted = 0
     while _journal_file_size(journal_path) > size_limit:
         cur = local_conn.execute(
@@ -406,10 +443,34 @@ def _enforce_journal_size_limit(
         local_conn.execute(
             f"DELETE FROM write_journal WHERE id IN ({placeholders})", ids
         )
-        deleted += len(ids)
-    if deleted:
         local_conn.commit()
-        logger.info("write_journal: pruned %d applied entries to stay under size limit", deleted)
+        deleted += len(ids)
+        if incremental_active:
+            try:
+                local_conn.execute("PRAGMA incremental_vacuum(512)")
+            except sqlite3.OperationalError:
+                pass
+        try:
+            local_conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        except sqlite3.OperationalError:
+            pass
+    if _journal_file_size(journal_path) > size_limit:
+        try:
+            if not incremental_active:
+                _ensure_incremental_auto_vacuum(local_conn, allow_vacuum=False)
+            if local_conn.in_transaction:
+                local_conn.commit()
+            local_conn.execute("VACUUM")
+            local_conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        except sqlite3.OperationalError as exc:
+            logger.warning("write_journal: VACUUM fallback failed: %s", exc)
+    if deleted:
+        logger.info(
+            "write_journal: pruned %d applied entries (size now %d bytes, limit %d)",
+            deleted,
+            _journal_file_size(journal_path),
+            size_limit,
+        )
 
 
 def materialize_security_scan(content: str, category: str, title_slug: str) -> None:

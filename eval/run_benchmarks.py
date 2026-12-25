@@ -78,8 +78,8 @@ def check_regression(
 ) -> bool:
     """Compare current benchmark results with a baseline JSON file and assert no regression."""
     if not baseline_path.exists():
-        print(f"WARNING: Baseline file {baseline_path} not found. Skipping regression check.")
-        return True
+        print(f"ERROR: Baseline file {baseline_path} not found. Failing closed.")
+        return False
 
     try:
         with open(baseline_path, "r", encoding="utf-8") as f:
@@ -115,7 +115,7 @@ def check_regression(
         curr_macro = curr.get("macro_metrics", {})
         base_macro = base.get("macro_metrics", {})
 
-        metrics_to_check = ["recall@10", "mrr", "overall_accuracy", "token_f1"]
+        metrics_to_check = ["recall_all@10", "recall@10", "ndcg@10", "mrr", "abstention_accuracy"]
         for m in metrics_to_check:
             if m in curr_macro and m in base_macro:
                 c_val = curr_macro[m]
@@ -192,6 +192,13 @@ def main() -> None:
         action="store_true",
         help="Run in light search mode (fast hybrid FTS evaluation without deep neural reranking)",
     )
+    parser.add_argument(
+        "--ingestion-mode",
+        type=str,
+        choices=["fast_fixture", "save_memory"],
+        default="fast_fixture",
+        help="Ingestion path: 'save_memory' (real write pipeline) or 'fast_fixture' (uncapped batch fixture)",
+    )
     args = parser.parse_args()
 
     # Determine limit
@@ -231,13 +238,22 @@ def main() -> None:
                     use_cache_db=not args.no_cache,
                     force_rebuild=args.rebuild,
                     config={"light": args.light} if args.light else None,
+                    ingestion_mode=args.ingestion_mode,
                 )
                 summaries.append({
                     "suite_name": summary.suite_name,
                     "dataset_version": summary.dataset_version,
+                    "git_sha": summary.git_sha,
+                    "schema_version": summary.schema_version,
+                    "ingestion_mode": summary.ingestion_mode,
+                    "was_cached": summary.was_cached,
+                    "cache_key": summary.cache_key,
                     "total_questions": summary.total_questions,
                     "wall_time_seconds": summary.wall_time_seconds,
                     "latency_ms": summary.latency_ms,
+                    "retrieval_metrics": summary.retrieval_metrics,
+                    "qa_metrics": summary.qa_metrics,
+                    "abstention_metrics": summary.abstention_metrics,
                     "macro_metrics": summary.macro_metrics,
                     "category_metrics": summary.category_metrics,
                     "error": summary.error,
@@ -258,6 +274,8 @@ def main() -> None:
             {
                 "timestamp": datetime.now(timezone.utc).isoformat(),
                 "total_wall_time_seconds": round(total_time, 2),
+                "ingestion_mode": args.ingestion_mode,
+                "light": args.light,
                 "suites_evaluated": summaries,
             },
             f,

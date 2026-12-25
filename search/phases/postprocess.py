@@ -95,6 +95,19 @@ def _format_search_results(
     return output
 
 
+def _maybe_reformat_output(state: PipelineState) -> None:
+    if getattr(state, "_defer_format", False):
+        state._output_dirty = True
+        return
+    state.output = _format_search_results(
+        state.results_to_display,
+        state.query,
+        state.rerank,
+        state.result_items,
+        state.backlinks_map,
+    )
+
+
 def apply_safety_demoting(state: PipelineState) -> None:
      """Phase 13.1: apply injection-detection safety demoting to results."""
      try:
@@ -122,10 +135,13 @@ def apply_safety_demoting(state: PipelineState) -> None:
              if _i not in _seen:
                  _new_order.append(_i)
          state.result_items = [state.result_items[_i] for _i in _new_order]
-         _new_output = [state.output[0]]
-         for _old_idx in _new_order:
-             _new_output.append(state.output[_old_idx + 1])
-         state.output = _new_output
+         _new_output = [state.output[0]] if state.output else []
+         if not getattr(state, "_defer_format", False) and len(state.output) > len(_new_order):
+             for _old_idx in _new_order:
+                 _new_output.append(state.output[_old_idx + 1])
+             state.output = _new_output
+         else:
+             state._output_dirty = True
          state.results_to_display = [state.results_to_display[_i] for _i in _new_order]
      except Exception as e:
          _phase_inc("search.safety_demoting", e)
@@ -143,10 +159,13 @@ def apply_safety_demoting(state: PipelineState) -> None:
              reverse=True,
          )
          state.result_items = [state.result_items[i] for i in _ri_order]
-         _new_output = [state.output[0]]
-         for _ri in _ri_order:
-             _new_output.append(state.output[_ri + 1])
-         state.output = _new_output
+         if not getattr(state, "_defer_format", False) and len(state.output) > len(_ri_order):
+             _new_output = [state.output[0]]
+             for _ri in _ri_order:
+                 _new_output.append(state.output[_ri + 1])
+             state.output = _new_output
+         else:
+             state._output_dirty = True
          state.results_to_display = [state.results_to_display[_ri] for _ri in _ri_order]
      except Exception as e:
          _phase_inc("search.safety_demoting_rank", e)
@@ -173,13 +192,7 @@ def apply_quality_gates(state: PipelineState) -> None:
                 state.results_to_display[:] = [
                     r for r in state.results_to_display if r[0] in kept_ids
                 ]
-                state.output = _format_search_results(
-                    state.results_to_display,
-                    state.query,
-                    state.rerank,
-                    state.result_items,
-                    state.backlinks_map,
-                )
+                _maybe_reformat_output(state)
     except Exception as e:
         _phase_inc("search.quality_gates", e)
         logger.warning("quality_gates failed: %s", e)
@@ -205,13 +218,7 @@ def apply_user_profiling(state: PipelineState) -> None:
             state.results_to_display[:] = [
                 _rtd_by_id[ri["id"]] for ri in state.result_items if ri["id"] in _rtd_by_id
             ]
-            state.output = _format_search_results(
-                state.results_to_display,
-                state.query,
-                state.rerank,
-                state.result_items,
-                state.backlinks_map,
-            )
+            _maybe_reformat_output(state)
     except Exception as e:
         _phase_inc("search.user_profiling", e)
         logger.warning("user_profiling failed: %s", e)
@@ -272,13 +279,7 @@ def apply_strong_match_boost(state: PipelineState) -> None:
         _rtd_by_id = {r[0]: r for r in state.results_to_display}
         state.results_to_display = [_rtd_by_id[i] for i in _new_order_ids if i in _rtd_by_id]
         try:
-            state.output = _format_search_results(
-                state.results_to_display,
-                state.query,
-                state.rerank,
-                state.result_items,
-                state.backlinks_map,
-            )
+            _maybe_reformat_output(state)
         except Exception as _oe:
             logger.warning("_format_search_results failed: %s", _oe)
     except Exception as e:

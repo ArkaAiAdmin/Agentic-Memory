@@ -101,8 +101,75 @@ def test_boxed_answer_extraction():
     assert extract_boxed_answer("Plain answer without box") == "Plain answer without box"
 
 
-def test_adapter_loading():
+def _write_v2_fixture(tmp_path: Path) -> tuple[Path, Path, Path]:
+    questions_file = tmp_path / "questions.jsonl"
+    trajectories_file = tmp_path / "trajectories.jsonl"
+    haystack_file = tmp_path / "lme_v2_small.json"
+
+    trajectories = []
+    questions = []
+    haystack = {}
+    for i in range(5):
+        tid = f"traj_{i:03d}"
+        qid = f"q_{i:03d}"
+        trajectories.append(
+            {
+                "id": tid,
+                "domain": "enterprise",
+                "outcome": "success",
+                "goal": f"Resolve incident ticket INC-{1000 + i} for tier {i + 1} support queue",
+                "start_url": f"https://service-now.example/incident/{i}",
+                "states": [
+                    {
+                        "state_index": 0,
+                        "url": f"https://service-now.example/incident/{i}/view",
+                        "action": f"open incident INC-{1000 + i}",
+                        "thought": f"Checking assignment group and priority status for ticket INC-{1000 + i}.",
+                        "accessibility_tree": f"StaticText 'INC-{1000 + i}'; button 'Assign Tier {i + 1}'",
+                    }
+                ],
+            }
+        )
+        questions.append(
+            {
+                "id": qid,
+                "question": f"Which ticket corresponds to tier {i + 1} support queue?",
+                "answer": f"INC-{1000 + i}",
+                "question_type": "single-session-user",
+                "domain": "enterprise",
+                "environment": "servicenow",
+                "eval_function": "norm_phrase_set_match",
+                "evidence_trajectory_ids": [tid],
+            }
+        )
+        haystack[qid] = [tid]
+
+    questions_file.write_text("\n".join(json.dumps(q) for q in questions) + "\n", encoding="utf-8")
+    trajectories_file.write_text("\n".join(json.dumps(t) for t in trajectories) + "\n", encoding="utf-8")
+    haystack_file.write_text(json.dumps(haystack), encoding="utf-8")
+    return questions_file, trajectories_file, haystack_file
+
+
+def test_adapter_fails_closed_when_dataset_missing(tmp_path, monkeypatch):
+    import eval.bench.adapters.longmemeval_v2 as adapter_mod
+
+    monkeypatch.setattr(adapter_mod, "QUESTIONS_FILE", tmp_path / "missing_q.jsonl")
+    monkeypatch.setattr(adapter_mod, "TRAJECTORIES_FILE", tmp_path / "missing_t.jsonl")
     adapter = LongMemEvalV2Adapter(tier="small")
+    with pytest.raises(FileNotFoundError):
+        adapter.load(limit=5)
+
+
+def test_adapter_loading(tmp_path, monkeypatch):
+    import eval.bench.adapters.longmemeval_v2 as adapter_mod
+
+    q_file, t_file, h_file = _write_v2_fixture(tmp_path)
+    monkeypatch.setattr(adapter_mod, "QUESTIONS_FILE", q_file)
+    monkeypatch.setattr(adapter_mod, "TRAJECTORIES_FILE", t_file)
+    monkeypatch.setattr(adapter_mod, "HAYSTACK_SMALL", h_file)
+
+    adapter = LongMemEvalV2Adapter(tier="small")
+    adapter.haystack_file = h_file
     sessions, questions = adapter.load(limit=5)
     assert len(questions) == 5
     assert len(sessions) > 0
@@ -113,7 +180,14 @@ def test_adapter_loading():
     assert "domain" in q0.metadata
 
 
-def test_quick_evaluation_run():
+def test_quick_evaluation_run(tmp_path, monkeypatch):
+    import eval.longmemeval_v2_eval as eval_mod
+
+    q_file, t_file, h_file = _write_v2_fixture(tmp_path)
+    monkeypatch.setattr(eval_mod, "QUESTIONS_FILE", q_file)
+    monkeypatch.setattr(eval_mod, "TRAJECTORIES_FILE", t_file)
+    monkeypatch.setattr(eval_mod, "HAYSTACK_SMALL", h_file)
+
     with tempfile.TemporaryDirectory() as tmpdir:
         out_dir = Path(tmpdir)
         results = run_evaluation(

@@ -107,9 +107,10 @@ _GOLDEN_DIR = Path(__file__).resolve().parent
 _GOLDEN_PATH = _GOLDEN_DIR / "retrieval_golden_set.json"
 
 
-def _load_golden_set() -> _GOLDEN_SET:
-    """Load the golden dataset from the JSON file next to this module."""
-    with open(_GOLDEN_PATH, encoding="utf-8") as fh:
+def _load_golden_set(golden_path: Path | None = None) -> _GOLDEN_SET:
+    """Load the golden dataset from ``golden_path`` (or default JSON next to module)."""
+    target = Path(golden_path) if golden_path is not None else _GOLDEN_PATH
+    with open(target, encoding="utf-8") as fh:
         raw: dict[str, Any] = json.load(fh)
     return raw
 
@@ -314,11 +315,11 @@ class RetrievalBenchmark:
     """
 
     def __init__(self, golden_path: Path | None = None) -> None:
-        self._golden: _GOLDEN_SET = _load_golden_set()
+        self._golden: _GOLDEN_SET = _load_golden_set(golden_path)
         self._cases: list[RetrievalTestCase] = [
             RetrievalTestCase(
                 query=tc["query"],
-                expected_note_ids=set(tc["expected_note_ids"]),
+                expected_note_ids=set(tc.get("expected_note_ids", [])),
                 category=tc.get("category", ""),
                 tags=tc.get("tags"),
                 min_precision_at_5=tc.get("min_precision_at_5", 0.4),

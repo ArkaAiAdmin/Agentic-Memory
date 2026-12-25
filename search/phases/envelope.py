@@ -30,6 +30,9 @@ def _build_result_items(
     *, db: AnyConnection, results_to_display: list, query: str, rerank: bool,
     db_path: Any = None,
     as_of: Optional[float] = None,
+    _format_output: bool = True,
+    _enrich: bool = True,
+    tenant_id: Optional[str] = None,
 ) -> tuple[list, list[str], dict]:
     """Phase 10 of search_memories: build the public result list and output.
 
@@ -143,13 +146,13 @@ def _build_result_items(
         rerank,
         result_items,
         backlinks_map,
-    )
+    ) if _format_output else []
     # RANK-FIRST LOCK (PR1.1): attach enrichment as order-invariant
     # envelope fields. This is the ONLY post-CE enrichment site; it never
     # re-sorts or mutates the ranking final_score.
-    if db_path is not None:
+    if db_path is not None and _enrich:
         result_items = _apply_post_rank_metadata(
-            result_items, query, db_path, as_of=as_of
+            result_items, query, db_path, as_of=as_of, tenant_id=tenant_id
         )
     return result_items, output, backlinks_map
 
@@ -213,33 +216,39 @@ def _build_empty_result_with_hint(
     return result
 
 
-def _record_last_accessed(db: AnyConnection | None, result_items: list) -> None:
-    """Phase 12 of search_memories: stamp last_accessed on every result row.
+def _record_last_accessed(
+    db: AnyConnection | None,
+    result_items: list,
+    *,
+    db_path: Any = None,
+    tenant_id: str | None = None,
+) -> None:
+    """Phase 12 of search_memories: buffer ``last_accessed`` updates asynchronously.
 
-    Bumps ``last_accessed`` to the current ISO timestamp in a single
-    batched UPDATE for every result note.  No-op if the result set is
-    empty.  All exceptions are swallowed — adaptive retention depends
-    on this column but a failure to record is non-fatal.
+    Enqueues ``last_accessed`` bumps into the bounded telemetry ring so read
+    searches execute zero synchronous SQLite writes/commits on ``db``.
     """
     if not result_items:
-        return
-    if db is None:
         return
     try:
         import datetime as _dt
 
-        from save.pipeline import bump_memory_access_batch
+        from search.phases.telemetry import (
+            _infer_db_path,
+            _infer_tenant_id,
+            enqueue_last_accessed,
+        )
 
+        resolved_path = _infer_db_path(db, db_path)
+        if not resolved_path:
+            return
+        effective_tenant = _infer_tenant_id(db, tenant_id)
         now_iso = _dt.datetime.now().isoformat(timespec="seconds")
-        ids = [r["id"] for r in result_items]
-        bump_memory_access_batch(db, ids, last_accessed=now_iso, tenant_scoped=True)
-        db.commit()
+        ids = [r["id"] for r in result_items if isinstance(r, dict) and r.get("id")]
+        enqueue_last_accessed(resolved_path, ids, now_iso, tenant_id=effective_tenant)
     except Exception as e:
         _phase_inc("search.record_last_accessed", e)
-        if isinstance(e, sqlite3.OperationalError) and ("locked" in str(e).lower() or "busy" in str(e).lower()):
-            logger.debug("_record_last_accessed skipped (database busy/locked): %s", e)
-        else:
-            logger.warning("_record_last_accessed failed: %s", e)
+        logger.debug("_record_last_accessed enqueue failed: %s", e)
 
 
 def _build_search_result_envelope(

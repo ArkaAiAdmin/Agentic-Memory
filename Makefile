@@ -51,15 +51,16 @@ verify-fast: ## Run fast unified verification gate for developer workflow
 doc-drift: ## Check docs against live code without mutating tracked files
 	$(PYTHON) scripts/doc_drift_check.py
 
-verify-rules: ## Rule 16/17/18/22/23/24 guards: worktrees, TODO/secret scan, AGENTS.md contract, doc drift
+verify-rules: ## Rule 16/17/18/22/23/24 guards: worktrees, TODO/secret scan, AGENTS.md contract, doc drift, benchmark literals
 	$(PYTHON) scripts/check_worktrees.py
 	$(PYTHON) scripts/check_todo_markers.py
 	$(PYTHON) scripts/check_secrets.py
 	$(PYTHON) scripts/check_agents_md.py
+	$(PYTHON) scripts/check_benchmark_literals.py
 	$(PYTHON) scripts/doc_drift_check.py
 	$(PYTHON) scripts/verify_doc_meta.py
 	$(PYTHON) scripts/check_ts_sdk_drift.py
-	@echo "All rule guards pass (16, 17, 18, 22, 23, 24, ts-sdk)."
+	@echo "All rule guards pass (16, 17, 18, 22, 23, 24, benchmark-literals, ts-sdk)."
 
 lint: ## Ruff lint check over entire codebase
 	$(PYTHON) -m ruff check . --config pyproject.toml

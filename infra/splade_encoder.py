@@ -23,14 +23,17 @@ import os
 import re
 import sys
 import threading
+import time
 from typing import Optional
 
 # H2 fix: wrap torch import to handle CUDA/MPS init failures gracefully
+_TORCH_AVAILABLE = False
 try:
     import torch
+    _TORCH_AVAILABLE = hasattr(torch, "Tensor") and hasattr(torch, "relu")
 except Exception as _torch_exc:
     import types
-    torch = types.ModuleType("torch")  # placeholder; encode will fail with clear error
+    torch = types.ModuleType("torch")  # placeholder; encode will fail fast via _splade_import_error
     logging.getLogger(__name__).warning("torch import failed (CUDA/MPS init?): %s", _torch_exc)
 
 logger = logging.getLogger(__name__)
@@ -52,8 +55,21 @@ _splade_lock = threading.Lock()
 # automatically once the model becomes reachable (e.g. HF hub back online, or
 # the local cache populated by another process).
 _splade_load_attempted = False
+_splade_import_error = not _TORCH_AVAILABLE
 _splade_failure_count = 0
+_splade_cooldown_until = 0.0
 _splade_max_failures = int(os.environ.get("MEMORY_SPLADE_MAX_FAILURES", "3"))
+_DEFAULT_BACKOFF_SECONDS = 300.0
+
+
+def _splade_backoff_seconds() -> float:
+    raw = os.environ.get("MEMORY_SPLADE_BACKOFF_S")
+    if raw is None:
+        return _DEFAULT_BACKOFF_SECONDS
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        return _DEFAULT_BACKOFF_SECONDS
 
 
 def _splade_retry_enabled() -> bool:
@@ -91,7 +107,10 @@ def _get_splade_model():
     deadlock when HF Hub is slow.  Only the brief assignment of loaded
     model/tokenizer to module globals happens inside the lock.
     """
-    global _splade_model, _splade_tokenizer, _splade_load_attempted, _splade_failure_count
+    global _splade_model, _splade_tokenizer, _splade_load_attempted, _splade_import_error
+    global _splade_failure_count, _splade_cooldown_until
+    if _splade_import_error:
+        return None, None
     if _splade_load_attempted and _splade_model is not None:
         return _splade_model, _splade_tokenizer
 
@@ -105,10 +124,13 @@ def _get_splade_model():
         return None, None
     if _splade_load_attempted and not _splade_retry_enabled():
         return _splade_model, _splade_tokenizer
+    if _splade_cooldown_until > 0.0 and time.monotonic() < _splade_cooldown_until:
+        return None, None
     if _splade_load_attempted and _splade_failure_count >= _splade_max_failures:
         if _splade_retry_enabled():
             _splade_failure_count = 0
             _splade_load_attempted = False
+            _splade_cooldown_until = 0.0
         return _splade_model, _splade_tokenizer
 
     # Download OUTSIDE the lock to avoid holding it during network I/O.
@@ -125,14 +147,25 @@ def _get_splade_model():
         mdl.eval()
         loaded_model = mdl
         loaded_tokenizer = tok
+    except ImportError as e:
+        _splade_import_error = True
+        _splade_load_attempted = True
+        logger.info("SPLADE optional dependencies unavailable (%s); caching ImportError permanently", e)
+        return None, None
     except Exception as e:
         _splade_failure_count += 1
         logger.warning(
             "Failed to load SPLADE model %s (attempt %d/%d): %s",
             model_name, _splade_failure_count, _splade_max_failures, e,
         )
-        if _splade_retry_enabled() and _splade_failure_count >= _splade_max_failures:
-            _splade_load_attempted = False
+        if _splade_failure_count >= _splade_max_failures:
+            if _splade_retry_enabled():
+                backoff_s = _splade_backoff_seconds()
+                _splade_cooldown_until = time.monotonic() + backoff_s if backoff_s > 0 else 0.0
+                _splade_load_attempted = False
+                _splade_failure_count = 0
+            else:
+                _splade_load_attempted = True
         return None, None
 
     # Assign INSIDE the lock (brief — just pointer writes).
@@ -141,6 +174,7 @@ def _get_splade_model():
         _splade_tokenizer = loaded_tokenizer
         _splade_load_attempted = True
         _splade_failure_count = 0
+        _splade_cooldown_until = 0.0
     logger.info("SPLADE model loaded (vocab=%d, device=%s)", loaded_tokenizer.vocab_size, device)
     return _splade_model, _splade_tokenizer
 
@@ -185,6 +219,23 @@ def _splade_activation(x: torch.Tensor) -> torch.Tensor:
     return torch.relu(x) * torch.log1p(torch.relu(x))
 
 
+def _extract_sparse_pairs(sparse_vec, threshold: float = 0.01) -> list[tuple[int, float]]:
+    """Filter on-device with ``> threshold`` and copy once via ``.cpu().tolist()`` (P-006)."""
+    mask = sparse_vec > threshold
+    vids_tensor = torch.nonzero(mask, as_tuple=False).squeeze(-1)
+    if vids_tensor.numel() == 0:
+        return []
+    vals_tensor = sparse_vec[vids_tensor]
+    vids = vids_tensor.cpu().tolist()
+    vals = vals_tensor.cpu().tolist()
+    if isinstance(vids, int):
+        vids = [vids]
+        vals = [vals]
+    result = list(zip(vids, vals))
+    result.sort(key=lambda x: x[1], reverse=True)
+    return result
+
+
 def encode_sparse(
     text: str, max_length: int = 256
 ) -> Optional[list[tuple[int, float]]]:
@@ -218,19 +269,7 @@ def encode_sparse(
         activated = _splade_activation(logits)
         # Max pooling across sequence positions
         sparse_vec = activated.max(dim=0).values
-
-        # Extract non-zero entries
-        non_zero = torch.nonzero(sparse_vec, as_tuple=False)
-        result = []
-        for idx in non_zero:
-            vid = idx.item()
-            weight = sparse_vec[vid].item()
-            if weight > 0.01:  # Filter tiny weights
-                result.append((vid, weight))
-
-        # Sort by weight descending
-        result.sort(key=lambda x: x[1], reverse=True)
-        return result
+        return _extract_sparse_pairs(sparse_vec, threshold=0.01)
     except Exception as e:
         logger.warning("SPLADE encode_sparse failed: %s", e)
         return None
@@ -270,16 +309,7 @@ def encode_sparse_batch(
         for i in range(len(texts)):
             activated = _splade_activation(logits[i])
             sparse_vec = activated.max(dim=0).values
-
-            non_zero = torch.nonzero(sparse_vec, as_tuple=False)
-            sparse = []
-            for idx in non_zero:
-                vid = idx.item()
-                weight = sparse_vec[vid].item()
-                if weight > 0.01:
-                    sparse.append((vid, weight))
-            sparse.sort(key=lambda x: x[1], reverse=True)
-            results.append(sparse)
+            results.append(_extract_sparse_pairs(sparse_vec, threshold=0.01))
 
         return results
     except Exception as e:

@@ -27,8 +27,11 @@ from __future__ import annotations
 import logging
 
 import atexit
+import gzip
 import json
+import os
 import queue
+import shutil
 import threading
 import time
 from contextlib import contextmanager
@@ -39,6 +42,7 @@ __all__ = [
     "enqueue_audit",
     "flush_audit",
     "audit",
+    "compress_rotated_audit_sinks",
     "is_audit_thread_alive",
     "audit_queue_size",
     "AUDIT_QUEUE_MAXSIZE",
@@ -475,6 +479,83 @@ def is_audit_thread_alive() -> bool:
 def audit_queue_size() -> int:
     """Current depth of the audit queue. Test-only."""
     return _AUDIT_QUEUE.qsize()
+
+
+def compress_rotated_audit_sinks(
+    target_dir: Optional[Path] = None,
+    *,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Gzip-compress rotated ``audit_sink.jsonl.{1,2,...}`` archives (F-046).
+
+    Writes to a temporary ``.gz.tmp`` file, verifies the compressed stream
+    decompresses to the exact original byte length, atomically replaces the
+    ``.gz`` target, and removes the uncompressed archive only after
+    verification succeeds.
+    """
+    if target_dir is None:
+        from infra.infrastructure import resolve_active_memory_dir
+
+        target_dir = resolve_active_memory_dir()
+    base_dir = Path(target_dir)
+    compressed: list[str] = []
+    bytes_before = 0
+    bytes_after = 0
+    errors: list[str] = []
+    if not base_dir.exists():
+        return {
+            "compressed": compressed,
+            "bytes_before": 0,
+            "bytes_after": 0,
+            "errors": errors,
+        }
+
+    for candidate in sorted(base_dir.glob("audit_sink.jsonl.*")):
+        if candidate.name.endswith((".gz", ".tmp")) or not candidate.is_file():
+            continue
+        suffix = candidate.name[len("audit_sink.jsonl."):]
+        if not suffix.isdigit():
+            continue
+        src_size = candidate.stat().st_size
+        gz_path = candidate.with_name(candidate.name + ".gz")
+        if dry_run:
+            compressed.append(gz_path.name)
+            bytes_before += src_size
+            continue
+        tmp_path = candidate.with_name(candidate.name + ".gz.tmp")
+        try:
+            with open(candidate, "rb") as src_fh, gzip.open(tmp_path, "wb", compresslevel=6) as dst_fh:
+                shutil.copyfileobj(src_fh, dst_fh, length=1024 * 1024)
+            # Verify decompressed byte count matches before deleting source.
+            verified_bytes = 0
+            with gzip.open(tmp_path, "rb") as check_fh:
+                while True:
+                    chunk = check_fh.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    verified_bytes += len(chunk)
+            if verified_bytes != src_size:
+                raise IOError(
+                    f"gzip size mismatch for {candidate.name}: expected {src_size}, got {verified_bytes}"
+                )
+            os.replace(str(tmp_path), str(gz_path))
+            gz_size = gz_path.stat().st_size
+            candidate.unlink()
+            compressed.append(gz_path.name)
+            bytes_before += src_size
+            bytes_after += gz_size
+        except Exception as exc:
+            errors.append(f"{candidate.name}: {exc}")
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+    return {
+        "compressed": compressed,
+        "bytes_before": bytes_before,
+        "bytes_after": bytes_after,
+        "errors": errors,
+    }
 
 
 @contextmanager

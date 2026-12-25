@@ -17,7 +17,6 @@ _SEQUENCE_PATTERNS = [
     re.compile(r"\b(order\s+of\s+.*?from\s+earliest\s+to\s+latest)\b", re.IGNORECASE),
     re.compile(r"\b(order\s+of\s+the\s+[a-z0-9_\-\s]+?\s+(?:i\s+)?(?:took|visited|watched|participated|attended))\b", re.IGNORECASE),
     re.compile(r"\b(which\s+(?:item|event|device|issue|task|activity|product|one)\s+(?:did\s+i\s+)?(?:purchase|buy|get|set\s+up|deal\s+with|visit|attend|happen(?:ed)?)?\s+first)\b", re.IGNORECASE),
-    re.compile(r"\b(who\s+graduated\s+first\s*,\s*second\s+and\s+third)\b", re.IGNORECASE),
     re.compile(r"\b(what\s+(?:new\s+)?[a-z0-9_\-\s]+?\s+did\s+i\s+(?:invest\s+in|buy|purchase|get|acquire)\s+before\s+(?:getting|buying|purchasing|acquiring))\b", re.IGNORECASE),
     re.compile(r"\b(what\s+was\s+the\s+first\s+issue\s+i\s+had\s+with\s+.*?after)\b", re.IGNORECASE),
 ]
@@ -142,44 +141,12 @@ def _solve_binary_precedence(query: str, candidates: list[tuple]) -> str | None:
     return None
 
 
-def _solve_graduated_order(query: str, candidates: list[tuple]) -> str | None:
-    """Solve: 'Who graduated first, second and third among Emma, Rachel and Alex?'"""
-    m = re.search(r"who\s+graduated\s+first\s*,\s*second\s+and\s+third\s+among\s+([A-Za-z,\s]+)\??$", query, re.I)
-    if not m:
-        return None
-
-    names = [w.strip() for w in re.split(r",|\band\b", m.group(1)) if w.strip()]
-    if len(names) < 2:
-        return None
-
-    name_dates: dict[str, datetime] = {}
-    for name in names:
-        n_lower = name.lower()
-        for item in candidates:
-            content = str(item[1]) if isinstance(item, (list, tuple)) and len(item) > 1 and item[1] is not None else str(item)
-            ts_str = str(item[4]) if isinstance(item, (list, tuple)) and len(item) > 4 and item[4] is not None else ""
-            cnt_lower = content.lower()
-            if n_lower in cnt_lower and "graduat" in cnt_lower:
-                dt = _parse_date(content, ts_str)
-                if dt:
-                    if name not in name_dates or dt < name_dates[name]:
-                        name_dates[name] = dt
-
-    if len(name_dates) >= len(names):
-        sorted_names = sorted(name_dates.keys(), key=lambda k: name_dates[k])
-        if len(sorted_names) == 3:
-            return f"{sorted_names[0]} graduated first, followed by {sorted_names[1]} and then {sorted_names[2]}."
-        return ", ".join(sorted_names)
-
-    return None
-
-
 def _extract_event_phrase_generic(text: str, query: str = "") -> str | None:
     """Extract generic event/activity phrase from a candidate session snippet using natural action grammar."""
     q_lower = query.lower()
     _STOP = {"I", "My", "The", "A", "An", "In", "At", "To", "With", "We", "He", "She", "It", "They", "Our", "Your"}
 
-    # 1. Dynamically extract target entity noun from query grammar (e.g. "order of the six museums" -> "museum", "order of the three trips" -> "trip")
+    # 1. Dynamically extract target entity noun from query grammar
     m_target = re.search(r"\border\s+of\s+(?:the\s+)?(?:\d+|three|four|five|six|seven|eight|several|my)?\s*([a-z]+?)(?:s|es)?\s+(?:I|we|my)\b", query, re.I)
     target_stem = m_target.group(1).lower().rstrip("s") if m_target else None
 
@@ -215,9 +182,9 @@ def _extract_event_phrase_generic(text: str, query: str = "") -> str | None:
                 if len(phrase) > 3 and phrase[0].isupper() and not phrase.lower().startswith(("s ", "m ", "t ", "re ", "ll ", "don ")):
                     return phrase
 
-    # 3. Capitalized proper noun sequence
+    # 3. Generic multi-word capitalized proper noun sequence
     caps = re.findall(
-        r"\b([A-Z][a-zA-Z0-9']*(?:\s+(?:of|and|the|for|in|at|[A-Z][a-zA-Z0-9']*))*\s+(?:Museum|Park|Monument|Wilderness|Trail|Campground|Triathlon|Marathon|Run|Tournament|Championship|Game|Playoffs|Series|Festival|Conference|Expo|Center))\b",
+        r"\b([A-Z][a-zA-Z0-9']+(?:\s+(?:of|and|the|for|in|at)\s+[A-Z][a-zA-Z0-9']+|\s+[A-Z][a-zA-Z0-9']+)+)\b",
         text,
     )
     if caps:
@@ -355,17 +322,12 @@ def solve_sequence_order(query: str, candidates: list[tuple], as_of: float | str
     if bin_res:
         return bin_res
 
-    # 2. Who graduated first, second, third
-    grad_res = _solve_graduated_order(query, candidates)
-    if grad_res:
-        return grad_res
-
-    # 3. Item before reference target
+    # 2. Item before reference target
     bef_res = _solve_item_before_target(query, candidates)
     if bef_res:
         return bef_res
 
-    # 4. Chronological sequence (trips, museums, sports events)
+    # 3. Chronological sequence
     seq_res = _solve_chronological_sequence(query, candidates)
     if seq_res:
         return seq_res

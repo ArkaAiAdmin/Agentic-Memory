@@ -59,6 +59,7 @@ class JudgeScore:
     reasoning: str
     rubric: str
     raw: str = ""
+    unjudged: bool = False
 
 
 @dataclass
@@ -171,22 +172,34 @@ class SubprocessJudge:
 
 
 def get_default_judge() -> Judge:
-    """Pick the right judge for this environment.
+    """Pick the configured judge backend (fail closed when unconfigured).
 
     Resolution order:
       1. ``AGENTIC_MEMORY_JUDGE_COMMAND`` env var (JSON list) — use a
-         SubprocessJudge with that command.
-      2. ``AGENTIC_MEMORY_JUDGE=stub`` — return the stub.
-      3. Default — return the stub.
+         SubprocessJudge with that command. Invalid JSON raises RuntimeError.
+      2. Explicit ``AGENTIC_MEMORY_JUDGE=stub`` opt-in — return StubJudge
+         (intended strictly for unit tests, never implicit default).
+      3. Otherwise raise RuntimeError (never silently pass-all).
     """
     cmd = os.environ.get("AGENTIC_MEMORY_JUDGE_COMMAND")
     if cmd:
         try:
             command = json.loads(cmd)
-            return SubprocessJudge(command=command)
-        except json.JSONDecodeError:
-            logger.warning("AGENTIC_MEMORY_JUDGE_COMMAND is not valid JSON; using stub")
-    return StubJudge()
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(
+                f"AGENTIC_MEMORY_JUDGE_COMMAND is not valid JSON: {exc}"
+            ) from exc
+        if not isinstance(command, list) or not command:
+            raise RuntimeError(
+                "AGENTIC_MEMORY_JUDGE_COMMAND must be a non-empty JSON list of strings"
+            )
+        return SubprocessJudge(command=command)
+    if os.environ.get("AGENTIC_MEMORY_JUDGE", "").strip().lower() == "stub":
+        return StubJudge()
+    raise RuntimeError(
+        "No LLM judge configured. Set AGENTIC_MEMORY_JUDGE_COMMAND to a pinned "
+        "judge command JSON list (or AGENTIC_MEMORY_JUDGE=stub strictly for unit tests)."
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -217,9 +230,11 @@ class Rubric:
             text = "\n".join(ln for ln in lines if not ln.strip().startswith("```"))
         try:
             data = json.loads(text)
-        except json.JSONDecodeError:
-            return 0.5, f"unparseable: {text[:100]}"
-        score = float(data.get("score", 0.0))
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"unparseable judge response: {text[:100]}") from exc
+        if not isinstance(data, dict) or "score" not in data:
+            raise ValueError(f"unparseable judge response (missing 'score'): {text[:100]}")
+        score = float(data["score"])
         reasoning = str(data.get("reasoning", ""))
         return score, reasoning
 
@@ -258,15 +273,17 @@ class SearchRelevanceRubric(Rubric):
                     ln for ln in text.splitlines() if not ln.strip().startswith("```")
                 )
             data = json.loads(text)
-        except (json.JSONDecodeError, ValueError):
-            return 0.5, f"unparseable: {raw[:100]}"
+        except (json.JSONDecodeError, ValueError) as exc:
+            raise ValueError(f"unparseable judge response: {raw[:100]}") from exc
+        if not isinstance(data, dict):
+            raise ValueError(f"unparseable judge response (expected object): {raw[:100]}")
         scores = data.get("scores", [])
         if not isinstance(scores, list) or not scores:
-            return 0.0, data.get("reasoning", "no scores returned")
+            return 0.0, str(data.get("reasoning", "no scores returned"))
         try:
             mean = sum(float(s) for s in scores) / len(scores)
-        except (TypeError, ValueError):
-            return 0.0, f"non-numeric scores: {scores}"
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"unparseable judge scores: {scores}") from exc
         return mean, str(data.get("reasoning", ""))
 
 
@@ -356,10 +373,21 @@ class JudgeRunner:
             logger.warning("grade failed: %s", e)
             return JudgeScore(
                 score=0.0,
-                reasoning=f"judge error: {e}",
+                reasoning=f"unjudged judge error: {e}",
                 rubric=self.rubric.name,
+                unjudged=True,
             )
-        score, reasoning = self.rubric.parse_response(raw)
+        try:
+            score, reasoning = self.rubric.parse_response(raw)
+        except ValueError as e:
+            logger.warning("unparseable judge output: %s", e)
+            return JudgeScore(
+                score=0.0,
+                reasoning=f"unjudged: {e}",
+                rubric=self.rubric.name,
+                raw=raw,
+                unjudged=True,
+            )
         return JudgeScore(
             score=score, reasoning=reasoning, rubric=self.rubric.name, raw=raw
         )

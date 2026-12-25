@@ -52,6 +52,27 @@ if TYPE_CHECKING:
     from infra.db import AnyConnection
 
 
+def _is_mock_model(model) -> bool:
+    """Return True if *model* is a synthetic/mock embedding fallback."""
+    if model is None:
+        return False
+    if bool(getattr(model, "is_mock", False)):
+        return True
+    name = type(model).__name__
+    return name == "_MockEmbeddingModel" or "mockembedding" in name.lower()
+
+
+def _effective_model_id(model) -> str:
+    """Return the real encoder model_id for *model* (never mask a mock)."""
+    if _is_mock_model(model):
+        return f"mock:{type(model).__name__}:dim={int(model.dim)}"
+    for attr in ("model_id", "model_name"):
+        val = getattr(model, attr, None)
+        if val:
+            return str(val)
+    return _resolve_rebuild_model_id()
+
+
 def _resolve_rebuild_model_id() -> str:
     """Resolve the effective embedding model_id for the rebuild row.
 
@@ -171,16 +192,17 @@ def _try_acquire_lock(lock_path, *, force: bool = False):
         raise
 
 
-def rebuild_vec_index(db_path, *, force: bool = False) -> dict:
+def rebuild_vec_index(db_path, *, force: bool = False, allow_mock: bool = False) -> dict:
     """Rebuild the vector index in-place.
 
     Returns a stats dict:
         {n_memories, n_indexed, n_skipped, dim, quantization, metric,
-         serialized_bytes, elapsed_s, collisions_resolved}
+         serialized_bytes, elapsed_s, collisions_resolved, model_id}
 
     Raises:
         FileNotFoundError: if the DB doesn't exist.
-        RuntimeError: if the embedding model isn't available.
+        RuntimeError: if the embedding model isn't available or is a mock
+            without ``allow_mock=True``.
     """
     db_path = Path(db_path).resolve()
     if not db_path.exists():
@@ -220,7 +242,14 @@ def rebuild_vec_index(db_path, *, force: bool = False) -> dict:
             raise RuntimeError(
                 "Embedding model unavailable. Run with venv python + model2vec installed."
             )
+        if _is_mock_model(es.model) and not allow_mock:
+            raise RuntimeError(
+                f"Refusing to rebuild vector index with mock embedding model "
+                f"{type(es.model).__name__} (dim={int(es.model.dim)}). "
+                "Install the configured embedding backend or pass --allow-mock explicitly."
+            )
         dim = int(es.model.dim)
+        model_id = _effective_model_id(es.model)
 
         # Read memories + cached embeddings.
         conn = _open_db_for_rebuild(db_path)
@@ -297,8 +326,9 @@ def rebuild_vec_index(db_path, *, force: bool = False) -> dict:
         # SQLite's signed int64 range).
         used_keys: set[int] = set()
         key_to_id: list[tuple[int, str]] = []
+        keys_list: list[int] = []
         collisions_resolved = 0
-        for i, (mid, _content) in enumerate(memory_rows):
+        for mid, _content in memory_rows:
             key = _md5_to_uint64(mid)
             while key in used_keys:
                 key = (key + 1) % (1 << 63)
@@ -306,8 +336,12 @@ def rebuild_vec_index(db_path, *, force: bool = False) -> dict:
                     key = 0
                 collisions_resolved += 1
             used_keys.add(key)
-            index.add(np.uint64(key), vec_array[i])
+            keys_list.append(key)
             key_to_id.append((key, mid))
+
+        # Batch C++ add (P-017) — far faster than per-vector Python loop.
+        keys_arr = np.asarray(keys_list, dtype=np.uint64)
+        index.add(keys_arr, vec_array)
 
         # Serialize for storage. usearch Index.save() with no arg
         # returns the serialized bytes.
@@ -348,7 +382,7 @@ def rebuild_vec_index(db_path, *, force: bool = False) -> dict:
                         time.time(),
                         serialized,
                         len(key_to_id),
-                        _resolve_rebuild_model_id(),
+                        model_id,
                     ),
                 )
                 conn.executemany(
@@ -368,6 +402,7 @@ def rebuild_vec_index(db_path, *, force: bool = False) -> dict:
             "serialized_bytes": serialized_len,
             "elapsed_s": elapsed,
             "collisions_resolved": collisions_resolved,
+            "model_id": model_id,
         }
     finally:
         if lock_file is not None:
@@ -397,7 +432,7 @@ def _load_chunk_cached_embeddings(conn: AnyConnection) -> dict:
     return {cid: (ch, blob, pid) for cid, ch, blob, pid in rows}
 
 
-def rebuild_chunk_vec_index(db_path, *, force: bool = False) -> dict:
+def rebuild_chunk_vec_index(db_path, *, force: bool = False, allow_mock: bool = False) -> dict:
     """Rebuild the chunk-level usearch HNSW vector index in-place.
 
     Reads memory_chunks + memory_chunk_embeddings, embeds any chunks not
@@ -427,7 +462,14 @@ def rebuild_chunk_vec_index(db_path, *, force: bool = False) -> dict:
         es.wait_for_model(timeout_s=30.0)
         if es.model is None:
             raise RuntimeError("Embedding model unavailable. Run with venv python + model2vec installed.")
+        if _is_mock_model(es.model) and not allow_mock:
+            raise RuntimeError(
+                f"Refusing to rebuild chunk vector index with mock embedding model "
+                f"{type(es.model).__name__} (dim={int(es.model.dim)}). "
+                "Install the configured embedding backend or pass --allow-mock explicitly."
+            )
         dim = int(es.model.dim)
+        model_id = _effective_model_id(es.model)
 
         conn = _open_db_for_rebuild(db_path)
         try:
@@ -488,8 +530,9 @@ def rebuild_chunk_vec_index(db_path, *, force: bool = False) -> dict:
 
         used_keys: set[int] = set()
         key_to_chunk: list[tuple[int, int, str]] = []
+        chunk_keys_list: list[int] = []
         collisions_resolved = 0
-        for i, (chunk_id, parent_id, _content) in enumerate(chunk_rows):
+        for chunk_id, parent_id, _content in chunk_rows:
             key = _md5_chunk_key(parent_id, chunk_id)
             while key in used_keys:
                 key = (key + 1) % (1 << 63)
@@ -497,8 +540,10 @@ def rebuild_chunk_vec_index(db_path, *, force: bool = False) -> dict:
                     key = 0
                 collisions_resolved += 1
             used_keys.add(key)
-            index.add(np.uint64(key), vec_array[i])
+            chunk_keys_list.append(key)
             key_to_chunk.append((key, chunk_id, parent_id))
+
+        index.add(np.asarray(chunk_keys_list, dtype=np.uint64), vec_array)
 
         serialized = index.save() or b""
         serialized_len = len(serialized)
@@ -572,6 +617,7 @@ def rebuild_chunk_vec_index(db_path, *, force: bool = False) -> dict:
             "serialized_bytes": serialized_len,
             "elapsed_s": elapsed,
             "collisions_resolved": collisions_resolved,
+            "model_id": model_id,
         }
     finally:
         if lock_file is not None:
@@ -612,6 +658,11 @@ def main() -> int:
             "is dead. Does NOT bypass a lock held by a live process."
         ),
     )
+    parser.add_argument(
+        "--allow-mock",
+        action="store_true",
+        help="Allow rebuilding with a mock fallback embedding model (default: refuse).",
+    )
     args = parser.parse_args()
 
     logging.basicConfig(
@@ -643,7 +694,9 @@ def main() -> int:
 
     if vec_requested:
         try:
-            results["vec_idx"] = rebuild_vec_index(db_path, force=args.force)
+            results["vec_idx"] = rebuild_vec_index(
+                db_path, force=args.force, allow_mock=args.allow_mock
+            )
         except FileNotFoundError as e:
             print(f"ERROR: {e}", file=sys.stderr)
             return 1
@@ -656,7 +709,9 @@ def main() -> int:
 
     if chunk_requested:
         try:
-            results["chunk_vec_idx"] = rebuild_chunk_vec_index(db_path, force=args.force)
+            results["chunk_vec_idx"] = rebuild_chunk_vec_index(
+                db_path, force=args.force, allow_mock=args.allow_mock
+            )
         except FileNotFoundError as e:
             print(f"ERROR: {e}", file=sys.stderr)
             return 1

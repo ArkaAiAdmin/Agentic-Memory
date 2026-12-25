@@ -21,6 +21,58 @@ from typing import Any, Callable, Optional, Union, cast
 logger = logging.getLogger(__name__)
 
 
+class _DummyCursor:
+    """Lightweight cursor shim for custom row_factory callables (avoids :memory: DB)."""
+
+    __slots__ = ("description",)
+
+    def __init__(self, description: Optional[tuple]) -> None:
+        self.description = description
+
+
+class _FastRow:
+    """sqlite3.Row-compatible row wrapper avoiding :memory: SQLite DB creation (P-013)."""
+
+    __slots__ = ("_cols", "_col_map", "_values")
+
+    def __init__(
+        self,
+        cols: tuple[str, ...],
+        col_map: dict[str, int],
+        values: tuple[Any, ...],
+    ) -> None:
+        self._cols = cols
+        self._col_map = col_map
+        self._values = values
+
+    def __getitem__(self, key: Any) -> Any:
+        if isinstance(key, str):
+            idx = self._col_map.get(key)
+            if idx is None:
+                raise IndexError(f"No item with that key: {key}")
+            return self._values[idx]
+        return self._values[key]
+
+    def keys(self) -> list[str]:
+        return list(self._cols)
+
+    def __iter__(self) -> Any:
+        return iter(self._values)
+
+    def __len__(self) -> int:
+        return len(self._values)
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, _FastRow):
+            return self._values == other._values
+        if isinstance(other, tuple):
+            return self._values == other
+        return NotImplemented
+
+    def __repr__(self) -> str:
+        return repr(dict(zip(self._cols, self._values)))
+
+
 class ProxyCursor:
     description: Optional[tuple]
     _data: list
@@ -168,16 +220,14 @@ class ProxyConnection:
             raise res
         self._in_txn = True
         lastrowid, rowcount, fetchall_data, description = res
-        if self.row_factory:
-            dummy_conn = sqlite3.connect(":memory:")
-            try:
-                dummy = dummy_conn.cursor()
-                if description:
-                    cols = [f"NULL AS [{d[0]}]" for d in description]
-                    dummy.execute("SELECT " + ", ".join(cols))
+        if self.row_factory and fetchall_data:
+            if self.row_factory is sqlite3.Row and description:
+                cols = tuple(d[0] for d in description)
+                col_map = {name: i for i, name in enumerate(cols)}
+                fetchall_data = [_FastRow(cols, col_map, tuple(r)) for r in fetchall_data]
+            else:
+                dummy = _DummyCursor(description)
                 fetchall_data = [self.row_factory(dummy, r) for r in fetchall_data]
-            finally:
-                dummy_conn.close()
         return ProxyCursor(description, fetchall_data, lastrowid, rowcount)
 
     def executemany(self, sql: str, params_seq: Any) -> ProxyCursor:

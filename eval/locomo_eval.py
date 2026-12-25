@@ -6,9 +6,9 @@ builds and caches a persistent multi-indexed SQLite database with authentic
 session timestamps, and evaluates retrieval Recall@k across conversation sessions
 with complete 14-phase search orchestrator observability.
 
-Category mapping (from LoCoMo paper):
-  1 = single-hop,  2 = multi-hop,  3 = temporal,
-  4 = open-domain, 5 = adversarial
+Category mapping (verified against eval/datasets/locomo10.json & LoCoMo paper):
+  1 = multi-hop, 2 = temporal, 3 = open-domain,
+  4 = single-hop, 5 = adversarial
 
 Usage:
     python eval/locomo_eval.py --build-db-only     # build & cache multi-index DB
@@ -74,10 +74,10 @@ os.environ["MEMORY_ESCAPE_HATCH"] = (
 )
 
 CATEGORY_MAP = {
-    1: "single-hop",
-    2: "multi-hop",
-    3: "temporal",
-    4: "open-domain",
+    1: "multi-hop",
+    2: "temporal",
+    3: "open-domain",
+    4: "single-hop",
     5: "adversarial",
 }
 
@@ -228,8 +228,8 @@ def ingest_all_conversations(
 
             all_session_maps[sample_id] = session_map
 
-        # Fast batched multi-indexing (ColBERT, SPLADE, Vector, Chunks, KG)
-        populate_eval_memory_indexes_batch(db, batch_items)
+        # Fast batched multi-indexing (ColBERT, SPLADE, Vector, Chunks, KG; no 2000-fact cap)
+        populate_eval_memory_indexes_batch(db, batch_items, max_kg_facts=None)
         db.commit()
 
     if batch_items:
@@ -261,18 +261,40 @@ def build_or_load_db(
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
     cleanup_tmp = False
 
-    if use_cache_db and not conversation_filter and cache_db_path.exists() and not rebuild:
+    import hashlib
+    from eval.bench.db_manager import (
+        _get_default_chunker_cfg,
+        _get_default_model_id,
+        _get_git_sha,
+        _get_schema_version,
+    )
+
+    key_payload = {
+        "git_sha": _get_git_sha(),
+        "schema_version": _get_schema_version(),
+        "model_id": _get_default_model_id(),
+        "chunker_cfg": _get_default_chunker_cfg(),
+        "content_hash": hashlib.sha256(
+            json.dumps(data, sort_keys=True, ensure_ascii=False).encode("utf-8")
+        ).hexdigest(),
+    }
+    key_digest = hashlib.sha256(
+        json.dumps(key_payload, sort_keys=True).encode("utf-8")
+    ).hexdigest()[:24]
+    keyed_cache_path = cache_db_path.with_name(f"{cache_db_path.stem}_{key_digest}.db")
+
+    if use_cache_db and not conversation_filter and keyed_cache_path.exists() and not rebuild:
         try:
-            with open_db(cache_db_path, pooled=False) as chk_conn:
-                cnt = chk_conn.execute("SELECT count(*) FROM memories").fetchone()
+            with open_db(keyed_cache_path, pooled=False) as chk_conn:
+                cnt = chk_conn.execute("SELECT count(*) FROM memories WHERE deleted_at IS NULL").fetchone()
                 if cnt and cnt[0] > 0:
-                    print(f"✓ Using cached LoCoMo database ({cnt[0]} sessions): {cache_db_path}", flush=True)
-                    return cache_db_path, False, 0.0
+                    print(f"✓ Using cached LoCoMo database ({cnt[0]} sessions): {keyed_cache_path}", flush=True)
+                    return keyed_cache_path, False, 0.0
         except Exception as exc:
             logger.debug("Cache validation failed, will rebuild: %s", exc)
 
     if use_cache_db and not conversation_filter:
-        db_path = cache_db_path
+        db_path = keyed_cache_path
         if db_path.exists():
             try:
                 db_path.unlink(missing_ok=True)

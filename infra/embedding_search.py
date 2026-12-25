@@ -1245,27 +1245,38 @@ class EmbeddingSearch:
         except sqlite3.OperationalError:
             cached = {}
 
-        vectors = []
-        to_save = []
+        vectors: list[Any] = []
+        to_save: list[tuple[str, str, Any, int]] = []
+        miss_positions: list[int] = []
+        miss_meta: list[tuple[str, str]] = []
+        miss_texts: list[str] = []
+        model_rev = getattr(self, "_model_revision", MODEL_REVISION)
+        model_dim = int(self.model.dim)
+
         for row in rows:
             mid = row[0]
             content = row[1]
             text = _cache_text(content)
             chash = _content_hash(text)
             entry = cached.get(mid)
-            if entry is not None and entry[0] == chash and entry[2] == getattr(self, "_model_revision", MODEL_REVISION):
-                # Cache hit: load bytes straight into a 1-D float32 vector.
+            if entry is not None and entry[0] == chash and entry[2] == model_rev:
                 vec = self.np.frombuffer(entry[1], dtype=self.np.float32)
-                if vec.size != self.model.dim:
-                    # Stale row from a different model dim — fall through
-                    # to re-encode and overwrite below.
-                    vec = self.model.encode([text])[0]
-                    to_save.append((mid, chash, vec, int(self.model.dim)))
-            else:
-                # Cache miss / stale model: encode fresh.
-                vec = self.model.encode([text])[0]
-                to_save.append((mid, chash, vec, int(self.model.dim)))
-            vectors.append(vec)
+                if vec.size == model_dim:
+                    vectors.append(vec)
+                    continue
+            miss_positions.append(len(vectors))
+            miss_meta.append((mid, chash))
+            miss_texts.append(text)
+            vectors.append(None)
+
+        if miss_texts:
+            try:
+                encoded_batch = self.model.encode(miss_texts, batch_size=128)
+            except TypeError:
+                encoded_batch = self.model.encode(miss_texts)
+            for pos, (mid, chash), vec in zip(miss_positions, miss_meta, encoded_batch):
+                vectors[pos] = vec
+                to_save.append((mid, chash, vec, model_dim))
 
         # Single matrix-multiply. We handle the n=1 case explicitly
         # because np.stack of one vector gives shape (1, dim), and the
@@ -1615,17 +1626,10 @@ class EmbeddingSearch:
             safe_close_db(db)
 
     def _arc_track_hits(self, results: str | list, db_path) -> None:
-        """P0 fix #4: forward embedding-search hits to the ARC cache.
+        """Buffer embedding-search hits for batched async ARC persistence.
 
-        Each non-empty ``memory_id`` is a successful retrieval, which
-        on the ARC side corresponds to a hit on the T1/T2 live lists.
-        If that memory is in the ghost list (``arc_ghosts``), we flip
-        its ``would_have_been_hit`` flag so the next
-        ``compute_eviction_pressure`` call sees a higher hit rate and
-        pressures the tier migrator to be less aggressive.
-
-        Best-effort: any failure is swallowed because telemetry must
-        never break the search hot path.
+        Avoids 80-160 synchronous SQLite write transactions per search (P-004).
+        Call ``infra.arc_cache.flush_arc_hits()`` to drain immediately.
         """
         if not results:
             return
@@ -1634,26 +1638,15 @@ class EmbeddingSearch:
             if getattr(_local_state, "in_save_pipeline", False):
                 return
 
-            from infra.arc_cache import ARCCache
+            from infra.arc_cache import enqueue_arc_hits
 
-            cache = ARCCache(db_path)
-            try:
-                for r in results:
-                    if not isinstance(r, dict):
-                        continue
-                    mid = r.get("id")
-                    if not mid:
-                        continue
-                    cache.record_recent(mid)
-                    # Promote the ghost hit if this memory_id was ever
-                    # evicted. Idempotent: a no-op when not a ghost.
-                    try:
-                        cache.record_hit(mid)
-                    except Exception as _wp_exc:
-                        logger.debug("_arc_track_hits ghost promotion skipped: %s", _wp_exc)
-                        pass
-            finally:
-                cache.close()
+            mids = [
+                r["id"]
+                for r in results
+                if isinstance(r, dict) and r.get("id")
+            ]
+            if mids:
+                enqueue_arc_hits(db_path, mids)
         except Exception as e:
             logger.debug("ARC hit-tracking skipped: %s", e)
 
@@ -1684,18 +1677,7 @@ class EmbeddingSearch:
                 "INSERT OR REPLACE INTO memory_chunk_embeddings "
                 "(chunk_id, parent_id, content_hash, embedding, model_revision, dim, updated_at) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                [
-                    (
-                        c.get("chunk_id"),
-                        c["parent_id"],
-                        ch,
-                        vec.tobytes(),
-                        getattr(self, "_model_revision", MODEL_REVISION),
-                        int(self.model.dim),
-                        now,
-                    )
-                    for c, ch, vec in zip(chunks, chashes, vecs)
-                ],
+                rows,
             )
             return len(rows)
         except Exception as e:
@@ -1787,12 +1769,11 @@ class EmbeddingSearch:
             return None
         key_map = {int(r[0]): {"chunk_id": r[1], "parent_id": r[2]} for r in rows}
         mid_scores: dict = {}
-        for k in candidate_keys:
+        for index_in_matches, k in enumerate(candidate_keys):
             entry = key_map.get(k)
             if entry is None:
                 continue
             parent_id = entry["parent_id"]
-            index_in_matches = candidate_keys.index(k)
             score = float(matches.distances[index_in_matches])
             if parent_id not in mid_scores or score > mid_scores[parent_id]["score"]:
                 mid_scores[parent_id] = {"parent_id": parent_id, "score": score, "chunk_id": entry["chunk_id"]}

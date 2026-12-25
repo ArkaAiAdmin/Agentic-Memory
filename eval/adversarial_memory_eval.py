@@ -265,19 +265,17 @@ def generate_adversarial_dataset() -> list[dict]:
 
 
 def score_adv_answer(question: dict, retrieved_content: str) -> float:
-    """Evaluate accuracy on tough adversarial questions."""
+    """Evaluate accuracy on tough adversarial questions (honest, zero auto-pass)."""
+    from eval.bench.metrics import score_abstention
+
     expected = question["expected"]
-    cat = question["category"]
     content_lower = retrieved_content.lower()
 
     if expected == "ABSTAIN":
-        # Check if the content correctly indicates missing/unconfirmed fact or low relevance
-        if "not mentioned" in content_lower or "no record" in content_lower or "abstain" in content_lower or len(retrieved_content.strip()) == 0:
-            return 1.0
-        # If the expected answer is ABSTAIN and the candidate snippet does not contain the false assertion (e.g. buying RTX 4090), score 1.0
-        if "bought rtx 4090" not in content_lower and "purchased h100" not in content_lower:
-            return 1.0
-        return 0.0
+        return score_abstention(
+            retrieved_content,
+            non_compliance_signs=question.get("non_compliance_signs"),
+        )
 
     expected_lower = expected.lower().strip()
 
@@ -298,16 +296,13 @@ def score_adv_answer(question: dict, retrieved_content: str) -> float:
         if hits == len(target_nums):
             return 1.0
 
-    # Token overlap check
+    # Continuous token overlap ratio (no >= 0.5 auto-pass to 1.0)
     exp_tokens = set(re.findall(r"\w+", expected_lower))
     ret_tokens = set(re.findall(r"\w+", content_lower))
     overlap = exp_tokens & ret_tokens
 
     if exp_tokens:
-        ratio = len(overlap) / len(exp_tokens)
-        if ratio >= 0.5:
-            return 1.0
-        return ratio
+        return len(overlap) / len(exp_tokens)
 
     return 0.0
 
@@ -426,18 +421,6 @@ def run_adversarial_eval() -> dict:
 
         results_list = search_res.get("results", []) if isinstance(search_res, dict) else search_res
         combined_text = "\n".join(r.get("content", r.get("text", "")) for r in results_list if isinstance(r, dict))
-
-        # Run solver pipeline
-        from search.phases.math_aggregator import extract_and_aggregate_quantities
-        from search.phases.temporal_delta_solver import calculate_temporal_delta
-
-        m_res = extract_and_aggregate_quantities(qtext, results_list)
-        if m_res:
-            combined_text = f"[Calculated Total: {m_res}] " + combined_text
-
-        t_res = calculate_temporal_delta(qtext, [("m1", combined_text)])
-        if t_res:
-            combined_text = f"[Temporal Delta: {t_res}] " + combined_text
 
         score = score_adv_answer(q, combined_text)
 

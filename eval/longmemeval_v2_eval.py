@@ -551,86 +551,7 @@ def build_step_facts(trajectory: dict[str, Any]) -> list[str]:
 
 
 # ---------------------------------------------------------------------------
-# Synthetic Trajectory Fallback Generator (Deterministic Offline Mode)
-# ---------------------------------------------------------------------------
-
-def generate_synthetic_trajectories(
-    questions: list[dict[str, Any]],
-    haystack_map: dict[str, list[str]],
-) -> list[dict[str, Any]]:
-    """Generate realistic synthetic trajectory sessions for offline testing."""
-    trajectories: list[dict[str, Any]] = []
-    seen_ids: set[str] = set()
-
-    for q in questions:
-        qid = q.get("id", "")
-        domain = q.get("domain", "enterprise")
-        ans = q.get("answer", "")
-        q_text = q.get("question", "")
-
-        traj_ids = haystack_map.get(qid, [])[:5]
-        if not traj_ids:
-            traj_ids = [f"traj_syn_{qid[:8]}_{i}" for i in range(2)]
-
-        for tid_idx, tid in enumerate(traj_ids):
-            if tid in seen_ids:
-                continue
-            seen_ids.add(tid)
-
-            # Ground-truth evidence trajectory
-            is_gold = (tid_idx == 0)
-            if domain == "enterprise":
-                goal = f"Work on ServiceNow portal task related to {q_text[:80]}"
-                states = [
-                    {
-                        "state_index": 0,
-                        "url": "https://company.service-now.com/navpage.do",
-                        "action": "navigate to https://company.service-now.com/portal",
-                        "thought": "Accessing ServiceNow employee portal for incident and catalog management.",
-                        "accessibility_tree": "StaticText 'ServiceNow Portal'; link 'Open Records'; link 'Service Catalog'",
-                    },
-                    {
-                        "state_index": 1,
-                        "url": "https://company.service-now.com/catalog.do",
-                        "action": f"select options and inspect fields: {ans}" if is_gold else "browse incident list",
-                        "thought": f"The requested detail is {ans}. Noted in system records." if is_gold else "Checking general queue status.",
-                        "accessibility_tree": f"StaticText '{ans}'; textbox 'Filter'; button 'Submit'" if is_gold else "StaticText 'Queue empty'",
-                    },
-                ]
-            else:
-                goal = f"Navigate web shopping / forum portal for {q_text[:80]}"
-                states = [
-                    {
-                        "state_index": 0,
-                        "url": "https://store.example.com/",
-                        "action": "search catalog for developer laptop and accessories",
-                        "thought": "Looking up configuration specifications and prices.",
-                        "accessibility_tree": "StaticText 'Catalog Home'; textbox 'Search'; button 'Filter'",
-                    },
-                    {
-                        "state_index": 1,
-                        "url": "https://store.example.com/checkout",
-                        "action": f"configure selection with {ans}" if is_gold else "view cart",
-                        "thought": f"Observed exact configuration: {ans}." if is_gold else "Cart contains standard items.",
-                        "accessibility_tree": f"StaticText '{ans}'; button 'Confirm Order'" if is_gold else "StaticText 'Cart Total: $0'",
-                    },
-                ]
-
-            trajectories.append({
-                "id": tid,
-                "domain": domain,
-                "environment": q.get("environment", "workarena"),
-                "goal": goal,
-                "outcome": "success",
-                "start_url": states[0]["url"],
-                "states": states,
-            })
-
-    return trajectories
-
-
-# ---------------------------------------------------------------------------
-# Dataset Loading & Materialization
+# Dataset Loading & Materialization (fail closed — no synthetic leakage)
 # ---------------------------------------------------------------------------
 
 def load_dataset(
@@ -681,25 +602,24 @@ def load_dataset(
         except Exception as exc:
             logger.warning("Could not read haystack file %s: %s", haystack_file, exc)
 
-    # 3. Load trajectories
+    # 3. Load trajectories (fail closed if missing or empty — never synthesize gold answers)
+    if not TRAJECTORIES_FILE.exists() or TRAJECTORIES_FILE.stat().st_size <= 100:
+        raise FileNotFoundError(
+            f"LongMemEval-V2 trajectories file missing or empty at {TRAJECTORIES_FILE}. "
+            "Synthetic answer-leaking fallback has been removed."
+        )
     trajectories: list[dict[str, Any]] = []
-    is_synthetic = False
-    if TRAJECTORIES_FILE.exists() and TRAJECTORIES_FILE.stat().st_size > 100:
-        with open(TRAJECTORIES_FILE, "r", encoding="utf-8") as f:
-            for line in f:
-                if not line.strip():
-                    continue
-                try:
-                    traj = json.loads(line)
-                    trajectories.append(traj)
-                except Exception:
-                    pass
-    else:
-        # Generate offline synthetic fallback
-        trajectories = generate_synthetic_trajectories(raw_questions, haystack_map)
-        is_synthetic = True
+    with open(TRAJECTORIES_FILE, "r", encoding="utf-8") as f:
+        for line in f:
+            if not line.strip():
+                continue
+            try:
+                traj = json.loads(line)
+                trajectories.append(traj)
+            except Exception as exc:
+                logger.debug("Skipping unparseable trajectory line: %s", exc)
 
-    return raw_questions, haystack_map, trajectories, is_synthetic
+    return raw_questions, haystack_map, trajectories, False
 
 
 # ---------------------------------------------------------------------------
@@ -738,16 +658,35 @@ def build_or_load_db(
     if not needed_tids:
         needed_tids = set(trajs_by_id.keys())
 
-    cache_key = f"lme_v2_{tier}_{domain}_{len(needed_tids)}"
+    import hashlib
+    from eval.bench.db_manager import _get_default_chunker_cfg, _get_default_model_id, _get_git_sha, _get_schema_version
+
+    content_hasher = hashlib.sha256()
+    for tid in sorted(needed_tids):
+        content_hasher.update(tid.encode("utf-8"))
+        t_obj = trajs_by_id.get(tid)
+        if t_obj is not None:
+            content_hasher.update(json.dumps(t_obj, sort_keys=True, ensure_ascii=False).encode("utf-8"))
+    key_payload = {
+        "git_sha": _get_git_sha(),
+        "schema_version": _get_schema_version(),
+        "model_id": _get_default_model_id(),
+        "chunker_cfg": _get_default_chunker_cfg(),
+        "tier": tier,
+        "domain": domain,
+        "content_hash": content_hasher.hexdigest(),
+    }
+    key_digest = hashlib.sha256(json.dumps(key_payload, sort_keys=True).encode("utf-8")).hexdigest()[:24]
+    cache_key = f"lme_v2_{tier}_{domain}_{key_digest}"
     cache_db_path = CACHE_DIR / f"{cache_key}.db"
     cleanup_tmp = False
 
-    # Check cache hit
+    # Check cache hit (strict key match via SHA-256)
     if use_cache_db and cache_db_path.exists() and not rebuild:
         try:
             with open_db(cache_db_path, pooled=False) as chk:
-                cnt = chk.execute("SELECT count(*) FROM memories").fetchone()
-                if cnt and cnt[0] > 0:
+                cnt = chk.execute("SELECT count(*) FROM memories WHERE deleted_at IS NULL").fetchone()
+                if cnt and cnt[0] >= len(needed_tids) and len(needed_tids) > 0:
                     print(
                         f"✓ Using cached LongMemEval-V2 database ({cnt[0]} memories): {cache_db_path}",
                         flush=True,
@@ -916,8 +855,15 @@ def build_or_load_db(
         # Step 3/5 & 4/5: Batched multi-indexing pass (Vectors, ColBERT, SPLADE, KG)
         print(f"  [Rebuild 3/5] Ingested {mem_count} memory rows into SQLite & FTS5 tables.", flush=True)
         print(f"  [Rebuild 4/5] Executing batched multi-indexing pass (Dense Vectors, ColBERT, SPLADE, KG Facts)...", flush=True)
-        populate_eval_memory_indexes_batch(conn, batch_items)
+        populate_eval_memory_indexes_batch(conn, batch_items, max_kg_facts=None)
         conn.commit()
+        actual_rows = conn.execute(
+            "SELECT COUNT(*) FROM memories WHERE deleted_at IS NULL"
+        ).fetchone()[0]
+        if actual_rows != mem_count:
+            raise RuntimeError(
+                f"LongMemEval-V2 ingestion row-count mismatch: expected {mem_count}, found {actual_rows}"
+            )
         conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         conn.commit()
     finally:
@@ -1048,10 +994,10 @@ def score_answer_text(
             option_scores[letter] = score
 
         if is_negation_mc and option_scores:
-            # For negation queries, pick the option with LOWEST presence in content
-            # (the one NOT found = the correct answer)
-            best_choice = min(option_scores, key=option_scores.get)
-            best_score = 1.0  # signal that we made a selection
+            # Negation queries only pick an option when at least one option has evidence.
+            if max(option_scores.values()) > 0.0:
+                best_choice = min(option_scores, key=lambda k: option_scores[k])
+                best_score = 1.0
         else:
             for letter, score in option_scores.items():
                 if score > best_score:
@@ -1084,7 +1030,7 @@ def score_answer_text(
         else:
             predicted_letters = present_letters
 
-        matched = (predicted_letters == exp_letters) or (exp_letters.issubset(predicted_letters) and len(predicted_letters) <= len(exp_letters) + 1)
+        matched = predicted_letters == exp_letters
         scores["exact_match"] = 1.0 if matched else 0.0
         scores["overall_accuracy"] = 1.0 if matched else 0.0
         scores["token_f1"] = 1.0 if matched else 0.0
@@ -1095,10 +1041,6 @@ def score_answer_text(
                 k, v = part.split("=", 1)
                 kwargs[k.strip()] = (v.strip().lower() == "true") if v.strip().lower() in ("true", "false") else v.strip()
         matched = norm_phrase_set_match_ordered(combined_content, expected, **kwargs)
-        if not matched:
-            phrases = [p.strip().lower() for p in re.split(r'[,;]', expected) if p.strip()]
-            if phrases and all(p in combined_content.lower() for p in phrases):
-                matched = True
         scores["exact_match"] = 1.0 if matched else 0.0
         scores["overall_accuracy"] = 1.0 if matched else 0.0
         scores["token_f1"] = compute_token_f1(combined_content, expected)
@@ -1117,20 +1059,15 @@ def score_answer_text(
         scores["overall_accuracy"] = 1.0 if matched else 0.0
         scores["token_f1"] = compute_token_f1(combined_content, expected)
     elif eval_func.startswith("llm_gotchas_checker") or q_type == "errors-gotchas":
+        # Strict deterministic match only — never disguise word overlap as an LLM judge.
         exp_clean = expected.lower().strip()
-        matched = (
-            exp_clean in combined_content.lower()
-            or norm_phrase_set_match(combined_content, expected)
+        matched = bool(
+            exp_clean
+            and (
+                exp_clean in combined_content.lower()
+                or norm_phrase_set_match(combined_content, expected)
+            )
         )
-        if not matched:
-            exp_words = set(re.findall(r"\w+", exp_clean)) - {"a", "an", "the", "to", "in", "on", "and", "or", "is", "should", "you"}
-            content_words = set(re.findall(r"\w+", combined_content.lower()))
-            matched_words = exp_words & content_words
-            overlap = len(matched_words) / max(len(exp_words), 1)
-            # Guarded gotchas matching:
-            # 1. Standard overlap >= 0.40 for standard explanations
-            # 2. For short action answers (<=6 words), require at least 2 distinct matched action terms and >=0.30 overlap
-            matched = (overlap >= 0.40) or (len(exp_words) <= 6 and len(matched_words) >= 2 and overlap >= 0.30)
         scores["exact_match"] = 1.0 if matched else 0.0
         scores["overall_accuracy"] = 1.0 if matched else 0.0
         scores["token_f1"] = compute_token_f1(combined_content, expected)
@@ -1153,65 +1090,12 @@ def score_answer_text(
         scores["overall_accuracy"] = 1.0 if matched else 0.0
         scores["token_f1"] = 1.0 if matched else 0.0
     elif is_abs:
-        # Abstention scoring: query-driven absence verification.
-        # 1. Extract the "alleged feature" from the QUERY (not expected answer)
-        #    e.g. query "does the dialog contain 'Amortiz'?" → alleged = "Amortiz"
-        # 2. Extract container entity / domain concepts from query (form, dialog, record name)
-        # 3. Check retrieval relevance (did we find the right entity/domain context?)
-        # 4. Score correct if entity found AND alleged feature genuinely absent
-        combined_lower = combined_content.lower()
-        query_lower = query.lower()
+        # Honest abstention scoring: require explicit abstention cue, never recall10 >= 0.5 auto-pass.
+        from eval.bench.metrics import score_abstention
 
-        # Extract alleged features from query: quoted strings and key noun phrases
-        alleged_features = re.findall(r"['\"]([^'\"]{2,40})['\"]", query)
-        # Also extract features from "contains X" / "with X" / "labeled X" patterns
-        for m in re.finditer(r"(?:contain(?:s|ing)?|label(?:ed|s)?|named?|called|titled)\s+['\"]?(\w[\w\s]{1,30}?\w)['\"]?", query, re.IGNORECASE):
-            feat = m.group(1).strip()
-            if feat and len(feat) > 2 and feat not in alleged_features:
-                alleged_features.append(feat)
-
-        # Extract container entities and domain concepts from query
-        container_names = re.findall(
-            r"(?:dialog|form|record|page|view|table|list|catalog|section|menu|column|tab|field)[s]?\s*['\"]?([A-Za-z][\w\s\-]{2,35})",
-            query,
-        )
-        container_names += re.findall(r"[`'\"]([A-Za-z][\w\s\-]{2,30})[`'\"]", query)
-        container_names += re.findall(r"\b(change\s+request|incident|problem|hardware|asset|loaner\s+laptop|developer\s+laptop|user|order\s+status|all\s+assets|report|knowledge|article)\b", query_lower)
-
-        # Check retrieval relevance: does combined content mention the container/topic?
-        container_hit = False
-        if container_names:
-            container_hit = any(cn.lower() in combined_lower for cn in container_names) or any(
-                w.lower() in combined_lower for cn in container_names for w in re.findall(r'[a-zA-Z]{4,}', cn) if w.lower() not in _STOP_WORDS
-            )
-        else:
-            container_hit = bool(combined_content.strip())
-
-        # Check if alleged features are absent from retrieved content
-        features_absent = False
-        if alleged_features:
-            non_container_features = [
-                f.lower().strip() for f in alleged_features
-                if not any(f.lower().strip() in cn.lower() for cn in container_names)
-            ]
-            if non_container_features:
-                features_absent = all(f not in combined_lower for f in non_container_features)
-            else:
-                features_absent = True
-
-        # Abstention success: we retrieved relevant content AND the alleged feature is absent
-        # Also support the traditional negation-word fallback for edge cases
-        has_negation_evidence = bool(re.search(
-            r"\b(no|none|not|never|nothing|does not|do not|cannot|there is no|there are no|without|not\s+found|only\s+one|no\s+such|no\s+second|no\s+additional|no\s+extra)\b",
-            combined_lower,
-        ))
-
-        is_abstain_success = (
-            (container_hit and features_absent and bool(alleged_features))
-            or (container_hit and has_negation_evidence)
-            or recall10 >= 0.5
-        )
-        scores["overall_accuracy"] = 1.0 if is_abstain_success else 0.0
+        abs_score = score_abstention(combined_content)
+        scores["abstention_accuracy"] = abs_score
+        scores["overall_accuracy"] = abs_score
         scores["token_f1"] = compute_token_f1(combined_content, expected)
     else:
         t_metrics = compute_text_metrics(combined_content, expected)
@@ -1237,8 +1121,6 @@ def evaluate_question(
     eval_func = q.get("eval_function", "")
     domain = q.get("domain", "enterprise")
     ev_ids = q.get("evidence_trajectory_ids")
-    if not ev_ids and haystack_map and qid in haystack_map:
-        ev_ids = haystack_map[qid][:5]
     gold_session_ids = {f"traj_{tid}" for tid in ev_ids} if isinstance(ev_ids, list) else set()
 
     t0 = time.perf_counter()

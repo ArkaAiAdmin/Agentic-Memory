@@ -171,7 +171,7 @@ def run_single_harness(gold_path, housekeeping):
     Returns dict of aggregate metrics. The monkeypatch must be active outside
     this function; this is a pure evaluation pass.
     """
-    bench = RetrievalBenchmark()
+    bench = RetrievalBenchmark(golden_path=Path(gold_path) if gold_path else None)
     report = bench.run()
     phases = report.get("phases", {})
     hybrid = phases.get("hybrid", {})

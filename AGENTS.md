@@ -23,7 +23,7 @@ Markers: 🔍 CI test (`eval/test_rule_enforcement.py`) · ⚙️ pre-commit hoo
 2. **Per-DB-path connection pool.** 🔍 `connection_pool.get(str(db_path))` evicts stale FDs on deleted/missing paths and reopens (`test_rule2_pool_get_evicts_stale_on_missing_path`).
 3. **Vec rebuild after warm-up, never before.** 🔍 Run `venv/bin/python rebuild_vec_index.py` after embeddings/chunks (`test_rule3_backfill_rebuilds_last`, `backfill/orchestrator.py`).
 4. **Schema changes: numbered migrations only.** 🔍 `migrations/NNN_name.sql` + `NNN_name.down.sql`, bump `SCHEMA_VERSION` (current: <!--AUTO-GEN:START key="hard_rule_4"-->
-82
+83
 <!--AUTO-GEN:END key="hard_rule_4"-->). Never `ALTER TABLE` in Python (`test_rule4_no_raw_alter_table_in_python`).
 5. **Default search: `include_global=True`** 🔍 with blended RRF (`test_rule5_search_default_includes_global`). Pass `include_global=False` only when caller explicitly scopes locally.
 6. **<!--AUTO-GEN:START key="hard_rule_6"-->

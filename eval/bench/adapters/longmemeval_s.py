@@ -41,6 +41,11 @@ def _join_turns(session_turns: list[dict]) -> str:
     return "\n".join(parts)
 
 
+def make_namespaced_session_id(tenant_id: str, question_id: str, session_id: str) -> str:
+    """Return a globally unique session key namespaced by (tenant_id, question_id, session_id)."""
+    return f"{tenant_id}:{question_id}:{session_id}"
+
+
 class LongMemEvalSAdapter(BaseBenchmarkAdapter):
     """Adapter for the LongMemEval-S cleaned dataset."""
 
@@ -56,21 +61,28 @@ class LongMemEvalSAdapter(BaseBenchmarkAdapter):
         questions: list[BenchmarkQuestion] = []
         seen_sessions: set[str] = set()
 
-        if self.dataset_path.suffix == ".json" and self.dataset_path.exists():
+        if self.dataset_path.suffix == ".json":
+            if not self.dataset_path.exists():
+                raise FileNotFoundError(f"LongMemEval-S dataset not found at {self.dataset_path}")
             with open(self.dataset_path, "r", encoding="utf-8") as f:
                 raw_entries = json.load(f)
 
-            evaluable = [q for q in raw_entries if not q.get("question_id", "").endswith("_abs")]
-
-            for q in evaluable:
+            # Include ALL questions, including all 30 abstention (_abs) questions.
+            for q in raw_entries:
                 qid = q["question_id"]
+                tenant_id = f"longmem_{qid}"
+                is_abs = qid.endswith("_abs")
                 s_ids = q.get("haystack_session_ids", [])
                 s_turns = q.get("haystack_sessions", [])
                 s_dates = q.get("haystack_dates", [])
-                gold_ids = set(q.get("answer_session_ids", []))
+                raw_gold_ids = set(q.get("answer_session_ids", []))
+                gold_ids = {
+                    make_namespaced_session_id(tenant_id, qid, gid)
+                    for gid in raw_gold_ids
+                }
 
                 for i, (sid, sess) in enumerate(zip(s_ids, s_turns)):
-                    sess_key = f"{qid}_{sid}"
+                    sess_key = make_namespaced_session_id(tenant_id, qid, sid)
                     if sess_key not in seen_sessions:
                         seen_sessions.add(sess_key)
                         content = _join_turns(sess)
@@ -83,12 +95,13 @@ class LongMemEvalSAdapter(BaseBenchmarkAdapter):
                         )
                         sessions.append(
                             BenchmarkSession(
-                                session_id=sid,
+                                session_id=sess_key,
                                 content=content,
                                 timestamp=observed_at,
                                 category="sessions",
-                                tags=[sid],
-                                tenant_id=f"longmem_{qid}",
+                                tags=[sid, qid],
+                                tenant_id=tenant_id,
+                                metadata={"raw_session_id": sid, "question_id": qid},
                             )
                         )
 
@@ -111,8 +124,8 @@ class LongMemEvalSAdapter(BaseBenchmarkAdapter):
                         gold_session_ids=gold_ids,
                         category=q.get("question_type", "general"),
                         as_of=as_of_val,
-                        tenant_id=f"longmem_{qid}",
-                        metadata={"n_sessions": len(s_ids)},
+                        tenant_id=tenant_id,
+                        metadata={"n_sessions": len(s_ids), "is_abstention": is_abs},
                     )
                 )
         else:

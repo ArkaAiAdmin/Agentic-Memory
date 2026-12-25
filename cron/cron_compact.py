@@ -117,6 +117,7 @@ def main() -> int:
         ("kg_dedup.py", [str(db_path), "--semantic"]),
         ("cross_session_learn.py", ["--days=3"]),
         ("cron_embedding_recompute.py", ["--once"]),
+        ("cron_log_retention.py", ["--db-path", str(db_path), "--incremental-vacuum", "2000"]),
     ]
     for step in steps:
         ok = run(*step)

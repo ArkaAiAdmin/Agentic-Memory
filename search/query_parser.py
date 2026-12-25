@@ -89,9 +89,6 @@ _STOP_WORDS = frozenset({
 # E.g. "container" and "containerize" have different porter stems, but
 # we want queries containing either to match documents containing either.
 _WORD_FORM_EXPANSIONS: dict[str, list[str]] = {
-    'doctor': ['doctor', 'doctors', 'physician', 'physicians', 'specialist', 'specialists', 'dermatologist', 'ent', 'dr', 'appointment', 'clinic'],
-    'bike': ['bike', 'bikes', 'cycling', 'bicycle', 'bicycles', 'cyclist', 'tune-up', 'pedal', 'helmet'],
-    'camp': ['camping', 'camp', 'campground', 'campsite', 'hike', 'hiking', 'backpacking'],
     'container': ['container', 'containers', 'containerize', 'containerized', 'containerizing', 'containerization'],
     'deploy': ['deploy', 'deploys', 'deployed', 'deploying', 'deployment', 'deployments'],
     'orchestrat': ['orchestrate', 'orchestrates', 'orchestrated', 'orchestrating', 'orchestration', 'orchestrator', 'orchestrators'],
@@ -830,28 +827,9 @@ _QUERY_EXPANSIONS: dict[str, list[str]] = {
     "applications": ["application", "applications", "apps", "app"],
     "index": ["indexes", "indexed", "indexing", "indices", "search", "lookup"],
     "queries": ["search", "lookup", "find", "retrieval"],
-    # Personal/lifestyle expansions for LongMemEval-style queries
-    "yoga": ["yoga", "class", "studio", "practice", "pose"],
-    "class": ["class", "classes", "course", "lesson", "session"],
-    "studio": ["studio", "gym", "center", "school"],
-    "rice": ["rice", "grain", "short-grain", "long-grain", "basmati", "jasmine"],
-    "favorite": ["favorite", "favourite", "preferred", "best", "top"],
-    "music": ["music", "song", "songs", "playlist", "artist", "band", "album"],
-    "streaming": ["streaming", "stream", "spotify", "apple music", "youtube music", "tidal", "pandora"],
-    "service": ["service", "services"],
-    "coffee": ["coffee", "cafe", "brew", "espresso", "latte"],
-    "recipe": ["recipe", "recipes", "dish", "meal", "cook", "cooking"],
-    "restaurant": ["restaurant", "dining", "eat", "food", "cuisine"],
-    "trip": ["trip", "travel", "vacation", "journey", "visit", "destination"],
-    "book": ["book", "novel", "read", "reading", "author"],
-    "movie": ["movie", "film", "watch", "show", "series", "tv"],
-    "gym": ["gym", "workout", "workout plan", "exercise", "fitness", "training"],
-    "exercise": ["exercise", "workout", "workout plan", "fitness", "training", "routine"],
     "framework": ["framework", "tech stack", "technology", "stack", "library", "frontend"],
     "editor": ["editor", "ide", "code editor", "text editor"],
     "launch": ["launch", "deadline", "launch date", "release", "ship date", "schedule"],
-    "vacation": ["vacation", "trip", "travel", "destination", "holiday", "getaway"],
-    "color": ["color", "colour", "favorite color", "palette", "shade"],
     "bge": ["bge embedding model", "bge-base", "bge-large"],
     "rrf": ["reciprocal rank fusion"],
     "colbert": ["colbertv2", "colbert v2"],
@@ -1399,9 +1377,9 @@ def _graph_rag_expand(query: str, db_path: Path, conn=None) -> list[str]:
 def _extract_inference_entity(query: str) -> tuple[str | None, list[str]]:
     """Extract entity name and concept keywords from a query.
 
-    Handles inference questions ("Would Caroline likely have X?"),
-    temporal entity questions ("When did Caroline go to X?"), and
-    factual entity questions ("What did Caroline research?").
+    Handles inference questions ("Would Alice likely have X?"),
+    temporal entity questions ("When did Alice go to X?"), and
+    factual entity questions ("What did Alice research?").
     Returns (entity_name, concept_keywords) or (None, []) if no entity is found.
     """
     is_inference = bool(_QUERY_TYPE_INFERENCE_RE.search(query))
@@ -1539,55 +1517,13 @@ def _parse_search_query(query: str, db_path: Path, conn=None, mode: str = "hybri
             terms += [_escape_fts_query(w) for w in content_words if w]
             fts_query = " AND ".join(terms) if terms else ""
 
-    # Anchor Entity Extraction for negative / abstention queries
-    # When a query asks if a specific non-existent field/action exists (e.g. "contains 'Amortiz'"),
-    # extract the container anchor entity (e.g. "Personalize Form dialog", "Hardware Asset record")
-    # so search retrieves the grounding session rather than matching zero on the negative keyword.
-    # Gate on q_type ending in '-abs' to avoid stripping legitimate answer tokens from
-    # non-abstention queries (e.g. "which filter contains 'Incident'" where Incident IS the answer).
-    anchor_terms = []
-    if q_type and q_type.endswith("-abs"):
-        neg_match = re.search(
-            r"(?:which|what)\s+.*(?:contain|have|show|with|is)\s+.*['\"]([^'\"]+)['\"]|is there any\s+.*with\b|\bdoes not\b",
-            _clean_q,
-            re.IGNORECASE,
-        )
-        if neg_match:
-            containers = re.findall(
-                r"(?:dialog|form|record|list|page|view|table|tab|section|menu)\s*['\"]?([^'\"\n,;\.]{3,35})",
-                _clean_q,
-                re.IGNORECASE,
-            )
-            for c in containers:
-                c_clean = c.strip()
-                if len(c_clean) > 3 and c_clean.lower() not in _STOP_WORDS:
-                    anchor_terms.append(c_clean)
-
-    # Exact UI Phrase & Section Extraction (Opportunities 3 & 4)
-    # Extract capitalized UI elements, quoted dialog names, and section headers (e.g. 'Personalize Form', 'Related Links')
-    ui_phrases = re.findall(r"[`'\"]([A-Z][\w\s\-]{2,35})[`'\"]", _clean_q)
-    if "related links" in _clean_q.lower() or "related items" in _clean_q.lower():
-        ui_phrases.append("Related Links")
-
-    clean_ui = [p.strip() for p in ui_phrases if len(p.strip()) > 3 and p.strip().lower() not in _STOP_WORDS]
-
-    extra_boost_terms = list(anchor_terms) + [p for p in clean_ui if p not in anchor_terms]
-    if extra_boost_terms:
-        boost_clause = " OR ".join(_escape_phrase(b) for b in extra_boost_terms)
-        if fts_query:
-            fts_query = f"({fts_query}) OR ({boost_clause})"
-        else:
-            fts_query = boost_clause
-
     if not fts_query.strip() and bare_words:
         # Fallback for stopword-only queries: use original bare words as FTS terms
         terms = [_escape_fts_query(w) for w in bare_words if w]
         fts_query = " AND ".join(terms)
 
     # Entity-anchored AND matching for inference queries.
-    # "Would Caroline likely have Dr. Seuss books?" →
-    # ("caroline") AND ("dr" OR "seuss" OR "books" OR "bookshelf")
-    # This ensures sessions about the entity are ranked above sessions
+    # Ensures sessions about the named entity are ranked above sessions
     # that merely mention concept keywords without the entity.
     entity, concept_kw = _extract_inference_entity(normalized_query)
     if entity and concept_kw:

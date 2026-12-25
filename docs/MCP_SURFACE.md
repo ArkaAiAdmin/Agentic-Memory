@@ -5,7 +5,7 @@
 
 > **One-stop quick reference for any agent that uses the agentic-memory MCP tools.**
 <!--AUTO-GEN:START key="mcp_surface_schema_header"-->
-> Last updated: 2026-12-25. Schema v82. Multi-tenant isolation enforced.
+> Last updated: 2026-12-25. Schema v83. Multi-tenant isolation enforced.
 <!--AUTO-GEN:END key="mcp_surface_schema_header"-->
 
 ---
@@ -653,7 +653,7 @@ memory_advanced(operation="duplicates", threshold=0.85)
 ## Schema Version
 
 <!--AUTO-GEN:START key="mcp_surface_schema_version"-->
-Current: **v82** (83 migrations, 100% down-migration coverage)
+Current: **v83** (84 migrations, 100% down-migration coverage)
 <!--AUTO-GEN:END key="mcp_surface_schema_version"-->
 
 - `memory_ctr_feedback` composite primary key `(query_id, id)` (migration 061): one row per returned result so CTR click/dismiss signals correlate onto the originating impression. Previously a single `id TEXT PRIMARY KEY` sentinel row (`id='__search__'`) meant only one impression ever existed and `compute_channel_weights` never accumulated signal.

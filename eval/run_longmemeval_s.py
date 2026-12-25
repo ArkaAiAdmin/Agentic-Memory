@@ -757,8 +757,7 @@ def normalize_text(s: str) -> str:
 
 
 def score_hit(top_content: str | None, expected_answer: str) -> tuple[int, list[str]]:
-    """Per the spec: 1 if any answer token is in top result; else 0.
-    Multi-token answers use token-set overlap (>=1 token = 1)."""
+    """Strict token match: 1 only if ALL normalized answer tokens appear in top result."""
     if not top_content:
         return 0, []
     norm_content = normalize_text(top_content)
@@ -767,21 +766,18 @@ def score_hit(top_content: str | None, expected_answer: str) -> tuple[int, list[
     if not answer_tokens:
         return 0, []
     matches = [t for t in answer_tokens if t in norm_content_tokens]
-    return (1 if matches else 0), matches
+    return (1 if len(matches) == len(answer_tokens) else 0), matches
 
 
 def score_hit_topk(top_contents: list[str], expected_answer: str) -> tuple[int, list[str]]:
-    """Recall@k signal: 1 if the answer tokens appear in ANY of the top-k
-    returned result contents (not just the single top-1 result).  Catches
-    cases where the right memory is retrieved in the top-k but not ranked #1.
-    """
+    """Strict recall@k signal: 1 only if ALL answer tokens appear in a top-k result."""
     answer_tokens = [t for t in normalize_text(expected_answer).split() if t]
     if not answer_tokens:
         return 0, []
     for content in top_contents:
         norm = set(normalize_text(content).split())
         matches = [t for t in answer_tokens if t in norm]
-        if matches:
+        if len(matches) == len(answer_tokens):
             return 1, matches
     return 0, []
 

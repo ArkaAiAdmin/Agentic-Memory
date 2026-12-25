@@ -20,6 +20,20 @@ _STATE_PATTERNS = [
 ]
 
 
+def _ts_sort_key(ts: str) -> str:
+    """Normalize ISO-like date/timestamp prefixes for consistent comparison."""
+    if not ts:
+        return ""
+    m = re.match(r"^(\d{4}[-/]\d{2}[-/]\d{2})(?:[T\s](\d{2}:\d{2}(?::\d{2})?))?", ts.strip())
+    if m:
+        date_part = m.group(1).replace("/", "-")
+        time_part = m.group(2) or "00:00:00"
+        if len(time_part) == 5:
+            time_part += ":00"
+        return f"{date_part}T{time_part}"
+    return ts.strip()
+
+
 def resolve_candidate_contradictions(candidates: list[tuple], query: str = "") -> list[tuple]:
     """Detect state collisions across candidate snippets and apply timestamp-based resolution."""
     if not candidates or len(candidates) < 2:
@@ -63,9 +77,9 @@ def resolve_candidate_contradictions(candidates: list[tuple], query: str = "") -
 
         score = float(item_list[6]) if len(item_list) > 6 and item_list[6] is not None else 1.0
 
-        # If query target date matches this snippet date window, give a heavy boost
+        # If query target date matches this snippet date window, give a modest proportional boost
         if target_ym and ts.startswith(target_ym):
-            score = abs(score) * 10.0 + 10.0
+            score = score * 1.25 if score >= 0 else score * 0.75
             if len(item_list) > 6:
                 item_list[6] = score
 
@@ -78,25 +92,24 @@ def resolve_candidate_contradictions(candidates: list[tuple], query: str = "") -
                 if cat in seen_states:
                     prev_id, prev_val, prev_ts, prev_idx = seen_states[cat]
                     if prev_val.lower() != obj_val.lower():
-                        # If user asked for current state (no specific historical date in query), boost newest
+                        # If user asked for current state (no specific historical date in query), prefer newest
                         if not target_ym or (target_ym and ts.startswith(target_ym)):
-                            if ts > prev_ts:
-                                # Newest item gets a massive score boost
-                                score = abs(score) * 10.0 + 10.0
-                                item_list[6] = score
+                            if _ts_sort_key(ts) > _ts_sort_key(prev_ts):
+                                score = score * 1.25 if score >= 0 else score * 0.75
+                                if len(item_list) > 6:
+                                    item_list[6] = score
                                 seen_states[cat] = (item_id, obj_val, ts, idx)
                                 if prev_idx < len(annotated):
                                     old_item = list(annotated[prev_idx])
                                     if len(old_item) > 6:
-                                        old_item[6] = 0.001
+                                        old_score = float(old_item[6]) if old_item[6] is not None else 0.0
+                                        old_item[6] = old_score * 0.5
                                     annotated[prev_idx] = tuple(old_item)
                             else:
-                                score = 0.001
+                                score = score * 0.5
                                 if len(item_list) > 6:
                                     item_list[6] = score
                 else:
-                    score = abs(score) * 5.0 + 5.0
-                    item_list[6] = score
                     seen_states[cat] = (item_id, obj_val, ts, idx)
                 break
 

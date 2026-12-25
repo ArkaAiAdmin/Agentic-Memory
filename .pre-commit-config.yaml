@@ -121,3 +121,10 @@ repos:
         language: system
         pass_filenames: false
         always_run: true
+      - id: check-benchmark-literals
+        name: check-benchmark-literals
+        description: Gate 2A / F-004 — ban benchmark dataset literals, rubric strings, and consolidated_* ID boosts outside eval/
+        entry: venv/bin/python scripts/check_benchmark_literals.py
+        language: system
+        pass_filenames: false
+        always_run: true

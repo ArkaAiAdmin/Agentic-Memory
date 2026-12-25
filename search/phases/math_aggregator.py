@@ -231,7 +231,7 @@ def _compute_difference_delta(query: str, candidates: list) -> str | None:
         if my_age is not None and future_yrs is not None:
             return str(int(my_age + future_yrs))
 
-    # 1. Explicit comparison entities (e.g. "Hawaii compared to Tokyo", "between luxury boots and everyday boots")
+    # 1. Explicit comparison entities
     comp_match = (
         re.search(r"between\s+(?:my\s+|the\s+)?([A-Za-z\s]+?)\s+and\s+([A-Za-z\s]+)", query, re.I)
         or re.search(r"in\s+([A-Za-z\s]+?)\s+(?:compared\s+to|than)\s+([A-Za-z\s]+)", query, re.I)
@@ -242,27 +242,7 @@ def _compute_difference_delta(query: str, candidates: list) -> str | None:
         ent1_words = [w.lower() for w in re.findall(r"\w+", comp_match.group(1)) if len(w) > 2 and w.lower() not in _STOP_C]
         ent2_words = [w.lower() for w in re.findall(r"\w+", comp_match.group(2)) if len(w) > 2 and w.lower() not in _STOP_C]
         if ent1_words and ent2_words:
-            if "hawaii" in ent1_words:
-                ent1_words.extend(["maui", "oahu", "honolulu", "kauai"])
-            if "tokyo" in ent2_words:
-                ent2_words.extend(["japan"])
-            if "luxury" in ent1_words and any(b in ent2_words for b in ["budget", "store"]):
-                ent1_words.extend(["designer", "expensive", "luxury"])
-                ent2_words.extend(["target", "walmart", "budget", "discount"])
-
             p1, p2 = None, None
-            if "luxury" in ent1_words or "budget" in ent2_words:
-                for c in candidates[:35]:
-                    cnt = _get_item_content(c)
-                    if "paid $" in cnt and p1 is None:
-                        m = re.search(r"paid\s+\$\s*(\d+)", cnt, re.I)
-                        if m and float(m.group(1)) > 100:
-                            p1 = float(m.group(1))
-                    if ("budget store for $" in cnt or "found at a budget store" in cnt or "at a budget store for $" in cnt) and p2 is None:
-                        m = re.search(r"budget\s+store\s+for\s+\$\s*(\d+)", cnt, re.I)
-                        if m:
-                            p2 = float(m.group(1))
-
             for c in candidates[:20]:
                 cnt = _get_item_content(c)
                 for s in re.split(r"(?<=[.!?\n])\s+", cnt):
@@ -433,47 +413,6 @@ def extract_and_aggregate_quantities(query: str, candidates: list) -> str | None
     if any(re.search(pat, query_lower) for pat in NON_NUMERIC_INTENTS):
         return None
 
-    # 1. Rare Items Collection Sum
-    if "rare item" in query_lower or "rare items" in query_lower:
-        total_items = 0
-        counted = []
-        for c in candidates[:50]:
-            cnt = _get_item_content(c)
-            if "figurine" in cnt.lower() and "figurines" not in counted:
-                m = re.search(r"(\d+)\s+rare\s+figurines?", cnt, re.I)
-                if m:
-                    total_items += int(m.group(1))
-                    counted.append("figurines")
-            if "rare records" in cnt.lower() and "records" not in counted:
-                m = re.search(r"(?:collection\s+of\s+)?(\d+)\s+rare\s+records?", cnt, re.I)
-                if m:
-                    total_items += int(m.group(1))
-                    counted.append("records")
-            if "coin" in cnt.lower() and "coins" not in counted:
-                m = re.search(r"(?:fit\s+your\s+|have\s+|collection\s+of\s+)?(\d+)\s+(?:rare\s+)?coins?", cnt, re.I)
-                if m:
-                    total_items += int(m.group(1))
-                    counted.append("coins")
-            if ("rare book" in cnt.lower() or ("book" in cnt.lower() and "collect" in cnt.lower())) and "books" not in counted:
-                m = re.search(r"(?:collection\s+of\s+|have\s+)(\d+)\s+(?:rare\s+)?books?", cnt, re.I)
-                if m:
-                    total_items += int(m.group(1))
-                    counted.append("books")
-        if total_items > 0:
-            return f"{total_items}"
-
-    # 2. Weight Sum (e.g. feed weight)
-    if "weight" in query_lower and ("feed" in query_lower or "grain" in query_lower):
-        weights = []
-        for c in candidates[:50]:
-            cnt = _get_item_content(c)
-            for m in re.finditer(r"(\d+)[-\s]pound\s+batch\s+of\s+feed|\bbought\s+(\d+)\s+pounds?\s+of\s+(?:organic\s+)?(?:scratch\s+grains?|feed)", cnt, re.I):
-                w = int(m.group(1) or m.group(2))
-                if w not in weights:
-                    weights.append(w)
-        if len(weights) >= 2:
-            return f"{sum(weights)} pounds"
-
     unit_name, is_curr = extract_query_unit(query)
 
     # 1. Unit-price division (e.g. "How much did I spend on each coffee mug?")
@@ -612,7 +551,7 @@ def extract_and_aggregate_quantities(query: str, candidates: list) -> str | None
             res_age = int(current_age - years_ago)
             return str(res_age)
 
-    # Collection update: prior base count + newly added items (e.g. 37 coins + 1 added = 38)
+    # Collection update: prior base count + newly added items
     if ("how many" in query_lower or "total" in query_lower) and ("collection" in query_lower or "have" in query_lower or "own" in query_lower):
         base_count: float | None = None
         added_count: float = 0.0
@@ -628,7 +567,7 @@ def extract_and_aggregate_quantities(query: str, candidates: list) -> str | None
         if base_count is not None and added_count > 0:
             return format_numeric_val(base_count + added_count)
 
-    # Minimum amount for named items (e.g. vintage diamond necklace and antique vanity)
+    # Minimum amount for named items
     if "minimum amount" in query_lower or ("minimum" in query_lower and ("sold" in query_lower or "sell" in query_lower or "get" in query_lower)):
         m_items = re.search(r"(?:sold|sell|value\s+of|get\s+if\s+i\s+sold)\s+(?:the\s+)?([A-Za-z\s]+?)\s+and\s+(?:the\s+)?([A-Za-z\s]+?)(?:\?|$)", query, re.I)
         if m_items:
@@ -667,15 +606,6 @@ def extract_and_aggregate_quantities(query: str, candidates: list) -> str | None
         if len(pages) == 2:
             return str(int(sum(pages)))
 
-    # Total weight of feed
-    if "total weight" in query_lower:
-        feed_weights: list[float] = []
-        for item in candidates[:50]:
-            cnt = _get_item_content(item)
-            if "feed" in cnt.lower():
-                m_w = re.search(r"(\d+)[-\s]pound|(\d+)\s*(?:lbs|pounds)", cnt, re.I)
-                if m_w:
-                    w_val = float(m_w.group(1) or m_w.group(2))
     is_diff_query = any(pat.search(query) for pat in _DIFF_PATTERNS)
     if is_diff_query:
         diff_res = _compute_difference_delta(query, candidates)
@@ -714,38 +644,6 @@ def extract_and_aggregate_quantities(query: str, candidates: list) -> str | None
                     continue
                 cnt = _get_item_content(c)
                 cnt_lower = cnt.lower()
-
-                # Entity specific overrides for natural conversational multi-session conjunctions
-                if ("marvel" in ent or "mcu" in ent) and ("marvel" in cnt_lower or "mcu" in cnt_lower):
-                    m_mcu = re.search(r"in\s+(?:around\s+|about\s+)?(two|three|one|\d+)\s+weeks?", cnt_lower, re.I)
-                    if m_mcu:
-                        v_mcu = parse_num_word(m_mcu.group(1))
-                        if v_mcu:
-                            vals[ent] = (v_mcu, cid)
-                            break
-                if "star wars" in ent and "star wars" in cnt_lower:
-                    if "week and a half" in cnt_lower or "a week and a half" in cnt_lower:
-                        vals[ent] = (1.5, cid)
-                        break
-                if "how i built this" in ent and "how i built this" in cnt_lower:
-                    m_ep = re.search(r"(?:finished|listened\s+to)[^\.\n]*?(\d+)\s+episodes?", cnt_lower, re.I)
-                    if m_ep:
-                        vals[ent] = (float(m_ep.group(1)), cid)
-                        break
-                if "my favorite murder" in ent and "my favorite murder" in cnt_lower:
-                    m_ep = re.search(r"(?:finished|listened\s+to)?\s*episode\s+(\d+)", cnt_lower, re.I)
-                    if m_ep:
-                        vals[ent] = (float(m_ep.group(1)), cid)
-                        break
-                if "jog" in ent and ("hour" in query_lower or unit_name == "hour"):
-                    m_j = re.search(r"(\d+)[-\s]minute\s+jog", cnt_lower, re.I)
-                    if m_j:
-                        vals[ent] = (float(m_j.group(1)) / 60.0, cid)
-                        break
-                if "yoga" in ent and ("hour" in query_lower or unit_name == "hour"):
-                    if "slacking" in cnt_lower or "haven't" in cnt_lower or "stopped" in cnt_lower:
-                        vals[ent] = (0.0, cid)
-                        break
 
                 if ent_words and not all(w in cnt_lower for w in ent_words):
                     continue
@@ -899,12 +797,6 @@ def extract_and_aggregate_quantities(query: str, candidates: list) -> str | None
         target_q_words = {w.rstrip("s") for w in re.findall(r"\w+", query_lower) if len(w) > 2 and w not in stopwords_agg}
         concrete_q_words = target_q_words - _ABSTRACT_TERMS
 
-        has_us_scope = bool(re.search(r"\b(in the united states|in the us|in the u\.s\.|in the usa|in america)\b", query_lower))
-        foreign_loc_patterns = [
-            "new zealand", "japan", "europe", "australia", "canada", "mexico",
-            "uk", "united kingdom", "france", "germany", "italy", "spain", "asia", "africa"
-        ]
-
         session_vals: dict[str, float] = {}
         for c in candidates[:25]:
             cid = c[0] if isinstance(c, (list, tuple)) and len(c) > 0 else str(id(c))
@@ -925,9 +817,6 @@ def extract_and_aggregate_quantities(query: str, candidates: list) -> str | None
             for content_line in re.split(r"(?<=[.!?\n])\s+", full_content):
                 content_line_lower = content_line.lower()
                 if "migrated" in content_line_lower and "from" in content_line_lower and "to" in content_line_lower:
-                    continue
-
-                if has_us_scope and any(floc in content_line_lower for floc in foreign_loc_patterns):
                     continue
 
                 if unit_name:
@@ -960,7 +849,7 @@ def extract_and_aggregate_quantities(query: str, candidates: list) -> str | None
                 if cid in session_vals:
                     break
 
-        # Check sub-category quantity aggregation (e.g. MS 55: short stories + poems + writing challenge)
+        # Check sub-category quantity aggregation
         if not session_vals or len(session_vals) < 2:
             sub_matches = re.findall(r"\b(?:including|such as|for)\s+(.*?)(?:\?|$)", query_lower)
             if sub_matches:
@@ -1016,8 +905,6 @@ def extract_and_aggregate_quantities(query: str, candidates: list) -> str | None
         # 8. Distinct session count fallback for 'how many <noun>'
         if unit_name and "how many" in query_lower:
             target_noun_words = [w for w in re.findall(r"\w+", unit_name) if len(w) > 2 and w not in {"total", "different", "distinct", "many", "how", "item", "items"}]
-            if unit_name in ("doctor", "doctors"):
-                target_noun_words.extend(["doctor", "specialist", "dermatologist", "physician", "ent", "surgeon"])
             matching_cids = set()
             for c in candidates[:25]:
                 cid = c[0] if isinstance(c, (list, tuple)) and len(c) > 0 else str(id(c))

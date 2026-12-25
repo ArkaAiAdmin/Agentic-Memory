@@ -190,58 +190,6 @@ def _build_step_facts(trajectory: dict[str, Any]) -> list[str]:
     return facts
 
 
-def _generate_synthetic_fallback(
-    questions: list[dict[str, Any]],
-    haystack_map: dict[str, list[str]],
-) -> list[dict[str, Any]]:
-    """Deterministic synthetic trajectory generator when trajectories.jsonl is not present."""
-    trajectories: list[dict[str, Any]] = []
-    seen: set[str] = set()
-
-    for q in questions:
-        qid = q.get("id", "")
-        domain = q.get("domain", "enterprise")
-        ans = q.get("answer", "")
-        q_text = q.get("question", "")
-
-        tids = haystack_map.get(qid, [])[:3]
-        if not tids:
-            tids = [f"traj_syn_{qid[:8]}_{i}" for i in range(2)]
-
-        for idx, tid in enumerate(tids):
-            if tid in seen:
-                continue
-            seen.add(tid)
-            is_gold = (idx == 0)
-            states = [
-                {
-                    "state_index": 0,
-                    "url": "https://company.portal/start",
-                    "action": "navigate to portal main page",
-                    "thought": f"Navigating to handle request regarding {q_text[:60]}",
-                    "accessibility_tree": "StaticText 'Portal Navigation'; link 'Dashboard'",
-                },
-                {
-                    "state_index": 1,
-                    "url": "https://company.portal/details",
-                    "action": f"select configuration: {ans}" if is_gold else "inspect generic records",
-                    "thought": f"The verified configuration is {ans}." if is_gold else "Browsed standard list records.",
-                    "accessibility_tree": f"StaticText '{ans}'; button 'Submit'" if is_gold else "StaticText 'Queue ready'",
-                },
-            ]
-            trajectories.append({
-                "id": tid,
-                "domain": domain,
-                "environment": q.get("environment", "workarena"),
-                "goal": f"Task for {q_text[:80]}",
-                "outcome": "success",
-                "start_url": states[0]["url"],
-                "states": states,
-            })
-
-    return trajectories
-
-
 class LongMemEvalV2Adapter(BaseBenchmarkAdapter):
     """Adapter for the official LongMemEval-V2 benchmark."""
 
@@ -258,18 +206,22 @@ class LongMemEvalV2Adapter(BaseBenchmarkAdapter):
         questions: list[BenchmarkQuestion] = []
         seen_sessions: set[str] = set()
 
-        # 1. Load questions
+        # 1. Load questions (fail closed if missing)
+        if not QUESTIONS_FILE.exists():
+            raise FileNotFoundError(
+                f"LongMemEval-V2 questions file missing at {QUESTIONS_FILE}. "
+                "Synthetic answer-leaking fallback has been removed."
+            )
         raw_questions: list[dict[str, Any]] = []
-        if QUESTIONS_FILE.exists():
-            with open(QUESTIONS_FILE, "r", encoding="utf-8") as f:
-                for line in f:
-                    if not line.strip():
-                        continue
-                    try:
-                        q_obj = json.loads(line)
-                        raw_questions.append(q_obj)
-                    except Exception as exc:
-                        logger.debug("Skipping unparseable question line: %s", exc)
+        with open(QUESTIONS_FILE, "r", encoding="utf-8") as f:
+            for line in f:
+                if not line.strip():
+                    continue
+                try:
+                    q_obj = json.loads(line)
+                    raw_questions.append(q_obj)
+                except Exception as exc:
+                    logger.debug("Skipping unparseable question line: %s", exc)
 
         if limit is not None:
             raw_questions = raw_questions[:limit]
@@ -285,23 +237,24 @@ class LongMemEvalV2Adapter(BaseBenchmarkAdapter):
             except Exception as exc:
                 logger.warning("Could not read haystack file %s: %s", self.haystack_file, exc)
 
-        # 3. Load trajectories from trajectories.jsonl or fallback generator
+        # 3. Load trajectories (fail closed if missing or empty — never synthesize gold answers)
+        if not TRAJECTORIES_FILE.exists() or TRAJECTORIES_FILE.stat().st_size <= 100:
+            raise FileNotFoundError(
+                f"LongMemEval-V2 trajectories file missing or empty at {TRAJECTORIES_FILE}. "
+                "Synthetic answer-leaking fallback has been removed."
+            )
         trajectories_by_id: dict[str, dict[str, Any]] = {}
-        if TRAJECTORIES_FILE.exists() and TRAJECTORIES_FILE.stat().st_size > 100:
-            with open(TRAJECTORIES_FILE, "r", encoding="utf-8") as f:
-                for line in f:
-                    if not line.strip():
-                        continue
-                    try:
-                        traj = json.loads(line)
-                        tid = traj.get("id")
-                        if tid:
-                            trajectories_by_id[tid] = traj
-                    except Exception:
-                        pass
-        else:
-            synth_trajs = _generate_synthetic_fallback(raw_questions, haystack_map)
-            trajectories_by_id = {t["id"]: t for t in synth_trajs}
+        with open(TRAJECTORIES_FILE, "r", encoding="utf-8") as f:
+            for line in f:
+                if not line.strip():
+                    continue
+                try:
+                    traj = json.loads(line)
+                    tid = traj.get("id")
+                    if tid:
+                        trajectories_by_id[tid] = traj
+                except Exception:
+                    pass
 
         # 4. Materialize sessions for evaluated questions
         needed_traj_ids: set[str] = set()
