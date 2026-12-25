@@ -22,6 +22,10 @@ _TORCH_AVAILABLE = False
 try:
     import torch
     _TORCH_AVAILABLE = hasattr(torch, "nn")
+except ImportError as _torch_exc:
+    import types
+    torch = types.ModuleType("torch")  # placeholder; encode will fail cleanly
+    logging.getLogger(__name__).debug("optional torch unavailable for ColBERT: %s", _torch_exc)
 except Exception as _torch_exc:
     import types
     torch = types.ModuleType("torch")  # placeholder; encode will fail cleanly

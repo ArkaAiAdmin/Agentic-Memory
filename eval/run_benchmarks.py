@@ -117,9 +117,15 @@ def check_regression(
 
         metrics_to_check = ["recall_all@10", "recall@10", "ndcg@10", "mrr", "abstention_accuracy"]
         for m in metrics_to_check:
-            if m in curr_macro and m in base_macro:
-                c_val = curr_macro[m]
+            if m in base_macro:
                 b_val = base_macro[m]
+                if m not in curr_macro:
+                    has_regression = True
+                    print(
+                        f"| {s_name:<16} | {m:<14} | {b_val:<10.4f} | {'MISSING':<10} | {'N/A':<10} | {'FAIL':<8} |"
+                    )
+                    continue
+                c_val = curr_macro[m]
                 delta = c_val - b_val
                 regressed = delta < -threshold
                 if regressed:

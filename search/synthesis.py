@@ -272,24 +272,24 @@ def _bb1_synthesize(
             m_sum = extract_and_aggregate_quantities(query, results)
             if m_sum:
                 solver_answers.append(f"Calculated Total: {m_sum}")
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("math_aggregator skipped in synthesis: %s", exc)
 
         try:
             from search.phases.temporal_delta_solver import calculate_temporal_delta
             t_delta = calculate_temporal_delta(query, results)
             if t_delta:
                 solver_answers.append(f"Time Interval: {t_delta}")
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("temporal_delta_solver skipped in synthesis: %s", exc)
 
         try:
             from search.phases.attribute_extractor import extract_entity_attribute
             attr_v = extract_entity_attribute(query, results)
             if attr_v:
                 solver_answers.append(f"Attribute Value: {attr_v}")
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("attribute_extractor skipped in synthesis: %s", exc)
 
         if solver_answers:
             answer_text = " | ".join(solver_answers) + "\n\n" + answer_text

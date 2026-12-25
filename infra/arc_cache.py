@@ -64,13 +64,39 @@ _VERIFIED_ARC_DBS: set[str] = set()
 _ARC_BUFFER_MAX = max(64, int(os.environ.get("MEMORY_ARC_BUFFER_MAX", "4096")))
 _ARC_FLUSH_INTERVAL_SEC = max(0.5, float(os.environ.get("MEMORY_ARC_FLUSH_INTERVAL", "30.0")))
 _arc_buf_lock = threading.Lock()
-_arc_hit_ring: collections.deque[tuple[str, str, float]] = collections.deque(maxlen=_ARC_BUFFER_MAX)
+_arc_flush_exec_lock = threading.Lock()
+_arc_hit_ring: collections.deque[tuple[str, int | None, str, float]] = collections.deque(
+    maxlen=_ARC_BUFFER_MAX
+)
 _arc_flusher_started = False
+_arc_flusher_thread: threading.Thread | None = None
 _arc_flusher_stop = threading.Event()
 
 
+def _resolve_arc_path_inode(db_path: Path | str) -> tuple[str, int | None]:
+    try:
+        resolved = str(Path(db_path).resolve())
+    except OSError:
+        resolved = str(db_path)
+    try:
+        inode: int | None = os.stat(resolved).st_ino
+    except OSError:
+        inode = None
+    return resolved, inode
+
+
+def _re_enqueue_arc_items(items: list[tuple[str, int | None, str, float]]) -> None:
+    if not items:
+        return
+    with _arc_buf_lock:
+        available = _ARC_BUFFER_MAX - len(_arc_hit_ring)
+        if available <= 0:
+            return
+        _arc_hit_ring.extendleft(reversed(items[-available:]))
+
+
 def _ensure_arc_flusher_started() -> None:
-    global _arc_flusher_started
+    global _arc_flusher_started, _arc_flusher_thread
     if _arc_flusher_started:
         return
     with _arc_buf_lock:
@@ -86,30 +112,31 @@ def _ensure_arc_flusher_started() -> None:
                 except Exception as exc:
                     logger.debug("ARC background flush failed: %s", exc)
 
-        t = threading.Thread(target=_loop, name="arc-hit-flusher", daemon=True)
-        t.start()
+        _arc_flusher_thread = threading.Thread(target=_loop, name="arc-hit-flusher", daemon=True)
+        _arc_flusher_thread.start()
 
 
 def enqueue_arc_hits(db_path: Path | str, memory_ids: list[str]) -> None:
     """Buffer retrieved memory IDs for batched async ARC hit persistence."""
     if not db_path or not memory_ids:
         return
-    path_str = str(db_path)
-    if path_str == ":memory:":
+    raw_str = str(db_path)
+    if raw_str == ":memory:":
         return
+    resolved, inode = _resolve_arc_path_inode(raw_str)
     now_ts = time.time()
     _ensure_arc_flusher_started()
     with _arc_buf_lock:
         for mid in memory_ids:
             if mid:
-                _arc_hit_ring.append((path_str, mid, now_ts))
+                _arc_hit_ring.append((resolved, inode, mid, now_ts))
 
 
 def flush_arc_hits(db_path: Path | str | None = None) -> int:
-    """Flush buffered ARC hits in one batched transaction per ``db_path``."""
+    """Flush buffered ARC hits in one batched transaction per ``(db_path, inode)``."""
     target_filter = str(Path(db_path).resolve()) if db_path else None
-    batch: list[tuple[str, str, float]] = []
-    kept: list[tuple[str, str, float]] = []
+    batch: list[tuple[str, int | None, str, float]] = []
+    kept: list[tuple[str, int | None, str, float]] = []
     with _arc_buf_lock:
         if not _arc_hit_ring:
             return 0
@@ -117,80 +144,104 @@ def flush_arc_hits(db_path: Path | str | None = None) -> int:
             item = _arc_hit_ring.popleft()
             if target_filter is None:
                 batch.append(item)
+            elif item[0] == target_filter or item[0] == str(db_path):
+                batch.append(item)
             else:
-                try:
-                    resolved = str(Path(item[0]).resolve())
-                except OSError:
-                    resolved = item[0]
-                if resolved == target_filter or item[0] == str(db_path):
-                    batch.append(item)
-                else:
-                    kept.append(item)
+                kept.append(item)
         if kept:
             _arc_hit_ring.extendleft(reversed(kept))
 
     if not batch:
         return 0
 
-    by_db: dict[str, dict[str, float]] = {}
-    counts_by_db: dict[str, int] = {}
-    latest_by_db: dict[str, float] = {}
-    for path_str, mid, ts in batch:
-        if not Path(path_str).exists():
-            continue
-        counts_by_db[path_str] = counts_by_db.get(path_str, 0) + 1
-        prev_ts = by_db.setdefault(path_str, {}).get(mid, 0.0)
-        if ts >= prev_ts:
-            by_db[path_str][mid] = ts
-        if ts >= latest_by_db.get(path_str, 0.0):
-            latest_by_db[path_str] = ts
+    raw_by_db: dict[tuple[str, int | None], list[tuple[str, int | None, str, float]]] = {}
+    for entry in batch:
+        raw_by_db.setdefault((entry[0], entry[1]), []).append(entry)
 
     flushed = 0
-    for path_str, mid_map in by_db.items():
-        cache = None
-        try:
-            cache = ARCCache(Path(path_str))
-            latest_ts = latest_by_db[path_str]
-            total_inc = float(counts_by_db[path_str])
-            with cache.transaction() as cur:
-                cur.execute(
-                    """INSERT OR REPLACE INTO arc_stats (key, value)
-                       VALUES ('last_recent_at', ?)""",
-                    (latest_ts,),
+    retry_items: list[tuple[str, int | None, str, float]] = []
+    with _arc_flush_exec_lock:
+        for (path_str, expected_inode), raw_entries in raw_by_db.items():
+            if not Path(path_str).exists():
+                continue
+            try:
+                current_inode: int | None = os.stat(path_str).st_ino
+            except OSError:
+                continue
+            if expected_inode is not None and current_inode != expected_inode:
+                logger.debug(
+                    "flush_arc_hits skipped %s (inode changed %s -> %s)",
+                    path_str,
+                    expected_inode,
+                    current_inode,
                 )
-                cur.execute(
-                    """UPDATE arc_stats
-                          SET value = COALESCE(value, 0.0) + ?
-                        WHERE key = 'recent_total'""",
-                    (total_inc,),
-                )
-                if cur.rowcount == 0:
+                continue
+            mid_map: dict[str, float] = {}
+            latest_ts = 0.0
+            for _, _, mid, ts in raw_entries:
+                if ts >= mid_map.get(mid, 0.0):
+                    mid_map[mid] = ts
+                if ts >= latest_ts:
+                    latest_ts = ts
+            total_inc = float(len(raw_entries))
+            cache = None
+            try:
+                cache = ARCCache(Path(path_str))
+                with cache.transaction() as cur:
                     cur.execute(
-                        """INSERT OR IGNORE INTO arc_stats (key, value)
-                           VALUES ('recent_total', ?)""",
+                        """INSERT OR REPLACE INTO arc_stats (key, value)
+                           VALUES ('last_recent_at', ?)""",
+                        (latest_ts,),
+                    )
+                    cur.execute(
+                        """UPDATE arc_stats
+                              SET value = COALESCE(value, 0.0) + ?
+                            WHERE key = 'recent_total'""",
                         (total_inc,),
                     )
-                cur.executemany(
-                    """INSERT OR REPLACE INTO arc_stats (key, value)
-                       VALUES (?, ?)""",
-                    [(f"recent:{mid}", ts) for mid, ts in mid_map.items()],
-                )
-                cur.executemany(
-                    """UPDATE arc_ghosts
-                          SET would_have_been_hit = 1
-                        WHERE memory_id = ?""",
-                    [(mid,) for mid in mid_map],
-                )
-            flushed += counts_by_db[path_str]
-        except Exception as exc:
-            logger.debug("flush_arc_hits failed for %s: %s", path_str, exc)
-        finally:
-            if cache is not None:
-                cache.close()
+                    if cur.rowcount == 0:
+                        cur.execute(
+                            """INSERT OR IGNORE INTO arc_stats (key, value)
+                               VALUES ('recent_total', ?)""",
+                            (total_inc,),
+                        )
+                    cur.executemany(
+                        """INSERT OR REPLACE INTO arc_stats (key, value)
+                           VALUES (?, ?)""",
+                        [(f"recent:{mid}", ts) for mid, ts in mid_map.items()],
+                    )
+                    cur.executemany(
+                        """UPDATE arc_ghosts
+                              SET would_have_been_hit = 1
+                            WHERE memory_id = ?""",
+                        [(mid,) for mid in mid_map],
+                    )
+                flushed += len(raw_entries)
+            except Exception as exc:
+                if isinstance(exc, sqlite3.OperationalError) and (
+                    "locked" in str(exc).lower() or "busy" in str(exc).lower()
+                ):
+                    logger.debug("flush_arc_hits busy/locked; re-enqueueing %d hits: %s", len(raw_entries), exc)
+                    retry_items.extend(raw_entries)
+                else:
+                    logger.debug("flush_arc_hits failed for %s: %s", path_str, exc)
+            finally:
+                if cache is not None:
+                    cache.close()
+    if retry_items:
+        _re_enqueue_arc_items(retry_items)
     return flushed
 
 
-atexit.register(flush_arc_hits)
+def _shutdown_arc_flusher() -> None:
+    _arc_flusher_stop.set()
+    t = _arc_flusher_thread
+    if t is not None and t.is_alive() and t is not threading.current_thread():
+        t.join(timeout=1.0)
+    flush_arc_hits()
+
+
+atexit.register(_shutdown_arc_flusher)
 
 
 # M8 fix: ARC ghost table schema. Kept here so the module is the single

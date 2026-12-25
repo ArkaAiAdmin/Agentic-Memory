@@ -26,7 +26,6 @@ QUESTIONS_FILE = (
     REPO_ROOT / "eval" / "longmemeval_v2" / "data" / "longmemeval-v2" / "questions.jsonl"
 )
 BASELINE_FILE = REPO_ROOT / "eval" / "results" / "longmemeval_v2_baseline_summary.json"
-CACHE_DB_PATH = REPO_ROOT / "eval" / ".cache" / "dbs" / "lme_v2_all_all_1870.db"
 
 
 def run_regression_gate(
@@ -49,7 +48,13 @@ def run_regression_gate(
         )
         return 2
 
-    db_p = db_path or CACHE_DB_PATH
+    if db_path is None:
+        print(
+            "Error: --db is required (legacy non-SHA-256 default DB path was removed).",
+            file=sys.stderr,
+        )
+        return 2
+    db_p = db_path
     base_p = baseline_path or BASELINE_FILE
 
     if not db_p.exists():
@@ -99,8 +104,12 @@ def run_regression_gate(
                 print(f"Error: Question {qid} missing from {QUESTIONS_FILE}", file=sys.stderr)
                 return 2
 
+            q_type = str(q_obj.get("question_type") or r.get("category") or "").lower()
+            is_abs = qid.lower().endswith("_abs") or q_type.endswith("-abs") or "abstention" in q_type
             base_scores = r.get("scores", {})
-            if "recall_all@10" in base_scores:
+            if is_abs:
+                base_score = float(base_scores.get("abstention_accuracy", r.get("primary_score", 0.0)))
+            elif "recall_all@10" in base_scores:
                 base_score = float(base_scores["recall_all@10"])
             elif "recall@10" in base_scores:
                 base_score = float(base_scores["recall@10"])
@@ -113,13 +122,18 @@ def run_regression_gate(
 
             res = evaluate_question(q_obj, db_path=db_p, read_conn=conn, light=light)
             p_errs = res.get("phase_errors") or {}
-            if p_errs:
+            if isinstance(p_errs, dict):
+                phase_error_count += int(p_errs.get("total_count", 0))
+            elif p_errs:
                 phase_error_count += len(p_errs)
 
             scores = res.get("scores", {})
-            current_score = float(
-                scores.get("recall_all@10", scores.get("recall@10", 0.0))
-            )
+            if is_abs:
+                current_score = float(scores.get("abstention_accuracy", 0.0))
+            else:
+                current_score = float(
+                    scores.get("recall_all@10", scores.get("recall@10", 0.0))
+                )
             current_pass = current_score >= 0.5
             if current_pass:
                 total_passed += 1

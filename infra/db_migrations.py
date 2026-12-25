@@ -150,9 +150,6 @@ def _migrate_memory_vec_idx(conn) -> None:
         "        )\n"
         "        "
     )
-    conn.execute(
-        "CREATE INDEX IF NOT EXISTS idx_vec_keys_memory_id ON memory_vec_keys(memory_id)"
-    )
 
 
 def _migrate_ensure_columns(conn, existing_cols: set) -> None:
@@ -267,14 +264,8 @@ def _migrate_ensure_indexes(conn) -> None:
 
 
 def _migrate_audit_tenant_index(conn) -> None:
-    """Create the tenant_id index on memory_audit_log (audit tenant isolation)."""
-    try:
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_audit_log_tenant_id "
-            "ON memory_audit_log(tenant_id)"
-        )
-    except sqlite3.OperationalError:
-        pass
+    """No-op kept for legacy callers; idx_audit_log_tenant_id was dropped in migration 083."""
+    return None
 
 
 def _migrate_kg_edges_tenant_id(conn) -> None:
@@ -331,9 +322,6 @@ def _migrate_memory_ctr_feedback(conn) -> None:
                 PRIMARY KEY (query_id, id)
             )
         """
-        )
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_ctr_query_id ON memory_ctr_feedback(query_id)"
         )
     except sqlite3.OperationalError:
         pass
@@ -400,9 +388,6 @@ def _migrate_add_fk_constraints(conn) -> None:
             """)
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_backlinks_target_id ON backlinks(target_id)"
-            )
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_backlinks_source_id ON backlinks(source_id)"
             )
             conn.execute("INSERT INTO backlinks SELECT * FROM backlinks_backup")
             conn.execute("DROP TABLE backlinks_backup")
@@ -546,23 +531,13 @@ def _migrate_add_fk_constraints(conn) -> None:
             )
             conn.execute(f"DROP TABLE {table}_backup")
 
-            # Recreate indexes
-            if table == "memory_chunks":
-                conn.execute(
-                    "CREATE INDEX IF NOT EXISTS idx_memory_chunks_parent_id ON memory_chunks(parent_id)"
-                )
-            elif table == "kg_facts":
-                conn.execute(
-                    "CREATE INDEX IF NOT EXISTS idx_kg_facts_subject ON kg_facts(subject)"
-                )
+            # Recreate indexes (skipping indexes dropped as redundant by migration 083)
+            if table == "kg_facts":
                 conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_kg_facts_predicate ON kg_facts(predicate)"
                 )
                 conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_kg_facts_object ON kg_facts(object)"
-                )
-                conn.execute(
-                    "CREATE INDEX IF NOT EXISTS idx_kg_facts_spo ON kg_facts(subject, predicate, object)"
                 )
                 conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_kg_facts_subject_entity ON kg_facts(subject_entity_id)"
@@ -651,9 +626,6 @@ def _migrate_fix_kg_edges_fk(conn) -> None:
         )
     """)
     conn.execute(
-        "CREATE INDEX IF NOT EXISTS idx_kg_edges_source ON kg_edges(source_id)",
-    )
-    conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_kg_edges_target ON kg_edges(target_id)",
     )
     conn.execute(
@@ -692,9 +664,6 @@ def _migrate_ensure_chunks_table(conn) -> None:
             "                FOREIGN KEY (parent_id) REFERENCES memories(id) ON DELETE CASCADE\n"
             "            )\n"
             "        "
-        )
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_memory_chunks_parent_id ON memory_chunks(parent_id)"
         )
         fts_exists = conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_chunks_fts'"
@@ -812,9 +781,6 @@ def _migrate_kg_tables(conn) -> None:
             "UNIQUE(source_id, target_id, relation))",
         )
         conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_kg_edges_source ON kg_edges(source_id)",
-        )
-        conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_kg_edges_target ON kg_edges(target_id)",
         )
         conn.execute(
@@ -835,16 +801,10 @@ def _migrate_kg_tables(conn) -> None:
             "UNIQUE(subject, predicate, object))",
         )
         conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_kg_facts_subject ON kg_facts(subject)"
-        )
-        conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_kg_facts_predicate ON kg_facts(predicate)"
         )
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_kg_facts_object ON kg_facts(object)"
-        )
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_kg_facts_spo ON kg_facts(subject, predicate, object)"
         )
         fts_exists = conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='kg_entities_fts'"
@@ -1019,7 +979,6 @@ def run_schema_setup(conn: AnyConnection) -> None:
                 _migrate_memory_ctr_feedback(conn)
                 _migrate_concept_drift(conn)
                 _migrate_add_fk_constraints(conn)
-                _migrate_audit_tenant_index(conn)
                 _migrate_fix_kg_edges_fk(conn)
                 _migrate_kg_edges_tenant_id(conn)
                 _migrate_schema_version(conn)
@@ -1208,7 +1167,6 @@ def run_schema_setup(conn: AnyConnection) -> None:
             _migrate_memory_ctr_feedback(conn)
             _migrate_concept_drift(conn)
             _migrate_add_fk_constraints(conn)
-            _migrate_audit_tenant_index(conn)
             _migrate_fix_kg_edges_fk(conn)
             _migrate_kg_edges_tenant_id(conn)
             _migrate_schema_version(conn)

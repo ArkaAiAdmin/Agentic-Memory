@@ -212,7 +212,10 @@ def apply_user_profiling(state: PipelineState) -> None:
         import user_profile as up
 
         if getattr(up, "PROFILE_ENABLED", False) and state.result_items:
-            profile = up.get_user_profile(db_path=str(state.db_path))
+            profile = up.get_user_profile(
+                db_path=str(state.db_path),
+                tenant_id=state.tenant_id,
+            )
             state.result_items = up.personalize_results(state.result_items, profile=profile)
             _rtd_by_id = {r[0]: r for r in state.results_to_display}
             state.results_to_display[:] = [

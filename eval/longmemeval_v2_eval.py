@@ -681,17 +681,23 @@ def build_or_load_db(
     cache_db_path = CACHE_DIR / f"{cache_key}.db"
     cleanup_tmp = False
 
-    # Check cache hit (strict key match via SHA-256)
+    # Check cache hit (strict key match via SHA-256 and exact row count)
     if use_cache_db and cache_db_path.exists() and not rebuild:
         try:
             with open_db(cache_db_path, pooled=False) as chk:
                 cnt = chk.execute("SELECT count(*) FROM memories WHERE deleted_at IS NULL").fetchone()
-                if cnt and cnt[0] >= len(needed_tids) and len(needed_tids) > 0:
+                if cnt and len(needed_tids) > 0 and cnt[0] == len(needed_tids):
                     print(
                         f"✓ Using cached LongMemEval-V2 database ({cnt[0]} memories): {cache_db_path}",
                         flush=True,
                     )
                     return cache_db_path, False, 0.0
+                if cnt:
+                    logger.warning(
+                        "Cached LongMemEval-V2 DB row count mismatch (%d != %d), rebuilding",
+                        cnt[0],
+                        len(needed_tids),
+                    )
         except Exception as exc:
             logger.debug("Cache validation notice: %s", exc)
 

@@ -32,9 +32,6 @@ def _ensure_splade_schema(conn: Any) -> None:
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_st_memory ON splade_tokens(memory_id)"
     )
-    conn.execute(
-        "CREATE INDEX IF NOT EXISTS idx_st_vocab ON splade_tokens(vocab_id)"
-    )
 
 
 def index_memory_splade(

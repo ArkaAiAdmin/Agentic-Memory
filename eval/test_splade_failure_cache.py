@@ -10,6 +10,8 @@ Verifies:
 
 from __future__ import annotations
 
+import sys
+import types
 
 import pytest
 
@@ -18,42 +20,49 @@ import infra.splade_encoder as se
 
 @pytest.fixture(autouse=True)
 def _reset_state(monkeypatch):
-    """Reset module-level load state + force retry + fallback on for tests."""
+    """Reset module-level load state + stub torch/transformers cleanly without [ml] extras."""
+    fake_torch = types.ModuleType("torch")
+    fake_backends = types.SimpleNamespace(mps=types.SimpleNamespace(is_available=lambda: False))
+    fake_torch.backends = fake_backends
+    monkeypatch.setattr(se, "torch", fake_torch)
+    monkeypatch.setattr(se, "_splade_import_error", False)
     monkeypatch.setattr(se, "_splade_load_attempted", False)
     monkeypatch.setattr(se, "_splade_failure_count", 0)
+    monkeypatch.setattr(se, "_splade_cooldown_until", 0.0)
     monkeypatch.setattr(se, "_splade_model", None)
     monkeypatch.setattr(se, "_splade_tokenizer", None)
+    monkeypatch.setattr(se, "_splade_max_failures", 2)
     monkeypatch.setenv("MEMORY_SPLADE_RETRY", "1")
     monkeypatch.setenv("MEMORY_SPLADE_FALLBACK", "1")
     monkeypatch.setenv("MEMORY_SPLADE_MAX_FAILURES", "2")
+    monkeypatch.setenv("MEMORY_SPLADE_BACKOFF_S", "0")
     monkeypatch.setenv("MEMORY_TEST_SPLADE", "1")
     yield
     # restore
     monkeypatch.setattr(se, "_splade_load_attempted", False)
     monkeypatch.setattr(se, "_splade_failure_count", 0)
+    monkeypatch.setattr(se, "_splade_cooldown_until", 0.0)
 
 
-def _force_load_failure(monkeypatch):
-    """Make the transformers model load raise, simulating offline/transient failure."""
+def _install_failing_transformers(monkeypatch, attempts=None):
+    """Install a stub transformers module whose from_pretrained always raises."""
 
     class _Boom:
         def from_pretrained(self, *a, **k):
+            if attempts is not None:
+                attempts["n"] += 1
             raise RuntimeError("simulated offline load failure")
 
-        def __getattr__(self, name):
-            # AutoTokenizer / AutoModelForMaskedLM share the same failure path.
-            return self.from_pretrained
-
-    fake = _Boom()
-    import transformers
-
-    monkeypatch.setattr(transformers, "AutoModelForMaskedLM", fake)
-    monkeypatch.setattr(transformers, "AutoTokenizer", fake)
+    fake_cls = _Boom()
+    fake_transformers = types.ModuleType("transformers")
+    fake_transformers.AutoModelForMaskedLM = fake_cls
+    fake_transformers.AutoTokenizer = fake_cls
+    monkeypatch.setitem(sys.modules, "transformers", fake_transformers)
 
 
 def test_fallback_produces_nonempty_tokens(monkeypatch):
     """When the model cannot load, encode_sparse returns a non-empty fallback."""
-    _force_load_failure(monkeypatch)
+    _install_failing_transformers(monkeypatch)
 
     vec = se.encode_sparse("alpha relates to beta")
     assert vec is not None, "sparse stage must not be dead when model unavailable"
@@ -66,27 +75,9 @@ def test_fallback_produces_nonempty_tokens(monkeypatch):
 
 
 def test_load_failure_not_permanently_cached_with_retry(monkeypatch):
-    """With MEMORY_SPLADE_RETRY on, a failure is retried, not permanently cached.
-
-    We count how many times the loader actually attempts.  After the bounded
-    failure budget is exhausted it resets the 'attempted' flag, so a later call
-    re-attempts rather than returning the permanently-cached None.
-    """
+    """With MEMORY_SPLADE_RETRY=1 and MEMORY_SPLADE_BACKOFF_S=0, failures retry immediately."""
     attempts = {"n": 0}
-
-    class _Boom:
-        def from_pretrained(self, *a, **k):
-            attempts["n"] += 1
-            raise RuntimeError("simulated offline load failure")
-
-        def __getattr__(self, name):
-            return self.from_pretrained
-
-    fake = _Boom()
-    import transformers
-
-    monkeypatch.setattr(transformers, "AutoModelForMaskedLM", fake)
-    monkeypatch.setattr(transformers, "AutoTokenizer", fake)
+    _install_failing_transformers(monkeypatch, attempts=attempts)
 
     # First call: attempts once, fails -> fallback (non-empty).
     v1 = se.encode_sparse("hello world")
@@ -97,8 +88,7 @@ def test_load_failure_not_permanently_cached_with_retry(monkeypatch):
     se.encode_sparse("another text")
     assert attempts["n"] >= 2
 
-    # Now a subsequent call must RE-ATTEMPT (not permanently cache the failure):
-    # the budget resets, so the loader runs again.
+    # Now a subsequent call must RE-ATTEMPT (backoff=0, budget reset).
     before = attempts["n"]
     se.encode_sparse("yet another text")
     assert attempts["n"] > before, (
@@ -106,9 +96,26 @@ def test_load_failure_not_permanently_cached_with_retry(monkeypatch):
     )
 
 
+def test_positive_backoff_enforces_cooldown(monkeypatch):
+    """With MEMORY_SPLADE_BACKOFF_S>0, exhausting retries enters a cooldown window."""
+    attempts = {"n": 0}
+    monkeypatch.setenv("MEMORY_SPLADE_BACKOFF_S", "60")
+    _install_failing_transformers(monkeypatch, attempts=attempts)
+
+    se.encode_sparse("first attempt")
+    se.encode_sparse("second attempt")
+    assert attempts["n"] == 2
+    assert se._splade_cooldown_until > 0.0
+
+    # Within cooldown window, loader must skip reloading and use fallback.
+    v = se.encode_sparse("during cooldown")
+    assert v is not None and len(v) > 0
+    assert attempts["n"] == 2
+
+
 def test_no_fallback_when_disabled(monkeypatch):
     """If MEMORY_SPLADE_FALLBACK=0, encode_sparse returns None on load failure."""
     monkeypatch.setenv("MEMORY_SPLADE_FALLBACK", "0")
-    _force_load_failure(monkeypatch)
+    _install_failing_transformers(monkeypatch)
 
     assert se.encode_sparse("alpha beta") is None

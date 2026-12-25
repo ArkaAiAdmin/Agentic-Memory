@@ -144,16 +144,17 @@ class TestMigration083IndexesAndEQP:
 
             p_splade = _eqp(
                 conn,
-                "SELECT memory_id, weight FROM splade_tokens WHERE vocab_id = ?",
-                (2,),
+                "SELECT memory_id, weight FROM splade_tokens WHERE tenant_id = ? AND vocab_id = ?",
+                ("tenant-a", 2),
             )
             assert "idx_st_vocab_covering" in p_splade
             assert "COVERING INDEX" in p_splade
 
             p_belief = _eqp(
                 conn,
-                "SELECT id, confidence FROM belief_assertions WHERE belief_status = 'active' "
+                "SELECT id, confidence FROM belief_assertions WHERE tenant_id = ? AND belief_status = 'active' "
                 "ORDER BY confidence DESC LIMIT 5",
+                ("tenant-a",),
             )
             assert "idx_belief_assertions_status_conf" in p_belief
             assert "USE TEMP B-TREE FOR ORDER BY" not in p_belief
@@ -174,9 +175,13 @@ class TestMigration083IndexesAndEQP:
             assert "idx_saga_log_saga_step_status" in p_saga
             assert "COVERING INDEX" in p_saga
 
+            # Verify multi-tenant query plan through _setup_tenant_view.
+            from infra.db import _setup_tenant_view
+
+            _setup_tenant_view(conn, "tenant-a", fail_closed=True)
             p_proj = _eqp(
                 conn,
-                "SELECT id FROM memories WHERE deleted_at IS NULL AND json_extract(metadata, '$.project') = ?",
+                "SELECT id FROM tenant_memories WHERE deleted_at IS NULL AND json_extract(metadata, '$.project') = ?",
                 ("proj-1",),
             )
             assert "idx_memories_project" in p_proj
@@ -225,6 +230,10 @@ class TestJournalCompactionAndSchemaShortCircuit:
                     ).fetchall()
                 }
                 assert tables2 == {"write_journal", "journal_failed"}
+                views = ro.execute(
+                    "SELECT name FROM sqlite_temp_master WHERE type='view' AND name='tenant_memories'"
+                ).fetchall()
+                assert views == []
         finally:
             connection_pool.close(str(jpath))
             _clear_local_conns()
@@ -269,6 +278,18 @@ class TestJournalCompactionAndSchemaShortCircuit:
             size_after = _journal_file_size(jpath)
             assert size_after < size_before * 0.5
             assert conn.execute("SELECT COUNT(*) FROM write_journal WHERE status='pending'").fetchone()[0] == 1
+
+            # S2-10: no VACUUM when deleted == 0 and freelist_count == 0.
+            exec_sqls: list[str] = []
+            orig_execute = conn.execute
+            class _SpyConn:
+                def __getattr__(self, name):
+                    return getattr(conn, name)
+                def execute(self, sql, *a, **kw):
+                    exec_sqls.append(str(sql))
+                    return orig_execute(sql, *a, **kw)
+            _enforce_journal_size_limit(jpath, conn=_SpyConn(), size_limit=1)
+            assert not any(s.strip().upper() == "VACUUM" for s in exec_sqls)
         finally:
             _clear_local_conns()
             _INITIALIZED_JOURNAL_PATHS.discard(str(jpath))
@@ -301,45 +322,83 @@ class TestJournalCompactionAndSchemaShortCircuit:
         pipeline._invalidate_pragma_cache_if_replaced(db_path)
         assert str(db_path) not in pipeline._pragma_cache
 
+        # S2-9: in-place schema_version bump invalidates cached columns even with same inode.
+        check_c = sqlite3.connect(str(db_path))
+        try:
+            pipeline._invalidate_pragma_cache_if_replaced(db_path, conn=check_c)
+            with pipeline._pragma_cache_lock:
+                pipeline._pragma_cache[str(db_path)] = {"id", "content", "extra"}
+            check_c.execute("ALTER TABLE memories ADD COLUMN extra2 TEXT")
+            pipeline._invalidate_pragma_cache_if_replaced(db_path, conn=check_c)
+            assert str(db_path) not in pipeline._pragma_cache
+        finally:
+            check_c.close()
+
+        # S2-9: deleting the file (ino == 0) evicts cache and inode tracking.
+        with pipeline._pragma_cache_lock:
+            pipeline._pragma_cache[str(db_path)] = {"id"}
+        db_path.unlink()
+        pipeline._invalidate_pragma_cache_if_replaced(db_path)
+        assert str(db_path) not in pipeline._pragma_cache
+        assert str(db_path) not in pipeline._pragma_cache_inodes
+
 
 class TestRetentionAndAuditGzip:
     """F-009 / F-046: rolling TTL retention + verified gzip rotation of audit_sink archives."""
 
     def test_prune_ephemeral_tables_respects_ttls_and_incomplete_sagas(self, tmp_path: Path) -> None:
         from cron.cron_log_retention import prune_ephemeral_tables
+        from infra.migration_runner import run_migrations
 
         db_path = tmp_path / "ret.db"
         conn = sqlite3.connect(str(db_path))
-        conn.execute("CREATE TABLE user_profile_access_log (id INTEGER PRIMARY KEY, accessed_at REAL)")
-        conn.execute(
-            "CREATE TABLE task_queue (id INTEGER PRIMARY KEY, status TEXT, completed_at TEXT, started_at TEXT, created_at TEXT)"
-        )
-        conn.execute("CREATE TABLE saga_log (id INTEGER PRIMARY KEY, saga_id TEXT, status TEXT, ts TEXT)")
+        run_migrations(conn)
 
         now_ts = 1_760_000_000.0
+        # Seed parent memory rows required by FK on user_profile_access_log.
+        conn.executemany(
+            "INSERT INTO memories (id, content, source_file, created_at) VALUES (?, 'c', ?, '2026-01-01T00:00:00Z')",
+            [("lessons/old", "lessons/old.md"), ("lessons/new", "lessons/new.md")],
+        )
         # user_profile_access_log: 40d old deleted, 5d old kept
         conn.executemany(
-            "INSERT INTO user_profile_access_log (accessed_at) VALUES (?)",
-            [(now_ts - 40 * 86400,), (now_ts - 5 * 86400,)],
+            "INSERT INTO user_profile_access_log (note_id, source, category, tags, accessed_at) VALUES (?, 'search', 'lessons', '[]', ?)",
+            [("lessons/old", now_ts - 40 * 86400), ("lessons/new", now_ts - 5 * 86400)],
         )
         # task_queue: 30h completed deleted, 2h completed kept, 30h pending kept
         conn.executemany(
-            "INSERT INTO task_queue (status, completed_at, created_at) VALUES (?, datetime(?, 'unixepoch'), datetime(?, 'unixepoch'))",
+            "INSERT INTO task_queue (task_type, payload, status, completed_at, created_at) VALUES ('embed', '{}', ?, datetime(?, 'unixepoch'), datetime(?, 'unixepoch'))",
             [
                 ("completed", now_ts - 30 * 3600, now_ts - 30 * 3600),
                 ("completed", now_ts - 2 * 3600, now_ts - 2 * 3600),
                 ("pending", None, now_ts - 30 * 3600),
             ],
         )
-        # saga_log: old completed (intent+done) deleted, old incomplete kept, recent done kept
+        # Real migrated saga_log schema uses ts REAL (Unix epoch seconds).
+        # Cases:
+        #   s-old-done: completed 2-step saga >24h -> DELETE (4 rows)
+        #   s-old-open: 1-step open intent >24h -> KEEP
+        #   s-crashed-multi: step 0 done + step 1 intent (no done/undone) >24h -> KEEP
+        #   s-new-done: completed saga <24h -> KEEP
+        #   s-legacy-old-text: legacy TEXT completed >24h -> DELETE (2 rows)
+        #   s-legacy-new-text: legacy TEXT completed <24h -> KEEP
         conn.executemany(
-            "INSERT INTO saga_log (saga_id, status, ts) VALUES (?, ?, datetime(?, 'unixepoch'))",
+            "INSERT INTO saga_log (saga_id, saga_name, step_idx, step_name, status, ts) VALUES (?, 'save', ?, 'step', ?, ?)",
             [
-                ("s-old-done", "intent", now_ts - 30 * 3600),
-                ("s-old-done", "done", now_ts - 30 * 3600),
-                ("s-old-open", "intent", now_ts - 30 * 3600),
-                ("s-new-done", "intent", now_ts - 2 * 3600),
-                ("s-new-done", "done", now_ts - 2 * 3600),
+                ("s-old-done", 0, "intent", now_ts - 30 * 3600),
+                ("s-old-done", 0, "done", now_ts - 30 * 3600),
+                ("s-old-done", 1, "intent", now_ts - 29 * 3600),
+                ("s-old-done", 1, "done", now_ts - 29 * 3600),
+                ("s-old-open", 0, "intent", now_ts - 30 * 3600),
+                ("s-crashed-multi", 0, "intent", now_ts - 30 * 3600),
+                ("s-crashed-multi", 0, "done", now_ts - 30 * 3600),
+                ("s-crashed-multi", 1, "intent", now_ts - 30 * 3600),
+                ("s-new-done", 0, "intent", now_ts - 2 * 3600),
+                ("s-new-done", 0, "done", now_ts - 2 * 3600),
+                ("s-legacy-old-text", 0, "intent", time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(now_ts - 30 * 3600))),
+                ("s-legacy-old-text", 0, "done", time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(now_ts - 30 * 3600))),
+                ("s-legacy-new-text", 0, "intent", time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(now_ts - 2 * 3600))),
+                ("s-legacy-new-text", 0, "done", time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(now_ts - 2 * 3600))),
             ],
         )
         conn.commit()
@@ -348,14 +407,14 @@ class TestRetentionAndAuditGzip:
         stats = prune_ephemeral_tables(db_path, now_ts=now_ts)
         assert stats["user_profile_access_log"] == {"eligible": 1, "deleted": 1}
         assert stats["task_queue_24h"] == {"eligible": 1, "deleted": 1}
-        assert stats["saga_log_done_24h"] == {"eligible": 2, "deleted": 2}
+        assert stats["saga_log_done_24h"] == {"eligible": 6, "deleted": 6}
 
         check = sqlite3.connect(str(db_path))
         try:
             assert check.execute("SELECT COUNT(*) FROM user_profile_access_log").fetchone()[0] == 1
             assert check.execute("SELECT COUNT(*) FROM task_queue").fetchone()[0] == 2
             remaining_sagas = {r[0] for r in check.execute("SELECT saga_id FROM saga_log").fetchall()}
-            assert remaining_sagas == {"s-old-open", "s-new-done"}
+            assert remaining_sagas == {"s-old-open", "s-crashed-multi", "s-new-done", "s-legacy-new-text"}
         finally:
             check.close()
 
@@ -365,20 +424,40 @@ class TestRetentionAndAuditGzip:
         active = tmp_path / "audit_sink.jsonl"
         r1 = tmp_path / "audit_sink.jsonl.1"
         r2 = tmp_path / "audit_sink.jsonl.2"
+        sym = tmp_path / "audit_sink.jsonl.3"
         body1 = ('{"event":"one"}\n' * 200).encode("utf-8")
         body2 = ('{"event":"two"}\n' * 200).encode("utf-8")
         active.write_bytes(b'{"event":"live"}\n')
         r1.write_bytes(body1)
         r2.write_bytes(body2)
+        os.chmod(r1, 0o600)
+        os.chmod(r2, 0o600)
+        sym.symlink_to(active)
 
         report = compress_rotated_audit_sinks(tmp_path)
-        assert report["errors"] == []
+        assert len(report["errors"]) == 1 and "symlink" in report["errors"][0]
         assert set(report["compressed"]) == {"audit_sink.jsonl.1.gz", "audit_sink.jsonl.2.gz"}
         assert active.exists()
         assert not r1.exists() and not r2.exists()
-        assert gzip.decompress((tmp_path / "audit_sink.jsonl.1.gz").read_bytes()) == body1
-        assert gzip.decompress((tmp_path / "audit_sink.jsonl.2.gz").read_bytes()) == body2
+        gz1 = tmp_path / "audit_sink.jsonl.1.gz"
+        gz2 = tmp_path / "audit_sink.jsonl.2.gz"
+        assert (gz1.stat().st_mode & 0o777) == 0o600
+        assert (gz2.stat().st_mode & 0o777) == 0o600
+        assert gzip.decompress(gz1.read_bytes()) == body1
+        assert gzip.decompress(gz2.read_bytes()) == body2
         assert report["bytes_after"] < report["bytes_before"]
+
+        # Non-clobbering archive: a new .1 must NOT overwrite existing .1.gz.
+        sym.unlink()
+        body1b = ('{"event":"one-new"}\n' * 50).encode("utf-8")
+        r1.write_bytes(body1b)
+        os.chmod(r1, 0o600)
+        report2 = compress_rotated_audit_sinks(tmp_path)
+        assert report2["errors"] == []
+        assert len(report2["compressed"]) == 1
+        assert report2["compressed"][0] != "audit_sink.jsonl.1.gz"
+        assert gzip.decompress(gz1.read_bytes()) == body1
+        assert gzip.decompress((tmp_path / report2["compressed"][0]).read_bytes()) == body1b
 
 
 class TestRebuildVecIndexIntegrityAndBatch:
@@ -518,9 +597,24 @@ class TestPoolWriteQueueAndWorker:
         try:
             assert isinstance(pool._pool, OrderedDict)
             conn = pool.get(db_path)
-            assert conn.execute("PRAGMA cache_size").fetchone()[0] == -65536
+            assert conn.execute("PRAGMA cache_size").fetchone()[0] == -16384
+            assert conn.execute("PRAGMA analysis_limit").fetchone()[0] == 400
             assert conn.execute("PRAGMA temp_store").fetchone()[0] == 2  # MEMORY
             assert pool.get_depth(conn) == 1
+
+            # S2-6: _optimize_and_close skips PRAGMA optimize on query_only connections.
+            ro_conn = sqlite3.connect(db_path)
+            ro_conn.execute("PRAGMA query_only=ON")
+            orig_ro_exec = ro_conn.execute
+            ro_sqls: list[str] = []
+            class _RoSpy:
+                def execute(self, sql, *a, **kw):
+                    ro_sqls.append(str(sql))
+                    return orig_ro_exec(sql, *a, **kw)
+                def close(self):
+                    ro_conn.close()
+            pool._optimize_and_close(_RoSpy(), "ro-test")
+            assert not any("OPTIMIZE" in s.upper() for s in ro_sqls)
 
             # R3-N2: evicting a stale handle must not wipe replacement conn state.
             key = (db_path, threading.current_thread().ident or 0, "default")
@@ -551,7 +645,15 @@ class TestPoolWriteQueueAndWorker:
             assert row is not None
             assert row[0] == 1
             assert row["name"] == "alpha"
+            assert row["NAME"] == "alpha"
             assert row.keys() == ["id", "name"]
+            assert hash(row) == hash(row)
+            assert row in {row}
+            # Duplicate column names return first match (matching sqlite3.Row).
+            dup_row = conn.execute("SELECT 1 AS id, 2 AS id").fetchone()
+            assert dup_row["id"] == 1
+            assert dup_row["ID"] == 1
+            assert dup_row != (1, 2)
             assert real_connect is sqlite3.connect
         finally:
             conn.close()

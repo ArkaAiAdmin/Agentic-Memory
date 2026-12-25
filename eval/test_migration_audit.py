@@ -437,24 +437,22 @@ def test_indexes_present():
             ("idx_memories_created_at", "memories"),
             ("idx_memories_tenant_id", "memories"),
             ("idx_memories_active", "memories"),
-            # kg_facts
-            ("idx_kg_facts_subject", "kg_facts"),
+            # kg_facts (subject covered by UNIQUE(subject, predicate, object))
             ("idx_kg_facts_belief_status", "kg_facts"),
             ("idx_kg_facts_validity", "kg_facts"),
             ("idx_kg_facts_superseded_by", "kg_facts"),
             ("idx_kg_facts_event_time", "kg_facts"),
             ("idx_kg_facts_tenant", "kg_facts"),
             ("idx_kg_facts_fact_type", "kg_facts"),
-            # kg_entities
+            # kg_entities (tenant_id covered by UNIQUE(tenant_id, fingerprint))
             ("idx_kg_entities_name", "kg_entities"),
             ("idx_kg_entities_fingerprint", "kg_entities"),
-            ("idx_kg_entities_tenant", "kg_entities"),
-            # backlinks
+            # backlinks (source_id covered by PRIMARY KEY(source_id, target_id))
             ("idx_backlinks_target_id", "backlinks"),
-            ("idx_backlinks_source_id", "backlinks"),
             # task_queue
             ("idx_task_queue_status", "task_queue"),
             ("idx_task_queue_priority", "task_queue"),
+            ("idx_task_queue_pending_priority", "task_queue"),
             # drift_alarms
             ("idx_drift_alarms_memory", "drift_alarms"),
             ("idx_drift_alarms_unack", "drift_alarms"),
@@ -464,9 +462,8 @@ def test_indexes_present():
             # sessions
             ("idx_sessions_project", "sessions"),
             ("idx_threads_session", "decision_threads"),
-            # belief_assertions
-            ("idx_belief_assertions_status", "belief_assertions"),
-            ("idx_belief_assertions_fact", "belief_assertions"),
+            # belief_assertions (fact_id covered by UNIQUE(fact_id))
+            ("idx_belief_assertions_status_conf", "belief_assertions"),
             # cron_runs
             ("idx_cron_runs_job", "cron_runs"),
             # kg_entity_crdt
@@ -474,8 +471,8 @@ def test_indexes_present():
             # coordination
             ("idx_shared_tasks_project", "shared_tasks"),
             ("idx_agent_messages_to", "agent_messages"),
-            # memory_search_interaction
-            ("idx_msi_query", "memory_search_interaction"),
+            # memory_search_interaction (query_id covered by UNIQUE(query_id, memory_id, action))
+            ("idx_msi_memory", "memory_search_interaction"),
         }
         
         missing = expected_indexes - indexes

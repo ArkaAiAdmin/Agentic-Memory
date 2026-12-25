@@ -397,6 +397,7 @@ def run(
     progress_file = EVAL_DIR / "results" / ".progress.json"
     suite_progress_file = EVAL_DIR / "results" / ".progress_longmemeval_s.py.json"
     per_type_scores: dict[str, list[float]] = {}
+    abstention_q: list[dict] = []
     latencies: list[float] = []
 
     def _save_checkpoint():
@@ -465,19 +466,25 @@ def run(
         latencies.append(dt_ms)
 
         scores = compute_all_k(ranked, gold, ks=KS)
-        score_10 = scores.get("recall_any@10", 0.0)
+        is_abs = qid.lower().endswith("_abs") or not gold
+        score_10 = scores.get("recall_any@10", 0.0) if not is_abs else 0.0
 
-        per_q.append({
+        rec_entry = {
             "question_id": qid,
             "question_type": qtype,
             "n_sessions": len(q.get("haystack_session_ids", [])),
-            "scores": scores,
+            "is_abstention": is_abs,
+            "scores": scores if not is_abs else {"abstention_unjudged": 1.0},
             "latency_ms": round(dt_ms, 2),
-        })
+        }
+        per_q.append(rec_entry)
         completed_qids.add(qid)
-        for k, v in scores.items():
-            per_metric[k].append(v)
-        per_type_scores.setdefault(qtype, []).append(score_10)
+        if is_abs:
+            abstention_q.append(rec_entry)
+        else:
+            for k, v in scores.items():
+                per_metric[k].append(v)
+            per_type_scores.setdefault(qtype, []).append(score_10)
 
         running_rec10 = mean(per_metric["recall_any@10"]) if per_metric.get("recall_any@10") else 0.0
         running_per_type = {
@@ -534,10 +541,17 @@ def run(
     report = {
         "benchmark": "LongMemEval-S-Main-Pipeline",
         "n_questions": len(evaluable),
+        "n_retrieval_questions": len(evaluable) - len(abstention_q),
+        "n_abstention_questions": len(abstention_q),
         "wall_time_s": round(wall, 2),
         "mean_latency_ms": round(lat_stats.get("mean", 0.0), 1),
         "latency_ms": lat_stats,
         "macro_metrics": agg,
+        "abstention_summary": {
+            "count": len(abstention_q),
+            "unjudged_count": len(abstention_q),
+            "question_ids": [a["question_id"] for a in abstention_q],
+        },
         "per_type_recall_at_10": {t: round(mean(scs), 4) for t, scs in per_type_scores.items() if scs},
         "per_type_counts": {t: len(scs) for t, scs in per_type_scores.items()},
         "per_question": per_q,

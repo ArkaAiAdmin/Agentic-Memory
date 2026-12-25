@@ -172,55 +172,74 @@ def _hybrid_fusion(
         _chunk_vec_w = float(getattr(_sc, "hybrid_chunk_vec_weight", 0.5))
 
         fts_ranked = [r[0] for r in results]
+        from infra.db import get_include_global, set_include_global
+
+        _caller_include_global = get_include_global()
 
         def _do_vector() -> list:
             try:
                 res = _es.search(normalized_query, db_path, limit=limit * _overfetch, tenant_id=tenant_id)
                 return res if isinstance(res, list) else []
-            except Exception:
+            except Exception as _vec_exc:
+                _phase_inc("search.fusion.vector", _vec_exc)
+                logger.debug("vector channel skipped: %s", _vec_exc)
                 return []
 
         def _do_chunks() -> list:
+            if not (db_path and Path(db_path).exists()):
+                return []
+            set_include_global(_caller_include_global)
+            thread_conn = None
             try:
-                if db_path and Path(db_path).exists():
+                from infra._lazy_imports import connection_pool
+
+                thread_conn = connection_pool.get(str(db_path), timeout=5.0, tenant_id=tenant_id)
+                hits = _search_chunks_enhanced(thread_conn, fts_query, limit=limit * 2)
+                return _merge_chunk_hits(hits)
+            except Exception as _chk_exc:
+                _phase_inc("search.fusion.chunks", _chk_exc)
+                logger.debug("chunk FTS channel skipped: %s", _chk_exc)
+                return []
+            finally:
+                if thread_conn is not None:
                     try:
                         from infra._lazy_imports import connection_pool
-                        thread_conn = connection_pool.get(str(db_path), timeout=5.0, tenant_id=tenant_id)
-                        try:
-                            hits = _search_chunks_enhanced(thread_conn, fts_query, limit=limit * 2)
-                            return _merge_chunk_hits(hits)
-                        finally:
-                            connection_pool.put(thread_conn)
-                    except Exception:
-                        pass
-                hits = _search_chunks_enhanced(db, fts_query, limit=limit * 2)
-                return _merge_chunk_hits(hits)
-            except Exception:
-                return []
+
+                        connection_pool.put(thread_conn)
+                    except Exception as _put_exc:
+                        logger.debug("chunk FTS pool.put failed: %s", _put_exc)
+                set_include_global(False)
 
         def _do_splade() -> list:
+            if not (db_path and Path(db_path).exists()):
+                return []
+            set_include_global(_caller_include_global)
+            thread_conn = None
             try:
                 from infra.splade_encoder import encode_sparse
                 from search.splade_index import splade_search
 
                 query_sparse = encode_sparse(normalized_query)
-                if query_sparse:
-                    if db_path and Path(db_path).exists():
-                        try:
-                            from infra._lazy_imports import connection_pool
-                            thread_conn = connection_pool.get(str(db_path), timeout=5.0, tenant_id=tenant_id)
-                            try:
-                                splade_results = splade_search(thread_conn, query_sparse, top_k=limit * _overfetch)
-                                return [mid for mid, _ in splade_results]
-                            finally:
-                                connection_pool.put(thread_conn)
-                        except Exception:
-                            pass
-                    splade_results = splade_search(db, query_sparse, top_k=limit * _overfetch)
-                    return [mid for mid, _ in splade_results]
+                if not query_sparse:
+                    return []
+                from infra._lazy_imports import connection_pool
+
+                thread_conn = connection_pool.get(str(db_path), timeout=5.0, tenant_id=tenant_id)
+                splade_results = splade_search(thread_conn, query_sparse, top_k=limit * _overfetch)
+                return [mid for mid, _ in splade_results]
             except Exception as _splade_exc:
+                _phase_inc("search.fusion.splade", _splade_exc)
                 logger.debug("SPLADE search skipped: %s", _splade_exc)
-            return []
+                return []
+            finally:
+                if thread_conn is not None:
+                    try:
+                        from infra._lazy_imports import connection_pool
+
+                        connection_pool.put(thread_conn)
+                    except Exception as _put_exc:
+                        logger.debug("SPLADE pool.put failed: %s", _put_exc)
+                set_include_global(False)
 
         def _do_chunk_vec() -> list:
             """Chunk-level dense channel (5th RRF channel).
@@ -234,16 +253,33 @@ def _hybrid_fusion(
             """
             if not _CHUNK_VEC_CHANNEL_ENABLED:
                 return []
+            if not (db_path and Path(db_path).exists()):
+                return []
+            set_include_global(_caller_include_global)
+            thread_conn = None
             try:
-                hits = _es.search_chunks(db, normalized_query, limit=limit * 2, db_path=str(db_path))
+                from infra._lazy_imports import connection_pool
+
+                thread_conn = connection_pool.get(str(db_path), timeout=5.0, tenant_id=tenant_id)
+                hits = _es.search_chunks(thread_conn, normalized_query, limit=limit * 2, db_path=str(db_path))
                 return [
                     h["parent_id"]
                     for h in (hits or [])
                     if isinstance(h, dict) and h.get("parent_id")
                 ]
             except Exception as _cv_exc:
+                _phase_inc("search.fusion.chunk_vec", _cv_exc)
                 logger.debug("chunk-vec channel skipped: %s", _cv_exc)
                 return []
+            finally:
+                if thread_conn is not None:
+                    try:
+                        from infra._lazy_imports import connection_pool
+
+                        connection_pool.put(thread_conn)
+                    except Exception as _put_exc:
+                        logger.debug("chunk-vec pool.put failed: %s", _put_exc)
+                set_include_global(False)
 
         fut_v = _HYBRID_EXECUTOR.submit(_do_vector)
         fut_c = _HYBRID_EXECUTOR.submit(_do_chunks)
@@ -286,8 +322,8 @@ def _hybrid_fusion(
                 _fts_w *= 1.30
                 _sem_w *= 0.85
             _is_procedure = q_type == "procedure"
-        except Exception:
-            pass
+        except Exception as _qtype_exc:
+            logger.debug("query type calibration skipped: %s", _qtype_exc)
 
         # Adaptive weighting:
         # 1. Boost semantic for abstract/synonym queries when FTS has few results

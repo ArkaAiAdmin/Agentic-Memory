@@ -167,9 +167,7 @@ def prune_ephemeral_tables(
     task_cutoff_iso = datetime.fromtimestamp(
         ref_ts - (task_queue_hours * 3600.0), tz=timezone.utc
     ).strftime("%Y-%m-%d %H:%M:%S")
-    saga_cutoff_iso = datetime.fromtimestamp(
-        ref_ts - (saga_log_hours * 3600.0), tz=timezone.utc
-    ).strftime("%Y-%m-%d %H:%M:%S")
+    saga_cutoff_ts = ref_ts - (saga_log_hours * 3600.0)
 
     results: dict[str, dict[str, int]] = {}
     try:
@@ -195,19 +193,42 @@ def prune_ephemeral_tables(
         )
         results["task_queue_24h"] = {"eligible": elig, "deleted": deleted}
 
+        # saga_log.ts is stored as REAL Unix epoch seconds (infra/saga.py).
+        # Compare numerically (converting legacy TEXT timestamps via strftime)
+        # and require MAX(ts) < cutoff across the whole saga plus no open
+        # 'intent' step lacking a matching done/undone row (Rules 14 & 19).
         saga_where = (
-            "ts < ? AND saga_id IN ("
-            "  SELECT saga_id FROM saga_log "
-            "  GROUP BY saga_id "
-            "  HAVING SUM(CASE WHEN status = 'done' THEN 1 ELSE 0 END) > 0 "
-            "     AND SUM(CASE WHEN status NOT IN ('done', 'intent') THEN 1 ELSE 0 END) = 0"
+            "saga_id IN ("
+            "  SELECT s.saga_id FROM saga_log s "
+            "  GROUP BY s.saga_id "
+            "  HAVING SUM(CASE WHEN s.status = 'done' THEN 1 ELSE 0 END) > 0 "
+            "     AND SUM(CASE WHEN s.status NOT IN ('done', 'intent', 'undone') THEN 1 ELSE 0 END) = 0 "
+            "     AND MAX("
+            "       CASE "
+            "         WHEN typeof(s.ts) IN ('integer', 'real') THEN CAST(s.ts AS REAL) "
+            "         WHEN typeof(s.ts) = 'text' AND strftime('%s', s.ts) IS NOT NULL "
+            "           THEN CAST(strftime('%s', s.ts) AS REAL) "
+            "         ELSE ? "
+            "       END"
+            "     ) < ?"
+            ") "
+            "AND NOT EXISTS ("
+            "  SELECT 1 FROM saga_log i "
+            "  WHERE i.saga_id = saga_log.saga_id "
+            "    AND i.status = 'intent' "
+            "    AND NOT EXISTS ("
+            "      SELECT 1 FROM saga_log t "
+            "      WHERE t.saga_id = i.saga_id "
+            "        AND t.step_idx = i.step_idx "
+            "        AND t.status IN ('done', 'undone')"
+            "    )"
             ")"
         )
         elig, deleted = _batched_delete_where(
             conn,
             "saga_log",
             saga_where,
-            (saga_cutoff_iso,),
+            (ref_ts, saga_cutoff_ts),
             batch_size=batch_size,
             dry_run=dry_run,
             owns_conn=owns_conn,

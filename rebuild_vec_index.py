@@ -340,8 +340,9 @@ def rebuild_vec_index(db_path, *, force: bool = False, allow_mock: bool = False)
             key_to_id.append((key, mid))
 
         # Batch C++ add (P-017) — far faster than per-vector Python loop.
-        keys_arr = np.asarray(keys_list, dtype=np.uint64)
-        index.add(keys_arr, vec_array)
+        if keys_list:
+            keys_arr = np.asarray(keys_list, dtype=np.uint64)
+            index.add(keys_arr, vec_array)
 
         # Serialize for storage. usearch Index.save() with no arg
         # returns the serialized bytes.
@@ -543,7 +544,8 @@ def rebuild_chunk_vec_index(db_path, *, force: bool = False, allow_mock: bool = 
             chunk_keys_list.append(key)
             key_to_chunk.append((key, chunk_id, parent_id))
 
-        index.add(np.asarray(chunk_keys_list, dtype=np.uint64), vec_array)
+        if chunk_keys_list:
+            index.add(np.asarray(chunk_keys_list, dtype=np.uint64), vec_array)
 
         serialized = index.save() or b""
         serialized_len = len(serialized)

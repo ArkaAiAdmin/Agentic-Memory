@@ -477,3 +477,154 @@ def test_retrieval_benchmark_respects_custom_golden_path():
         bench = RetrievalBenchmark(golden_path=gp)
         assert len(bench._cases) == 1
         assert bench._cases[0].expected_note_ids == {"custom_n1"}
+
+
+# ---------------------------------------------------------------------------
+# R1 Fix Lane 1 regressions (S1-2, S1-8, S1-9, S1-13, S1-15)
+# ---------------------------------------------------------------------------
+
+
+def test_fast_fixture_preserves_per_session_tenant_on_chunks_and_kg(tmp_path: Path) -> None:
+    from eval.bench.db_manager import BenchmarkDBManager
+    from eval.bench.protocol import BenchmarkSession
+
+    mgr = BenchmarkDBManager(cache_dir=tmp_path / "cache")
+    sessions = [
+        BenchmarkSession(
+            session_id="q1_s1",
+            content="Alice uses Postgres for analytics pipelines in AcmeCorp.",
+            timestamp="2025-01-01T00:00:00Z",
+            category="sessions",
+            tags=["t1"],
+            tenant_id="longmem_q1",
+        ),
+        BenchmarkSession(
+            session_id="q2_s1",
+            content="Bob prefers SQLite for local caching inside BetaLabs.",
+            timestamp="2025-01-02T00:00:00Z",
+            category="sessions",
+            tags=["t2"],
+            tenant_id="longmem_q2",
+        ),
+    ]
+    db_path, _, _ = mgr.get_or_create_db(
+        suite_name="multi_tenant_test",
+        sessions=sessions,
+        tenant_id="longmem_default",
+        use_cache=False,
+        ingestion_mode="fast_fixture",
+    )
+    conn = sqlite3.connect(str(db_path))
+    try:
+        mem_tenants = dict(
+            conn.execute("SELECT id, tenant_id FROM memories WHERE deleted_at IS NULL").fetchall()
+        )
+        assert mem_tenants == {"q1_s1": "longmem_q1", "q2_s1": "longmem_q2"}
+
+        chunk_tenants = {
+            row[0]: row[1]
+            for row in conn.execute(
+                "SELECT parent_id, tenant_id FROM memory_chunks"
+            ).fetchall()
+        }
+        assert chunk_tenants.get("q1_s1") == "longmem_q1"
+        assert chunk_tenants.get("q2_s1") == "longmem_q2"
+
+        kg_tenants = {
+            row[0] for row in conn.execute("SELECT DISTINCT tenant_id FROM kg_facts").fetchall()
+        }
+        assert "longmem_default" not in kg_tenants
+    finally:
+        conn.close()
+        mgr.cleanup_temp_dirs()
+
+
+def test_db_manager_default_model_id_reads_live_config() -> None:
+    from eval.bench.db_manager import _get_default_model_id
+
+    with (
+        patch.dict(os.environ, {}, clear=False),
+        patch("config.get_config") as mock_cfg,
+    ):
+        os.environ.pop("MEMORY_EMBEDDING_MODEL_ID", None)
+        mock_cfg.return_value.embedding_model_id = "custom/embed-v9"
+        assert _get_default_model_id() == "custom/embed-v9"
+
+
+def test_run_benchmarks_fails_closed_on_missing_baseline_metric(tmp_path: Path) -> None:
+    from eval.run_benchmarks import check_regression
+
+    baseline = tmp_path / "base.json"
+    baseline.write_text(
+        json.dumps(
+            {
+                "suites_evaluated": [
+                    {
+                        "suite_name": "demo",
+                        "macro_metrics": {"recall_all@10": 0.8, "mrr": 0.7},
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    current = [{"suite_name": "demo", "macro_metrics": {"recall_all@10": 0.85}}]
+    assert check_regression(current, baseline) is False
+
+
+def test_regression_gate_routes_abs_and_uses_total_count(tmp_path: Path) -> None:
+    from eval.regression_gate import run_regression_gate
+
+    db_path = tmp_path / "gate.db"
+    conn = sqlite3.connect(str(db_path))
+    conn.close()
+
+    base_path = tmp_path / "base.json"
+    base_path.write_text(
+        json.dumps(
+            {
+                "results": [
+                    {
+                        "question_id": "q_abs",
+                        "category": "single-session-user",
+                        "scores": {"abstention_accuracy": 1.0},
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    q_file = tmp_path / "questions.jsonl"
+    q_file.write_text(
+        json.dumps({"id": "q_abs", "question": "Unanswerable?", "question_type": "single-session-user"})
+        + "\n",
+        encoding="utf-8",
+    )
+
+    with (
+        patch("eval.regression_gate.QUESTIONS_FILE", q_file),
+        patch(
+            "eval.regression_gate.evaluate_question",
+            return_value={"scores": {"abstention_accuracy": 1.0}, "phase_errors": {"total_count": 0}},
+        ),
+    ):
+        assert run_regression_gate(db_path=db_path, baseline_path=base_path) == 0
+
+    with (
+        patch("eval.regression_gate.QUESTIONS_FILE", q_file),
+        patch(
+            "eval.regression_gate.evaluate_question",
+            return_value={"scores": {"abstention_accuracy": 1.0}, "phase_errors": {"total_count": 2, "x": 2}},
+        ),
+    ):
+        assert run_regression_gate(db_path=db_path, baseline_path=base_path) == 1
+
+    # Missing --db fails closed
+    assert run_regression_gate(db_path=None, baseline_path=base_path) == 2
+
+
+def test_set_benchmark_env_uses_omp_num_threads_one() -> None:
+    from eval.bench.engine import set_benchmark_env
+
+    set_benchmark_env()
+    assert os.environ["OMP_NUM_THREADS"] == "1"

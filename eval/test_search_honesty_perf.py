@@ -490,3 +490,312 @@ def test_orchestrator_signature_preserves_include_global_default() -> None:
 
     sig = inspect.signature(search_memories)
     assert sig.parameters["include_global"].default is True
+
+
+# ── 5. R1 Fix Lane 1 regressions (S1-1, S1-3..S1-7, S1-10..S1-12, S2-3, S2-12) ─
+
+
+def test_answer_rerank_no_sync_writes_no_idx_arc_memory_and_tenant_content_isolation(
+    tmp_path: Path,
+) -> None:
+    from search.answer_rerank import (
+        _ensure_cache_schema,
+        answer_rerank,
+        clear_answer_rerank_cache,
+    )
+
+    clear_answer_rerank_cache()
+    db_path = tmp_path / "ar_iso.db"
+    conn = _make_migrated_db(db_path)
+
+    # S2-3: _ensure_cache_schema must not recreate dropped idx_arc_memory index
+    conn.execute("DROP INDEX IF EXISTS idx_arc_memory")
+    conn.commit()
+    _ensure_cache_schema(conn)
+    idx_names = {
+        row[1] for row in conn.execute("PRAGMA index_list(answer_rerank_cache)").fetchall()
+    }
+    assert "idx_arc_memory" not in idx_names
+
+    class _CountingModel:
+        def __init__(self, name: str, val: float) -> None:
+            self.model_name = name
+            self.val = val
+            self.calls = 0
+
+        def predict(self, pairs, show_progress_bar=False, batch_size=1):
+            self.calls += len(pairs)
+            return [self.val for _ in pairs]
+
+    model_a = _CountingModel("model-a", 4.0)
+    model_b = _CountingModel("model-b", -4.0)
+    cands = [("m1", "Alpha beta gamma content v1", "m1.md", "[]", "2026-01-01", -1.0, 0.5)]
+
+    before_changes = conn.total_changes
+    out1 = answer_rerank(conn, "alpha beta", cands, db_path=db_path, model=model_a, tenant_id="t_a")
+    assert conn.total_changes == before_changes
+    assert conn.in_transaction is False
+    assert model_a.calls == 1
+
+    # Same tenant/model/content hits in-memory LRU
+    out2 = answer_rerank(conn, "alpha beta", cands, db_path=db_path, model=model_a, tenant_id="t_a")
+    assert model_a.calls == 1
+    assert out2[0][6] == pytest.approx(out1[0][6])
+
+    # Different tenant misses LRU
+    answer_rerank(conn, "alpha beta", cands, db_path=db_path, model=model_a, tenant_id="t_b")
+    assert model_a.calls == 2
+
+    # Different model misses LRU
+    out_b = answer_rerank(conn, "alpha beta", cands, db_path=db_path, model=model_b, tenant_id="t_a")
+    assert model_b.calls == 1
+    assert out_b[0][6] != pytest.approx(out1[0][6])
+
+    # Edited content misses LRU
+    edited = [("m1", "Alpha beta gamma content v2 edited", "m1.md", "[]", "2026-01-01", -1.0, 0.5)]
+    answer_rerank(conn, "alpha beta", edited, db_path=db_path, model=model_a, tenant_id="t_a")
+    assert model_a.calls == 3
+
+    # >999 candidates chunk IN (...) queries without sqlite3.OperationalError
+    many_cands = [
+        (f"bulk_{i}", f"Alpha content {i}", f"b{i}.md", "[]", "2026-01-01", -1.0, 0.5)
+        for i in range(1050)
+    ]
+    select_chunks: list[str] = []
+
+    class _ChunkTracingConn:
+        def execute(self, sql: str, params=()):
+            if "answer_rerank_cache" in sql and "SELECT" in sql.upper():
+                select_chunks.append(sql)
+            return conn.execute(sql, params)
+
+    out_many = answer_rerank(
+        _ChunkTracingConn(), "alpha content", many_cands, db_path=db_path, model=model_a, tenant_id="t_bulk"
+    )
+    assert len(out_many) == 1050
+    assert len(select_chunks) == 3  # 500 + 500 + 50
+    conn.close()
+
+
+def test_contradiction_engine_handles_negative_ce_logits() -> None:
+    from search.phases.contradiction_engine import resolve_candidate_contradictions
+
+    # Negative CE logits: newer memory must still rank ABOVE stale memory
+    cands = [
+        ("old", "I moved to Austin.", "old.md", "[]", "2024-01-01", 0.0, -4.0),
+        ("new", "I moved to Boston.", "new.md", "[]", "2025-01-01", 0.0, -4.0),
+    ]
+    resolved = resolve_candidate_contradictions(cands, query="Where do I live?")
+    assert resolved[0][0] == "new"
+    assert resolved[1][0] == "old"
+    assert resolved[0][6] > resolved[1][6]
+
+    # Reverse input order (newer first, stale second)
+    cands_rev = [
+        ("new", "I moved to Boston.", "new.md", "[]", "2025-01-01", 0.0, -4.0),
+        ("old", "I moved to Austin.", "old.md", "[]", "2024-01-01", 0.0, -4.0),
+    ]
+    resolved_rev = resolve_candidate_contradictions(cands_rev, query="Where do I live?")
+    assert resolved_rev[0][0] == "new"
+    assert resolved_rev[1][0] == "old"
+    assert resolved_rev[0][6] > resolved_rev[1][6]
+
+
+def test_fusion_propagates_include_global_and_no_cross_thread_db(tmp_path: Path) -> None:
+    from infra.db import get_include_global, set_include_global
+    from search.phases import fusion
+
+    db_path = tmp_path / "fusion_ig.db"
+    conn = _make_migrated_db(db_path)
+    _seed_memory(conn, "m1", "fusion include global propagation", tenant_id="t1")
+    conn.close()
+
+    observed_ig: list[bool] = []
+
+    def _spy_chunks(thread_conn, fts_q, limit=10):
+        observed_ig.append(get_include_global())
+        return []
+
+    src = (REPO_ROOT / "search" / "phases" / "fusion.py").read_text(encoding="utf-8")
+    hybrid_src = src.split("def _enhance_with_chunks(", 1)[0]
+    assert "set_include_global(_caller_include_global)" in hybrid_src
+    assert "_search_chunks_enhanced(db," not in hybrid_src
+    assert "splade_search(db," not in hybrid_src
+
+    read_conn = sqlite3.connect(str(db_path))
+    set_include_global(True)
+    try:
+        with patch.object(fusion, "_search_chunks_enhanced", side_effect=_spy_chunks):
+            fusion._hybrid_fusion(
+                read_conn,
+                [("m1", "fusion include global propagation", "m1.md", "[]", "2026-01-01", -1.0)],
+                "fusion include global",
+                "fusion",
+                db_path,
+                5,
+                None,
+                tenant_id="t1",
+            )
+    finally:
+        set_include_global(False)
+        read_conn.close()
+
+    assert observed_ig == [True]
+
+
+def test_telemetry_and_arc_skip_replaced_db_inode_and_no_wal_pragma(tmp_path: Path) -> None:
+    from infra.arc_cache import ARCCache, enqueue_arc_hits, flush_arc_hits
+    from search.phases.telemetry import enqueue_last_accessed, flush_telemetry_buffer
+
+    tel_src = (REPO_ROOT / "search" / "phases" / "telemetry.py").read_text(encoding="utf-8")
+    assert "PRAGMA journal_mode = WAL" not in tel_src
+    assert "_flusher_stop.set()" in tel_src
+
+    arc_src = (REPO_ROOT / "infra" / "arc_cache.py").read_text(encoding="utf-8")
+    assert "_arc_flush_exec_lock" in arc_src
+    assert "_arc_flusher_stop.set()" in arc_src
+
+    db_path = tmp_path / "replaced.db"
+    conn1 = _make_migrated_db(db_path)
+    _seed_memory(conn1, "m1", "Original DB memory")
+    conn1.close()
+
+    c1 = ARCCache(db_path)
+    c1.record_eviction("m1", "cold")
+    c1.close()
+
+    enqueue_last_accessed(db_path, ["m1"], "2026-01-01T00:00:00", tenant_id="default")
+    enqueue_arc_hits(db_path, ["m1"])
+
+    # Replace the DB file at the same path (new inode)
+    other_path = tmp_path / "other.db"
+    conn2 = _make_migrated_db(other_path)
+    _seed_memory(conn2, "m1", "Recreated DB memory")
+    conn2.close()
+    db_path.unlink()
+    other_path.rename(db_path)
+
+    assert flush_telemetry_buffer(db_path) == 0
+    assert flush_arc_hits(db_path) == 0
+
+    chk = sqlite3.connect(str(db_path))
+    try:
+        la = chk.execute("SELECT last_accessed FROM memories WHERE id = 'm1'").fetchone()[0]
+        assert la is None
+    finally:
+        chk.close()
+
+
+def test_memory_cache_zero_bypasses_pre_db_cache_and_deleted_db_evicts(tmp_path: Path) -> None:
+    from infra.db import connection_pool
+    from search.orchestrator import (
+        _raw_cache_aliases,
+        _search_cache,
+        _search_cache_lock,
+        search_memories,
+    )
+
+    db_path = tmp_path / "cache_bypass.db"
+    conn = _make_migrated_db(db_path)
+    _seed_memory(conn, "lessons/bypass-1", "Cache bypass cold benchmark check")
+    conn.close()
+
+    with _search_cache_lock:
+        _search_cache.clear()
+        _raw_cache_aliases.clear()
+
+    # Warm cache with MEMORY_CACHE=1
+    with patch.dict("os.environ", {"MEMORY_CACHE": "1"}):
+        r1 = search_memories(db_path, "cache bypass cold benchmark", mode="fts", limit=5)
+        assert r1["count"] >= 1
+
+    # S1-6: alias map keeps single LRU entry in _search_cache
+    with _search_cache_lock:
+        assert len(_search_cache) == 1
+
+    # S2-12: MEMORY_CACHE=0 MUST bypass pre-DB cache and actually hit connection_pool.get
+    pool_calls = 0
+    orig_get = connection_pool.get
+
+    def _counting_get(*args, **kwargs):
+        nonlocal pool_calls
+        pool_calls += 1
+        return orig_get(*args, **kwargs)
+
+    with (
+        patch.dict("os.environ", {"MEMORY_CACHE": "0"}),
+        patch.object(connection_pool, "get", side_effect=_counting_get),
+    ):
+        r2 = search_memories(db_path, "cache bypass cold benchmark", mode="fts", limit=5)
+        assert r2["count"] >= 1
+    assert pool_calls >= 1
+
+    # S1-6: deleted DB must evict stale cached entry when checking pre-DB cache
+    with _search_cache_lock:
+        assert len(_search_cache) == 1
+    db_path.unlink()
+    r3 = search_memories(db_path, "cache bypass cold benchmark", mode="fts", limit=5)
+    assert r3["count"] == 0
+
+
+def test_user_profile_tenant_isolation_and_deepcopy(tmp_path: Path) -> None:
+    import user_profile
+
+    db_path = tmp_path / "profile_tenant.db"
+    conn = _make_migrated_db(db_path)
+    now = time.time()
+    conn.execute(
+        "INSERT INTO user_profile_access_log (note_id, source, category, tags, accessed_at, tenant_id) "
+        "VALUES ('m_a', 'search', 'alpha_cat', '[\"tag_a\"]', ?, 'tenant_a')",
+        (now,),
+    )
+    conn.execute(
+        "INSERT INTO user_profile_access_log (note_id, source, category, tags, accessed_at, tenant_id) "
+        "VALUES ('m_b', 'search', 'beta_cat', '[\"tag_b\"]', ?, 'tenant_b')",
+        (now,),
+    )
+    conn.commit()
+    conn.close()
+
+    user_profile.invalidate_user_profile_cache(db_path)
+    with patch("infra.config.get_config") as mock_cfg:
+        mock_cfg.return_value.user_profile = True
+        pa = user_profile.get_user_profile(db_path=str(db_path), tenant_id="tenant_a")
+        pb = user_profile.get_user_profile(db_path=str(db_path), tenant_id="tenant_b")
+
+        assert [c[0] for c in pa["top_categories"]] == ["alpha_cat"]
+        assert [c[0] for c in pb["top_categories"]] == ["beta_cat"]
+
+        # Mutating returned nested list must NOT poison the cache
+        pa["top_categories"].clear()
+        pa_again = user_profile.get_user_profile(db_path=str(db_path), tenant_id="tenant_a")
+        assert [c[0] for c in pa_again["top_categories"]] == ["alpha_cat"]
+
+
+def test_colbert_maxsim_handles_ragged_and_mismatched_shapes() -> None:
+    from search.colbert_rerank import maxsim_score
+
+    assert maxsim_score([[1.0, 0.0]], [[1.0, 0.0, 0.0]]) == 0.0
+    assert maxsim_score([[]], [[]]) == 0.0
+    assert maxsim_score([[1.0, 0.0], [1.0]], [[1.0, 0.0]]) == 0.0
+
+
+def test_check_benchmark_literals_catches_broad_consolidated_and_oracle_abs(tmp_path: Path) -> None:
+    script = REPO_ROOT / "scripts" / "check_benchmark_literals.py"
+    bad = tmp_path / "bad_r1.py"
+    bad.write_text(
+        'if row[0].startswith("consolidated_"):\n'
+        "    pass\n"
+        'if q_type.endswith("-abs"):\n'
+        "    pass\n",
+        encoding="utf-8",
+    )
+    res = subprocess.run(
+        [sys.executable, str(script), "--paths", str(bad)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 1
+    assert "consolidated_id_boost" in res.stderr
+    assert "oracle_abs_branch" in res.stderr

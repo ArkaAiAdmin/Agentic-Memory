@@ -49,24 +49,30 @@ def _get_git_sha() -> str:
             timeout=5,
         )
         return out.strip()
-    except Exception:
+    except Exception as exc:
+        logger.debug("Unable to read git SHA for benchmark cache key: %s", exc)
         return "unknown"
 
 
 def _get_default_model_id() -> str:
     """Return configured embedding model identifier for cache keying."""
-    try:
-        import infra.config as config_mod
+    import os
 
-        loader = getattr(config_mod, "load_config", None)
-        cfg = loader() if callable(loader) else None
-        emb = getattr(cfg, "embeddings", None) if cfg is not None else None
-        if emb is not None:
-            model = getattr(emb, "model_name", None) or getattr(emb, "model", None)
-            if model:
-                return str(model)
-    except Exception:
-        pass
+    env_model = os.environ.get("MEMORY_EMBEDDING_MODEL_ID")
+    if env_model:
+        return env_model
+    try:
+        from config import get_config
+
+        cfg = get_config()
+        model = getattr(cfg, "embedding_model_id", None)
+        if model:
+            return str(model)
+    except Exception as exc:
+        logger.warning("Failed to read embedding_model_id from config.get_config(): %s", exc)
+        raise RuntimeError(
+            "Unable to determine embedding_model_id for benchmark cache key"
+        ) from exc
     return "default"
 
 
@@ -79,8 +85,8 @@ def _get_default_chunker_cfg() -> str:
         chunk_overlap = getattr(chunk_mod, "CHUNK_OVERLAP", None)
         if chunk_size is not None or chunk_overlap is not None:
             return f"size={chunk_size}:overlap={chunk_overlap}"
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("Unable to read chunker config for cache key: %s", exc)
     return "default"
 
 
@@ -266,7 +272,12 @@ class BenchmarkDBManager:
         self.last_git_sha = git_sha
         self.last_schema_version = schema_version
 
-        cached_db_path = self.cache_dir / f"{suite_name}_{d_hash[:24]}.db"
+        if ingestion_mode == "save_memory":
+            cached_db_dir = self.cache_dir / f"{suite_name}_{d_hash[:24]}"
+            cached_db_path = cached_db_dir / "memory.db"
+        else:
+            cached_db_dir = None
+            cached_db_path = self.cache_dir / f"{suite_name}_{d_hash[:24]}.db"
 
         if use_cache and cached_db_path.exists() and not force_rebuild:
             conn: sqlite3.Connection | None = None
@@ -293,6 +304,8 @@ class BenchmarkDBManager:
                 pass
 
         if use_cache:
+            if cached_db_dir is not None:
+                cached_db_dir.mkdir(parents=True, exist_ok=True)
             target_path = cached_db_path
         else:
             tmp_d = Path(tempfile.mkdtemp(prefix=f"{suite_name}_"))
@@ -365,7 +378,7 @@ class BenchmarkDBManager:
                 db_path=str(target_path),
                 _now_iso=s.timestamp,
                 safety_wiring=True,
-                defer_expensive=True,
+                defer_expensive=False,
             )
             if isinstance(result, str) and result.startswith("{") and '"error"' in result:
                 raise RuntimeError(
@@ -381,7 +394,7 @@ class BenchmarkDBManager:
     ) -> None:
         """Fast synthetic fixture ingestion with full (uncapped) KG/index building."""
         conn = sqlite3.connect(str(target_path), timeout=60.0)
-        batch_items = []
+        batch_items_by_tenant: dict[str, list[tuple[str, str, str, list[str]]]] = {}
         try:
             conn.execute("PRAGMA journal_mode = WAL")
             conn.execute("PRAGMA synchronous = NORMAL")
@@ -416,16 +429,19 @@ class BenchmarkDBManager:
                     logger.debug(
                         "FTS insert failed for %s (non-fatal): %s", s.session_id, exc
                     )
-                batch_items.append((s.session_id, s.content, s.category, s.tags))
+                batch_items_by_tenant.setdefault(eff_tenant, []).append(
+                    (s.session_id, s.content, s.category, s.tags)
+                )
 
             conn.commit()
-            # Full indexing with NO silent max_kg_facts=2000 truncation.
-            populate_batch_fn(
-                conn,
-                batch_items,
-                tenant_id=default_tenant_id,
-                max_kg_facts=None,
-            )
+            # Full indexing grouped by per-session tenant_id with NO silent truncation.
+            for eff_tenant, tenant_items in batch_items_by_tenant.items():
+                populate_batch_fn(
+                    conn,
+                    tenant_items,
+                    tenant_id=eff_tenant,
+                    max_kg_facts=None,
+                )
             conn.commit()
             conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             conn.commit()

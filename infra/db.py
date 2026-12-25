@@ -167,6 +167,23 @@ __all__ = [
 ]
 
 
+def _resolve_cache_size() -> int:
+    """Return SQLite PRAGMA cache_size (negative = KiB). Default -16384 (16 MiB)."""
+    raw = os.environ.get("MEMORY_SQLITE_CACHE_SIZE", "").strip()
+    if raw:
+        try:
+            parsed = int(raw)
+            if parsed != 0:
+                return parsed
+        except ValueError:
+            logger.warning("db: invalid MEMORY_SQLITE_CACHE_SIZE=%r; using -16384", raw)
+    return -16384
+
+
+def _is_journal_db_path(path: str | Path) -> bool:
+    return Path(path).name == "journal.db"
+
+
 class _ConnectionPool:
     """Thread-safe per-path connection pool for SQLite.
 
@@ -265,9 +282,13 @@ class _ConnectionPool:
 
     @staticmethod
     def _optimize_and_close(conn: AnyConnection, context: str) -> None:
-        """Run best-effort PRAGMA optimize before closing a clean connection."""
+        """Run bounded best-effort PRAGMA optimize on writable connections before closing."""
         try:
-            conn.execute("PRAGMA optimize")
+            ro_row = conn.execute("PRAGMA query_only").fetchone()
+            is_query_only = bool(ro_row and ro_row[0])
+            if not is_query_only:
+                conn.execute("PRAGMA analysis_limit=400")
+                conn.execute("PRAGMA optimize")
         except Exception:
             pass
         try:
@@ -275,8 +296,8 @@ class _ConnectionPool:
         except Exception as close_exc:
             logger.warning("db: connection close_failed during %s: %s", context, close_exc)
 
-    def _evict_lru(self) -> None:
-        """Close the least recently used idle connection to make room."""
+    def _evict_lru(self) -> list[sqlite3.Connection]:
+        """Pop least recently used idle connections; caller must close them outside self._lock."""
         snapshot = list(self._pool.keys())
         scanned = 0
         evicted = 0
@@ -301,13 +322,12 @@ class _ConnectionPool:
             scanned += 1
             if scanned >= self._max_size:
                 break
-        for conn in to_close:
-            self._optimize_and_close(conn, "LRU eviction")
         if evicted == 0 and len(self._pool) >= self._max_size:
             raise PoolExhaustedError(
                 f"connection pool exhausted: {self._max_size} connections "
                 f"all active, cannot allocate another"
             )
+        return to_close
 
     def _prune_journal_conns(self) -> None:
         """Close and drop tracked journal connections whose owner thread died.
@@ -496,6 +516,7 @@ class _ConnectionPool:
         pt_key = (path, current_thread)
         bind_conn: sqlite3.Connection | None = None
         bind_tenant: str = "default"
+        evicted_conns: list[sqlite3.Connection] = []
         key: tuple[str, int, str]
 
         with self._lock:
@@ -605,14 +626,15 @@ class _ConnectionPool:
                         break
 
             if bind_conn is None:
-                self._evict_lru()
+                evicted_conns = self._evict_lru()
                 conn = sqlite3.connect(path, timeout=timeout, check_same_thread=False)
                 conn.execute("PRAGMA journal_mode=WAL")
                 conn.execute(f"PRAGMA busy_timeout={int(timeout * 1000)}")
                 conn.execute("PRAGMA foreign_keys=ON")
                 conn.execute("PRAGMA synchronous=NORMAL")
                 conn.execute("PRAGMA wal_autocheckpoint=500")
-                conn.execute("PRAGMA cache_size=-65536")
+                conn.execute(f"PRAGMA cache_size={_resolve_cache_size()}")
+                conn.execute("PRAGMA analysis_limit=400")
                 conn.execute("PRAGMA temp_store=MEMORY")
                 mmap_bytes = _resolve_mmap_size()
                 if mmap_bytes > 0:
@@ -640,14 +662,20 @@ class _ConnectionPool:
             else:
                 is_new_conn = False
 
+        # Optimize/close evicted connections outside self._lock so PRAGMA optimize
+        # cannot stall concurrent pool checkouts.
+        for evicted_conn in evicted_conns:
+            self._optimize_and_close(evicted_conn, "LRU eviction")
+
         # Run full schema & tenant view DDL outside self._lock; fail closed on view error.
         if is_new_conn:
             self._ensure_full_schema(bind_conn)
-        try:
-            _setup_tenant_view(bind_conn, bind_tenant, fail_closed=True)
-        except Exception:
-            self._evict_and_close_conn(key, bind_conn)
-            raise
+        if not _is_journal_db_path(path):
+            try:
+                _setup_tenant_view(bind_conn, bind_tenant, fail_closed=True)
+            except Exception:
+                self._evict_and_close_conn(key, bind_conn)
+                raise
         return bind_conn
 
     def put(self, conn: AnyConnection) -> None:
@@ -697,16 +725,17 @@ class _ConnectionPool:
 
         # Reset tenant view/context before the connection becomes idle;
         # evict and close on failure so a stale tenant binding can never leak.
-        try:
-            _setup_tenant_view(conn, "default", fail_closed=True)
-        except Exception as reset_exc:
-            logger.error(
-                "db: tenant view reset failed during put for %s — evicting connection: %s",
-                reset_key[0],
-                reset_exc,
-            )
-            self._evict_and_close_conn(reset_key, conn)
-            return
+        if not _is_journal_db_path(reset_key[0]):
+            try:
+                _setup_tenant_view(conn, "default", fail_closed=True)
+            except Exception as reset_exc:
+                logger.error(
+                    "db: tenant view reset failed during put for %s — evicting connection: %s",
+                    reset_key[0],
+                    reset_exc,
+                )
+                self._evict_and_close_conn(reset_key, conn)
+                return
 
         with self._lock:
             if (
@@ -804,16 +833,19 @@ class _ConnectionPool:
                 return key in pool._pool
 
             def remove(self, key: tuple[str, int, str]) -> None:
-                if key not in pool._pool:
-                    raise ValueError(f"{key!r} not in pool LRU")
-                conn = pool._pool.pop(key)
-                conn_id = id(conn)
-                pool._conn_key.pop(conn_id, None)
-                pool._pooled_ids.discard(conn_id)
-                pool._migrated.discard((key[0], conn_id))
-                pool._depth.pop(key, None)
-                pool._inodes.pop(key, None)
-                pool._tenant_stack.pop(key, None)
+                with pool._lock:
+                    if key not in pool._pool:
+                        raise ValueError(f"{key!r} not in pool LRU")
+                    conn = pool._pool.pop(key)
+                    conn_id = id(conn)
+                    pool._conn_key.pop(conn_id, None)
+                    pool._pooled_ids.discard(conn_id)
+                    pool._migrated.discard((key[0], conn_id))
+                    pool._depth.pop(key, None)
+                    pool._inodes.pop(key, None)
+                    pool._tenant_stack.pop(key, None)
+                    pool._pop_active_tenant_locked((key[0], key[1]), key[2])
+                pool._optimize_and_close(conn, "_PoolLruView.remove")
 
         return _PoolLruView()
 
@@ -1096,8 +1128,9 @@ def open_db(
                         logger.info("saga recovery: recovered %d incomplete sagas", n)
                 except Exception:
                     pass  # non-fatal: saga_log table may not exist yet
-            t_id = tenant_id or "default"
-            _setup_tenant_view(conn, t_id)
+            if not _is_journal_db_path(path):
+                t_id = tenant_id or "default"
+                _setup_tenant_view(conn, t_id)
             yield conn
         except BaseException as exc:
             exc_info = exc
@@ -1145,8 +1178,14 @@ def open_db(
             conn.execute(f"PRAGMA busy_timeout = {int(timeout * 1000)};")
             conn.execute("PRAGMA foreign_keys=ON")
             conn.execute("PRAGMA wal_autocheckpoint=500")
-            conn.execute("PRAGMA cache_size=-65536")
+            conn.execute(f"PRAGMA cache_size={_resolve_cache_size()}")
+            conn.execute("PRAGMA analysis_limit=400")
             conn.execute("PRAGMA temp_store=MEMORY")
+            if not write and path.exists():
+                try:
+                    conn.execute("PRAGMA query_only=ON")
+                except sqlite3.OperationalError:
+                    pass
             try:
                 conn.execute("PRAGMA journal_mode = WAL")
             except sqlite3.OperationalError as e:
@@ -1162,15 +1201,18 @@ def open_db(
                     )
             if row_factory is not None:
                 conn.row_factory = row_factory
-            if path.name == "journal.db":
-                from infra.write_journal import _ensure_journal_schema_on_conn
+            skip_ddl = not write and path.exists() and path.stat().st_size > 0
+            if not skip_ddl:
+                if _is_journal_db_path(path):
+                    from infra.write_journal import _ensure_journal_schema_on_conn
 
-                _ensure_journal_schema_on_conn(conn)
-            else:
-                run_schema_setup(conn)
-                _maybe_checkpoint_on_startup(path)
-            t_id = tenant_id or "default"
-            _setup_tenant_view(conn, t_id)
+                    _ensure_journal_schema_on_conn(conn)
+                else:
+                    run_schema_setup(conn)
+                    _maybe_checkpoint_on_startup(path)
+            if not _is_journal_db_path(path):
+                t_id = tenant_id or "default"
+                _setup_tenant_view(conn, t_id)
             yield conn
         except BaseException as exc:
             exc_info = exc

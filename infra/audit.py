@@ -27,11 +27,14 @@ from __future__ import annotations
 import logging
 
 import atexit
+import fcntl
 import gzip
 import json
 import os
 import queue
 import shutil
+import stat
+import tempfile
 import threading
 import time
 from contextlib import contextmanager
@@ -481,17 +484,45 @@ def audit_queue_size() -> int:
     return _AUDIT_QUEUE.qsize()
 
 
+def _audit_lock_path(base_dir: Path) -> Path:
+    return base_dir / "audit_sink.jsonl.lock"
+
+
+def _open_audit_lock(lock_path: Path) -> int:
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+    except OSError:
+        pass
+    return fd
+
+
+def _non_clobbering_gz_path(candidate: Path, src_stat: os.stat_result) -> Path:
+    base_gz = candidate.with_name(candidate.name + ".gz")
+    if not base_gz.exists():
+        return base_gz
+    ts_ms = int(time.time() * 1000)
+    target = candidate.with_name(f"{candidate.name}.{ts_ms}-{src_stat.st_ino}.gz")
+    seq = 1
+    while target.exists():
+        target = candidate.with_name(f"{candidate.name}.{ts_ms}-{src_stat.st_ino}-{seq}.gz")
+        seq += 1
+    return target
+
+
 def compress_rotated_audit_sinks(
     target_dir: Optional[Path] = None,
     *,
     dry_run: bool = False,
+    max_archives: int = 20,
 ) -> dict[str, Any]:
     """Gzip-compress rotated ``audit_sink.jsonl.{1,2,...}`` archives (F-046).
 
-    Writes to a temporary ``.gz.tmp`` file, verifies the compressed stream
-    decompresses to the exact original byte length, atomically replaces the
-    ``.gz`` target, and removes the uncompressed archive only after
-    verification succeeds.
+    Coordinates with ``FileAuditSink._rotate()`` via a shared ``flock``,
+    rejects symlinks, writes temp files with owner-only permissions via
+    ``NamedTemporaryFile`` + ``fsync``, verifies the decompressed byte length
+    and source ``(st_dev, st_ino)`` before replacing/unlinking, and chooses
+    non-clobbering archive names so prior ``.gz`` history is never overwritten.
     """
     if target_dir is None:
         from infra.infrastructure import resolve_active_memory_dir
@@ -510,46 +541,137 @@ def compress_rotated_audit_sinks(
             "errors": errors,
         }
 
-    for candidate in sorted(base_dir.glob("audit_sink.jsonl.*")):
-        if candidate.name.endswith((".gz", ".tmp")) or not candidate.is_file():
-            continue
-        suffix = candidate.name[len("audit_sink.jsonl."):]
-        if not suffix.isdigit():
-            continue
-        src_size = candidate.stat().st_size
-        gz_path = candidate.with_name(candidate.name + ".gz")
-        if dry_run:
-            compressed.append(gz_path.name)
-            bytes_before += src_size
-            continue
-        tmp_path = candidate.with_name(candidate.name + ".gz.tmp")
-        try:
-            with open(candidate, "rb") as src_fh, gzip.open(tmp_path, "wb", compresslevel=6) as dst_fh:
-                shutil.copyfileobj(src_fh, dst_fh, length=1024 * 1024)
-            # Verify decompressed byte count matches before deleting source.
-            verified_bytes = 0
-            with gzip.open(tmp_path, "rb") as check_fh:
-                while True:
-                    chunk = check_fh.read(1024 * 1024)
-                    if not chunk:
-                        break
-                    verified_bytes += len(chunk)
-            if verified_bytes != src_size:
-                raise IOError(
-                    f"gzip size mismatch for {candidate.name}: expected {src_size}, got {verified_bytes}"
-                )
-            os.replace(str(tmp_path), str(gz_path))
-            gz_size = gz_path.stat().st_size
-            candidate.unlink()
-            compressed.append(gz_path.name)
-            bytes_before += src_size
-            bytes_after += gz_size
-        except Exception as exc:
-            errors.append(f"{candidate.name}: {exc}")
+    lock_fd: Optional[int] = None
+    try:
+        if not dry_run:
+            lock_fd = _open_audit_lock(_audit_lock_path(base_dir))
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+
+        for candidate in sorted(base_dir.glob("audit_sink.jsonl.*")):
+            if candidate.name.endswith((".gz", ".tmp", ".lock")):
+                continue
+            suffix = candidate.name[len("audit_sink.jsonl."):]
+            if not suffix.isdigit():
+                continue
             try:
-                tmp_path.unlink(missing_ok=True)
+                src_stat = os.lstat(candidate)
+            except OSError as exc:
+                errors.append(f"{candidate.name}: {exc}")
+                continue
+            if stat.S_ISLNK(src_stat.st_mode) or not stat.S_ISREG(src_stat.st_mode):
+                errors.append(f"{candidate.name}: refusing non-regular or symlink file")
+                continue
+
+            src_size = src_stat.st_size
+            gz_path = _non_clobbering_gz_path(candidate, src_stat)
+            if dry_run:
+                compressed.append(gz_path.name)
+                bytes_before += src_size
+                continue
+
+            tmp_path: Optional[Path] = None
+            try:
+                src_mode = (src_stat.st_mode & 0o600) or 0o600
+                open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                src_fd = os.open(str(candidate), open_flags)
+                fd_stat = os.fstat(src_fd)
+                if (fd_stat.st_dev, fd_stat.st_ino) != (src_stat.st_dev, src_stat.st_ino):
+                    os.close(src_fd)
+                    continue
+
+                tmp_fh = tempfile.NamedTemporaryFile(
+                    dir=str(base_dir),
+                    prefix=f".{candidate.name}.",
+                    suffix=".gz.tmp",
+                    delete=False,
+                )
+                tmp_path = Path(tmp_fh.name)
+                os.fchmod(tmp_fh.fileno(), src_mode)
+                with os.fdopen(src_fd, "rb") as src_fh, tmp_fh as raw_fh:
+                    with gzip.GzipFile(filename="", mode="wb", compresslevel=6, fileobj=raw_fh) as dst_fh:
+                        shutil.copyfileobj(src_fh, dst_fh, length=1024 * 1024)
+                    raw_fh.flush()
+                    os.fsync(raw_fh.fileno())
+
+                # Verify decompressed byte count matches before deleting source.
+                verified_bytes = 0
+                with gzip.open(tmp_path, "rb") as check_fh:
+                    while True:
+                        chunk = check_fh.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        verified_bytes += len(chunk)
+                if verified_bytes != src_size:
+                    raise IOError(
+                        f"gzip size mismatch for {candidate.name}: expected {src_size}, got {verified_bytes}"
+                    )
+
+                # Confirm candidate still refers to the exact file we compressed.
+                cur_stat = os.lstat(candidate)
+                if stat.S_ISLNK(cur_stat.st_mode) or (cur_stat.st_dev, cur_stat.st_ino) != (
+                    src_stat.st_dev,
+                    src_stat.st_ino,
+                ):
+                    raise IOError(f"source changed concurrently during compression: {candidate.name}")
+
+                # Re-check target right before replace so no existing archive is clobbered.
+                if gz_path.exists():
+                    gz_path = _non_clobbering_gz_path(candidate, src_stat)
+                os.replace(str(tmp_path), str(gz_path))
+                tmp_path = None
+                gz_size = gz_path.stat().st_size
+
+                # Best-effort directory fsync for rename durability.
+                try:
+                    dir_fd = os.open(str(base_dir), os.O_RDONLY)
+                    try:
+                        os.fsync(dir_fd)
+                    finally:
+                        os.close(dir_fd)
+                except OSError:
+                    pass
+
+                # Final inode verification immediately before unlink.
+                unlink_stat = os.lstat(candidate)
+                if not stat.S_ISLNK(unlink_stat.st_mode) and (
+                    unlink_stat.st_dev,
+                    unlink_stat.st_ino,
+                ) == (src_stat.st_dev, src_stat.st_ino):
+                    candidate.unlink()
+                compressed.append(gz_path.name)
+                bytes_before += src_size
+                bytes_after += gz_size
+            except Exception as exc:
+                errors.append(f"{candidate.name}: {exc}")
+                if tmp_path is not None:
+                    try:
+                        tmp_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+
+        # Bounded retention for overflow timestamped .gz archives.
+        if not dry_run and max_archives > 0:
+            gz_archives = sorted(
+                (p for p in base_dir.glob("audit_sink.jsonl.*.gz") if p.is_file() and not p.is_symlink()),
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )
+            for old_gz in gz_archives[max_archives:]:
+                try:
+                    old_gz.unlink(missing_ok=True)
+                except OSError:
+                    pass
+    finally:
+        if lock_fd is not None:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
             except OSError:
                 pass
+            try:
+                os.close(lock_fd)
+            except OSError:
+                pass
+
     return {
         "compressed": compressed,
         "bytes_before": bytes_before,

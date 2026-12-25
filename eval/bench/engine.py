@@ -46,15 +46,15 @@ DEFAULT_RESULTS_DIR = BENCH_ROOT / "results"
 def set_benchmark_env() -> None:
     """Set macOS-safe thread/fork environment variables without disabling integrity checks."""
     os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
-    os.environ["OMP_NUM_THREADS"] = "4"
+    os.environ["OMP_NUM_THREADS"] = "1"
     os.environ["OBJC_DISABLE_INITIALIZE_FORK_SAFETY"] = "YES"
     os.environ["TOKENIZERS_PARALLELISM"] = "false"
     try:
         import torch
 
-        torch.set_num_threads(4)
-    except Exception:
-        pass
+        torch.set_num_threads(1)
+    except Exception as exc:
+        logger.debug("torch.set_num_threads(1) skipped: %s", exc)
 
 
 def _is_abstention_case(question_id: str, category: str, expected: str | None) -> bool:
@@ -269,14 +269,20 @@ class BenchmarkHarness:
 
                 if is_abs:
                     # Honest abstention track: never auto-pass on missing substrings or recall@10.
-                    predicted_response = str(search_res.get("answer") or "")
-                    abs_score = score_abstention(
-                        predicted_response,
-                        non_compliance_signs=q.non_compliance_signs,
-                    )
-                    scores["abstention_accuracy"] = abs_score
-                    abstention_rows.append({"abstention_accuracy": abs_score})
-                    primary_score = abs_score
+                    # In retrieval-only runs without a generated answer, mark unjudged instead of scoring 0.0 blindly.
+                    raw_answer = search_res.get("answer")
+                    if raw_answer is None:
+                        scores["abstention_unjudged"] = 1.0
+                        abstention_rows.append({"unjudged": 1.0})
+                        primary_score = 0.0
+                    else:
+                        abs_score = score_abstention(
+                            str(raw_answer),
+                            non_compliance_signs=q.non_compliance_signs,
+                        )
+                        scores["abstention_accuracy"] = abs_score
+                        abstention_rows.append({"abstention_accuracy": abs_score})
+                        primary_score = abs_score
                 elif gold_ids:
                     # Pure retrieval track: NO solver prepends, NO question_type oracle branches.
                     r_metrics = compute_retrieval_metrics(retrieved_ids, gold_ids)
@@ -391,18 +397,21 @@ class BenchmarkHarness:
 
         abstention_metrics: dict[str, float] = {}
         if abstention_rows:
+            judged = [row["abstention_accuracy"] for row in abstention_rows if "abstention_accuracy" in row]
+            unjudged_cnt = sum(1 for row in abstention_rows if row.get("unjudged"))
             abstention_metrics["count"] = float(len(abstention_rows))
-            abstention_metrics["abstention_accuracy"] = round(
-                sum(row["abstention_accuracy"] for row in abstention_rows) / len(abstention_rows),
-                4,
-            )
+            abstention_metrics["unjudged_count"] = float(unjudged_cnt)
+            if judged:
+                abstention_metrics["abstention_accuracy"] = round(sum(judged) / len(judged), 4)
+            else:
+                abstention_metrics["status"] = 0.0  # retrieval-only: no generator answer available
 
         # QA metrics are intentionally unpopulated unless a pinned generator + judge runs.
         qa_metrics: dict[str, float] = {}
 
         macro_metrics: dict[str, float] = {}
         macro_metrics.update(retrieval_metrics)
-        if abstention_metrics:
+        if "abstention_accuracy" in abstention_metrics:
             macro_metrics["abstention_accuracy"] = abstention_metrics["abstention_accuracy"]
 
         category_metrics: dict[str, dict[str, float]] = {}

@@ -253,8 +253,8 @@ class LongMemEvalV2Adapter(BaseBenchmarkAdapter):
                     tid = traj.get("id")
                     if tid:
                         trajectories_by_id[tid] = traj
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.debug("Skipping unparseable trajectory line: %s", exc)
 
         # 4. Materialize sessions for evaluated questions
         needed_traj_ids: set[str] = set()

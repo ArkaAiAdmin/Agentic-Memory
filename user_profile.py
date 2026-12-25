@@ -11,11 +11,12 @@ from __future__ import annotations
 import logging
 logger = logging.getLogger(__name__)
 
+import copy
 import json
 import os
 import threading
 import time
-from collections import Counter
+from collections import Counter, OrderedDict
 from pathlib import Path
 
 from config import resolve_db_path
@@ -36,9 +37,22 @@ _ACCESS_WINDOW_DAYS = 90
 _MAX_PROFILE_SIZE = 50
 _RECENCY_HALF_LIFE_DAYS = 30  # days for exponential decay of access weight
 _PROFILE_CACHE_TTL_SEC = 60.0
+_PROFILE_CACHE_MAX = 256
 _profile_cache_lock = threading.Lock()
-_profile_cache: dict[tuple[str, int | None, int, int], tuple[float, dict]] = {}
+_profile_cache: OrderedDict[tuple[str, int | None, int, int, str], tuple[float, dict]] = (
+    OrderedDict()
+)
 _profile_write_epochs: dict[str, int] = {}
+
+
+def _resolve_profile_tenant(tenant_id: str | None = None) -> str:
+    try:
+        from infra.tenant_query import resolve_tenant_id
+
+        return resolve_tenant_id(None, tenant_id)
+    except Exception as exc:
+        logger.debug("user_profile tenant resolution fallback: %s", exc)
+        return tenant_id or "default"
 
 
 def invalidate_user_profile_cache(db_path: str | Path | None = None) -> None:
@@ -55,14 +69,30 @@ def invalidate_user_profile_cache(db_path: str | Path | None = None) -> None:
             _profile_cache.pop(k, None)
 
 
-def _profile_cache_key(db: str, window_days: int) -> tuple[str, int | None, int, int]:
+def _profile_cache_key(
+    db: str, window_days: int, tenant_id: str = "default"
+) -> tuple[str, int | None, int, int, str]:
     resolved = str(resolve_db_path(db))
     try:
         inode: int | None = os.stat(resolved).st_ino
     except OSError:
         inode = None
     epoch = _profile_write_epochs.get(resolved, 0)
-    return (resolved, inode, window_days, epoch)
+    return (resolved, inode, window_days, epoch, tenant_id)
+
+
+def _store_profile_cache(
+    cache_key: tuple[str, int | None, int, int, str], profile: dict
+) -> None:
+    """Store a defensive copy only if the write epoch has not advanced."""
+    resolved, _, _, expected_epoch, _ = cache_key
+    with _profile_cache_lock:
+        if _profile_write_epochs.get(resolved, 0) != expected_epoch:
+            return
+        _profile_cache[cache_key] = (time.monotonic(), copy.deepcopy(profile))
+        _profile_cache.move_to_end(cache_key)
+        while len(_profile_cache) > _PROFILE_CACHE_MAX:
+            _profile_cache.popitem(last=False)
 try:
     from config import get_config as _get_up_cfg
 
@@ -86,6 +116,7 @@ def record_access(
     category: str | None = None,
     tags: list[str] | None = None,
     db_path: str | None = None,
+    tenant_id: str | None = None,
 ) -> bool:
     """Record that a note was accessed by the user.
 
@@ -95,6 +126,7 @@ def record_access(
         category: note category (for topic tracking)
         tags: note tags (for topic tracking)
         db_path: optional path to memory.db
+        tenant_id: tenant namespace for multi-tenant isolation
 
     Returns:
         True if recorded successfully
@@ -115,6 +147,7 @@ def record_access(
         except ImportError:
             return False
     db = db_path if db_path is not None else str(local_mem / "memory.db")
+    eff_tenant = _resolve_profile_tenant(tenant_id)
 
     def _run_write(conn):
         conn.execute("""
@@ -124,14 +157,23 @@ def record_access(
                 source TEXT DEFAULT 'search',
                 category TEXT,
                 tags TEXT,
-                accessed_at REAL NOT NULL
+                accessed_at REAL NOT NULL,
+                tenant_id TEXT NOT NULL DEFAULT 'default'
             )
         """)
-        conn.execute(
-            "INSERT INTO user_profile_access_log (note_id, source, category, tags, accessed_at) "
-            "VALUES (?, ?, ?, ?, ?)",
-            (note_id, source, category, json.dumps(tags or []), time.time()),
-        )
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(user_profile_access_log)").fetchall()}
+        if "tenant_id" in cols:
+            conn.execute(
+                "INSERT INTO user_profile_access_log (note_id, source, category, tags, accessed_at, tenant_id) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (note_id, source, category, json.dumps(tags or []), time.time(), eff_tenant),
+            )
+        else:
+            conn.execute(
+                "INSERT INTO user_profile_access_log (note_id, source, category, tags, accessed_at) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (note_id, source, category, json.dumps(tags or []), time.time()),
+            )
 
     try:
         future = sqlite_write_queue.enqueue_transaction(Path(db), _run_write)
@@ -147,7 +189,9 @@ def record_access(
 
 
 def get_user_profile(
-    db_path: str | None = None, window_days: int = _ACCESS_WINDOW_DAYS
+    db_path: str | None = None,
+    window_days: int = _ACCESS_WINDOW_DAYS,
+    tenant_id: str | None = None,
 ) -> dict:
     """Build a user preference profile from access history.
 
@@ -175,28 +219,38 @@ def get_user_profile(
         except ImportError:
             return {"enabled": True, "error": "memory_common not found"}
     db = db_path if db_path is not None else str(local_mem / "memory.db")
+    eff_tenant = _resolve_profile_tenant(tenant_id)
 
     now_mono = time.monotonic()
     with _profile_cache_lock:
-        cache_key = _profile_cache_key(db, window_days)
+        cache_key = _profile_cache_key(db, window_days, eff_tenant)
         cached = _profile_cache.get(cache_key)
         if cached is not None and (now_mono - cached[0]) < _PROFILE_CACHE_TTL_SEC:
-            return dict(cached[1])
+            _profile_cache.move_to_end(cache_key)
+            return copy.deepcopy(cached[1])
 
     try:
         from infra.db import connection_pool
-        conn = connection_pool.get(db)
+        conn = connection_pool.get(db, tenant_id=eff_tenant)
         try:
             cutoff = time.time() - (window_days * 86400)
             try:
                 rows = conn.execute(
                     "SELECT note_id, category, tags, accessed_at "
-                    "FROM user_profile_access_log WHERE accessed_at > ?",
-                    (cutoff,),
+                    "FROM user_profile_access_log "
+                    "WHERE accessed_at > ? AND tenant_id = ?",
+                    (cutoff, eff_tenant),
                 ).fetchall()
             except Exception as _tbl_exc:
-                if "no such table" in str(_tbl_exc).lower():
+                err_msg = str(_tbl_exc).lower()
+                if "no such table" in err_msg:
                     rows = []
+                elif "no such column" in err_msg:
+                    rows = conn.execute(
+                        "SELECT note_id, category, tags, accessed_at "
+                        "FROM user_profile_access_log WHERE accessed_at > ?",
+                        (cutoff,),
+                    ).fetchall()
                 else:
                     raise
         finally:
@@ -211,9 +265,8 @@ def get_user_profile(
                 "total_accesses": 0,
                 "active_days": 0,
             }
-            with _profile_cache_lock:
-                _profile_cache[cache_key] = (time.monotonic(), empty_profile)
-            return dict(empty_profile)
+            _store_profile_cache(cache_key, empty_profile)
+            return copy.deepcopy(empty_profile)
 
         now = time.time()
         cat_scores: dict[str, float] = {}
@@ -246,9 +299,8 @@ def get_user_profile(
             "total_accesses": len(rows),
             "active_days": len(active_days),
         }
-        with _profile_cache_lock:
-            _profile_cache[cache_key] = (time.monotonic(), profile)
-        return dict(profile)
+        _store_profile_cache(cache_key, profile)
+        return copy.deepcopy(profile)
     except Exception as e:
         logger.warning("get_user_profile failed: %s", e)
         return {"enabled": True, "error": str(e)}

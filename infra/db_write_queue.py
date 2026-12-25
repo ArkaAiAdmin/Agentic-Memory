@@ -47,7 +47,7 @@ class _FastRow:
 
     def __getitem__(self, key: Any) -> Any:
         if isinstance(key, str):
-            idx = self._col_map.get(key)
+            idx = self._col_map.get(key.lower())
             if idx is None:
                 raise IndexError(f"No item with that key: {key}")
             return self._values[idx]
@@ -62,11 +62,12 @@ class _FastRow:
     def __len__(self) -> int:
         return len(self._values)
 
+    def __hash__(self) -> int:
+        return hash((self._cols, self._values))
+
     def __eq__(self, other: object) -> bool:
         if isinstance(other, _FastRow):
-            return self._values == other._values
-        if isinstance(other, tuple):
-            return self._values == other
+            return self._cols == other._cols and self._values == other._values
         return NotImplemented
 
     def __repr__(self) -> str:
@@ -223,7 +224,9 @@ class ProxyConnection:
         if self.row_factory and fetchall_data:
             if self.row_factory is sqlite3.Row and description:
                 cols = tuple(d[0] for d in description)
-                col_map = {name: i for i, name in enumerate(cols)}
+                col_map: dict[str, int] = {}
+                for i, name in enumerate(cols):
+                    col_map.setdefault(name.lower(), i)
                 fetchall_data = [_FastRow(cols, col_map, tuple(r)) for r in fetchall_data]
             else:
                 dummy = _DummyCursor(description)

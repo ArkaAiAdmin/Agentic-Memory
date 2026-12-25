@@ -33,9 +33,6 @@ def _ensure_colbert_schema(conn: Any) -> None:
         """
     )
     conn.execute(
-        "CREATE INDEX IF NOT EXISTS idx_ct_memory ON colbert_tokens(memory_id)"
-    )
-    conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_ct_chunk ON colbert_tokens(memory_id, chunk_id)"
     )
 

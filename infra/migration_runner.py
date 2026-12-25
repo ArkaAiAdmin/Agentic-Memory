@@ -673,6 +673,12 @@ def run_migrations(conn: AnyConnection, dry_run: bool = False) -> None:
                         "INSERT OR REPLACE INTO schema_version (id, version, checksums) VALUES (1, ?, ?)",
                         (target_version, json.dumps(checksums)),
                     )
+                try:
+                    from save.pipeline import clear_pragma_cache
+
+                    clear_pragma_cache()
+                except Exception as exc:
+                    logger.debug("clear_pragma_cache after run_migrations skipped: %s", exc)
 
             # Post-migration integrity audit: verify foreign key integrity
             try:
@@ -799,6 +805,12 @@ def migrate_down(conn: AnyConnection, target_version: int, dry_run: bool = False
                 "INSERT OR REPLACE INTO schema_version (id, version, checksums) VALUES (1, ?, ?)",
                 (target_version, json.dumps(checksums)),
             )
+        try:
+            from save.pipeline import clear_pragma_cache
+
+            clear_pragma_cache()
+        except Exception as exc:
+            logger.debug("clear_pragma_cache after migrate_down skipped: %s", exc)
     except Exception as e:
         logger.error("Down-migration failed: %s", e)
         raise
@@ -863,6 +875,7 @@ if __name__ == "__main__":
                 "UPDATE schema_version SET checksums = ? WHERE id = 1",
                 (json.dumps(checksums),),
             )
+            conn.commit()
             print(f"Repaired stored checksum for Migration {args.repair_checksum:03d} ({path.name}): {new_hash}")
         elif args.verify:
             mismatches = verify_checksums(conn)

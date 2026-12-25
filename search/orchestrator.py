@@ -503,7 +503,12 @@ def _rerank_results(
 
                 _display_scores = compute_display_scores(out, query, db_path, as_of=as_of, tenant_id=tenant_id)
                 out = answer_rerank(
-                    db, query, out, db_path=db_path, display_scores=_display_scores
+                    db,
+                    query,
+                    out,
+                    db_path=db_path,
+                    display_scores=_display_scores,
+                    tenant_id=tenant_id,
                 )
             except Exception as _ar_exc:
                 logger.debug("answer_rerank skipped: %s", _ar_exc)
@@ -1374,10 +1379,25 @@ def _conjoint_entity_phase(
     return results
 
 
+def _is_search_cache_enabled() -> bool:
+    """Return False when MEMORY_CACHE env var explicitly disables search caching."""
+    return os.environ.get("MEMORY_CACHE", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+_raw_cache_aliases: dict[str, str] = {}
+
+
 def clear_orchestrator_caches() -> None:
-    """Clear orchestrator db columns and UI-state IDF caches."""
+    """Clear orchestrator db columns, raw cache aliases, and UI-state IDF caches."""
     with _db_columns_cache_lock:
         _db_columns_cache.clear()
+    with _search_cache_lock:
+        _raw_cache_aliases.clear()
     _UISI_IDF_CACHE.clear()
 
 
@@ -1628,6 +1648,10 @@ def search_memories(
             _agent_id = _ctx_cache.agent_id
     except (ImportError, AttributeError) as ctx_exc:
         logger.debug("search_memories: agent_context unavailable for cache key: %s", ctx_exc)
+    _heuristic_solvers_flag = int(
+        os.environ.get("MEMORY_HEURISTIC_SOLVERS", "0").strip().lower() in ("1", "true", "yes")
+    )
+    _cache_enabled = _is_search_cache_enabled()
     _cache_suffix = (
         f":mode={mode}"
         + f":cat={category}"
@@ -1641,6 +1665,7 @@ def search_memories(
         + (f":tags={','.join(sorted(tags))}" if tags else "")
         + f":swm={int(shared_with_me)}"
         + f":uh={int(use_history)}"
+        + f":hs={_heuristic_solvers_flag}"
         + f":tid={effective_tenant}"
         + f":ns={_ns}:aid={_agent_id}"
     )
@@ -1663,19 +1688,46 @@ def search_memories(
         _current_inode = None
     from infra.cache import cache_touch
     _now_pre = time.time()
-    with _search_cache_lock:
-        if _raw_cache_key in _search_cache:
-            _ts_pre, _cached_pre = _search_cache[_raw_cache_key]
-            _cached_inode_pre = _cached_pre.get("_inode") if isinstance(_cached_pre, dict) else None
-            if _cached_inode_pre is not None and _current_inode is not None and _cached_inode_pre != _current_inode:
-                _search_cache.pop(_raw_cache_key)
-            elif not SEARCH_CACHE_TTL_ENABLED or _now_pre - _ts_pre <= SEARCH_CACHE_TTL:
-                cache_touch(_raw_cache_key)
-                _cached_pre = dict(_cached_pre)
-                _cached_pre["query_id"] = uuid.uuid4().hex
-                return _cached_pre
-            else:
-                _search_cache.pop(_raw_cache_key)
+    _drift_enforce_pre = (
+        mode not in ("fact_lookup", "fts")
+        and os.environ.get("MEMORY_FAIL_ON_INTEGRITY_DRIFT", "").strip().lower()
+        in ("1", "true", "yes")
+    )
+    if _cache_enabled and not skill_first:
+        _pre_hit: dict | None = None
+        with _search_cache_lock:
+            _alias_target = _raw_cache_aliases.get(_raw_cache_key)
+            _lookup_key = _alias_target if _alias_target is not None else _raw_cache_key
+            if _lookup_key in _search_cache:
+                _ts_pre, _cached_pre = _search_cache[_lookup_key]
+                _cached_inode_pre = _cached_pre.get("_inode") if isinstance(_cached_pre, dict) else None
+                if _cached_inode_pre is not None and (
+                    _current_inode is None or _cached_inode_pre != _current_inode
+                ):
+                    _search_cache.pop(_lookup_key, None)
+                    _raw_cache_aliases.pop(_raw_cache_key, None)
+                elif not SEARCH_CACHE_TTL_ENABLED or _now_pre - _ts_pre <= SEARCH_CACHE_TTL:
+                    cache_touch(_lookup_key)
+                    _pre_hit = dict(_cached_pre)
+                    _pre_hit["query_id"] = uuid.uuid4().hex
+                else:
+                    _search_cache.pop(_lookup_key, None)
+                    _raw_cache_aliases.pop(_raw_cache_key, None)
+            elif _alias_target is not None:
+                _raw_cache_aliases.pop(_raw_cache_key, None)
+        if _pre_hit is not None:
+            if _drift_enforce_pre:
+                try:
+                    from infra.config_drift import build_drift_report
+                    from infra.config_drift_policy import DriftEnforcementError, enforce
+
+                    _drift_report_pre = build_drift_report()
+                    enforce(_drift_report_pre, verb="search")
+                except DriftEnforcementError:
+                    raise
+                except Exception as _d_exc:
+                    logger.debug("pre-DB drift enforcement skipped: %s", _d_exc)
+            return _pre_hit
 
     db = None
     _entered_pipeline = False
@@ -1817,19 +1869,22 @@ def search_memories(
             + _cache_suffix
         )
         now = time.time()
-        with _search_cache_lock:
-            if cache_key in _search_cache:
-                ts, cached_result = _search_cache[cache_key]
-                _cached_inode = cached_result.get("_inode") if isinstance(cached_result, dict) else None
-                if _cached_inode is not None and _current_inode is not None and _cached_inode != _current_inode:
-                    _search_cache.pop(cache_key)
-                elif not SEARCH_CACHE_TTL_ENABLED or now - ts <= SEARCH_CACHE_TTL:
-                    cache_touch(cache_key)
-                    cached_result = dict(cached_result)
-                    cached_result["query_id"] = uuid.uuid4().hex
-                    return cached_result
-                else:
-                    _search_cache.pop(cache_key)
+        if _cache_enabled:
+            with _search_cache_lock:
+                if cache_key in _search_cache:
+                    ts, cached_result = _search_cache[cache_key]
+                    _cached_inode = cached_result.get("_inode") if isinstance(cached_result, dict) else None
+                    if _cached_inode is not None and (
+                        _current_inode is None or _cached_inode != _current_inode
+                    ):
+                        _search_cache.pop(cache_key, None)
+                    elif not SEARCH_CACHE_TTL_ENABLED or now - ts <= SEARCH_CACHE_TTL:
+                        cache_touch(cache_key)
+                        cached_result = dict(cached_result)
+                        cached_result["query_id"] = uuid.uuid4().hex
+                        return cached_result
+                    else:
+                        _search_cache.pop(cache_key, None)
         _entered_pipeline = True
     finally:
         if not _entered_pipeline:
@@ -2216,7 +2271,7 @@ def search_memories(
                 db, results, normalized_query, fts_query, db_path, _retrieval_limit, repo_filter, category=category or None,
                 chunk_hits_out=_fusion_chunk_hits,
                 embedding_weight_override=_fusion_emb_override,
-                tenant_id=tenant_id,
+                tenant_id=effective_tenant,
                 **({"project": _project_filter} if _project_filter else {}),
             )
             _record_phase_latency("search.hybrid_fusion", _t0)
@@ -2430,7 +2485,7 @@ def search_memories(
                     as_of=as_of,
                     budget=_search_budget,
                     use_history=use_history,
-                    tenant_id=tenant_id,
+                    tenant_id=effective_tenant,
                 )
             except Exception as _rerank_exc:
                 _phase_inc("search.rerank", _rerank_exc)
@@ -2580,7 +2635,7 @@ def search_memories(
                 safety_wiring=safety_wiring,
                 light=light,
                 as_of=as_of,
-                tenant_id=tenant_id,
+                tenant_id=effective_tenant,
                 category=category,
                 shared_with_me=shared_with_me,
                 db=db,
@@ -2807,8 +2862,13 @@ def search_memories(
             result["_inode"] = os.stat(str(db_path)).st_ino
         except OSError:
             pass
-        _cache_store_result(cache_key, result)
-        _cache_store_result(_raw_cache_key, result)
+        if _cache_enabled:
+            _cache_store_result(cache_key, result, db_path=db_path)
+            if _raw_cache_key != cache_key:
+                with _search_cache_lock:
+                    _raw_cache_aliases[_raw_cache_key] = cache_key
+                    while len(_raw_cache_aliases) > SEARCH_CACHE_MAX:
+                        _raw_cache_aliases.pop(next(iter(_raw_cache_aliases)))
         _phase_errs = _phase_counts()
         if _phase_errs.get("total_count"):
             result["phase_errors"] = _phase_errs

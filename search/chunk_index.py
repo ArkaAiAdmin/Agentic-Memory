@@ -141,7 +141,6 @@ CREATE TABLE IF NOT EXISTS memory_chunks (
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
     UNIQUE(parent_id, chunk_idx)
 );
-CREATE INDEX IF NOT EXISTS idx_memory_chunks_parent_id ON memory_chunks(parent_id);
 CREATE INDEX IF NOT EXISTS idx_memory_chunks_parent ON memory_chunks(parent_id, chunk_idx);
 CREATE VIRTUAL TABLE IF NOT EXISTS memory_chunks_fts USING fts5(
     content, parent_id, chunk_idx,

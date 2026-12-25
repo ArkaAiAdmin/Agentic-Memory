@@ -52,10 +52,10 @@ CREATE INDEX IF NOT EXISTS idx_user_profile_access_log_accessed_at
     ON user_profile_access_log(accessed_at);
 
 CREATE INDEX IF NOT EXISTS idx_st_vocab_covering
-    ON splade_tokens(vocab_id, memory_id, weight);
+    ON splade_tokens(tenant_id, vocab_id, memory_id, weight);
 
 CREATE INDEX IF NOT EXISTS idx_belief_assertions_status_conf
-    ON belief_assertions(belief_status, confidence DESC);
+    ON belief_assertions(tenant_id, belief_status, confidence DESC);
 
 CREATE INDEX IF NOT EXISTS idx_task_queue_pending_priority
     ON task_queue(priority DESC, created_at ASC)
@@ -65,7 +65,7 @@ CREATE INDEX IF NOT EXISTS idx_saga_log_saga_step_status
     ON saga_log(saga_id, step_idx, status);
 
 CREATE INDEX IF NOT EXISTS idx_memories_project
-    ON memories(json_extract(metadata, '$.project'))
+    ON memories(tenant_id, json_extract(metadata, '$.project'))
     WHERE deleted_at IS NULL;
 
 CREATE INDEX IF NOT EXISTS idx_memories_tenant_updated

@@ -55,12 +55,22 @@ def maxsim_score(query_vecs: list[list[float]], doc_vecs: list[list[float]]) -> 
 
         q_arr = np.asarray(query_vecs, dtype=np.float32)
         d_arr = np.asarray(doc_vecs, dtype=np.float32)
+        if q_arr.ndim != 2 or d_arr.ndim != 2 or q_arr.shape[1] == 0 or q_arr.shape[1] != d_arr.shape[1]:
+            logger.debug(
+                "maxsim_score: invalid shapes q=%s d=%s",
+                getattr(q_arr, "shape", None),
+                getattr(d_arr, "shape", None),
+            )
+            return 0.0
         q_norm = np.linalg.norm(q_arr, axis=1, keepdims=True)
         d_norm = np.linalg.norm(d_arr, axis=1, keepdims=True)
         q_unit = np.where(q_norm > 1e-9, q_arr / np.maximum(q_norm, 1e-9), 0.0)
         d_unit = np.where(d_norm > 1e-9, d_arr / np.maximum(d_norm, 1e-9), 0.0)
         sims = q_unit @ d_unit.T
         return float(np.maximum(0.0, sims.max(axis=1)).sum())
+    except (TypeError, ValueError) as exc:
+        logger.debug("maxsim_score: invalid vector input (%s)", exc)
+        return 0.0
     except ImportError:
         pass
     total = 0.0
@@ -122,7 +132,8 @@ def colbert_rerank(
         if not row:
             logger.debug("colbert_rerank: skip (colbert_tokens empty)")
             return candidates
-    except Exception:
+    except Exception as exc:
+        logger.debug("colbert_rerank: skip (%s)", exc)
         return candidates
 
     # Try to lazy-load the ColBERT model; skip gracefully if unavailable.

@@ -145,6 +145,7 @@ except ImportError:  # FLAVOR_A: optional dependency guard
 # Cache for PRAGMA table_info results (per db_path)
 _pragma_cache: dict[str, set] = {}
 _pragma_cache_inodes: dict[str, int] = {}
+_pragma_cache_schema_versions: dict[str, int] = {}
 _pragma_cache_lock = threading.Lock()
 
 
@@ -155,17 +156,36 @@ def _db_inode(db_path: Path | str) -> int:
         return 0
 
 
-def _invalidate_pragma_cache_if_replaced(db_path: Path | str) -> None:
-    """Drop cached PRAGMA table_info only when the DB file inode changes."""
+def _invalidate_pragma_cache_if_replaced(db_path: Path | str, conn: Any = None) -> None:
+    """Drop cached PRAGMA table_info when inode changes, file vanishes, or schema_version changes."""
     key = str(db_path)
     ino = _db_inode(key)
+    schema_ver: int | None = None
+    if conn is not None:
+        try:
+            row = conn.execute("PRAGMA schema_version").fetchone()
+            if row is not None:
+                schema_ver = int(row[0])
+        except Exception:
+            schema_ver = None
     with _pragma_cache_lock:
+        if ino == 0:
+            _pragma_cache.pop(key, None)
+            _pragma_cache_inodes.pop(key, None)
+            _pragma_cache_schema_versions.pop(key, None)
+            return
         prev = _pragma_cache_inodes.get(key)
-        if prev is not None and ino != 0 and prev != ino:
+        prev_ver = _pragma_cache_schema_versions.get(key)
+        if prev is not None and prev != ino:
             _pragma_cache.pop(key, None)
             _pragma_cache_inodes[key] = ino
-        elif prev is None and ino != 0:
+            _pragma_cache_schema_versions.pop(key, None)
+        elif prev is None:
             _pragma_cache_inodes[key] = ino
+        if schema_ver is not None:
+            if prev_ver is not None and prev_ver != schema_ver:
+                _pragma_cache.pop(key, None)
+            _pragma_cache_schema_versions[key] = schema_ver
 
 # Schema feature sets (B5 consolidation: one source of truth for what
 # the schema *can* do, not six copies of the same PRAGMA walk).
@@ -335,10 +355,11 @@ def _detect_schema_features(db_path: Path, conn: Optional[AnyConnection] = None)
 
 
 def clear_pragma_cache():
-    """Clear the PRAGMA table_info cache. Call when DB file is replaced."""
+    """Clear the PRAGMA table_info cache. Call when DB file is replaced or migrated."""
     with _pragma_cache_lock:
         _pragma_cache.clear()
         _pragma_cache_inodes.clear()
+        _pragma_cache_schema_versions.clear()
 
 
 # ---------------------------------------------------------------------------
@@ -368,6 +389,7 @@ def _ensure_db_exists(db_path: Path):
             return False
         with _pragma_cache_lock:
             _pragma_cache.pop(str(db_path), None)
+            _pragma_cache_schema_versions.pop(str(db_path), None)
             ino = _db_inode(db_path)
             if ino:
                 _pragma_cache_inodes[str(db_path)] = ino
@@ -2562,6 +2584,7 @@ def _save_memory_core(
                 conn = _acquire_db_connection(
                     db_path_obj, category, title_slug, _start_time
                 )
+            _invalidate_pragma_cache_if_replaced(db_path_obj, conn=conn)
         except Exception:
             _coordination_release_lock(_file_path_str, db_path_obj)
             _coordination_clear_activity(_file_path_str, tenant_id, db_path_obj)

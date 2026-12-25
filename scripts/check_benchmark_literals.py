@@ -39,12 +39,6 @@ _SKIP_DIRS = frozenset(
 _FORBIDDEN_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("rubric_prose", re.compile(r"is also acceptable", re.IGNORECASE)),
     (
-        "consolidated_id_boost",
-        re.compile(
-            r"""(?:doc_id|hit_id|mem_id|memory_id|mid|note_id)\s*\.\s*startswith\s*\(\s*["']consolidated_["']\s*\)"""
-        ),
-    ),
-    (
         "benchmark_dataset_literal",
         re.compile(
             r"in total do i spent|"
@@ -63,6 +57,22 @@ _FORBIDDEN_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "locomo_entity_literal",
         re.compile(r"\bCaroline\b"),
+    ),
+)
+
+# Patterns banned specifically inside search/ (and explicit --paths checks).
+_SEARCH_ONLY_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "consolidated_id_boost",
+        re.compile(
+            r"""\.startswith\s*\(\s*["']consolidated_["']\s*\)"""
+        ),
+    ),
+    (
+        "oracle_abs_branch",
+        re.compile(
+            r"""(?:q_type|question_type)\s*(?:\.\s*lower\s*\(\s*\))?\s*\.\s*endswith\s*\(\s*["'][-_]abs["']\s*\)"""
+        ),
     ),
 )
 
@@ -89,9 +99,12 @@ def scan_paths(paths: list[Path], base_dir: Path | None = None) -> list[str]:
             text = path.read_text(encoding="utf-8", errors="ignore")
         except OSError:
             continue
-        display = str(path.relative_to(base_dir)) if base_dir and path.is_relative_to(base_dir) else str(path)
+        in_repo_rel = path.relative_to(base_dir) if base_dir and path.is_relative_to(base_dir) else None
+        display = str(in_repo_rel) if in_repo_rel is not None else str(path)
+        apply_search_rules = in_repo_rel is None or (len(in_repo_rel.parts) > 0 and in_repo_rel.parts[0] == "search")
+        active_rules = _FORBIDDEN_RULES + (_SEARCH_ONLY_RULES if apply_search_rules else ())
         for lineno, line in enumerate(text.splitlines(), start=1):
-            for rule_name, pattern in _FORBIDDEN_RULES:
+            for rule_name, pattern in active_rules:
                 match = pattern.search(line)
                 if match:
                     violations.append(f"{display}:{lineno}: [{rule_name}] {match.group(0)!r}")

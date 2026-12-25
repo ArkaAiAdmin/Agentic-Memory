@@ -8,6 +8,7 @@ audit log (infra/config_drift_audit.py).
 
 from __future__ import annotations
 
+import fcntl
 import json
 import logging
 import os
@@ -57,13 +58,34 @@ class FileAuditSink:
                 logger.warning("file audit sink write failed: %s", exc)
 
     def _rotate(self) -> None:
-        for i in range(self.backups - 1, 0, -1):
-            src = f"{self.path}.{i}"
-            dst = f"{self.path}.{i + 1}"
-            if os.path.exists(src):
-                os.replace(src, dst)
-        if os.path.exists(self.path):
-            os.replace(self.path, f"{self.path}.1")
+        lock_path = f"{self.path}.lock"
+        lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            try:
+                os.fchmod(lock_fd, 0o600)
+            except OSError:
+                pass
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            for i in range(self.backups - 1, 0, -1):
+                src = f"{self.path}.{i}"
+                dst = f"{self.path}.{i + 1}"
+                if os.path.exists(src) and not os.path.islink(src):
+                    os.replace(src, dst)
+                src_gz = f"{self.path}.{i}.gz"
+                dst_gz = f"{self.path}.{i + 1}.gz"
+                if os.path.exists(src_gz) and not os.path.islink(src_gz):
+                    os.replace(src_gz, dst_gz)
+            if os.path.exists(self.path) and not os.path.islink(self.path):
+                os.replace(self.path, f"{self.path}.1")
+        finally:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                os.close(lock_fd)
+            except OSError:
+                pass
 
     def flush(self) -> None:
         # Line-buffered append; nothing buffered to flush.

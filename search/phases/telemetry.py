@@ -43,12 +43,25 @@ _PHASE_STATS_SAMPLE_RATE = min(
 
 _buffer_lock = threading.Lock()
 _flush_exec_lock = threading.Lock()
-_telemetry_ring: collections.deque[tuple[str, str, str, tuple[Any, ...]]] = collections.deque(
-    maxlen=_MAX_BUFFER_SIZE
+_telemetry_ring: collections.deque[tuple[str, str, int | None, str, tuple[Any, ...]]] = (
+    collections.deque(maxlen=_MAX_BUFFER_SIZE)
 )
 _flusher_started = False
 _flusher_thread: threading.Thread | None = None
 _flusher_stop = threading.Event()
+
+
+def _resolve_path_and_inode(db_path: str | Path) -> tuple[str, int | None]:
+    """Resolve filesystem path and capture st_ino to detect DB replacement."""
+    try:
+        resolved = str(Path(db_path).resolve())
+    except OSError:
+        resolved = str(db_path)
+    try:
+        inode: int | None = os.stat(resolved).st_ino
+    except OSError:
+        inode = None
+    return resolved, inode
 
 
 def _record_phase_latency(name: str, start_time: float) -> None:
@@ -89,8 +102,8 @@ def _infer_tenant_id(db: AnyConnection | None, tenant_id: str | None = None) -> 
         row = db.execute("SELECT tenant_id()").fetchone()
         if row and row[0]:
             return str(row[0])
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("telemetry _infer_tenant_id failed: %s", exc)
     return "default"
 
 
@@ -121,9 +134,22 @@ def _enqueue(kind: str, db_path: str, tenant_id: str, payload: tuple[Any, ...]) 
     """Push one telemetry record into the bounded ring (drops oldest on overflow)."""
     if not db_path:
         return
+    resolved_path, inode = _resolve_path_and_inode(db_path)
     _ensure_flusher_started()
     with _buffer_lock:
-        _telemetry_ring.append((kind, db_path, tenant_id or "default", payload))
+        _telemetry_ring.append((kind, resolved_path, inode, tenant_id or "default", payload))
+
+
+def _re_enqueue_front(items: list[tuple[str, str, int | None, str, tuple[Any, ...]]]) -> None:
+    """Re-queue transient SQLITE_BUSY events up to ring maxlen without overflowing."""
+    if not items:
+        return
+    with _buffer_lock:
+        available = _MAX_BUFFER_SIZE - len(_telemetry_ring)
+        if available <= 0:
+            return
+        to_restore = items[-available:]
+        _telemetry_ring.extendleft(reversed(to_restore))
 
 
 def get_buffered_count() -> int:
@@ -148,18 +174,18 @@ def enqueue_last_accessed(
 
 
 def flush_telemetry_buffer(db_path: str | Path | None = None) -> int:
-    """Drain buffered telemetry events in one transaction per ``(db_path, tenant_id)``.
+    """Drain buffered telemetry events in one transaction per ``(db_path, inode, tenant_id)``.
 
     Args:
         db_path: Optional filter to flush only events targeting this DB path.
             When ``None``, flushes all buffered DB paths.
 
     Returns:
-        Number of telemetry events drained and processed.
+        Number of telemetry events drained and persisted.
     """
     target_filter = str(Path(db_path).resolve()) if db_path else None
-    batch: list[tuple[str, str, str, tuple[Any, ...]]] = []
-    kept: list[tuple[str, str, str, tuple[Any, ...]]] = []
+    batch: list[tuple[str, str, int | None, str, tuple[Any, ...]]] = []
+    kept: list[tuple[str, str, int | None, str, tuple[Any, ...]]] = []
     with _buffer_lock:
         if not _telemetry_ring:
             return 0
@@ -168,11 +194,7 @@ def flush_telemetry_buffer(db_path: str | Path | None = None) -> int:
             if target_filter is None:
                 batch.append(item)
             else:
-                try:
-                    item_resolved = str(Path(item[1]).resolve())
-                except OSError:
-                    item_resolved = item[1]
-                if item_resolved == target_filter or item[1] == str(db_path):
+                if item[1] == target_filter or item[1] == str(db_path):
                     batch.append(item)
                 else:
                     kept.append(item)
@@ -182,41 +204,67 @@ def flush_telemetry_buffer(db_path: str | Path | None = None) -> int:
     if not batch:
         return 0
 
-    # Group by (db_path, tenant_id) to preserve strict tenant isolation and batch writes.
-    grouped: dict[tuple[str, str], list[tuple[str, tuple[Any, ...]]]] = {}
-    for kind, path_str, tenant_id, payload in batch:
-        grouped.setdefault((path_str, tenant_id), []).append((kind, payload))
+    # Group by (resolved_path, inode, tenant_id) to preserve strict tenant isolation
+    # and prevent stale hits from flushing into a recreated DB at the same path.
+    grouped: dict[
+        tuple[str, int | None, str],
+        list[tuple[str, str, int | None, str, tuple[Any, ...]]],
+    ] = {}
+    for entry in batch:
+        _, path_str, inode, tenant_id, _ = entry
+        grouped.setdefault((path_str, inode, tenant_id), []).append(entry)
 
     flushed = 0
+    retry_items: list[tuple[str, str, int | None, str, tuple[Any, ...]]] = []
     # Serialize flushes and use a dedicated short-lived connection per DB path
     # so the background daemon thread never shares a sqlite3.Connection with
     # connection_pool.clear() or another thread.
     with _flush_exec_lock:
-        for (path_str, tenant_id), events in grouped.items():
+        for (path_str, expected_inode, tenant_id), raw_entries in grouped.items():
             if not Path(path_str).exists():
                 continue
+            try:
+                current_inode: int | None = os.stat(path_str).st_ino
+            except OSError:
+                continue
+            if expected_inode is not None and current_inode != expected_inode:
+                logger.debug(
+                    "flush_telemetry_buffer skipped %s (inode changed %s -> %s)",
+                    path_str,
+                    expected_inode,
+                    current_inode,
+                )
+                continue
+            events = [(entry[0], entry[4]) for entry in raw_entries]
             conn: sqlite3.Connection | None = None
             try:
                 conn = sqlite3.connect(path_str, timeout=5.0)
                 conn.execute("PRAGMA busy_timeout = 5000")
-                conn.execute("PRAGMA journal_mode = WAL")
                 conn.create_function("tenant_id", 0, lambda _t=tenant_id: _t)
                 _flush_group(conn, tenant_id, events)
                 conn.commit()
                 flushed += len(events)
             except Exception as exc:
+                if conn is not None:
+                    try:
+                        conn.rollback()
+                    except Exception as rb_exc:
+                        logger.debug("flush_telemetry_buffer rollback failed: %s", rb_exc)
                 if isinstance(exc, sqlite3.OperationalError) and (
                     "locked" in str(exc).lower() or "busy" in str(exc).lower()
                 ):
-                    logger.debug("flush_telemetry_buffer skipped (busy/locked): %s", exc)
+                    logger.debug("flush_telemetry_buffer busy/locked; re-enqueueing %d events: %s", len(raw_entries), exc)
+                    retry_items.extend(raw_entries)
                 else:
                     logger.warning("flush_telemetry_buffer failed for %s: %s", path_str, exc)
             finally:
                 if conn is not None:
                     try:
                         conn.close()
-                    except Exception:
-                        pass
+                    except Exception as close_exc:
+                        logger.debug("flush_telemetry_buffer close failed: %s", close_exc)
+    if retry_items:
+        _re_enqueue_front(retry_items)
     return flushed
 
 
@@ -225,9 +273,12 @@ def _flush_group(
     tenant_id: str,
     events: list[tuple[str, tuple[Any, ...]]],
 ) -> None:
-    """Apply all grouped telemetry events inside the caller's single transaction."""
-    last_accessed_ids: set[str] = set()
-    latest_iso = ""
+    """Apply all grouped telemetry events inside the caller's single transaction.
+
+    Raises on failure so the caller rolls back atomically instead of committing
+    partial batches.
+    """
+    last_accessed_by_id: dict[str, str] = {}
     ctr_rows: list[tuple[Any, ...]] = []
     interaction_rows: list[tuple[Any, ...]] = []
     access_events: list[tuple[str, str]] = []
@@ -236,9 +287,10 @@ def _flush_group(
     for kind, payload in events:
         if kind == "last_accessed":
             ids_tuple, now_iso = payload
-            last_accessed_ids.update(ids_tuple)
-            if now_iso > latest_iso:
-                latest_iso = now_iso
+            for note_id in ids_tuple:
+                prev = last_accessed_by_id.get(note_id, "")
+                if now_iso > prev:
+                    last_accessed_by_id[note_id] = now_iso
         elif kind == "ctr_feedback":
             ctr_rows.append(payload)
         elif kind == "search_interaction":
@@ -248,16 +300,21 @@ def _flush_group(
         elif kind == "phase_stats":
             phase_rows.append(payload)
 
-    if last_accessed_ids:
+    if last_accessed_by_id:
         try:
             from save.pipeline import bump_memory_access_batch
 
-            bump_memory_access_batch(
-                db, sorted(last_accessed_ids), last_accessed=latest_iso, tenant_scoped=True
-            )
+            ids_by_iso: dict[str, list[str]] = {}
+            for note_id, iso_ts in last_accessed_by_id.items():
+                ids_by_iso.setdefault(iso_ts, []).append(note_id)
+            for iso_ts, ids in ids_by_iso.items():
+                bump_memory_access_batch(
+                    db, sorted(ids), last_accessed=iso_ts, tenant_scoped=True
+                )
         except Exception as e:
             _phase_inc("search.record_last_accessed", e)
             logger.debug("flush last_accessed failed: %s", e)
+            raise
 
     if ctr_rows:
         try:
@@ -273,6 +330,7 @@ def _flush_group(
         except Exception as e:
             _phase_inc("search.telemetry.ctr_feedback", e)
             logger.debug("flush ctr_feedback failed: %s", e)
+            raise
 
     if interaction_rows:
         try:
@@ -288,6 +346,7 @@ def _flush_group(
         except Exception as e:
             _phase_inc("search.telemetry.search_interaction", e)
             logger.debug("flush search_interaction failed: %s", e)
+            raise
 
     if access_events:
         try:
@@ -299,6 +358,7 @@ def _flush_group(
         except Exception as e:
             _phase_inc("search.telemetry.adaptive_retention", e)
             logger.debug("flush adaptive_retention failed: %s", e)
+            raise
 
     if phase_rows:
         try:
@@ -309,9 +369,18 @@ def _flush_group(
             )
         except Exception as e:
             logger.debug("flush search_phase_stats failed: %s", e)
+            raise
 
 
-atexit.register(flush_telemetry_buffer)
+def _shutdown_telemetry_flusher() -> None:
+    _flusher_stop.set()
+    t = _flusher_thread
+    if t is not None and t.is_alive() and t is not threading.current_thread():
+        t.join(timeout=1.0)
+    flush_telemetry_buffer()
+
+
+atexit.register(_shutdown_telemetry_flusher)
 
 
 def _record_search_telemetry(

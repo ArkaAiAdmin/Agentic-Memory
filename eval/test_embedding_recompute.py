@@ -74,18 +74,29 @@ class TestEmbeddingRecomputeConfig(unittest.TestCase):
         self.assertEqual(config, {})
 
     def test_check_and_rebuild_no_change(self):
-        from infra.embedding_recompute import check_and_rebuild, save_model_config
-
-        save_model_config(
-            {
-                "model": "BAAI/bge-base-en-v1.5",
-                "api_base": "local",
-                "dimensions": 768,
-            }
+        from infra.embedding_recompute import (
+            check_and_rebuild,
+            get_current_model_config,
+            save_model_config,
         )
+
+        current = get_current_model_config()
+        save_model_config(current)
         result = check_and_rebuild()
         self.assertFalse(result["changed"])
         self.assertFalse(result["rebuilt"])
+
+    def test_get_current_model_config_uses_loaded_model_id(self):
+        from infra.embedding_recompute import get_current_model_config
+
+        fake_model = mock.Mock()
+        fake_model.model_id = "minishlab/potion-base-8M"
+        fake_model.dim = 256
+        fake_es = mock.Mock(model=fake_model, _model_id="minishlab/potion-base-8M")
+        with mock.patch("infra.embedding_search.get_embedding_search", return_value=fake_es):
+            cfg = get_current_model_config()
+        self.assertEqual(cfg["model"], "minishlab/potion-base-8M")
+        self.assertEqual(cfg["dimensions"], 256)
 
     @mock.patch("subprocess.run")
     def test_check_and_rebuild_force(self, mock_run):

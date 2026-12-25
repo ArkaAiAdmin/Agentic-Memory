@@ -103,10 +103,10 @@ def resolve_candidate_contradictions(candidates: list[tuple], query: str = "") -
                                     old_item = list(annotated[prev_idx])
                                     if len(old_item) > 6:
                                         old_score = float(old_item[6]) if old_item[6] is not None else 0.0
-                                        old_item[6] = old_score * 0.5
+                                        old_item[6] = old_score * 0.5 if old_score >= 0 else old_score * 1.5
                                     annotated[prev_idx] = tuple(old_item)
                             else:
-                                score = score * 0.5
+                                score = score * 0.5 if score >= 0 else score * 1.5
                                 if len(item_list) > 6:
                                     item_list[6] = score
                 else:

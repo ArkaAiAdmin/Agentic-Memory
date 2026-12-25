@@ -490,6 +490,8 @@ class EmbeddingSearch:
                     model_id, rev_kw, _local_only
                 )
                 self.model = StaticModel.from_pretrained(local_path)
+                self.model.model_id = model_id
+                self._model_id = model_id
                 self.is_transformer = False
             elif backend == "sentence-transformers":
                 from sentence_transformers import SentenceTransformer
@@ -502,6 +504,8 @@ class EmbeddingSearch:
                     model_id, st_kwargs, _local_only
                 )
                 self.model.dim = self.model.get_embedding_dimension()
+                self.model.model_id = model_id
+                self._model_id = model_id
                 self.is_transformer = True
                 self._model_revision = model_id  # sentence-transformers: model_id is the authority
             elif backend == "transformers":
@@ -513,6 +517,8 @@ class EmbeddingSearch:
                     model_id, model_kwargs, _local_only
                 )
                 self.model = _TransformerModelWrapper(tokenizer, model)
+                self.model.model_id = model_id
+                self._model_id = model_id
                 self.is_transformer = True
                 self._model_revision = model_id  # transformers: model_id is the authority
             else:
@@ -525,6 +531,8 @@ class EmbeddingSearch:
                         model_id, rev_kw, _local_only
                     )
                     self.model = StaticModel.from_pretrained(local_path)
+                    self.model.model_id = model_id
+                    self._model_id = model_id
                     self.is_transformer = False
                 else:
                     try:
@@ -533,6 +541,8 @@ class EmbeddingSearch:
                             model_id, {}, _local_only
                         )
                         self.model.dim = self.model.get_embedding_dimension()
+                        self.model.model_id = model_id
+                        self._model_id = model_id
                         self.is_transformer = True
                         self._model_revision = model_id  # sentence-transformers path: model_id is the authority
                     except ImportError:
@@ -540,6 +550,8 @@ class EmbeddingSearch:
                             model_id, {}, _local_only
                         )
                         self.model = _TransformerModelWrapper(tokenizer, model)
+                        self.model.model_id = model_id
+                        self._model_id = model_id
                         self.is_transformer = True
                         self._model_revision = model_id  # transformers backstop: model_id is the authority
             if self.is_transformer and self.model is not None:
@@ -901,13 +913,35 @@ class EmbeddingSearch:
         # produce the same built_at; the BLOB length is the tiebreaker.)
         # Also reject the cache when the embedding model changed — the
         # persisted vectors are stale if model_id differs.
-        current_model_id = os.environ.get("MEMORY_EMBEDDING_MODEL_ID", MODEL_ID)
+        # Resolve active model_id from env override, loaded model, or config
+        # so model2vec/config deployments do not falsely drift against MODEL_ID.
+        current_model_id = os.environ.get("MEMORY_EMBEDDING_MODEL_ID")
+        if not current_model_id and self.model is not None:
+            current_model_id = (
+                getattr(self.model, "model_id", None)
+                or getattr(self.model, "model_name", None)
+            )
+        if not current_model_id:
+            current_model_id = getattr(self, "_model_id", None)
+        if not current_model_id:
+            try:
+                from infra._lazy_imports import get_config
+
+                cfg_model_id = getattr(get_config(), "embedding_model_id", None)
+                if cfg_model_id:
+                    current_model_id = str(cfg_model_id)
+            except Exception as cfg_exc:
+                logger.debug("_load_vec_index config model_id lookup failed: %s", cfg_exc)
+        if not current_model_id:
+            current_model_id = MODEL_ID
+
         cached = self._vec_index_cache.get(cache_key)
         if (
             cached is not None
             and cached[1]["built_at"] == built_at
             and cached[1]["blob_len"] == blob_len
             and cached[1].get("model_id") == stored_model_id
+            and (self.model is None or not stored_model_id or stored_model_id == current_model_id)
         ):
             return cached
 

@@ -174,7 +174,7 @@ def _extract_event_delta(query: str, candidates: list, as_of_dt: datetime | None
             arrival_dt = max(arrival_dates)
             delta_days = abs((arrival_dt - order_dt).days)
             if delta_days > 0:
-                return f"{delta_days} days (or {delta_days + 1} days including the last day)"
+                return f"{delta_days} days"
 
     # 1b. Multi-item duration sum for quoted items
     if "in total did i spend" in query.lower():

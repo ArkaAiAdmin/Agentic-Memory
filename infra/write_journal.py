@@ -456,14 +456,20 @@ def _enforce_journal_size_limit(
             pass
     if _journal_file_size(journal_path) > size_limit:
         try:
-            if not incremental_active:
-                _ensure_incremental_auto_vacuum(local_conn, allow_vacuum=False)
-            if local_conn.in_transaction:
-                local_conn.commit()
-            local_conn.execute("VACUUM")
-            local_conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-        except sqlite3.OperationalError as exc:
-            logger.warning("write_journal: VACUUM fallback failed: %s", exc)
+            fl_row = local_conn.execute("PRAGMA freelist_count").fetchone()
+            freelist_count = int(fl_row[0]) if fl_row else 0
+        except sqlite3.OperationalError:
+            freelist_count = 0
+        if deleted > 0 or freelist_count > 0:
+            try:
+                if not incremental_active:
+                    _ensure_incremental_auto_vacuum(local_conn, allow_vacuum=False)
+                if local_conn.in_transaction:
+                    local_conn.commit()
+                local_conn.execute("VACUUM")
+                local_conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            except sqlite3.OperationalError as exc:
+                logger.warning("write_journal: VACUUM fallback failed: %s", exc)
     if deleted:
         logger.info(
             "write_journal: pruned %d applied entries (size now %d bytes, limit %d)",

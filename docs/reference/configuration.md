@@ -117,9 +117,9 @@ Agentic Memory is configured via environment variables or `memory.toml`. (Schema
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `MEMORY_EMBEDDING_BACKEND` | `auto` | TOML: `embedding.backend=sentence-transformers` |
+| `MEMORY_EMBEDDING_BACKEND` | `auto` | TOML: `embedding.backend=model2vec` |
 | `MEMORY_LLM_EXTRACTION_IDLE_UNLOAD_SECONDS` | `600` | TOML: `llm_extraction.idle_unload_seconds=1800` |
-| `MEMORY_EMBEDDING_MODEL_ID` | `Potion-8M` | TOML: `embedding.model_id=BAAI/bge-base-en-v1.5` |
+| `MEMORY_EMBEDDING_MODEL_ID` | `Potion-8M` | TOML: `embedding.model_id=minishlab/potion-base-8M` |
 | `MEMORY_EMBEDDING_MODEL_REVISION` | `` |  |
 
 ## Auto-Save
@@ -475,9 +475,9 @@ rate_limit = 600                       # MEMORY_API_RATE_LIMIT — requests per 
 # "sentence-transformers" → SentenceTransformer
 # "transformers" → raw transformers/torch AutoModel + mean-pooling
 # "auto"        → detect from model_id string (current default behaviour)
-backend = "sentence-transformers"        # MEMORY_EMBEDDING_BACKEND
-model_id = "BAAI/bge-base-en-v1.5"      # MEMORY_EMBEDDING_MODEL_ID
-model_revision = "a5beb1e3e68b9ab74eb54cfd186867f64f240e1a"  # MEMORY_EMBEDDING_MODEL_REVISION — pinned SHA for reproducibility
+backend = "model2vec"                    # MEMORY_EMBEDDING_BACKEND
+model_id = "minishlab/potion-base-8M"    # MEMORY_EMBEDDING_MODEL_ID
+model_revision = ""                      # MEMORY_EMBEDDING_MODEL_REVISION — empty uses default branch for model2vec
 
 # ---------------------------------------------------------------------------
 # Config-drift enforcement policy (2026-07-09)

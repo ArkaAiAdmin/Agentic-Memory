@@ -30,7 +30,6 @@ CREATE INDEX IF NOT EXISTS idx_kg_edges_source ON kg_edges(source_id);
 CREATE INDEX IF NOT EXISTS idx_kg_entities_tenant ON kg_entities(tenant_id);
 CREATE INDEX IF NOT EXISTS idx_kg_facts_spo ON kg_facts(subject, predicate, object);
 CREATE INDEX IF NOT EXISTS idx_kg_facts_subject ON kg_facts(subject);
-CREATE INDEX IF NOT EXISTS idx_audit_log_tenant_id ON memory_audit_log(tenant_id);
 CREATE INDEX IF NOT EXISTS idx_memory_chunks_parent_id ON memory_chunks(parent_id);
 CREATE INDEX IF NOT EXISTS idx_ctr_query_id ON memory_ctr_feedback(query_id);
 CREATE INDEX IF NOT EXISTS idx_memory_embeddings_memory_id ON memory_embeddings(memory_id);

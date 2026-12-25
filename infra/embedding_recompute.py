@@ -28,26 +28,45 @@ def get_current_model_config() -> dict:
     """Get the current embedding model configuration."""
     try:
         # Try embedding_search module first (reads config + env vars)
+        from infra.config import get_config
         from infra.embedding_search import get_embedding_search, MODEL_ID
 
         es = get_embedding_search()
+        cfg = get_config()
+        configured_model_id = (
+            os.environ.get("MEMORY_EMBEDDING_MODEL_ID")
+            or getattr(cfg, "embedding_model_id", None)
+            or MODEL_ID
+        )
+        backend = (
+            os.environ.get("MEMORY_EMBEDDING_BACKEND")
+            or getattr(cfg, "embedding_backend", None)
+            or ""
+        ).lower()
+        default_dim = 256 if (backend == "model2vec" or "potion" in configured_model_id.lower()) else 768
         if es.model is not None:
+            model_id = (
+                os.environ.get("MEMORY_EMBEDDING_MODEL_ID")
+                or getattr(es.model, "model_id", None)
+                or getattr(es, "_model_id", None)
+                or configured_model_id
+            )
             return {
-                "model": MODEL_ID,
+                "model": model_id,
                 "api_base": "local",
-                "dimensions": getattr(es.model, "dim", 768),
+                "dimensions": getattr(es.model, "dim", default_dim),
             }
-        # Fallback: check if model is cached locally
-        from pathlib import Path
-        model_dir = Path.home() / ".cache" / "huggingface" / "hub"
-        bge_dirs = list(model_dir.glob("models--BAAI--bge-base-en-v1.5*"))
-        if bge_dirs:
-            return {
-                "model": "BAAI/bge-base-en-v1.5",
-                "api_base": "local",
-                "dimensions": 768,
-            }
-        return {"model": MODEL_ID, "api_base": "local", "dimensions": 768}
+        # Fallback: check if configured BGE model is cached locally
+        if configured_model_id == "BAAI/bge-base-en-v1.5":
+            model_dir = Path.home() / ".cache" / "huggingface" / "hub"
+            bge_dirs = list(model_dir.glob("models--BAAI--bge-base-en-v1.5*"))
+            if bge_dirs:
+                return {
+                    "model": "BAAI/bge-base-en-v1.5",
+                    "api_base": "local",
+                    "dimensions": 768,
+                }
+        return {"model": configured_model_id, "api_base": "local", "dimensions": default_dim}
     except Exception as e:
         logger.warning("get_current_model_config failed: %s", e)
         return {"model": "", "api_base": "", "dimensions": 0}

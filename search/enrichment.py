@@ -20,11 +20,13 @@ result envelope for downstream consumers.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
 import threading
 import time
+from collections import OrderedDict
 from typing import Any, Optional
 
 logger = logging.getLogger(__name__)
@@ -60,7 +62,9 @@ def _apply_post_rank_metadata(
     """
     if not items:
         return list(items)
-    _maps_key = (str(db_path), tenant_id)
+    from infra.db import get_include_global
+
+    _maps_key = (str(db_path), tenant_id, get_include_global())
     _memo_active = bool(getattr(_enrichment_maps_local, "active", False))
     _cached_maps = getattr(_enrichment_maps_local, "entry", None) if _memo_active else None
     try:
@@ -80,6 +84,8 @@ def _apply_post_rank_metadata(
         logger.warning("Enrichment metadata degraded to neutral (best-effort): %s", exc)
         concept_map, centrality_map, jaccard_map, temporal_priors = {}, {}, {}, {}
 
+    _concept_sig = _compute_concept_map_sig(concept_map) if concept_map else ""
+
     out = []
     for item in items:
         if not isinstance(item, dict):
@@ -87,7 +93,9 @@ def _apply_post_rank_metadata(
             out.append(item)
             continue
         new_item = dict(item)  # shallow copy: the original dict is never mutated
-        new_item["concept_boost"] = _concept_factor(new_item, query, concept_map)
+        new_item["concept_boost"] = _concept_factor(
+            new_item, query, concept_map, _map_sig=_concept_sig
+        )
         new_item["centrality_boost"] = _centrality_factor(new_item, centrality_map)
         new_item["jaccard_surprise"] = _jaccard_factor(item, query, jaccard_map)
         new_item["temporal_decay"] = _temporal_factor(item, as_of, temporal_priors)
@@ -228,19 +236,40 @@ def _load_jaccard_map(items: list, query: str) -> dict:
 
 # -- Per-item factor computations (mirror search.scoring exactly) ------------
 
-_concept_factor_cache: dict[tuple[str, str, int], float] = {}
+_CONCEPT_FACTOR_CACHE_MAX = 4096
+_concept_factor_lock = threading.Lock()
+_concept_factor_cache: OrderedDict[tuple[str, str, str], float] = OrderedDict()
 
 
-def _concept_factor(item: dict, query: str, concept_map: dict[str, set[int]]) -> float:
+def _compute_concept_map_sig(concept_map: dict[str, set[int]]) -> str:
+    """Compute a collision-resistant digest of concept_map once per call."""
+    hasher = hashlib.blake2b(digest_size=16)
+    for cid in sorted(concept_map):
+        ents = sorted(concept_map[cid])
+        hasher.update(str(cid).encode("utf-8", errors="replace"))
+        hasher.update(b"\0")
+        hasher.update(",".join(str(e) for e in ents).encode("ascii"))
+        hasher.update(b"\n")
+    return hasher.hexdigest()
+
+
+def _concept_factor(
+    item: dict,
+    query: str,
+    concept_map: dict[str, set[int]],
+    *,
+    _map_sig: str | None = None,
+) -> float:
     if not concept_map or not query:
         return 1.0
     note_id = item.get("id", "")
-    # Scope cache key by concept_map content signature to avoid cross-DB/cross-tenant hits.
-    map_sig = hash(tuple((cid, frozenset(ents)) for cid, ents in sorted(concept_map.items())))
-    cache_key = (note_id, query, map_sig)
-    cached = _concept_factor_cache.get(cache_key)
-    if cached is not None:
-        return cached
+    map_sig = _map_sig if _map_sig is not None else _compute_concept_map_sig(concept_map)
+    cache_key = (str(note_id), query, map_sig)
+    with _concept_factor_lock:
+        cached = _concept_factor_cache.get(cache_key)
+        if cached is not None:
+            _concept_factor_cache.move_to_end(cache_key)
+            return cached
     # M19 fix: use Unicode-aware regex to avoid dropping non-ASCII query tokens
     q_tokens = {
         t.lower() for t in re.findall(r"\b\w[\w\-]+\b", query.lower(), re.UNICODE) if len(t) >= 3
@@ -272,8 +301,11 @@ def _concept_factor(item: dict, query: str, concept_map: dict[str, set[int]]) ->
     # min(boosted, _MAX_BOOST * final_score), so for a positive score the
     # relative factor applied is min(boosted, _MAX_BOOST).
     result = min(boosted, _MAX_BOOST)
-    if len(_concept_factor_cache) < 4096:
+    with _concept_factor_lock:
         _concept_factor_cache[cache_key] = result
+        _concept_factor_cache.move_to_end(cache_key)
+        while len(_concept_factor_cache) > _CONCEPT_FACTOR_CACHE_MAX:
+            _concept_factor_cache.popitem(last=False)
     return result
 
 

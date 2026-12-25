@@ -31,6 +31,10 @@ _TORCH_AVAILABLE = False
 try:
     import torch
     _TORCH_AVAILABLE = hasattr(torch, "Tensor") and hasattr(torch, "relu")
+except ImportError as _torch_exc:
+    import types
+    torch = types.ModuleType("torch")  # placeholder; encode will fail fast via _splade_import_error
+    logging.getLogger(__name__).debug("optional torch unavailable for SPLADE: %s", _torch_exc)
 except Exception as _torch_exc:
     import types
     torch = types.ModuleType("torch")  # placeholder; encode will fail fast via _splade_import_error
@@ -109,29 +113,31 @@ def _get_splade_model():
     """
     global _splade_model, _splade_tokenizer, _splade_load_attempted, _splade_import_error
     global _splade_failure_count, _splade_cooldown_until
-    if _splade_import_error:
-        return None, None
-    if _splade_load_attempted and _splade_model is not None:
-        return _splade_model, _splade_tokenizer
+    with _splade_lock:
+        if _splade_import_error:
+            return None, None
+        if _splade_load_attempted and _splade_model is not None:
+            return _splade_model, _splade_tokenizer
 
-    is_testing = (
-        "pytest" in sys.modules
-        or "unittest" in sys.modules
-        or "PYTEST_CURRENT_TEST" in os.environ
-    )
-    if is_testing and os.environ.get("MEMORY_TEST_SPLADE") != "1":
-        _splade_load_attempted = True
-        return None, None
-    if _splade_load_attempted and not _splade_retry_enabled():
-        return _splade_model, _splade_tokenizer
-    if _splade_cooldown_until > 0.0 and time.monotonic() < _splade_cooldown_until:
-        return None, None
-    if _splade_load_attempted and _splade_failure_count >= _splade_max_failures:
-        if _splade_retry_enabled():
-            _splade_failure_count = 0
-            _splade_load_attempted = False
-            _splade_cooldown_until = 0.0
-        return _splade_model, _splade_tokenizer
+        is_testing = (
+            "pytest" in sys.modules
+            or "unittest" in sys.modules
+            or "PYTEST_CURRENT_TEST" in os.environ
+        )
+        if is_testing and os.environ.get("MEMORY_TEST_SPLADE") != "1":
+            _splade_load_attempted = True
+            return None, None
+        if _splade_load_attempted and not _splade_retry_enabled():
+            return _splade_model, _splade_tokenizer
+        if _splade_cooldown_until > 0.0 and time.monotonic() < _splade_cooldown_until:
+            return None, None
+        if _splade_load_attempted and _splade_failure_count >= _splade_max_failures:
+            if _splade_retry_enabled():
+                _splade_failure_count = 0
+                _splade_load_attempted = False
+                _splade_cooldown_until = 0.0
+            else:
+                return _splade_model, _splade_tokenizer
 
     # Download OUTSIDE the lock to avoid holding it during network I/O.
     model_name = os.environ.get("MEMORY_SPLADE_MODEL", _DEFAULT_MODEL)
@@ -148,24 +154,27 @@ def _get_splade_model():
         loaded_model = mdl
         loaded_tokenizer = tok
     except ImportError as e:
-        _splade_import_error = True
-        _splade_load_attempted = True
+        with _splade_lock:
+            _splade_import_error = True
+            _splade_load_attempted = True
         logger.info("SPLADE optional dependencies unavailable (%s); caching ImportError permanently", e)
         return None, None
     except Exception as e:
-        _splade_failure_count += 1
+        with _splade_lock:
+            _splade_failure_count += 1
+            attempt = _splade_failure_count
+            if _splade_failure_count >= _splade_max_failures:
+                if _splade_retry_enabled():
+                    backoff_s = _splade_backoff_seconds()
+                    _splade_cooldown_until = time.monotonic() + backoff_s if backoff_s > 0 else 0.0
+                    _splade_load_attempted = False
+                    _splade_failure_count = 0
+                else:
+                    _splade_load_attempted = True
         logger.warning(
             "Failed to load SPLADE model %s (attempt %d/%d): %s",
-            model_name, _splade_failure_count, _splade_max_failures, e,
+            model_name, attempt, _splade_max_failures, e,
         )
-        if _splade_failure_count >= _splade_max_failures:
-            if _splade_retry_enabled():
-                backoff_s = _splade_backoff_seconds()
-                _splade_cooldown_until = time.monotonic() + backoff_s if backoff_s > 0 else 0.0
-                _splade_load_attempted = False
-                _splade_failure_count = 0
-            else:
-                _splade_load_attempted = True
         return None, None
 
     # Assign INSIDE the lock (brief — just pointer writes).
@@ -175,8 +184,9 @@ def _get_splade_model():
         _splade_load_attempted = True
         _splade_failure_count = 0
         _splade_cooldown_until = 0.0
+        result = (_splade_model, _splade_tokenizer)
     logger.info("SPLADE model loaded (vocab=%d, device=%s)", loaded_tokenizer.vocab_size, device)
-    return _splade_model, _splade_tokenizer
+    return result
 
 
 _TOKEN_RE = re.compile(r"[a-z0-9]+")

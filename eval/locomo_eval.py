@@ -283,13 +283,29 @@ def build_or_load_db(
     ).hexdigest()[:24]
     keyed_cache_path = cache_db_path.with_name(f"{cache_db_path.stem}_{key_digest}.db")
 
+    expected_sessions = sum(
+        1
+        for sample in data
+        for k, v in sample.get("conversation", {}).items()
+        if k.startswith("session_")
+        and not k.endswith("_date_time")
+        and not k.endswith("_observation")
+        and not k.endswith("_summary")
+        and isinstance(v, list)
+    )
     if use_cache_db and not conversation_filter and keyed_cache_path.exists() and not rebuild:
         try:
             with open_db(keyed_cache_path, pooled=False) as chk_conn:
                 cnt = chk_conn.execute("SELECT count(*) FROM memories WHERE deleted_at IS NULL").fetchone()
-                if cnt and cnt[0] > 0:
+                if cnt and expected_sessions > 0 and cnt[0] == expected_sessions:
                     print(f"✓ Using cached LoCoMo database ({cnt[0]} sessions): {keyed_cache_path}", flush=True)
                     return keyed_cache_path, False, 0.0
+                if cnt:
+                    logger.warning(
+                        "Cached LoCoMo DB row count mismatch (%d != %d), rebuilding",
+                        cnt[0],
+                        expected_sessions,
+                    )
         except Exception as exc:
             logger.debug("Cache validation failed, will rebuild: %s", exc)
 

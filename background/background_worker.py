@@ -1345,6 +1345,9 @@ def run_worker(
 
     import threading as _threading
 
+    if not _shutdown:
+        _wakeup_event.clear()
+
     logger.info(
         "worker: starting (db=%s, interval=%ds, once=%s, drain=%s, "
         "max_tasks=%d, n_workers=%d)",
@@ -1464,13 +1467,38 @@ def run_worker(
             )
             return
         else:
+            def _db_watch_signature(target_db: Path) -> tuple[tuple[int, int], ...]:
+                watch_paths = (
+                    target_db,
+                    target_db.with_name(f"{target_db.name}-wal"),
+                    target_db.with_name("journal.db"),
+                    target_db.with_name("journal.db-wal"),
+                )
+                sig: list[tuple[int, int]] = []
+                for wp in watch_paths:
+                    try:
+                        st = wp.stat()
+                        sig.append((st.st_mtime_ns, st.st_size))
+                    except OSError:
+                        sig.append((0, 0))
+                return tuple(sig)
+
             batch_size = _get_effective_batch_size()
             base_poll_s = max(float(interval), 1.0)
-            max_poll_s = max(
-                base_poll_s,
-                float(os.environ.get("MEMORY_WORKER_IDLE_MAX_INTERVAL", "30")),
-            )
+            raw_max_idle = os.environ.get("MEMORY_WORKER_IDLE_MAX_INTERVAL", "5").strip()
+            try:
+                parsed_max_idle = float(raw_max_idle) if raw_max_idle else 5.0
+                if parsed_max_idle <= 0:
+                    parsed_max_idle = 5.0
+            except ValueError:
+                logger.warning(
+                    "worker: invalid MEMORY_WORKER_IDLE_MAX_INTERVAL=%r; using 5.0s",
+                    raw_max_idle,
+                )
+                parsed_max_idle = 5.0
+            max_poll_s = max(1.0, min(parsed_max_idle, max(base_poll_s, 5.0)) if not os.environ.get("MEMORY_WORKER_IDLE_MAX_INTERVAL") else parsed_max_idle)
             idle_poll_s = base_poll_s
+            last_sig = _db_watch_signature(Path(db_path))
             while not _shutdown:
                 batch_processed = 0
                 while batch_processed < batch_size:
@@ -1487,21 +1515,42 @@ def run_worker(
                     break
                 if batch_processed > 0:
                     idle_poll_s = base_poll_s
+                    last_sig = _db_watch_signature(Path(db_path))
                 else:
-                    # P-019: adaptive event-backed sleep avoids 1s idle checkouts/commits.
+                    # Wait in 1s metadata-only slices so cross-process writes
+                    # (memory.db / journal.db) wake the worker within ~1s without
+                    # checking out SQLite connections while idle, and unclaimable
+                    # pending rows cannot tight-spin at 100% CPU.
+                    remaining = idle_poll_s
+                    woke_by_fs = False
+                    while remaining > 0 and not _shutdown:
+                        step = min(1.0, remaining)
+                        if _wakeup_event.wait(timeout=step):
+                            break
+                        remaining -= step
+                        cur_sig = _db_watch_signature(Path(db_path))
+                        if cur_sig != last_sig:
+                            last_sig = cur_sig
+                            woke_by_fs = True
+                            break
+                    if _shutdown:
+                        break
+                    if woke_by_fs:
+                        idle_poll_s = base_poll_s
+                        continue
                     try:
                         check_conn = _worker_conn(db_path)
                         try:
                             if _check_high_priority_pending(check_conn):
-                                idle_poll_s = base_poll_s
-                                continue
+                                idle_poll_s = min(idle_poll_s, max(base_poll_s, 1.0))
+                            else:
+                                idle_poll_s = min(idle_poll_s * 2.0, max_poll_s)
                         finally:
                             from infra.db import safe_close_db
                             safe_close_db(check_conn, should_commit=False)
                     except Exception:
-                        pass
-                    _wakeup_event.wait(timeout=idle_poll_s)
-                    idle_poll_s = min(idle_poll_s * 2.0, max_poll_s)
+                        idle_poll_s = min(idle_poll_s * 2.0, max_poll_s)
+                    last_sig = _db_watch_signature(Path(db_path))
     finally:
         if _use_proc_sigalrm:
             _proc_sig.alarm(0)
