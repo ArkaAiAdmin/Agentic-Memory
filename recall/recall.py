@@ -22,6 +22,8 @@ __all__ = ["recall_context", "format_briefing", "session_recap"]
 
 import json
 import logging
+import threading
+from collections import OrderedDict
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from typing import Optional
@@ -133,7 +135,7 @@ def recall_context(
                 sections["profile"] = profile
 
         # Count total memories
-        total = _count_memories(conn)
+        total = _count_memories(conn, db_path=db_path_resolved)
 
         # Build result
         result = {
@@ -535,20 +537,21 @@ def _fetch_relevant(
         # contention it would otherwise stall recall for the full default
         # 15s wait. Bound it to 0.5s so recall stays fast and SR is simply
         # skipped when another writer is active.
-        try:
-            from spaced_repetition import SpacedRepetition
-
-            sr = SpacedRepetition(db_path, session_timeout=0.5)
+        nids = [str(nid) for item in items if (nid := item.get("id"))]
+        if nids:
             try:
-                if items:
-                    for item in items:
-                        nid = item.get("id")
-                        if nid:
-                            sr.record_success(str(nid))
-            finally:
-                sr.close()
-        except Exception:
-            pass
+                from spaced_repetition import SpacedRepetition
+
+                sr = SpacedRepetition(db_path, session_timeout=0.5)
+                try:
+                    if len(nids) == 1:
+                        sr.record_success(nids[0])
+                    else:
+                        sr.record_success_batch(nids)
+                finally:
+                    sr.close()
+            except Exception:
+                pass
         return items
     except Exception as e:
         logger.debug("search_memories failed for recall: %s", e)
@@ -574,12 +577,89 @@ def _fetch_user_profile(db_path: str | None = None) -> Optional[dict]:
         return None
 
 
-def _count_memories(conn: AnyConnection) -> int:
-    """Count total active memories (excluding auto-saved tool logs)."""
+_COUNT_MEMORIES_CACHE_MAX = 256
+_COUNT_MEMORIES_CACHE_LOCK = threading.Lock()
+_COUNT_MEMORIES_GEN = 0
+_COUNT_MEMORIES_CACHE: OrderedDict[
+    tuple[str, int, str, bool],
+    tuple[tuple[int, int, int, bytes, int, int, bytes], int, int],
+] = OrderedDict()
+
+
+def clear_count_memories_cache() -> None:
+    """Clear the cached counts maintained by ``_count_memories``."""
+    global _COUNT_MEMORIES_GEN
+    with _COUNT_MEMORIES_CACHE_LOCK:
+        _COUNT_MEMORIES_GEN += 1
+        _COUNT_MEMORIES_CACHE.clear()
+
+
+def _count_memories(conn: AnyConnection, db_path: str | Path | None = None) -> int:
+    """Count total active memories (excluding auto-saved tool logs).
+
+    Caches per ``(resolved_db_path, st_ino, tenant_id, include_global)`` and
+    validates against both on-disk DB/WAL change signatures and SQLite
+    ``PRAGMA data_version`` so same-connection writes, cross-connection
+    commits, rollbacks, DB replacements, and tenant switches invalidate
+    immediately without returning stale counts.
+    """
+    from infra.db import get_include_global
+    from infra.db_cache_guard import (
+        db_cache_guard_signature,
+        resolve_effective_tenant,
+    )
+
+    guard_before = db_cache_guard_signature(conn, db_path)
+    cache_key: tuple[str, int, str, bool] | None = None
+    dv_before = -1
+    gen = 0
+    if guard_before is not None:
+        resolved_db, disk_sig, _tc_before = guard_before
+        tenant_id = resolve_effective_tenant(conn)
+        include_global = get_include_global()
+        try:
+            dv_row = conn.execute("PRAGMA data_version").fetchone()
+            dv_before = int(dv_row[0]) if dv_row is not None else -1
+        except Exception:
+            dv_before = -1
+        cache_key = (resolved_db, disk_sig[0], tenant_id, include_global)
+        if dv_before >= 0:
+            with _COUNT_MEMORIES_CACHE_LOCK:
+                gen = _COUNT_MEMORIES_GEN
+                entry = _COUNT_MEMORIES_CACHE.get(cache_key)
+                if entry is not None and entry[0] == disk_sig and entry[1] == dv_before:
+                    _COUNT_MEMORIES_CACHE.move_to_end(cache_key)
+                    return entry[2]
+
     row = conn.execute(
         "SELECT COUNT(*) FROM memories WHERE deleted_at IS NULL AND source_file NOT LIKE 'sessions/auto-%'"
     ).fetchone()
-    return row[0] if row else 0
+    count = int(row[0]) if row else 0
+
+    if cache_key is not None and guard_before is not None and dv_before >= 0:
+        guard_after = db_cache_guard_signature(conn, db_path)
+        if (
+            guard_after is not None
+            and guard_after[1] == guard_before[1]
+            and guard_after[2] == guard_before[2]
+        ):
+            try:
+                dv_after_row = conn.execute("PRAGMA data_version").fetchone()
+                dv_after = int(dv_after_row[0]) if dv_after_row is not None else -1
+            except Exception:
+                dv_after = -1
+            if dv_after == dv_before:
+                with _COUNT_MEMORIES_CACHE_LOCK:
+                    if _COUNT_MEMORIES_GEN == gen:
+                        _COUNT_MEMORIES_CACHE[cache_key] = (
+                            guard_before[1],
+                            dv_before,
+                            count,
+                        )
+                        _COUNT_MEMORIES_CACHE.move_to_end(cache_key)
+                        while len(_COUNT_MEMORIES_CACHE) > _COUNT_MEMORIES_CACHE_MAX:
+                            _COUNT_MEMORIES_CACHE.popitem(last=False)
+    return count
 
 
 # ---------------------------------------------------------------------------
