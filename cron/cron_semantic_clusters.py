@@ -77,24 +77,116 @@ def _load_embeddings(conn) -> dict[str, bytes]:
 def _cluster_embeddings(
     memory_ids: list[str], blobs: list[bytes], eps: float, min_samples: int
 ) -> dict[str, str]:
-    """Run DBSCAN with cosine distance, return {memory_id: cluster_id_string}.
+    """Run DBSCAN-equivalent cosine-distance clustering in pure NumPy.
 
-    Returns only non-noise assignments. Noise points (label -1) are
-    excluded.
+    Computes cosine similarity in bounded chunks so memory stays O(chunk * N)
+    (~32 MB max buffer) instead of allocating an N x N dense matrix (3.6 GB at
+    30k vectors, 10 GB at 50k), and requires zero ``sklearn`` dependency.
+
+    Returns only non-noise assignments (``{memory_id: "c-N"}``).
     """
     import numpy as np
-    from sklearn.cluster import DBSCAN
-    from sklearn.metrics.pairwise import cosine_distances
 
-    vectors = np.array([np.frombuffer(b, dtype=np.float32) for b in blobs])
-    dist_matrix = cosine_distances(vectors)
-    clustering = DBSCAN(eps=eps, min_samples=min_samples, metric="precomputed")
-    labels = clustering.fit_predict(dist_matrix)
+    n = len(memory_ids)
+    if n == 0 or n < min_samples:
+        return {}
 
+    # Use float64 dot products when eps < 1e-5 so float32 rounding (e.g.
+    # [1, 1, 1] -> 0.99999994) never drops identical/collinear pairs at eps==0.0.
+    use_f64 = eps < 1e-5
+    calc_dtype = np.float64 if use_f64 else np.float32
+    vectors = np.stack([np.frombuffer(b, dtype=np.float32) for b in blobs]).astype(
+        calc_dtype, copy=False
+    )
+    norms = np.linalg.norm(vectors, axis=1, keepdims=True)
+    zero_mask = (norms[:, 0] == 0.0)
+    safe_norms = np.where(norms == 0.0, 1.0, norms)
+    unit_vecs = vectors / safe_norms
+    unit_vecs_t = np.ascontiguousarray(unit_vecs.T)
+
+    # cosine_distance = 1 - cosine_sim <= eps  <==>  cosine_sim >= 1 - eps
+    # Small 1e-12 slack in float64 absorbs unit-norm rounding (~1e-15).
+    threshold = calc_dtype(1.0 - eps - (1e-12 if use_f64 else 0.0))
+    elem_bytes = 8 if use_f64 else 4
+    # Keep temporary similarity matrix <= 32 MB
+    target_bytes = 32 * 1024 * 1024
+    chunk_size = max(32, min(512, target_bytes // max(n * elem_bytes, 1)))
+    has_zero = bool(zero_mask.any())
+
+    # Pass 1: identify core points (at least min_samples neighbors incl. self)
+    is_core = np.zeros(n, dtype=bool)
+    for start in range(0, n, chunk_size):
+        end = min(start + chunk_size, n)
+        sims = unit_vecs[start:end] @ unit_vecs_t
+        # Zero-norm vectors have distance 1.0 from everything else, 0.0 from self.
+        # Mask before count_nonzero so eps >= 1.0 never inflates non-zero counts.
+        if has_zero:
+            sims[:, zero_mask] = -2.0
+        # Force exact self-similarity to 1.0 so rounding never drops self.
+        sims[np.arange(end - start), np.arange(start, end)] = 1.0
+        counts = np.count_nonzero(sims >= threshold, axis=1)
+        if has_zero:
+            for offset in range(end - start):
+                if zero_mask[start + offset]:
+                    counts[offset] = 1
+        is_core[start:end] = counts >= min_samples
+
+    core_indices = np.flatnonzero(is_core)
+    if core_indices.size == 0:
+        return {}
+
+    # Union-Find over nodes (used only for core-to-core merges)
+    parent = list(range(n))
+
+    def _find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def _union(a: int, b: int) -> None:
+        ra = _find(a)
+        rb = _find(b)
+        if ra == rb:
+            return
+        if ra < rb:
+            parent[rb] = ra
+        else:
+            parent[ra] = rb
+
+    # Pass 2: connect core points and attach border points to their nearest/first core
+    border_core: dict[int, int] = {}
+    core_list = core_indices.tolist()
+    for start in range(0, len(core_list), chunk_size):
+        batch = core_list[start : start + chunk_size]
+        sims = unit_vecs[batch] @ unit_vecs_t
+        for offset, i in enumerate(batch):
+            if zero_mask[i]:
+                continue
+            nbrs = np.flatnonzero(sims[offset] >= threshold)
+            for j in nbrs.tolist():
+                if j == i or zero_mask[j]:
+                    continue
+                if is_core[j]:
+                    _union(i, j)
+                elif j not in border_core:
+                    border_core[j] = i
+
+    # Assign contiguous cluster IDs deterministically in ascending root order
+    root_to_cid: dict[int, int] = {}
     result: dict[str, str] = {}
-    for mid, label in zip(memory_ids, labels):
-        if label >= 0:
-            result[mid] = f"c-{label}"
+    for i in core_list:
+        r = _find(i)
+        cid = root_to_cid.get(r)
+        if cid is None:
+            cid = len(root_to_cid)
+            root_to_cid[r] = cid
+        result[memory_ids[i]] = f"c-{cid}"
+
+    for j, core_i in border_core.items():
+        cid = root_to_cid[_find(core_i)]
+        result[memory_ids[j]] = f"c-{cid}"
+
     return result
 
 

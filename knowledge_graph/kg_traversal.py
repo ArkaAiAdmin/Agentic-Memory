@@ -21,6 +21,41 @@ _ENTITY_MIN_OCCURRENCES = 2
 from infra.tenant_query import resolve_tenant_id as _resolve_tenant_id
 
 
+_SQL_IN_CHUNK_SIZE = 400
+
+
+def _chunked(seq: List[int], size: int = _SQL_IN_CHUNK_SIZE):
+    """Yield slices of ``seq`` of at most ``size`` items."""
+    for i in range(0, len(seq), size):
+        yield seq[i : i + size]
+
+
+def _fetch_entity_meta(
+    conn: AnyConnection,
+    entity_ids: Any,
+    tenant_id: str,
+    include_id: bool = False,
+) -> Dict[int, Dict[str, Any]]:
+    """Bulk-fetch entity metadata in chunks safe for SQLite parameter limits."""
+    ids = list(entity_ids)
+    if not ids:
+        return {}
+    entities_map: Dict[int, Dict[str, Any]] = {}
+    for chunk in _chunked(ids):
+        placeholders = ",".join("?" for _ in chunk)
+        rows = conn.execute(
+            f"SELECT id, name, entity_type FROM kg_entities WHERE id IN ({placeholders}) AND tenant_id = ?",
+            [*chunk, tenant_id],
+        ).fetchall()
+        if include_id:
+            for r in rows:
+                entities_map[r[0]] = {"id": r[0], "name": r[1], "entity_type": r[2]}
+        else:
+            for r in rows:
+                entities_map[r[0]] = {"name": r[1], "entity_type": r[2]}
+    return entities_map
+
+
 def find_shortest_path(
     conn: AnyConnection,
     source_name: str,
@@ -28,7 +63,7 @@ def find_shortest_path(
     max_depth: int = 5,
     tenant_id: str | None = None,
 ) -> Optional[List[Dict[str, Any]]]:
-    """Find the shortest path between two entities by name using a Recursive CTE BFS.
+    """Find the shortest path between two entities by name using batched frontier BFS.
 
     Fails closed to ``'default'`` when tenant_id is omitted.
     """
@@ -59,67 +94,67 @@ def find_shortest_path(
             return None
         return [{"id": entity_info_row[0], "name": entity_info_row[1], "entity_type": entity_info_row[2]}]
 
-    # 2. Run recursive CTE to find shortest path of IDs and relations
-    query = """
-    WITH RECURSIVE bfs(entity_id, visited, depth, path_ids, path_rels) AS (
-        SELECT
-            id,
-            ',' || id || ',',
-            0,
-            ',' || id || ',',
-            ','
-        FROM kg_entities
-        WHERE id = :source_id AND tenant_id = :tenant_id
-
-        UNION ALL
-
-        SELECT
-            e.target_id,
-            bfs.visited || e.target_id || ',',
-            bfs.depth + 1,
-            bfs.path_ids || e.target_id || ',',
-            bfs.path_rels || e.relation || ','
-        FROM bfs
-        JOIN kg_edges e ON e.source_id = bfs.entity_id
-        JOIN kg_entities nxt ON nxt.id = e.target_id AND nxt.tenant_id = :tenant_id
-        WHERE bfs.depth < :max_depth
-          AND instr(bfs.visited, ',' || e.target_id || ',') = 0
-          AND (e.invalid_at IS NULL OR e.invalid_at = '')
-          AND e.tenant_id = :tenant_id
-    )
-    SELECT path_ids, path_rels, depth
-    FROM bfs
-    WHERE entity_id = :target_id
-    ORDER BY depth ASC
-    LIMIT 1
-    """
-
-    params: Dict[str, Any] = {
-        "source_id": source_id,
-        "target_id": target_id,
-        "max_depth": max_depth,
-        "tenant_id": resolved_tenant,
-    }
-
-    row = conn.execute(query, params).fetchone()
-
-    if not row:
+    if max_depth < 1:
         return None
 
-    path_ids_str, path_rels_str, _ = row
+    # 2. Iterative batched frontier BFS with shared visited/parent map.
+    # Avoids unbounded recursive CTE expansion and string instr(visited) scans
+    # while hitting idx_kg_edges_current (tenant_id, source_id) WHERE invalid_at IS NULL.
+    # Partial-index invariant: matches kg_search.py by filtering e.invalid_at IS NULL
+    # (legacy invalid_at = '' rows are excluded here, unlike traverse_graph / analytics).
+    parent: Dict[int, tuple[int, str]] = {}
+    visited: set[int] = {source_id}
+    frontier: List[int] = [source_id]
+    found = False
 
-    # Parse path IDs and relations
-    path_ids = [int(x) for x in path_ids_str.split(",") if x]
-    path_rels = [x for x in path_rels_str.split(",") if x]
+    for _depth in range(max_depth):
+        next_frontier: List[int] = []
+        for chunk in _chunked(frontier):
+            placeholders = ",".join("?" for _ in chunk)
+            rows = conn.execute(
+                f"""
+                SELECT e.source_id, e.target_id, e.relation
+                FROM kg_edges e
+                JOIN kg_entities nxt ON nxt.id = e.target_id AND nxt.tenant_id = ?
+                WHERE e.source_id IN ({placeholders})
+                  AND e.tenant_id = ?
+                  AND e.invalid_at IS NULL
+                """,
+                [resolved_tenant, *chunk, resolved_tenant],
+            ).fetchall()
+            for src_id, tgt_id, rel in rows:
+                if tgt_id in visited:
+                    continue
+                visited.add(tgt_id)
+                parent[tgt_id] = (src_id, rel)
+                if tgt_id == target_id:
+                    found = True
+                    break
+                next_frontier.append(tgt_id)
+            if found:
+                break
+        if found or not next_frontier:
+            break
+        frontier = next_frontier
+
+    if not found:
+        return None
+
+    # Reconstruct path from target back to source
+    path_ids: List[int] = []
+    path_rels: List[str] = []
+    cur = target_id
+    while cur != source_id:
+        path_ids.append(cur)
+        prev, rel = parent[cur]
+        path_rels.append(rel)
+        cur = prev
+    path_ids.append(source_id)
+    path_ids.reverse()
+    path_rels.reverse()
 
     # Bulk-fetch all entity metadata for the path to avoid N+1 queries
-    placeholders = ",".join("?" for _ in path_ids)
-    entities_rows = conn.execute(
-        f"SELECT id, name, entity_type FROM kg_entities WHERE id IN ({placeholders}) AND tenant_id = ?",
-        [*path_ids, resolved_tenant],
-    ).fetchall()
-
-    entities_map = {r[0]: {"id": r[0], "name": r[1], "entity_type": r[2]} for r in entities_rows}
+    entities_map = _fetch_entity_meta(conn, path_ids, resolved_tenant, include_id=True)
 
     # Reconstruct the alternating list
     result = []
@@ -180,79 +215,86 @@ def find_neighbors(
     if max_depth < 1:
         max_depth = 1
 
-    # CTE query to traverse edges scoped strictly to resolved_tenant.
-    query = """
-    WITH RECURSIVE neighbors(entity_id, visited, depth, edge_id, source_id, target_id, relation, weight) AS (
-        SELECT
-            id,
-            ',' || id || ',',
-            0,
-            NULL,
-            NULL,
-            NULL,
-            NULL,
-            NULL
-        FROM kg_entities
-        WHERE id = :start_id AND tenant_id = :tenant_id
+    # Iterative batched BFS with SQL split by direction so SQLite hits
+    # idx_kg_edges_current (tenant_id, source_id) for 'out' and
+    # idx_kg_edges_target (target_id) for 'in' instead of scanning all edges.
+    # Partial-index invariant: filters e.invalid_at IS NULL to match kg_search.py
+    # and hit idx_kg_edges_current (legacy invalid_at = '' rows are excluded here,
+    # unlike traverse_graph, graph_analytics, and graph_communities).
+    #
+    # Ancestor-dominator tracking (`dom[u]` = nodes present on every shortest path
+    # from start_id to u) replaces a blanket `prior_visited` filter:
+    # - Exact per-path CTE parity holds for max_depth <= 3, including same-depth
+    #   cross-edges and cross-branch edges (e.g. s->a, s->b, b->c, c->a).
+    # - For max_depth >= 4, this remains a layered BFS: each node is expanded
+    #   only at its shortest BFS layer (detour re-expansions are not traversed).
+    dom: Dict[int, set[int]] = {start_id: set()}
+    visited: set[int] = {start_id}
+    seen_edges: set[int] = set()
+    frontier: List[int] = [start_id]
+    rows: List[tuple[Any, ...]] = []
+    do_out = direction in ("out", "both")
+    do_in = direction in ("in", "both")
 
-        UNION ALL
-
-        SELECT
-            CASE
-                WHEN :direction = 'out' THEN e.target_id
-                WHEN :direction = 'in' THEN e.source_id
-                ELSE (CASE WHEN n.entity_id = e.source_id THEN e.target_id ELSE e.source_id END)
-            END as next_id,
-            n.visited || (
-                CASE
-                    WHEN :direction = 'out' THEN e.target_id
-                    WHEN :direction = 'in' THEN e.source_id
-                    ELSE (CASE WHEN n.entity_id = e.source_id THEN e.target_id ELSE e.source_id END)
-                END
-            ) || ',',
-            n.depth + 1,
-            e.id,
-            e.source_id,
-            e.target_id,
-            e.relation,
-            e.weight
-        FROM neighbors n
-        JOIN kg_edges e ON (
-            (:direction = 'out' AND e.source_id = n.entity_id) OR
-            (:direction = 'in' AND e.target_id = n.entity_id) OR
-            (:direction = 'both' AND (e.source_id = n.entity_id OR e.target_id = n.entity_id))
-        )
-        JOIN kg_entities nxt ON nxt.id = (
-            CASE
-                WHEN :direction = 'out' THEN e.target_id
-                WHEN :direction = 'in' THEN e.source_id
-                ELSE (CASE WHEN n.entity_id = e.source_id THEN e.target_id ELSE e.source_id END)
-            END
-        ) AND nxt.tenant_id = :tenant_id
-        WHERE n.depth < :max_depth
-          AND (e.invalid_at IS NULL OR e.invalid_at = '')
-          AND e.tenant_id = :tenant_id
-          AND instr(n.visited, ',' || (
-              CASE
-                  WHEN :direction = 'out' THEN e.target_id
-                  WHEN :direction = 'in' THEN e.source_id
-                  ELSE (CASE WHEN n.entity_id = e.source_id THEN e.target_id ELSE e.source_id END)
-              END
-          ) || ',') = 0
-    )
-    SELECT DISTINCT edge_id, source_id, target_id, relation, weight, depth
-    FROM neighbors
-    WHERE edge_id IS NOT NULL
-    """
-
-    params: Dict[str, Any] = {
-        "start_id": start_id,
-        "direction": direction,
-        "max_depth": max_depth,
-        "tenant_id": resolved_tenant,
-    }
-
-    rows = conn.execute(query, params).fetchall()
+    for depth in range(1, max_depth + 1):
+        if not frontier:
+            break
+        expand_next = depth < max_depth
+        next_frontier: set[int] = set()
+        for chunk in _chunked(frontier):
+            placeholders = ",".join("?" for _ in chunk)
+            if do_out:
+                out_rows = conn.execute(
+                    f"""
+                    SELECT e.id, e.source_id, e.target_id, e.relation, e.weight
+                    FROM kg_edges e
+                    JOIN kg_entities nxt ON nxt.id = e.target_id AND nxt.tenant_id = ?
+                    WHERE e.source_id IN ({placeholders})
+                      AND e.tenant_id = ?
+                      AND e.invalid_at IS NULL
+                    """,
+                    [resolved_tenant, *chunk, resolved_tenant],
+                ).fetchall()
+                for edge_id, src_id, tgt_id, rel, weight in out_rows:
+                    src_dom = dom[src_id]
+                    if tgt_id in src_dom or tgt_id == src_id or edge_id in seen_edges:
+                        continue
+                    seen_edges.add(edge_id)
+                    rows.append((edge_id, src_id, tgt_id, rel, weight, depth))
+                    if expand_next and tgt_id not in visited:
+                        next_frontier.add(tgt_id)
+                        cand_dom = src_dom | {src_id}
+                        if tgt_id in dom:
+                            dom[tgt_id] &= cand_dom
+                        else:
+                            dom[tgt_id] = cand_dom
+            if do_in:
+                in_rows = conn.execute(
+                    f"""
+                    SELECT e.id, e.source_id, e.target_id, e.relation, e.weight
+                    FROM kg_edges e
+                    JOIN kg_entities nxt ON nxt.id = e.source_id AND nxt.tenant_id = ?
+                    WHERE e.target_id IN ({placeholders})
+                      AND e.tenant_id = ?
+                      AND e.invalid_at IS NULL
+                    """,
+                    [resolved_tenant, *chunk, resolved_tenant],
+                ).fetchall()
+                for edge_id, src_id, tgt_id, rel, weight in in_rows:
+                    tgt_dom = dom[tgt_id]
+                    if src_id in tgt_dom or src_id == tgt_id or edge_id in seen_edges:
+                        continue
+                    seen_edges.add(edge_id)
+                    rows.append((edge_id, src_id, tgt_id, rel, weight, depth))
+                    if expand_next and src_id not in visited:
+                        next_frontier.add(src_id)
+                        cand_dom = tgt_dom | {tgt_id}
+                        if src_id in dom:
+                            dom[src_id] &= cand_dom
+                        else:
+                            dom[src_id] = cand_dom
+        visited.update(next_frontier)
+        frontier = list(next_frontier)
 
     if not rows:
         return []
@@ -262,18 +304,13 @@ def find_neighbors(
         rel_set = {r.lower() for r in relation_types}
         rows = [r for r in rows if r[3].lower() in rel_set]
 
-    # Fetch unique entity IDs to resolve metadata in one query
+    # Fetch unique entity IDs to resolve metadata in chunked queries
     entity_ids = set()
     for r in rows:
         entity_ids.add(r[1])
         entity_ids.add(r[2])
 
-    placeholders = ",".join("?" for _ in entity_ids)
-    entities_rows = conn.execute(
-        f"SELECT id, name, entity_type FROM kg_entities WHERE id IN ({placeholders}) AND tenant_id = ?",
-        [*list(entity_ids), resolved_tenant],
-    ).fetchall()
-    entities_map = {r[0]: {"name": r[1], "entity_type": r[2]} for r in entities_rows}
+    entities_map = _fetch_entity_meta(conn, entity_ids, resolved_tenant, include_id=False)
 
     results = []
     for r in rows:

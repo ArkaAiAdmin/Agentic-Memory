@@ -639,8 +639,12 @@ _ALLOWED_SCRIPT_FLAGS: dict[str, frozenset[str]] = {
     "cron/cron_compact.py": _DEFAULT_ALLOWED_SCRIPT_FLAGS,
     "cron/cron_cleanup_auto_logs.py": _DEFAULT_ALLOWED_SCRIPT_FLAGS | {"--max-age-days"},
     "cron/cron_embedding_recompute.py": _DEFAULT_ALLOWED_SCRIPT_FLAGS | {"--once"},
+    "cron/cron_kg_backfill.py": _DEFAULT_ALLOWED_SCRIPT_FLAGS | {"--incremental"},
+    "cron/cron_tier_migration.py": _DEFAULT_ALLOWED_SCRIPT_FLAGS | {"--once"},
+    "cron/cron_check_config_drift.py": _DEFAULT_ALLOWED_SCRIPT_FLAGS | {"--severity-floor", "--alert-stdout", "--reload-policy", "--apply-tier-patches"},
+    "cron/cron_policy_hash_status.py": _DEFAULT_ALLOWED_SCRIPT_FLAGS | {"--alert-stdout"},
 }
-_FLAGS_WITH_VALUE: frozenset[str] = frozenset({"--limit", "--date", "--days", "--since", "--max-age-days"})
+_FLAGS_WITH_VALUE: frozenset[str] = frozenset({"--limit", "--date", "--days", "--since", "--max-age-days", "--severity-floor"})
 _MAX_SCRIPT_ARGS = 64
 _MAX_SCRIPT_ARG_LEN = 4096
 _MAX_SCRIPT_TIMEOUT_S = 3600
@@ -966,6 +970,19 @@ CRON_SCRIPT_MAP: dict[str, str] = {
     "cron_auto_summarize": "cron/cron_auto_summarize.py",
     "cron_retention_stats": "cron/cron_retention_stats.py",
     "cron_auto_share": "cron/cron_auto_share.py",
+    # Enqueued scheduled jobs previously rejected by handle_run_script allowlist
+    "cron_check_config_drift": "cron/cron_check_config_drift.py",
+    "cron_kg_analytics": "cron/cron_kg_analytics.py",
+    "cron_policy_hash_status": "cron/cron_policy_hash_status.py",
+    "cron_promote_drafts": "cron/cron_promote_drafts.py",
+    "cron_resolve_contradictions": "cron/cron_resolve_contradictions.py",
+    "cron_retry_dead_tasks": "cron/cron_retry_dead_tasks.py",
+    "cron_revalidate_entailments": "cron/cron_revalidate_entailments.py",
+    "cron_semantic_clusters": "cron/cron_semantic_clusters.py",
+    "cron_skill_decay": "cron/cron_skill_decay.py",
+    "cron_train_forget_model": "cron/cron_train_forget_model.py",
+    "cron_train_ltr": "cron/cron_train_ltr.py",
+    "cron_train_temporal_ssm": "cron/cron_train_temporal_ssm.py",
 }
 
 

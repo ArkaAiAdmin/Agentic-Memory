@@ -220,22 +220,33 @@ def _assemble_1hop(
     placeholders = ",".join("?" * len(entity_ids))
     temporal_clause, temporal_params = _temporal_edge_clause(as_of)
     edges = conn.execute(
-        f"""SELECT e.id, s.name, s.entity_type, e.relation,
-                   t.name, t.entity_type, e.weight
-           FROM kg_edges e
+        f"""WITH matched_edges AS (
+               SELECT e.id, e.source_id, e.target_id, e.relation, e.weight
+               FROM kg_edges e
+               WHERE e.source_id IN ({placeholders})
+               AND e.tenant_id = ?
+               {temporal_clause}
+               UNION
+               SELECT e.id, e.source_id, e.target_id, e.relation, e.weight
+               FROM kg_edges e
+               WHERE e.target_id IN ({placeholders})
+               AND e.tenant_id = ?
+               {temporal_clause}
+           )
+           SELECT e.id, s.name, s.entity_type, e.relation,
+                  t.name, t.entity_type, e.weight
+           FROM matched_edges e
            JOIN kg_entities s ON e.source_id = s.id AND s.tenant_id = ?
            JOIN kg_entities t ON e.target_id = t.id AND t.tenant_id = ?
-           WHERE (e.source_id IN ({placeholders}) OR e.target_id IN ({placeholders}))
-           AND e.tenant_id = ?
-           {temporal_clause}
            ORDER BY e.weight DESC
            LIMIT ?""",
-        [resolved_tenant, resolved_tenant]
-        + entity_ids
+        entity_ids
+        + [resolved_tenant]
+        + temporal_params
         + entity_ids
         + [resolved_tenant]
         + temporal_params
-        + [limit * 3],
+        + [resolved_tenant, resolved_tenant, limit * 3],
     ).fetchall()
 
     # H5 fix: collect all endpoint names first, then batch lookup
@@ -285,13 +296,23 @@ def _assemble_2hop(
     placeholders = ",".join("?" * len(hop1_list))
     temporal_clause, temporal_params = _temporal_edge_clause(as_of)
     hop2_raw = conn.execute(
-        f"""SELECT DISTINCT
-                CASE WHEN e.source_id IN ({placeholders}) THEN e.target_id ELSE e.source_id END
+        f"""SELECT e.target_id
             FROM kg_edges e
-            WHERE (e.source_id IN ({placeholders}) OR e.target_id IN ({placeholders}))
+            WHERE e.source_id IN ({placeholders})
+            AND e.tenant_id = ?
+            {temporal_clause}
+            UNION
+            SELECT e.source_id
+            FROM kg_edges e
+            WHERE e.target_id IN ({placeholders})
             AND e.tenant_id = ?
             {temporal_clause}""",
-        hop1_list * 3 + [resolved_tenant] + temporal_params,
+        hop1_list
+        + [resolved_tenant]
+        + temporal_params
+        + hop1_list
+        + [resolved_tenant]
+        + temporal_params,
     ).fetchall()
     hop2_ids = [r[0] for r in hop2_raw if r[0] not in already_ids][:10]
     if not hop2_ids:
@@ -307,22 +328,33 @@ def _assemble_2hop(
         if e[0] not in entity_map:
             entity_map[e[0]] = _row_to_entity_dict(e)
     hop2_edges = conn.execute(
-        f"""SELECT e.id, s.name, s.entity_type, e.relation,
+        f"""WITH matched_edges AS (
+                SELECT e.id, e.source_id, e.target_id, e.relation, e.weight
+                FROM kg_edges e
+                WHERE e.source_id IN ({placeholders2})
+                AND e.tenant_id = ?
+                {temporal_clause}
+                UNION
+                SELECT e.id, e.source_id, e.target_id, e.relation, e.weight
+                FROM kg_edges e
+                WHERE e.target_id IN ({placeholders2})
+                AND e.tenant_id = ?
+                {temporal_clause}
+            )
+            SELECT e.id, s.name, s.entity_type, e.relation,
                    t.name, t.entity_type, e.weight
-            FROM kg_edges e
+            FROM matched_edges e
             JOIN kg_entities s ON e.source_id = s.id AND s.tenant_id = ?
             JOIN kg_entities t ON e.target_id = t.id AND t.tenant_id = ?
-            WHERE (e.source_id IN ({placeholders2}) OR e.target_id IN ({placeholders2}))
-            AND e.tenant_id = ?
-            {temporal_clause}
             ORDER BY e.weight DESC
             LIMIT ?""",
-        [resolved_tenant, resolved_tenant]
-        + hop2_ids
+        hop2_ids
+        + [resolved_tenant]
+        + temporal_params
         + hop2_ids
         + [resolved_tenant]
         + temporal_params
-        + [limit],
+        + [resolved_tenant, resolved_tenant, limit],
     ).fetchall()
     return [_row_to_edge_dict(edge) for edge in hop2_edges]
 
