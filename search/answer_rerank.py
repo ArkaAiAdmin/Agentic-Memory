@@ -186,6 +186,7 @@ def answer_rerank(
     model: Any = None,
     display_scores: Optional[dict] = None,
     tenant_id: Optional[str] = None,
+    max_candidates: Optional[int] = None,
 ) -> list:
     """Rerank candidates by answer-level relevance.
 
@@ -207,12 +208,22 @@ def answer_rerank(
             score (concept / centrality / neural-forget surprise already
             folded in) instead of the raw final_score.
         tenant_id: Tenant namespace for strict cache isolation.
+        max_candidates: Optional cap on how many top candidates are scored;
+            any trailing candidates past the cap are preserved untouched.
+            Requires pre-sorted input and does NOT keep head and tail ``r[6]``
+            scores on a comparable scale; callers that re-sort globally must
+            truncate to ``max_candidates`` or partition head and tail.
 
     Returns:
         Re-ranked list with blended scores.
     """
     if not candidates or not query:
         return candidates
+
+    tail_candidates: list = []
+    if max_candidates is not None and 0 < max_candidates < len(candidates):
+        tail_candidates = list(candidates[max_candidates:])
+        candidates = candidates[:max_candidates]
 
     use_cache = model is not None
     eff_tenant = tenant_id or "default"
@@ -319,6 +330,8 @@ def answer_rerank(
         key=lambda r: r[6] if isinstance(r, (list, tuple)) and len(r) > 6 else 0,
         reverse=True,
     )
+    if tail_candidates:
+        results.extend(tail_candidates)
     return results
 
 

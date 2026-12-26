@@ -326,12 +326,33 @@ def _extract_relative_time_offset_days(query: str) -> Optional[float]:
     return None
 
 
+def _resolve_temporal_decay_config() -> tuple[str, bool, float, float]:
+    """Resolve all temporal-decay config flags in a single get_config() call.
+
+    Returns ``(td_mode, fc_enabled, fc_half_life, td_half_life)``.
+    """
+    try:
+        from infra._lazy_imports import get_config
+
+        cfg = get_config()
+        td_mode = getattr(cfg, "temporal_decay_mode", "exponential")
+        fc_enabled = bool(getattr(cfg, "forgetting_curve", False))
+        raw_fc_hl = getattr(cfg, "forgetting_curve_half_life", 30)
+        fc_hl = float(cast(Any, raw_fc_hl)) if raw_fc_hl is not None else 30.0
+        raw_td_hl = getattr(cfg, "temporal_half_life", 180)
+        td_hl = float(cast(Any, raw_td_hl)) if raw_td_hl is not None else 180.0
+        return (str(td_mode or "exponential"), fc_enabled, fc_hl, td_hl)
+    except Exception:
+        return ("exponential", False, 30.0, 180.0)
+
+
 def _temporal_decay_factor(
     created: str,
     now_ts: Optional[float] = None,
     last_accessed: Optional[str] = None,
     as_of: Optional[float] = None,
     half_life: Optional[float] = None,
+    td_config: Optional[tuple[str, bool, float, float]] = None,
 ) -> float:
     """Compute a temporal decay factor for a note.
 
@@ -344,10 +365,10 @@ def _temporal_decay_factor(
     temporal decay).  Returns a value in [0, 1] where 1 = brand new,
     0 = very old.
     """
-    # Resolve config values once (not per-call via _sp_lazy sys.modules lookup)
-    _td_mode = _sp_lazy("_TEMPORAL_DECAY_MODE", "exponential")
-    _fc_enabled = _sp_lazy("_FORGETTING_CURVE_ENABLED", False)
-    _fc_half_life = _sp_lazy("_FORGETTING_CURVE_HALF_LIFE", 30)
+    if td_config is not None:
+        _td_mode, _fc_enabled, _fc_hl, _td_hl = td_config
+    else:
+        _td_mode, _fc_enabled, _fc_hl, _td_hl = _resolve_temporal_decay_config()
 
     if _td_mode == "off":
         return 1.0
@@ -361,7 +382,6 @@ def _temporal_decay_factor(
         la_ts = _parse_timestamp(last_accessed)
         if la_ts > 0:
             age_days = max(0.0, (now_ts - la_ts) / 86400.0)
-            _fc_hl = float(cast(float, _fc_half_life))
             if _fc_hl <= 0:
                 return 1.0  # skip decay to avoid division by zero
             if _td_mode == "linear":
@@ -375,8 +395,7 @@ def _temporal_decay_factor(
     if c_ts <= 0:
         return 1.0
     age_days = max(0.0, (now_ts - c_ts) / 86400.0)
-    _td_half_life = _sp_lazy("_TEMPORAL_DECAY_HALF_LIFE", 180)
-    hl = half_life if half_life is not None else float(cast(float, _td_half_life))
+    hl = half_life if half_life is not None else _td_hl
     if hl <= 0:
         return 1.0  # skip decay to avoid division by zero
     if _td_mode == "linear":
@@ -517,7 +536,8 @@ def _apply_temporal_decay(
         except Exception as e:
             logger.warning("Unhandled exception in _apply_temporal_decay: %s", e)
             decay_weight = 0.15
-    if _sp_lazy("_TEMPORAL_DECAY_MODE", "exponential") == "off" or decay_weight <= 0:
+    _td_cfg = _resolve_temporal_decay_config()
+    if _td_cfg[0] == "off" or decay_weight <= 0:
         return scored_results
     now_ts = time.time() if as_of is None else as_of
     modified = []
@@ -526,7 +546,7 @@ def _apply_temporal_decay(
         final_score = r[6]
         last_accessed = r[10] if len(r) > 10 else None
         decay = _temporal_decay_factor(
-            created, now_ts, last_accessed=last_accessed, as_of=as_of
+            created, now_ts, last_accessed=last_accessed, as_of=as_of, td_config=_td_cfg
         )
         adjusted = final_score * (1.0 - decay_weight + decay_weight * decay)
         new_r = list(r)
@@ -631,6 +651,7 @@ def _compute_final_score(ctx) -> float:
     last_accessed = getattr(ctx, "last_accessed", None)
     query_str = getattr(ctx, "query", "") or ""
     relative_offset_days = _extract_relative_time_offset_days(query_str)
+    _td_cfg = getattr(ctx, "td_config", None)
     if relative_offset_days is not None and created and now_ts:
         c_ts = _parse_timestamp(created)
         if c_ts > 0:
@@ -640,11 +661,11 @@ def _compute_final_score(ctx) -> float:
             recency_score = math.exp(-0.5 * (delta_days / sigma) ** 2)
         else:
             recency_score = _temporal_decay_factor(
-                created, now_ts, last_accessed=last_accessed, as_of=now_ts
+                created, now_ts, last_accessed=last_accessed, as_of=now_ts, td_config=_td_cfg
             )
     else:
         recency_score = _temporal_decay_factor(
-            created, now_ts, last_accessed=last_accessed, as_of=now_ts
+            created, now_ts, last_accessed=last_accessed, as_of=now_ts, td_config=_td_cfg
         )
     # A3.3: discount inferred (is_entailed=1) fact scores so directly
     # observed facts outrank derived knowledge.  is_entailed defaults to

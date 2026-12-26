@@ -77,6 +77,9 @@ RERANKER_REVISION = PRIMARY_REVISION
 # on MPS unless the operator explicitly opts in via this env var.
 _MPS_RERANKER_OPT_IN_ENV = "MEMORY_RERANKER_MPS_ENABLED"
 _MPS_RERANKER_TRUTHY_VALUES = ("1", "true", "yes", "on")
+# Memoize missing optional `transformers` package so repeated load attempts
+# don't log duplicate ModuleNotFoundError warnings for both backends.
+_TRANSFORMERS_MISSING: bool = False
 
 DEFAULT_QWEN3_MICRO_BATCH = 8
 DEFAULT_BGE_MICRO_BATCH = 16
@@ -181,9 +184,31 @@ class Reranker:
 
     def _load_qwen3(self, device: str) -> bool:
         """Load the Qwen3-Reranker-0.6B primary. Returns True on success."""
+        global _TRANSFORMERS_MISSING
+        import sys
+
+        if _TRANSFORMERS_MISSING and "transformers" not in sys.modules:
+            return False
         try:
             from transformers import AutoModelForCausalLM, AutoTokenizer
+        except ModuleNotFoundError as e:
+            if getattr(e, "name", "") == "transformers":
+                _TRANSFORMERS_MISSING = True
+                self._load_error = "transformers package not installed"
+                self._load_attempted = True
+                logger.info("Reranker: transformers not installed; disabling deep reranker")
+            else:
+                logger.warning(
+                    "Reranker: primary %s load failed (%s: %s)",
+                    self.primary_id,
+                    type(e).__name__,
+                    e,
+                )
+            self._model = None
+            self._tokenizer = None
+            return False
 
+        try:
             self._tokenizer = AutoTokenizer.from_pretrained(
                 self.primary_id, revision=self.primary_revision
             )
@@ -214,9 +239,31 @@ class Reranker:
 
     def _load_bge(self, device: str) -> bool:
         """Load the BAAI/bge-reranker-v2-m3 fallback. Returns True on success."""
+        global _TRANSFORMERS_MISSING
+        import sys
+
+        if _TRANSFORMERS_MISSING and "transformers" not in sys.modules:
+            return False
         try:
             from transformers import AutoModelForSequenceClassification, AutoTokenizer
+        except ModuleNotFoundError as e:
+            if getattr(e, "name", "") == "transformers":
+                _TRANSFORMERS_MISSING = True
+                self._load_error = "transformers package not installed"
+                self._load_attempted = True
+                logger.info("Reranker: transformers not installed; disabling deep reranker")
+            else:
+                logger.warning(
+                    "Reranker: fallback %s load failed (%s: %s)",
+                    self.fallback_id,
+                    type(e).__name__,
+                    e,
+                )
+            self._model = None
+            self._tokenizer = None
+            return False
 
+        try:
             self._tokenizer = AutoTokenizer.from_pretrained(
                 self.fallback_id, revision=self.fallback_revision
             )
@@ -271,6 +318,10 @@ class Reranker:
                 logger.info("Reranker: %s", self._load_error)
                 self._load_attempted = True
                 return False
+            if _TRANSFORMERS_MISSING and "transformers" not in sys.modules:
+                self._load_error = "transformers package not installed"
+                self._load_attempted = True
+                return False
             device = self._resolve_device()
             # 2026-06-19 MPS hang insurance (auto-fallback): a PyTorch MPS
             # kernel can hang the process indefinitely (PIDs 68335, 10086),
@@ -288,20 +339,30 @@ class Reranker:
             loaded = False
             if self._load_qwen3(device):
                 loaded = True
+            elif _TRANSFORMERS_MISSING and "transformers" not in sys.modules:
+                return False
             elif self._load_bge(device):
                 loaded = True
+            elif _TRANSFORMERS_MISSING and "transformers" not in sys.modules:
+                return False
             # If MPS load crashed both, try CPU as last resort.
             elif device == "mps":
                 logger.info("Reranker: retrying on CPU after MPS failure")
                 if self._load_qwen3("cpu"):
                     loaded = True
+                elif _TRANSFORMERS_MISSING and "transformers" not in sys.modules:
+                    return False
                 elif self._load_bge("cpu"):
                     loaded = True
+                elif _TRANSFORMERS_MISSING and "transformers" not in sys.modules:
+                    return False
             if loaded:
                 self._load_attempted = True
                 self._last_used_at = time.monotonic()
                 self._start_sweeper_best_effort()
                 return True
+            if _TRANSFORMERS_MISSING and "transformers" not in sys.modules:
+                return False
             self._load_error = "all reranker backends failed to load"
             # L2 fix: only permanently fail after exhausting retries
             if self._load_attempts >= max_attempts:
@@ -622,9 +683,10 @@ def unload_idle_reranker(
 
 def reset_reranker_for_tests() -> None:
     """Drop the singleton. Tests-only."""
-    global _reranker_instance
+    global _reranker_instance, _TRANSFORMERS_MISSING
     with _reranker_pointer_lock:
         _reranker_instance = None
+    _TRANSFORMERS_MISSING = False
 
 
 # ---------------------------------------------------------------------------

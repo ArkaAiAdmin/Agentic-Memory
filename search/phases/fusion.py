@@ -133,6 +133,7 @@ def _search_chunks_enhanced(
     limit: int,
     tenant_id: str = "default",
     include_global: bool = True,
+    and_fts_query: str | None = None,
 ) -> list:
     """Enhanced chunk search that returns parent_id metadata directly.
 
@@ -140,19 +141,58 @@ def _search_chunks_enhanced(
     rank) tuples, same as _qw5_search_chunks but with parent_id included
     in the FTS index for faster merging. Scoped to ``tenant_id`` (and
     ``'default'`` when ``include_global=True``, Rule 5).
+
+    When ``and_fts_query`` is supplied and differs from ``fts_query``,
+    tries the selective AND query first and only falls back to the broad
+    OR ``fts_query`` when fewer than ``limit`` hits are returned.
     """
     t_sql, t_params = _tenant_where_clause("mc", tenant_id, include_global)
+    sql = (
+        "SELECT mc.parent_id, mc.chunk_idx, mc.content,\n"
+        "                      mc.start_offset, mc.end_offset, fts.rank\n"
+        "               FROM memory_chunks_fts fts\n"
+        "               JOIN memory_chunks mc ON mc.id = fts.rowid\n"
+        f"               WHERE memory_chunks_fts MATCH ? AND {t_sql}\n"
+        "               ORDER BY fts.rank\n"
+        "               LIMIT ?"
+    )
     try:
-        rows = db.execute(
-            "SELECT mc.parent_id, mc.chunk_idx, mc.content,\n"
-            "                      mc.start_offset, mc.end_offset, fts.rank\n"
-            "               FROM memory_chunks_fts fts\n"
-            "               JOIN memory_chunks mc ON mc.id = fts.rowid\n"
-            f"               WHERE memory_chunks_fts MATCH ? AND {t_sql}\n"
-            "               ORDER BY fts.rank\n"
-            "               LIMIT ?",
-            (fts_query, *t_params, limit),
-        ).fetchall()
+        if and_fts_query and and_fts_query != fts_query:
+            try:
+                and_rows = db.execute(sql, (and_fts_query, *t_params, limit)).fetchall()
+            except sqlite3.OperationalError:
+                and_rows = None
+            if and_rows is not None:
+                if len(and_rows) >= limit:
+                    return and_rows
+                or_rows = db.execute(sql, (fts_query, *t_params, limit)).fetchall()
+                if not and_rows:
+                    return or_rows
+                if not or_rows:
+                    return and_rows
+                # Take fts.rank strictly from or_rows so two incompatible BM25 scales are never mixed.
+                or_by_key = {(r[0], r[1]): r for r in or_rows}
+                merged: list = []
+                seen: set = set()
+                for row in and_rows:
+                    k = (row[0], row[1])
+                    if k in seen:
+                        continue
+                    or_row = or_by_key.get(k)
+                    if or_row is not None:
+                        seen.add(k)
+                        merged.append(or_row)
+                        if len(merged) >= limit:
+                            return merged
+                for row in or_rows:
+                    k = (row[0], row[1])
+                    if k not in seen:
+                        seen.add(k)
+                        merged.append(row)
+                        if len(merged) >= limit:
+                            break
+                return merged
+        rows = db.execute(sql, (fts_query, *t_params, limit)).fetchall()
     except sqlite3.Error:
         return []
     return rows
@@ -172,6 +212,7 @@ def _hybrid_fusion(
     tenant_id: str | None = None,
     project: str | None = None,
     include_global: bool | None = None,
+    and_fts_query: str | None = None,
 ) -> list:
     """Merge FTS, semantic, chunk FTS, and SPLADE results using RRF.
 
@@ -258,12 +299,14 @@ def _hybrid_fusion(
                 from infra._lazy_imports import connection_pool
 
                 thread_conn = connection_pool.get(str(db_path), timeout=5.0, tenant_id=tenant_id)
+                _chk_extra = {"and_fts_query": and_fts_query} if and_fts_query is not None else {}
                 hits = _search_chunks_enhanced(
                     thread_conn,
                     fts_query,
                     limit=limit * 2,
                     tenant_id=_eff_tenant,
                     include_global=_caller_include_global,
+                    **_chk_extra,
                 )
                 return _merge_chunk_hits(hits)
             except Exception as _chk_exc:
@@ -560,6 +603,7 @@ def _enhance_with_chunks(
     project: str | None = None,
     tenant_id: str = "default",
     include_global: bool = True,
+    and_fts_query: str | None = None,
 ) -> list:
     """Add chunk-level matches to results.
 
@@ -570,7 +614,12 @@ def _enhance_with_chunks(
     try:
         if merged_chunks is None:
             chunk_hits = _search_chunks_enhanced(
-                db, fts_query, limit=limit * 2, tenant_id=tenant_id, include_global=include_global
+                db,
+                fts_query,
+                limit=limit * 2,
+                tenant_id=tenant_id,
+                include_global=include_global,
+                and_fts_query=and_fts_query,
             )
             if not chunk_hits:
                 return results

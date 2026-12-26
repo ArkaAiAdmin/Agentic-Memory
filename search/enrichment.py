@@ -33,6 +33,17 @@ logger = logging.getLogger(__name__)
 
 _enrichment_maps_local = threading.local()
 
+_ENRICH_MAP_TTL_S = 60.0
+_ENRICH_MAP_CACHE_MAX = 64
+_enrich_map_cache_lock = threading.Lock()
+_enrich_map_cache: OrderedDict[tuple, tuple[float, tuple, Any]] = OrderedDict()
+
+
+def clear_enrichment_caches() -> None:
+    """Clear bounded TTL caches for concept and centrality maps."""
+    with _enrich_map_cache_lock:
+        _enrich_map_cache.clear()
+
 # -- Imported from search.scoring to avoid duplication --------------------
 from search.scoring import _CONCEPT_BOOST, _CENTRALITY_BOOST_FACTOR
 _CONCEPT_MEMBERSHIP_BOOST = 1.20
@@ -85,6 +96,16 @@ def _apply_post_rank_metadata(
         concept_map, centrality_map, jaccard_map, temporal_priors = {}, {}, {}, {}
 
     _concept_sig = _compute_concept_map_sig(concept_map) if concept_map else ""
+    from search.scoring import _resolve_temporal_decay_config
+    _td_cfg = _resolve_temporal_decay_config()
+    _decay_weight = 0.15
+    try:
+        from infra._lazy_imports import get_config
+
+        _decay_weight = float(get_config().temporal_decay_weight)
+    except Exception:
+        pass
+    _now_ts = time.time() if as_of is None else as_of
 
     out = []
     for item in items:
@@ -98,7 +119,14 @@ def _apply_post_rank_metadata(
         )
         new_item["centrality_boost"] = _centrality_factor(new_item, centrality_map)
         new_item["jaccard_surprise"] = _jaccard_factor(item, query, jaccard_map)
-        new_item["temporal_decay"] = _temporal_factor(item, as_of, temporal_priors)
+        new_item["temporal_decay"] = _temporal_factor(
+            item,
+            as_of,
+            temporal_priors,
+            td_config=_td_cfg,
+            decay_weight=_decay_weight,
+            now_ts=_now_ts,
+        )
         # CHANGE 8 / Option A1: surface the enrichment factors as a real,
         # user-visible ``display_score`` WITHOUT touching ``final_score`` (the
         # ranking key owned by the CE reranker under the RANK-FIRST LOCK).
@@ -177,14 +205,42 @@ def compute_display_scores(
 
 
 def _load_concept_map(db_path: Any, tenant_id: Optional[str] = None) -> dict[str, set[int]]:
-    """Return ``{concept_note_id: set(entity_id)}`` for concept notes."""
-    from infra._lazy_imports import connection_pool
+    """Return ``{concept_note_id: set(entity_id)}`` for concept notes.
 
+    Uses a bounded in-process TTL cache keyed by
+    ``("concepts", resolved_db, db_inode, effective_tenant, include_global)``
+    and validated against the on-disk change signature captured before the read
+    so writes, rollbacks, ``ProxyConnection`` handles, and reopened connections
+    cannot return stale data while concurrent threads share one entry.
+    """
+    from infra._lazy_imports import connection_pool
+    from infra.db import get_include_global
+    from infra.db_cache_guard import db_cache_guard_signature, resolve_effective_tenant
+
+    inc_global = bool(get_include_global())
     db = connection_pool.get(str(db_path), timeout=5.0, tenant_id=tenant_id)
+    guard_before = None
+    guard_after = None
+    cache_key = None
     try:
+        eff_tenant = resolve_effective_tenant(db, tenant_id)
+        guard_before = db_cache_guard_signature(db, db_path)
+        if guard_before is not None:
+            resolved_db, disk_sig, _tc_before = guard_before
+            cache_key = ("concepts", resolved_db, disk_sig[0], eff_tenant, inc_global)
+            now = time.monotonic()
+            with _enrich_map_cache_lock:
+                entry = _enrich_map_cache.get(cache_key)
+                if entry is not None:
+                    if (now - entry[0]) > _ENRICH_MAP_TTL_S:
+                        _enrich_map_cache.pop(cache_key, None)
+                    elif entry[1] == disk_sig:
+                        _enrich_map_cache.move_to_end(cache_key)
+                        return {k: set(v) for k, v in entry[2].items()}
         rows = db.execute(
             "SELECT id, metadata FROM memories WHERE category = 'concepts' AND deleted_at IS NULL"
         ).fetchall()
+        guard_after = db_cache_guard_signature(db, db_path) if guard_before is not None else None
     finally:
         try:
             connection_pool.put(db)
@@ -201,24 +257,71 @@ def _load_concept_map(db_path: Any, tenant_id: Optional[str] = None) -> dict[str
             }
         except Exception:
             continue
+    if (
+        cache_key is not None
+        and guard_before is not None
+        and guard_after is not None
+        and guard_after[1] == guard_before[1]
+        and guard_after[2] == guard_before[2]
+    ):
+        stored_copy = {k: set(v) for k, v in concept_entities.items()}
+        with _enrich_map_cache_lock:
+            _enrich_map_cache[cache_key] = (time.monotonic(), guard_before[1], stored_copy)
+            _enrich_map_cache.move_to_end(cache_key)
+            while len(_enrich_map_cache) > _ENRICH_MAP_CACHE_MAX:
+                _enrich_map_cache.popitem(last=False)
     return concept_entities
 
 
 def _load_centrality_map(db_path: Any, tenant_id: Optional[str] = None) -> dict[int, float]:
     """Return ``{entity_id: betweenness}`` for entities with centrality."""
     from infra._lazy_imports import connection_pool
+    from infra.db import get_include_global
+    from infra.db_cache_guard import db_cache_guard_signature, resolve_effective_tenant
 
+    inc_global = bool(get_include_global())
     db = connection_pool.get(str(db_path), timeout=5.0, tenant_id=tenant_id)
+    guard_before = None
+    guard_after = None
+    cache_key = None
     try:
+        eff_tenant = resolve_effective_tenant(db, tenant_id)
+        guard_before = db_cache_guard_signature(db, db_path)
+        if guard_before is not None:
+            resolved_db, disk_sig, _tc_before = guard_before
+            cache_key = ("centrality", resolved_db, disk_sig[0], eff_tenant, inc_global)
+            now = time.monotonic()
+            with _enrich_map_cache_lock:
+                entry = _enrich_map_cache.get(cache_key)
+                if entry is not None:
+                    if (now - entry[0]) > _ENRICH_MAP_TTL_S:
+                        _enrich_map_cache.pop(cache_key, None)
+                    elif entry[1] == disk_sig:
+                        _enrich_map_cache.move_to_end(cache_key)
+                        return dict(entry[2])
         rows = db.execute(
             "SELECT id, betweenness FROM kg_entities WHERE betweenness IS NOT NULL"
         ).fetchall()
+        guard_after = db_cache_guard_signature(db, db_path) if guard_before is not None else None
     finally:
         try:
             connection_pool.put(db)
         except Exception:
             pass
-    return {int(eid): float(score) for eid, score in rows}
+    out = {int(eid): float(score) for eid, score in rows}
+    if (
+        cache_key is not None
+        and guard_before is not None
+        and guard_after is not None
+        and guard_after[1] == guard_before[1]
+        and guard_after[2] == guard_before[2]
+    ):
+        with _enrich_map_cache_lock:
+            _enrich_map_cache[cache_key] = (time.monotonic(), guard_before[1], dict(out))
+            _enrich_map_cache.move_to_end(cache_key)
+            while len(_enrich_map_cache) > _ENRICH_MAP_CACHE_MAX:
+                _enrich_map_cache.popitem(last=False)
+    return out
 
 
 def _load_jaccard_map(items: list, query: str) -> dict:
@@ -361,17 +464,23 @@ def _temporal_factor(
     item: dict,
     as_of: Optional[float],
     temporal_priors: Optional[dict[str, float]] = None,
+    td_config: Optional[tuple[str, bool, float, float]] = None,
+    decay_weight: Optional[float] = None,
+    now_ts: Optional[float] = None,
 ) -> float:
-    from search.scoring import _sp_lazy, _temporal_decay_factor
+    from search.scoring import _resolve_temporal_decay_config, _temporal_decay_factor
 
-    decay_weight = 0.15
-    try:
-        from infra._lazy_imports import get_config
+    if td_config is None:
+        td_config = _resolve_temporal_decay_config()
+    if decay_weight is None:
+        decay_weight = 0.15
+        try:
+            from infra._lazy_imports import get_config
 
-        decay_weight = float(get_config().temporal_decay_weight)
-    except Exception:
-        pass
-    if _sp_lazy("_TEMPORAL_DECAY_MODE", "exponential") == "off" or decay_weight <= 0:
+            decay_weight = float(get_config().temporal_decay_weight)
+        except Exception:
+            pass
+    if td_config[0] == "off" or decay_weight <= 0:
         return 1.0
     created = item.get("created") or ""
     last_accessed = item.get("last_accessed")
@@ -385,8 +494,11 @@ def _temporal_factor(
         elif category in DEFAULT_TEMPORAL_PRIORS:
             half_life = DEFAULT_TEMPORAL_PRIORS[category]
 
-    now_ts = time.time() if as_of is None else as_of
-    decay = _temporal_decay_factor(created, now_ts, last_accessed, as_of, half_life=half_life)
+    if now_ts is None:
+        now_ts = time.time() if as_of is None else as_of
+    decay = _temporal_decay_factor(
+        created, now_ts, last_accessed, as_of, half_life=half_life, td_config=td_config
+    )
     return 1.0 - decay_weight + decay_weight * decay
 
 

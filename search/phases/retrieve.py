@@ -22,6 +22,64 @@ def _get_embedding_score_threshold() -> float:
     return get_search_config().embedding_score_threshold
 
 
+def _exec_fts_with_and_fallback(
+    db: AnyConnection,
+    sql: str,
+    fts_query: str,
+    rest_params: tuple,
+    fetch_limit: int,
+    and_fts_query: str | None = None,
+    min_and_hits: int | None = None,
+    dedup_key_idx: int = 0,
+) -> list:
+    """Try a selective AND FTS5 probe before running a broad OR query.
+
+    When ``and_fts_query`` is set and differs from ``fts_query``, execute the
+    same SQL with ``and_fts_query`` first. Only fall back to ``fts_query`` (and
+    merge/dedup with AND hits first) if the AND probe yields fewer than
+    ``min_and_hits`` rows.
+    """
+    if not and_fts_query or and_fts_query == fts_query:
+        return db.execute(sql, (fts_query, *rest_params, fetch_limit)).fetchall()
+
+    threshold = fetch_limit if min_and_hits is None else max(1, min(fetch_limit, int(min_and_hits)))
+    try:
+        and_rows = db.execute(sql, (and_fts_query, *rest_params, fetch_limit)).fetchall()
+    except sqlite3.OperationalError:
+        return db.execute(sql, (fts_query, *rest_params, fetch_limit)).fetchall()
+
+    if len(and_rows) >= threshold:
+        return and_rows
+
+    or_rows = db.execute(sql, (fts_query, *rest_params, fetch_limit)).fetchall()
+    if not and_rows:
+        return or_rows
+    if not or_rows:
+        return and_rows
+    # Take fts.rank strictly from or_rows so two incompatible BM25 scales are never mixed.
+    or_by_key = {r[dedup_key_idx]: r for r in or_rows}
+    merged: list = []
+    seen: set = set()
+    for row in and_rows:
+        k = row[dedup_key_idx]
+        if k in seen:
+            continue
+        or_row = or_by_key.get(k)
+        if or_row is not None:
+            seen.add(k)
+            merged.append(or_row)
+            if len(merged) >= fetch_limit:
+                return merged
+    for row in or_rows:
+        k = row[dedup_key_idx]
+        if k not in seen:
+            seen.add(k)
+            merged.append(row)
+            if len(merged) >= fetch_limit:
+                break
+    return merged
+
+
 def _fts_search(
     db: AnyConnection,
     fts_query: str,
@@ -36,6 +94,8 @@ def _fts_search(
     tenant_id: str | None = None,
     include_global: bool = True,
     project: str | None = None,
+    and_fts_query: str | None = None,
+    min_and_hits: int | None = None,
 ) -> list:
     _t_clause, _tenant_params = _tenant_where_clause("m", tenant_id, include_global)
     _tenant_sql = f" AND {_t_clause}"
@@ -63,8 +123,10 @@ def _fts_search(
         _target_table = "memories"
 
     _order = "m.observed_at DESC" if recency_order else "fts.rank"
-    params = (fts_query,) + tag_filter_params + _tenant_params + _project_params + _prefilter_params
-    res = db.execute(
+    _rest_params = tag_filter_params + _tenant_params + _project_params + _prefilter_params
+    _fetch_limit = limit * 2
+    _eff_min_hits = min_and_hits if min_and_hits is not None else min(_fetch_limit, max(limit, 10))
+    _sql = (
         f"SELECT m.id, m.content, m.source_file, m.tags, m.created_at, fts.rank,\n"
         f"             {'m.fitness_score, m.importance, m.pinned' if has_fitness else 'NULL, NULL, NULL'}, m.last_accessed, m.metadata, m.access_count,\n"
         "             m.score\n"
@@ -72,13 +134,22 @@ def _fts_search(
         f"      JOIN {_target_table} m ON m.id = fts.id\n"
         f"      WHERE memories_fts MATCH ? AND m.deleted_at IS NULL{_base_filter}\n"
         f"      ORDER BY {_order}\n"
-        "      LIMIT ?",
-        (*params, limit * 2),
-    ).fetchall()
+        "      LIMIT ?"
+    )
+    _eff_and_query = None if recency_order else and_fts_query
+    res = _exec_fts_with_and_fallback(
+        db,
+        _sql,
+        fts_query,
+        _rest_params,
+        _fetch_limit,
+        and_fts_query=_eff_and_query,
+        min_and_hits=_eff_min_hits,
+    )
     if not res and tag_filter_sql:
         _base_filter_fallback = repo_filter + _tenant_sql + _project_sql + _prefilter_sql
-        _params_fallback = (fts_query,) + _tenant_params + _project_params + _prefilter_params
-        res = db.execute(
+        _rest_fallback = _tenant_params + _project_params + _prefilter_params
+        _sql_fallback = (
             f"SELECT m.id, m.content, m.source_file, m.tags, m.created_at, fts.rank,\n"
             f"             {'m.fitness_score, m.importance, m.pinned' if has_fitness else 'NULL, NULL, NULL'}, m.last_accessed, m.metadata, m.access_count,\n"
             "             m.score\n"
@@ -86,9 +157,17 @@ def _fts_search(
             f"      JOIN {_target_table} m ON m.id = fts.id\n"
             f"      WHERE memories_fts MATCH ? AND m.deleted_at IS NULL{_base_filter_fallback}\n"
             f"      ORDER BY {_order}\n"
-            "      LIMIT ?",
-            (*_params_fallback, limit * 2),
-        ).fetchall()
+            "      LIMIT ?"
+        )
+        res = _exec_fts_with_and_fallback(
+            db,
+            _sql_fallback,
+            fts_query,
+            _rest_fallback,
+            _fetch_limit,
+            and_fts_query=_eff_and_query,
+            min_and_hits=_eff_min_hits,
+        )
     return res
 
 
@@ -202,6 +281,7 @@ def _search_kg_facts(
     fact_type: str | None = None,
     tenant_id: str = "default",
     include_global: bool = True,
+    and_fts_query: str | None = None,
 ) -> list[dict]:
     """Surfaces structured facts (``subject --[predicate]--> object``) alongside
     the memory results.  Uses the same FTS5 query string as the memories
@@ -279,14 +359,22 @@ def _search_kg_facts(
                 "kf.belief_status, kf.epistemic_source, kf.fact_type "
             )
         _kg_t_sql, _kg_t_params = _tenant_where_clause("kf", tenant_id, include_global)
-        rows = db.execute(
+        _kg_sql = (
             "SELECT " + select_cols + "FROM kg_facts_fts "
             "JOIN kg_facts kf ON kf.rowid = kg_facts_fts.rowid "
             f"WHERE kg_facts_fts MATCH ? AND {_kg_t_sql}{invalid_filter}{belief_filter} "
             "ORDER BY kg_facts_fts.rank "
-            "LIMIT ?",
-            (fts_query, *_kg_t_params, *belief_params, limit),
-        ).fetchall()
+            "LIMIT ?"
+        )
+        rows = _exec_fts_with_and_fallback(
+            db,
+            _kg_sql,
+            fts_query,
+            (*_kg_t_params, *belief_params),
+            limit,
+            and_fts_query=and_fts_query,
+            min_and_hits=limit,
+        )
     except sqlite3.Error:
         logger.warning("KG fact search failed; returning empty list", exc_info=True)
         return []
