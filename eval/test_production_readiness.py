@@ -273,9 +273,9 @@ class TestEffectiveConfigMatchesCodeDefaults:
     def test_effective_daemon_idle_seconds(self):
         reset_config()
         cfg = get_config()
-        # 900s (15 min) aligns the idle-exit with the 15-min watchdog
-        # cadence — see fix: ownership-gated lock/pid cleanup (thrash loop).
-        assert cfg.auto_save.daemon_idle_seconds == 900
+        # 86400s (24h) keeps the daemon resident (watchdog remains the crash
+        # safety net); 900s caused a respawn loop every 30 min (see 32c432ee).
+        assert cfg.auto_save.daemon_idle_seconds == 86400
 
 
 # ---------------------------------------------------------------------------
