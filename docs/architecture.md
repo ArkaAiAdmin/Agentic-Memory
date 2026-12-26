@@ -121,7 +121,7 @@ agentic-memory/                    # Repo root
 ├── embedding_search.py             # Semantic search via model2vec
 ├── memory_common.py                # Shared utilities (connection pool, flock)
 ├── db.py                           # Connection pool with tenant routing
-├── migration_runner.py             # Schema migrations (current v85)
+├── migration_runner.py             # Schema migrations (current v86)
 └── ... (57 root .py modules)
 ```
 
@@ -139,7 +139,7 @@ agentic-memory/                    # Repo root
 | `background_worker.py` | Infra | Task queue worker (flock-protected) |
 | `embedding_search.py` | Search | model2vec semantic search |
 | `memory_injection.py` | Safety | Prompt injection detection |
-| `migration_runner.py` | Infra | Schema migrations (v85, 86 migrations) |
+| `migration_runner.py` | Infra | Schema migrations (v86, 87 migrations) |
 
 ## Surface: MCP tools, cron jobs, hooks
 

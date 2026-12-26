@@ -1145,6 +1145,32 @@ class TestQueryFactsChangedSince:
         # Most recent change (framework) should be first
         assert facts[0]["object"] == "framework"
 
+    def test_union_deduplicates_and_orders_both_branches(self):
+        conn = _fresh_db()
+        now = time.time()
+        # Both inserted and invalidated after since_ts -> must appear exactly once.
+        f_both = _upsert(conn, "Go", "is_a", "lang", 0.9, now - 600, "m1", "ctx")
+        conn.execute(
+            "UPDATE kg_facts SET transaction_time = ?, invalid_at = ? WHERE id = ?",
+            (now - 500, now - 10, f_both),
+        )
+        # Inserted recently, still valid.
+        f_new = _upsert(conn, "Rust", "is_a", "lang", 0.9, now - 200, "m2", "ctx")
+        conn.execute(
+            "UPDATE kg_facts SET transaction_time = ?, invalid_at = NULL WHERE id = ?",
+            (now - 200, f_new),
+        )
+        # Old insert, invalidated most recently -> should sort first.
+        f_inv = _upsert(conn, "Java", "is_a", "lang", 0.9, now - 90000, "m3", "ctx")
+        conn.execute(
+            "UPDATE kg_facts SET transaction_time = ?, invalid_at = ? WHERE id = ?",
+            (now - 90000, now - 5, f_inv),
+        )
+        facts = ft.query_facts_changed_since(conn, now - 3600, limit=10)
+        ids = [f["id"] for f in facts]
+        assert ids == [f_inv, f_both, f_new]
+        assert len(ids) == len(set(ids))
+
 
 # ---------------------------------------------------------------------------
 # T5: Memory-update handling (invalidate stale facts on edit)

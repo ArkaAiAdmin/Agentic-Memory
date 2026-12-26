@@ -292,8 +292,8 @@ def handle_evidence_chain_staleness(
         "LIMIT ?",
         (tenant_id, batch_size),
     ).fetchall()
-    deprecation_count = 0
-    checked_count = 0
+    parsed_rows: list[tuple[Any, Any, list[Any]]] = []
+    all_fact_ids: set[Any] = set()
     for row in stale:
         ba_id, fact_id, chain_json = row
         if not chain_json:
@@ -304,25 +304,59 @@ def handle_evidence_chain_staleness(
             continue
         if not isinstance(chain, list) or not chain:
             continue
-        placeholders = ",".join("?" for _ in chain)
-        superseded = conn.execute(
-            f"SELECT id FROM kg_facts WHERE id IN ({placeholders}) "
-            "AND superseded_by IS NOT NULL AND tenant_id = ?",
-            [*chain, tenant_id],
-        ).fetchall()
-        checked_count += 1
-        if superseded:
-            conn.execute(
-                "UPDATE belief_assertions SET belief_status = 'deprecated', "
-                "updated_at = ?, rationale = 'evidence_chain_stale' "
-                "WHERE id = ? AND tenant_id = ?",
-                (now, ba_id, tenant_id),
-            )
-            conn.execute(
-                "UPDATE kg_facts SET belief_status = 'deprecated' WHERE id = ? AND tenant_id = ?",
-                (fact_id, tenant_id),
-            )
-            deprecation_count += 1
+        norm_chain: list[Any] = []
+        for fid in chain:
+            if isinstance(fid, bool):
+                continue
+            if isinstance(fid, int):
+                norm_chain.append(fid)
+                all_fact_ids.add(fid)
+            elif isinstance(fid, str):
+                if fid.isdigit():
+                    ival = int(fid)
+                    norm_chain.append(ival)
+                    all_fact_ids.add(ival)
+                else:
+                    norm_chain.append(fid)
+                    all_fact_ids.add(fid)
+        parsed_rows.append((ba_id, fact_id, norm_chain))
+
+    superseded_ids: set[Any] = set()
+    if all_fact_ids:
+        id_list = list(all_fact_ids)
+        chunk_size = 900
+        for i in range(0, len(id_list), chunk_size):
+            chunk = id_list[i : i + chunk_size]
+            placeholders = ",".join("?" for _ in chunk)
+            rows = conn.execute(
+                f"SELECT id FROM kg_facts WHERE id IN ({placeholders}) "
+                "AND superseded_by IS NOT NULL AND tenant_id = ?",
+                [*chunk, tenant_id],
+            ).fetchall()
+            for r in rows:
+                superseded_ids.add(r[0])
+
+    ba_updates: list[tuple[float, Any, str]] = []
+    fact_updates: list[tuple[Any, str]] = []
+    checked_count = len(parsed_rows)
+    for ba_id, fact_id, norm_chain in parsed_rows:
+        if any(fid in superseded_ids for fid in norm_chain):
+            ba_updates.append((now, ba_id, tenant_id))
+            fact_updates.append((fact_id, tenant_id))
+
+    if ba_updates:
+        conn.executemany(
+            "UPDATE belief_assertions SET belief_status = 'deprecated', "
+            "updated_at = ?, rationale = 'evidence_chain_stale' "
+            "WHERE id = ? AND tenant_id = ?",
+            ba_updates,
+        )
+        conn.executemany(
+            "UPDATE kg_facts SET belief_status = 'deprecated' WHERE id = ? AND tenant_id = ?",
+            fact_updates,
+        )
+
+    deprecation_count = len(ba_updates)
     return {
         "checked": checked_count,
         "deprecated": deprecation_count,

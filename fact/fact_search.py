@@ -81,7 +81,7 @@ def _facts_search_fts(
         if not include_superseded:
             cols = _get_kg_facts_cols(conn)
             if "superseded_by" in cols and "invalid_at" in cols:
-                where_extra = " AND kf.superseded_by IS NULL AND (kf.invalid_at IS NULL OR kf.invalid_at = '')"
+                where_extra = " AND kf.superseded_by IS NULL AND kf.invalid_at IS NULL"
             elif "superseded_by" in cols:
                 where_extra = " AND kf.superseded_by IS NULL"
 
@@ -114,7 +114,7 @@ def _facts_search_like(
         if not include_superseded:
             cols = _get_kg_facts_cols(conn)
             if "superseded_by" in cols and "invalid_at" in cols:
-                where_extra = " AND superseded_by IS NULL AND (invalid_at IS NULL OR invalid_at = '')"
+                where_extra = " AND superseded_by IS NULL AND invalid_at IS NULL"
             elif "superseded_by" in cols:
                 where_extra = " AND superseded_by IS NULL"
     except Exception:
@@ -241,11 +241,13 @@ def facts_list(
     if resolved_tenant:
         conditions.append("tenant_id = ?")
         params.append(resolved_tenant)
+    has_superseded_and_invalid = False
     if not include_superseded:
         try:
             cols = _get_kg_facts_cols(conn)
             if "superseded_by" in cols and "invalid_at" in cols:
-                conditions.append("(superseded_by IS NULL AND (invalid_at IS NULL OR invalid_at = ''))")
+                conditions.append("superseded_by IS NULL AND invalid_at IS NULL")
+                has_superseded_and_invalid = True
             elif "superseded_by" in cols:
                 conditions.append("superseded_by IS NULL")
         except Exception:
@@ -259,10 +261,32 @@ def facts_list(
     if fact_type is not None:
         conditions.append("fact_type = ?")
         params.append(fact_type)
+    # Bypass SQLite sqlite_stat1 skew on idx_kg_facts_superseded_by (where
+    # NULL matches ~80% of rows while non-NULL values match ~1 row each,
+    # tricking the planner into scanning superseded_by + temp B-tree sort
+    # after ANALYZE) when the v86 partial covering index can serve both the
+    # active filter and ORDER BY directly.
+    from_clause = "FROM kg_facts"
+    if (
+        has_superseded_and_invalid
+        and resolved_tenant
+        and belief_status is None
+        and epistemic_source is None
+        and fact_type is None
+    ):
+        try:
+            has_idx = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='index' "
+                "AND name='idx_kg_facts_active_conf_mentions'"
+            ).fetchone()
+            if has_idx is not None:
+                from_clause = "FROM kg_facts INDEXED BY idx_kg_facts_active_conf_mentions"
+        except Exception:
+            pass
     sql = (
         "SELECT id, subject, predicate, object, confidence, locked, "
         "first_seen, last_seen, mention_count, source_memory "
-        "FROM kg_facts WHERE {} "
+        f"{from_clause} WHERE {{}} "
         "ORDER BY confidence DESC, mention_count DESC LIMIT ?"
     ).format(" AND ".join(conditions))
     params.append(limit)

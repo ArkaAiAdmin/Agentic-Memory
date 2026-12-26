@@ -204,6 +204,50 @@ class TestEvidenceChain:
         ba = get_beliefs_for_fact(conn, fid_main)
         assert ba["belief_status"] == "deprecated"
 
+    def test_evidence_chain_staleness_batched_queries_and_edge_cases(self, conn):
+        now = time.time()
+        fid_sup = fe._upsert_fact(conn, "sup_batched", "is", "old", 0.9, now)
+        fid_new = fe._upsert_fact(conn, "sup_batched", "is", "new", 0.95, now)
+        fid_ok = fe._upsert_fact(conn, "ok_batched", "is", "valid", 0.9, now)
+        conn.execute("UPDATE kg_facts SET superseded_by = ? WHERE id = ?", (fid_new, fid_sup))
+
+        # 30 stale beliefs referencing int + string fact IDs, plus 5 clean beliefs.
+        stale_fids = []
+        clean_fids = []
+        for i in range(30):
+            fid = fe._upsert_fact(conn, f"stale_{i}", "is", "claim", 0.7, now)
+            chain = [str(fid_sup)] if i % 2 == 0 else [fid_sup]
+            ensure_belief_assertion(conn, fid, evidence_chain=chain)
+            stale_fids.append(fid)
+        for i in range(5):
+            fid = fe._upsert_fact(conn, f"clean_{i}", "is", "claim", 0.7, now)
+            ensure_belief_assertion(conn, fid, evidence_chain=[fid_ok])
+            clean_fids.append(fid)
+        conn.commit()
+
+        class _CountingConn:
+            def __init__(self, real):
+                self._real = real
+                self.count = 0
+
+            def execute(self, sql, params=()):
+                self.count += 1
+                return self._real.execute(sql, params)
+
+            def executemany(self, sql, seq):
+                self.count += 1
+                return self._real.executemany(sql, seq)
+
+        cc = _CountingConn(conn)
+        result = handle_evidence_chain_staleness(cc, batch_size=100)
+        assert result["checked"] == 35
+        assert result["deprecated"] == 30
+        assert cc.count <= 5  # 1 SELECT beliefs + 1 chunk SELECT kg_facts + 2 executemany UPDATEs
+        for fid in stale_fids[:3]:
+            assert get_beliefs_for_fact(conn, fid)["belief_status"] == "deprecated"
+        for fid in clean_fids[:3]:
+            assert get_beliefs_for_fact(conn, fid)["belief_status"] == "active"
+
     def test_retract_dependent_beliefs_cascade(self, conn):
         fid_base = fe._upsert_fact(conn, "base_fact", "is", "foundation", 0.9, time.time())
         fid_dep = fe._upsert_fact(conn, "dependent", "depends_on", "base", 0.7, time.time())

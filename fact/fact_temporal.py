@@ -1143,11 +1143,36 @@ def query_facts_changed_since(
                superseded_by, supersedes,
                invalidation_reason, contradiction_score,
                transaction_time
-        FROM kg_facts
-        WHERE transaction_time > ? OR (invalid_at IS NOT NULL AND invalid_at > ?)
+        FROM (
+            SELECT * FROM (
+                SELECT id, subject, predicate, object,
+                       event_time, event_time_granularity,
+                       valid_at, invalid_at,
+                       superseded_by, supersedes,
+                       invalidation_reason, contradiction_score,
+                       transaction_time
+                FROM kg_facts
+                WHERE transaction_time > ?
+                ORDER BY transaction_time DESC
+                LIMIT ?
+            )
+            UNION
+            SELECT * FROM (
+                SELECT id, subject, predicate, object,
+                       event_time, event_time_granularity,
+                       valid_at, invalid_at,
+                       superseded_by, supersedes,
+                       invalidation_reason, contradiction_score,
+                       transaction_time
+                FROM kg_facts
+                WHERE invalid_at IS NOT NULL AND invalid_at > ?
+                ORDER BY invalid_at DESC
+                LIMIT ?
+            )
+        )
         ORDER BY COALESCE(invalid_at, transaction_time) DESC
         LIMIT ?
         """,
-        (since_ts, since_ts, limit),
+        (since_ts, limit, since_ts, limit, limit),
     ).fetchall()
     return [_row_to_dict(r, _FACT_COLUMNS) for r in rows]
