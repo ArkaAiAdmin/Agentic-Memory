@@ -12,6 +12,7 @@ import sys
 import tempfile
 import threading
 import time
+import unicodedata
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -235,6 +236,89 @@ class TestFindOrphanFilesScandir(unittest.TestCase):
         ]
         self.assertEqual(missing_ids, ["missing-md-miss1"])
 
+    def test_parity_case_unicode_symlink_case_and_non_searchable_dir(self) -> None:
+        # Case mismatch, NFC/NFD mismatch, and case-mismatched symlinked dir
+        lessons_dir = self.root / "Lessons"
+        lessons_dir.mkdir()
+        (lessons_dir / "Note.md").write_text("mixed case")
+
+        nfd_name = unicodedata.normalize("NFD", "caf\u00e9.md")
+        nfc_name = unicodedata.normalize("NFC", "caf\u00e9.md")
+        (self.root / nfd_name).write_text("nfd file")
+
+        ext_link_dir = self.outside / "ext_case_dir"
+        ext_link_dir.mkdir()
+        (ext_link_dir / "linked_ok.md").write_text("linked")
+        os.symlink(ext_link_dir, self.root / "LinkDir")
+
+        self._insert([
+            ("case_mismatch", "lessons/note.md", 0, 1),
+            ("nfc_vs_nfd", nfc_name, 0, 1),
+            ("symlink_case_ok", "linkdir/linked_ok.md", 0, 1),
+            ("symlink_case_miss", "linkdir/missing.md", 0, 1),
+            ("win_drive_rel", "C:foo.md", 0, 1),
+        ])
+        with open_db(self.db_path) as db:
+            expected = _reference_find_orphan_files(db, self.root)
+            actual = find_orphan_files(db, self.root)
+        self.assertEqual(actual, expected)
+        actual_ids = [f["memory_id"] for f in actual]
+        self.assertIn("symlink_case_miss", actual_ids)
+        self.assertIn("win_drive_rel", actual_ids)
+        # On case-insensitive / normalization-insensitive FS (macOS APFS),
+        # none of these must be falsely flagged as orphans.
+        if (self.root / "lessons" / "note.md").exists():
+            self.assertNotIn("case_mismatch", actual_ids)
+        if (self.root / nfc_name).exists():
+            self.assertNotIn("nfc_vs_nfd", actual_ids)
+        if (self.root / "linkdir" / "linked_ok.md").exists():
+            self.assertNotIn("symlink_case_ok", actual_ids)
+
+        # Readable but non-searchable directory (0o444): exact Path.exists() parity
+        # (Python <=3.13 raises PermissionError; Python >=3.14 returns False -> orphan)
+        ro_dir = self.root / "ro_dir"
+        ro_dir.mkdir()
+        (ro_dir / "hidden.md").write_text("unsearchable")
+        self._insert([("ro_dir_child", "ro_dir/hidden.md", 0, 1)])
+        os.chmod(ro_dir, 0o444)
+        try:
+            with open_db(self.db_path) as db:
+                try:
+                    expected_ro = _reference_find_orphan_files(db, self.root)
+                except PermissionError:
+                    with self.assertRaises(PermissionError):
+                        find_orphan_files(db, self.root)
+                else:
+                    actual_ro = find_orphan_files(db, self.root)
+                    self.assertEqual(actual_ro, expected_ro)
+                    if os.geteuid() != 0:
+                        self.assertIn(
+                            "ro_dir_child", [f["memory_id"] for f in actual_ro]
+                        )
+        finally:
+            os.chmod(ro_dir, 0o755)
+
+    def test_non_searchable_root_falls_back(self) -> None:
+        ro_root = self.tmp / "ro_vault"
+        ro_root.mkdir()
+        (ro_root / "a.md").write_text("ok")
+        self._insert([("m1", "a.md", 0, 1)])
+        os.chmod(ro_root, 0o444)
+        try:
+            with open_db(self.db_path) as db:
+                try:
+                    expected = _reference_find_orphan_files(db, ro_root)
+                except PermissionError:
+                    with self.assertRaises(PermissionError):
+                        find_orphan_files(db, ro_root)
+                else:
+                    actual = find_orphan_files(db, ro_root)
+                    self.assertEqual(actual, expected)
+                    if os.geteuid() != 0:
+                        self.assertEqual([f["memory_id"] for f in actual], ["m1"])
+        finally:
+            os.chmod(ro_root, 0o755)
+
 
 class TestConfigDriftCache(unittest.TestCase):
     def setUp(self) -> None:
@@ -369,28 +453,204 @@ class TestConfigDriftCache(unittest.TestCase):
         ).drift_verdicts
         self.assertEqual(saga_verdicts, orig_verdicts)
 
-    def test_clear_cache_helper_and_realpath_cache(self) -> None:
+    def test_clear_cache_helper_forces_rebuild(self) -> None:
         self.toml_path.write_text("[general]\ndb_pool_size = 12\n")
-        with mock.patch("infra.config_drift.os.path.realpath", wraps=os.path.realpath) as rp:
+        with mock.patch.object(
+            config_drift, "_decompose", wraps=config_drift._decompose
+        ) as spy:
             config_drift.build_drift_report()
-            after_cold = rp.call_count
-            self.assertGreaterEqual(after_cold, 1)
+            after_cold = spy.call_count
+            self.assertGreater(after_cold, 30)
             config_drift.build_drift_report()
-            self.assertEqual(rp.call_count, after_cold)
+            self.assertEqual(spy.call_count, after_cold)
             config_drift.clear_drift_report_cache()
             config_drift.build_drift_report()
-            self.assertGreater(rp.call_count, after_cold)
+            self.assertGreater(spy.call_count, after_cold)
 
-        config_drift.clear_drift_report_cache()
-        with mock.patch("infra.config_drift.os.path.realpath", wraps=os.path.realpath) as rp:
-            target = str(self.toml_path)
-            a = config_drift._realpath_cached(target)
-            b = config_drift._realpath_cached(target)
-            self.assertEqual(a, b)
-            self.assertEqual(rp.call_count, 1)
-            config_drift.clear_drift_report_cache()
-            config_drift._realpath_cached(target)
-            self.assertEqual(rp.call_count, 2)
+    def test_symlink_retarget_and_same_mtime_atomic_replace(self) -> None:
+        fixed_ts = 1_700_000_000.0
+        target_a = self.tmp / "a.toml"
+        target_b = self.tmp / "b.toml"
+        target_a.write_text("[general]\ndb_pool_size = 11\n")
+        target_b.write_text("[general]\ndb_pool_size = 222\n")
+        os.utime(target_a, (fixed_ts, fixed_ts))
+        os.utime(target_b, (fixed_ts, fixed_ts))
+
+        os.symlink(target_a, self.toml_path)
+        r1 = config_drift.build_drift_report()
+        e1 = next(e for e in r1.entries if e.flag == "MEMORY_DB_POOL_SIZE")
+        self.assertEqual(e1.sources.toml_value, 11)
+
+        # Retarget symlink to file with identical float st_mtime
+        link_tmp = self.tmp / "memory.toml.new"
+        os.symlink(target_b, link_tmp)
+        os.replace(link_tmp, self.toml_path)
+        r2 = config_drift.build_drift_report()
+        e2 = next(e for e in r2.entries if e.flag == "MEMORY_DB_POOL_SIZE")
+        self.assertEqual(e2.sources.toml_value, 222)
+
+        # Atomic replacement of regular file with identical float st_mtime
+        self.toml_path.unlink()
+        repl_1 = self.tmp / "r1.toml"
+        repl_1.write_text("[general]\ndb_pool_size = 33\n")
+        os.utime(repl_1, (fixed_ts, fixed_ts))
+        os.replace(repl_1, self.toml_path)
+        r3 = config_drift.build_drift_report()
+        e3 = next(e for e in r3.entries if e.flag == "MEMORY_DB_POOL_SIZE")
+        self.assertEqual(e3.sources.toml_value, 33)
+
+        repl_2 = self.tmp / "r2.toml"
+        repl_2.write_text("[general]\ndb_pool_size = 444\n")
+        os.utime(repl_2, (fixed_ts, fixed_ts))
+        os.replace(repl_2, self.toml_path)
+        r4 = config_drift.build_drift_report()
+        e4 = next(e for e in r4.entries if e.flag == "MEMORY_DB_POOL_SIZE")
+        self.assertEqual(e4.sources.toml_value, 444)
+
+    def test_patched_os_environ_invalidates_cache(self) -> None:
+        r1 = config_drift.build_drift_report()
+        e1 = next(e for e in r1.entries if e.flag == "MEMORY_DB_POOL_SIZE")
+        self.assertIsNone(e1.sources.env_raw)
+
+        with mock.patch.object(os, "environ", {"MEMORY_DB_POOL_SIZE": "91"}):
+            r2 = config_drift.build_drift_report()
+            e2 = next(e for e in r2.entries if e.flag == "MEMORY_DB_POOL_SIZE")
+            self.assertEqual(e2.sources.env_raw, "91")
+            self.assertEqual(e2.sources.effective, 91)
+
+        r3 = config_drift.build_drift_report()
+        e3 = next(e for e in r3.entries if e.flag == "MEMORY_DB_POOL_SIZE")
+        self.assertIsNone(e3.sources.env_raw)
+
+    def test_mutable_default_isolated_on_clone(self) -> None:
+        src = config_drift.FlagSource(
+            effective="ok",
+            default={"nested": [1, 2]},
+            toml_value=None,
+            env_raw=None,
+            source="default",
+        )
+        entry = config_drift.DriftEntry(
+            flag="TEST_MUT_DEFAULT",
+            toml_path="",
+            severity="neutral",
+            sources=src,
+            drift_verdicts=[],
+            effective_hash="0",
+        )
+        rep = config_drift.DriftReport(
+            generated_at=0.0,
+            schema_version=1,
+            host="h",
+            agent_id="",
+            entries=[entry],
+            total_flags=1,
+            drift_count_by_severity={"neutral": 0},
+        )
+        self.assertTrue(config_drift._report_has_mutable_sources(rep))
+        cloned = config_drift._clone_drift_report(rep, True)
+        cloned.entries[0].sources.default["nested"].append(99)
+        self.assertEqual(rep.entries[0].sources.default, {"nested": [1, 2]})
+
+    def test_concurrent_reader_and_mutator_stress(self) -> None:
+        errors: list[BaseException] = []
+        bad_severities: list[str] = []
+        stop = threading.Event()
+        lock = threading.Lock()
+        allowed = {
+            config_drift.DriftSeverity.INTEGRITY.value,
+            config_drift.DriftSeverity.COMPLIANCE.value,
+            config_drift.DriftSeverity.OPERATIONAL.value,
+        }
+        config_drift.set_flag_tier(
+            "MEMORY_RERANKER_DISABLED", config_drift.DriftSeverity.INTEGRITY
+        )
+        # Pick an INTEGRITY default flag to catch torn empty _FLAG_TIERS reads
+        integrity_flag = next(
+            k
+            for k, v in config_drift._HARDCODE_DEFAULTS.items()
+            if v is config_drift.DriftSeverity.INTEGRITY
+        )
+
+        def reader() -> None:
+            try:
+                while not stop.is_set():
+                    r = config_drift.build_drift_report()
+                    sev = next(
+                        e.severity
+                        for e in r.entries
+                        if e.flag == "MEMORY_RERANKER_DISABLED"
+                    )
+                    if sev not in allowed:
+                        with lock:
+                            bad_severities.append(f"MEMORY_RERANKER_DISABLED={sev}")
+                    for e in r.entries:
+                        if (
+                            e.flag == integrity_flag
+                            and e.severity != config_drift.DriftSeverity.INTEGRITY.value
+                        ):
+                            with lock:
+                                bad_severities.append(f"{integrity_flag}={e.severity}")
+            except BaseException as exc:
+                with lock:
+                    errors.append(exc)
+
+        def tier_mutator() -> None:
+            try:
+                for i in range(60):
+                    sev = (
+                        config_drift.DriftSeverity.COMPLIANCE
+                        if i % 2 == 0
+                        else config_drift.DriftSeverity.INTEGRITY
+                    )
+                    config_drift.set_flag_tier("MEMORY_RERANKER_DISABLED", sev)
+                    if i % 5 == 0:
+                        config_drift.reset_flag_tiers()
+                        config_drift.set_flag_tier(
+                            "MEMORY_RERANKER_DISABLED", sev
+                        )
+            except BaseException as exc:
+                with lock:
+                    errors.append(exc)
+
+        def env_and_clear_mutator() -> None:
+            try:
+                for i in range(60):
+                    os.environ["MEMORY_DB_POOL_SIZE"] = str(50 + (i % 7))
+                    if i % 4 == 0:
+                        config_drift.clear_drift_report_cache()
+            except BaseException as exc:
+                with lock:
+                    errors.append(exc)
+
+        readers = [threading.Thread(target=reader) for _ in range(4)]
+        m1 = threading.Thread(target=tier_mutator)
+        m2 = threading.Thread(target=env_and_clear_mutator)
+        for t in readers:
+            t.start()
+        m1.start()
+        m2.start()
+        m1.join()
+        m2.join()
+        stop.set()
+        for t in readers:
+            t.join()
+
+        self.assertEqual(errors, [])
+        self.assertEqual(bad_severities, [])
+
+        # Verify cache is not poisoned after concurrent mutations settle
+        os.environ["MEMORY_DB_POOL_SIZE"] = "123"
+        config_drift.set_flag_tier(
+            "MEMORY_RERANKER_DISABLED", config_drift.DriftSeverity.COMPLIANCE
+        )
+        final = config_drift.build_drift_report()
+        e_pool = next(e for e in final.entries if e.flag == "MEMORY_DB_POOL_SIZE")
+        e_rerank = next(
+            e for e in final.entries if e.flag == "MEMORY_RERANKER_DISABLED"
+        )
+        self.assertEqual(e_pool.sources.effective, 123)
+        self.assertEqual(e_rerank.severity, "compliance")
 
     def test_thread_safety(self) -> None:
         errors: list[BaseException] = []
