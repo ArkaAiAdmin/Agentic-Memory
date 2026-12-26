@@ -33,6 +33,7 @@ __all__ = [
 ]
 
 import argparse
+import os
 import sqlite3
 import sys
 import time
@@ -1152,6 +1153,57 @@ from memory_integrity_repair import (
 # ---------------------------------------------------------------------------
 
 
+def _scan_existing_rel_paths(
+    memory_root: Path,
+) -> tuple[bool, set[str], tuple[str, ...]]:
+    """Collect existing relative POSIX paths under ``memory_root`` via ``os.scandir``.
+
+    Returns ``(scan_ok, existing, fallback_prefixes)``:
+    - ``scan_ok`` is False when ``memory_root`` cannot be listed (or an entry
+      cannot be inspected), telling the caller to fall back to ``Path.exists()``.
+    - ``existing`` holds relative POSIX paths for every regular entry, directory,
+      and valid (non-broken) symlink encountered directly.
+    - ``fallback_prefixes`` holds ``"<rel>/"`` prefixes for symlinked directories
+      and unreadable subdirectories so lookups under them fall back to direct
+      ``Path.exists()`` without recursing into symlink loops or outside roots.
+    """
+    existing: set[str] = set()
+    fallback_prefixes: list[str] = []
+    root_str = os.fspath(memory_root)
+    stack: list[tuple[str, str]] = [(root_str, "")]
+
+    while stack:
+        cur_dir, prefix = stack.pop()
+        try:
+            with os.scandir(cur_dir) as it:
+                for entry in it:
+                    rel = f"{prefix}{entry.name}" if prefix else entry.name
+                    try:
+                        is_link = entry.is_symlink()
+                    except OSError:
+                        return False, set(), ()
+                    if is_link:
+                        if os.path.exists(entry.path):
+                            existing.add(rel)
+                            if os.path.isdir(entry.path):
+                                fallback_prefixes.append(f"{rel}/")
+                        continue
+                    existing.add(rel)
+                    try:
+                        is_dir = entry.is_dir(follow_symlinks=False)
+                    except OSError:
+                        fallback_prefixes.append(f"{rel}/")
+                        continue
+                    if is_dir:
+                        stack.append((entry.path, f"{rel}/"))
+        except OSError:
+            if not prefix:
+                return False, set(), ()
+            fallback_prefixes.append(prefix)
+
+    return True, existing, tuple(fallback_prefixes)
+
+
 def find_orphan_files(
     db: AnyConnection, memory_root: Path
 ) -> list[dict[str, Any]]:
@@ -1179,6 +1231,12 @@ def find_orphan_files(
     except sqlite3.DatabaseError as e:
         logger.warning("find_orphan_files: SELECT failed: %s", e)
         return findings
+    if not rows:
+        return findings
+
+    scan_ok, existing, fallback_prefixes = _scan_existing_rel_paths(memory_root)
+    has_fallback = bool(fallback_prefixes)
+
     for r in rows:
         (
             mid,
@@ -1191,22 +1249,49 @@ def find_orphan_files(
             pinned,
             importance,
         ) = r
-        md_path = memory_root / source_file
-        if not md_path.exists():
-            findings.append(
-                {
-                    "memory_id": mid,
-                    "source_file": source_file,
-                    "content": content,
-                    "tags_json": tags_json,
-                    "created_at": created_at,
-                    "updated_at": updated_at,
-                    "observed_at": observed_at,
-                    "pinned": bool(pinned),
-                    "importance": importance,
-                    "md_path": str(md_path),
-                }
-            )
+        if scan_ok:
+            if (
+                source_file in existing
+                and (not has_fallback or not source_file.startswith(fallback_prefixes))
+            ):
+                continue
+            if (
+                isinstance(source_file, str)
+                and source_file != "."
+                and source_file[0] != "/"
+                and ".." not in source_file
+                and "//" not in source_file
+                and "./" not in source_file
+                and "\\" not in source_file
+                and not source_file.endswith("/")
+                and not source_file.endswith("/.")
+                and "\x00" not in source_file
+                and (not has_fallback or not source_file.startswith(fallback_prefixes))
+            ):
+                md_path = memory_root / source_file
+            else:
+                md_path = memory_root / source_file
+                if md_path.exists():
+                    continue
+        else:
+            md_path = memory_root / source_file
+            if md_path.exists():
+                continue
+
+        findings.append(
+            {
+                "memory_id": mid,
+                "source_file": source_file,
+                "content": content,
+                "tags_json": tags_json,
+                "created_at": created_at,
+                "updated_at": updated_at,
+                "observed_at": observed_at,
+                "pinned": bool(pinned),
+                "importance": importance,
+                "md_path": str(md_path),
+            }
+        )
     return findings
 
 
