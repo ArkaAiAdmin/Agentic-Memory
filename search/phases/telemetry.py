@@ -51,12 +51,40 @@ _flusher_thread: threading.Thread | None = None
 _flusher_stop = threading.Event()
 
 
+_REALPATH_CACHE_MAX = 128
+_path_inode_lock = threading.Lock()
+_realpath_cache: collections.OrderedDict[str, str] = collections.OrderedDict()
+
+
+def clear_path_inode_cache() -> None:
+    """Clear the bounded ``realpath`` memo used by :func:`_resolve_path_and_inode`."""
+    with _path_inode_lock:
+        _realpath_cache.clear()
+
+
 def _resolve_path_and_inode(db_path: str | Path) -> tuple[str, int | None]:
-    """Resolve filesystem path and capture st_ino to detect DB replacement."""
-    try:
-        resolved = str(Path(db_path).resolve())
-    except OSError:
-        resolved = str(db_path)
+    """Resolve filesystem path and always capture a fresh st_ino to detect DB replacement.
+
+    Caches only ``realpath`` keyed strictly by ``os.path.abspath(str(db_path))``
+    (never caching ``inode`` or ``inode=None``) so DB replacements at the same
+    path are always detected immediately. Callers enqueueing multiple telemetry
+    records for one search hoist the returned pair once per search call.
+    """
+    abs_key = os.path.abspath(str(db_path))
+    with _path_inode_lock:
+        resolved = _realpath_cache.get(abs_key)
+        if resolved is not None:
+            _realpath_cache.move_to_end(abs_key)
+    if resolved is None:
+        try:
+            resolved = str(Path(abs_key).resolve())
+        except OSError:
+            resolved = abs_key
+        with _path_inode_lock:
+            _realpath_cache[abs_key] = resolved
+            _realpath_cache.move_to_end(abs_key)
+            while len(_realpath_cache) > _REALPATH_CACHE_MAX:
+                _realpath_cache.popitem(last=False)
     try:
         inode: int | None = os.stat(resolved).st_ino
     except OSError:
@@ -130,11 +158,20 @@ def _ensure_flusher_started() -> None:
         _flusher_thread.start()
 
 
-def _enqueue(kind: str, db_path: str, tenant_id: str, payload: tuple[Any, ...]) -> None:
+def _enqueue(
+    kind: str,
+    db_path: str,
+    tenant_id: str,
+    payload: tuple[Any, ...],
+    *,
+    _resolved: tuple[str, int | None] | None = None,
+) -> None:
     """Push one telemetry record into the bounded ring (drops oldest on overflow)."""
     if not db_path:
         return
-    resolved_path, inode = _resolve_path_and_inode(db_path)
+    resolved_path, inode = (
+        _resolved if _resolved is not None else _resolve_path_and_inode(db_path)
+    )
     _ensure_flusher_started()
     with _buffer_lock:
         _telemetry_ring.append((kind, resolved_path, inode, tenant_id or "default", payload))
@@ -403,6 +440,7 @@ def _record_search_telemetry(
     resolved_path = _infer_db_path(db, db_path)
     if not resolved_path:
         return
+    _resolved_pair = _resolve_path_and_inode(resolved_path)
     effective_tenant = _infer_tenant_id(db, tenant_id)
     now_ts = time.time()
     ranking = json.dumps({"weights": ctr_weights}) if ctr_weights else "{}"
@@ -419,18 +457,21 @@ def _record_search_telemetry(
             resolved_path,
             effective_tenant,
             (query_id, rid, now_ts, ranking),
+            _resolved=_resolved_pair,
         )
         _enqueue(
             "search_interaction",
             resolved_path,
             effective_tenant,
             (query_id, rid, effective_tenant, i + 1, qtype),
+            _resolved=_resolved_pair,
         )
         _enqueue(
             "access_log",
             resolved_path,
             effective_tenant,
             (rid, "search"),
+            _resolved=_resolved_pair,
         )
 
 
@@ -455,6 +496,7 @@ def _record_search_phase_latencies(
     resolved_path = _infer_db_path(db, db_path)
     if not resolved_path:
         return
+    _resolved_pair = _resolve_path_and_inode(resolved_path)
     effective_tenant = _infer_tenant_id(db, tenant_id)
     now_ts = time.time()
     for name, latency_ms in phase_latencies.items():
@@ -463,4 +505,5 @@ def _record_search_phase_latencies(
             resolved_path,
             effective_tenant,
             (query_id, name, latency_ms, now_ts),
+            _resolved=_resolved_pair,
         )

@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import collections
 import logging
+import os
 import re
 import sqlite3
+import threading
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -80,6 +83,131 @@ def _exec_fts_with_and_fallback(
     return merged
 
 
+_FTS_MODE_CACHE_MAX = 64
+_fts_mode_lock = threading.Lock()
+# Key: (resolved_db, st_ino, main_schema_version) -> is_external_content_fts
+# IMPORTANT: Only main-DB FTS mode is cached process-globally. Connection-local
+# temp view state (tenant_memories) is NEVER shared across connections because
+# PRAGMA temp.schema_version starts at 0 independently on every connection.
+_fts_mode_cache: collections.OrderedDict[tuple[str, int, int], bool] = collections.OrderedDict()
+
+_STD_TENANT_VIEW_RE = re.compile(
+    r"^create\s+(?:temp(?:orary)?\s+)?view\s+(?:if\s+not\s+exists\s+)?tenant_memories\s+as\s+"
+    r"select\s+\*\s+from\s+memories\s+where\s+"
+    r"tenant_id\s*=\s*tenant_id\(\s*\)\s+or\s+\(\s*is_global\(\s*\)\s*=\s*1\s+and\s+tenant_id\s*=\s*'default'\s*\)$"
+)
+
+
+def clear_fts_mode_cache() -> None:
+    """Clear cached main-DB FTS external-content inspection results."""
+    with _fts_mode_lock:
+        _fts_mode_cache.clear()
+
+
+def _use_rowid_fts_join() -> bool:
+    """Kill-switch for direct rowid FTS join (MEMORY_SEARCH_ROWID_JOIN, default '1')."""
+    return os.environ.get("MEMORY_SEARCH_ROWID_JOIN", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def _is_ext_fts_cached(db: AnyConnection) -> bool:
+    """Return whether ``memories_fts`` is external-content, cached per main DB schema."""
+    cache_key: tuple[str, int, int] | None = None
+    try:
+        raw_path = getattr(db, "db_path", None) or getattr(db, "_db_path", None)
+        if not raw_path:
+            dl_row = db.execute("PRAGMA database_list").fetchone()
+            raw_path = dl_row[2] if dl_row and len(dl_row) >= 3 and dl_row[2] else ""
+        if raw_path and str(raw_path) != ":memory:":
+            resolved = os.path.realpath(str(raw_path))
+            st_ino = os.stat(resolved).st_ino
+            main_sv = db.execute("PRAGMA main.schema_version").fetchone()
+            if main_sv is not None:
+                cache_key = (resolved, int(st_ino), int(main_sv[0]))
+                with _fts_mode_lock:
+                    cached = _fts_mode_cache.get(cache_key)
+                    if cached is not None:
+                        _fts_mode_cache.move_to_end(cache_key)
+                        return cached
+    except Exception:
+        cache_key = None
+
+    try:
+        from infra.fts import _is_external_content_fts
+
+        is_ext_fts = bool(_is_external_content_fts(db))
+    except Exception:
+        is_ext_fts = False
+
+    if cache_key is not None:
+        with _fts_mode_lock:
+            _fts_mode_cache[cache_key] = is_ext_fts
+            _fts_mode_cache.move_to_end(cache_key)
+            while len(_fts_mode_cache) > _FTS_MODE_CACHE_MAX:
+                _fts_mode_cache.popitem(last=False)
+    return is_ext_fts
+
+
+def _inspect_tenant_view(db: AnyConnection) -> tuple[bool, bool]:
+    """Inspect connection-local ``tenant_memories`` view without cross-connection caching."""
+    has_view = False
+    is_std_view = False
+    view_sql: str | None = None
+    for master in ("sqlite_temp_master", "sqlite_master"):
+        try:
+            row = db.execute(
+                f"SELECT sql FROM {master} WHERE type = 'view' AND name = 'tenant_memories'"
+            ).fetchone()
+            if row is not None:
+                has_view = True
+                view_sql = str(row[0] or "")
+                break
+        except Exception:
+            continue
+    if has_view and view_sql:
+        norm = " ".join(view_sql.lower().split()).rstrip(";").strip()
+        is_std_view = bool(_STD_TENANT_VIEW_RE.match(norm))
+    return has_view, is_std_view
+
+
+def _inspect_fts_and_tenant_view(db: AnyConnection) -> tuple[bool, bool, bool]:
+    """Return ``(is_external_content_fts, has_tenant_view, is_standard_tenant_view)``."""
+    is_ext_fts = _is_ext_fts_cached(db)
+    has_view, is_std_view = _inspect_tenant_view(db)
+    return is_ext_fts, has_view, is_std_view
+
+
+def _can_bypass_tenant_view(
+    db: AnyConnection,
+    tenant_id: str | None,
+    include_global: bool,
+    has_view: bool,
+    is_std_view: bool,
+) -> bool:
+    """Return True only when querying raw ``memories`` matches ``tenant_memories`` exactly."""
+    if not has_view:
+        return True
+    if not is_std_view:
+        return False
+    req_tenant = str(tenant_id).strip() if tenant_id is not None else ""
+    if not req_tenant:
+        return False
+    try:
+        from infra.db import get_include_global
+
+        if bool(include_global) != bool(get_include_global()):
+            return False
+        row = db.execute("SELECT tenant_id()").fetchone()
+        conn_tenant = str(row[0]).strip() if row is not None and row[0] is not None else ""
+        return bool(conn_tenant) and conn_tenant == req_tenant
+    except Exception:
+        return False
+
+
 def _fts_search(
     db: AnyConnection,
     fts_query: str,
@@ -116,11 +244,23 @@ def _fts_search(
         _prefilter_params = ()
 
     _base_filter = repo_filter + tag_filter_sql + _tenant_sql + _project_sql + _prefilter_sql
-    try:
-        db.execute("SELECT 1 FROM tenant_memories LIMIT 0")
-        _target_table = "tenant_memories"
-    except Exception:
-        _target_table = "memories"
+    _is_ext_fts, _has_view, _is_std_view = _inspect_fts_and_tenant_view(db)
+    _bypass_view = _use_rowid_fts_join() and _can_bypass_tenant_view(
+        db, tenant_id, include_global, _has_view, _is_std_view
+    )
+    if _bypass_view:
+        # Safe to query base memories directly: explicit _tenant_sql matches
+        # the active standard tenant_memories view (or no view is installed).
+        # Only use m.rowid = fts.rowid when memories_fts is external-content;
+        # content-bearing FTS5 tables fall back to m.id = fts.id to avoid
+        # silent drops on independent/VACUUM-shifted rowids.
+        if _is_ext_fts:
+            _join_sql = "JOIN memories m ON m.rowid = fts.rowid"
+        else:
+            _join_sql = "JOIN memories m ON m.id = fts.id"
+    else:
+        _target_table = "tenant_memories" if _has_view else "memories"
+        _join_sql = f"JOIN {_target_table} m ON m.id = fts.id"
 
     _order = "m.observed_at DESC" if recency_order else "fts.rank"
     _rest_params = tag_filter_params + _tenant_params + _project_params + _prefilter_params
@@ -131,7 +271,7 @@ def _fts_search(
         f"             {'m.fitness_score, m.importance, m.pinned' if has_fitness else 'NULL, NULL, NULL'}, m.last_accessed, m.metadata, m.access_count,\n"
         "             m.score\n"
         "      FROM memories_fts fts\n"
-        f"      JOIN {_target_table} m ON m.id = fts.id\n"
+        f"      {_join_sql}\n"
         f"      WHERE memories_fts MATCH ? AND m.deleted_at IS NULL{_base_filter}\n"
         f"      ORDER BY {_order}\n"
         "      LIMIT ?"
@@ -154,7 +294,7 @@ def _fts_search(
             f"             {'m.fitness_score, m.importance, m.pinned' if has_fitness else 'NULL, NULL, NULL'}, m.last_accessed, m.metadata, m.access_count,\n"
             "             m.score\n"
             "      FROM memories_fts fts\n"
-            f"      JOIN {_target_table} m ON m.id = fts.id\n"
+            f"      {_join_sql}\n"
             f"      WHERE memories_fts MATCH ? AND m.deleted_at IS NULL{_base_filter_fallback}\n"
             f"      ORDER BY {_order}\n"
             "      LIMIT ?"
