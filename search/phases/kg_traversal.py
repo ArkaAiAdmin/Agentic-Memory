@@ -545,6 +545,89 @@ def _text_multi_hop_traversal(
     return results
 
 
+_KG_BOOST_TOKEN_BUDGET = 20
+_SLUG_WORD_RE = re.compile(r"\b[a-z0-9]+\b")
+_PROPER_NOUN_RE = re.compile(r"\b[A-Z][a-z]+(?:\s+[A-Z][a-z]+)*\b")
+_LOWER_WORD_RE = re.compile(r"[a-z0-9]{4,}")
+
+
+def _extract_kg_boost_tokens(results: list, query: str = "") -> tuple[set[str], list[str]]:
+    """Collect all seen result IDs and up to ``_KG_BOOST_TOKEN_BUDGET`` deterministic tokens.
+
+    Priority order:
+      1. Query tokens (lowercased >=4 chars, non-stopword)
+      2. Top-ranked result ID slugs and slug words (>2 chars)
+      3. Top-ranked result content proper nouns and lowercase tokens (>3 chars)
+
+    Stops scanning content/slug regexes as soon as the 20-token budget is filled
+    so large candidate sets do zero wasted regex work on discarded tail rows.
+    """
+    seen_ids: set[str] = set()
+    token_sample: list[str] = []
+    token_seen: set[str] = set()
+    budget = _KG_BOOST_TOKEN_BUDGET
+
+    def _add(tok: str) -> bool:
+        if tok and tok not in token_seen:
+            token_seen.add(tok)
+            token_sample.append(tok)
+        return len(token_sample) >= budget
+
+    budget_full = False
+    if query:
+        for m in _LOWER_WORD_RE.finditer(query.lower()):
+            w = m.group(0)
+            if w not in _STOP_WORDS and _add(w):
+                budget_full = True
+                break
+
+    for r in results:
+        if isinstance(r, dict):
+            mid = str(r.get("id", "") or r.get("memory_id", ""))
+            content = "" if budget_full else str(r.get("content", "") or r.get("text", ""))
+        elif isinstance(r, (list, tuple)):
+            mid = str(r[0]) if len(r) > 0 and r[0] is not None else ""
+            content = "" if budget_full else (str(r[1]) if len(r) > 1 and r[1] is not None else "")
+        else:
+            mid = str(getattr(r, "id", ""))
+            content = "" if budget_full else str(getattr(r, "content", ""))
+
+        if mid:
+            seen_ids.add(mid)
+        if budget_full:
+            continue
+
+        if "/" in mid:
+            slug_l = mid.split("/", 1)[1].lower()
+            if _add(slug_l):
+                budget_full = True
+                continue
+            for m in _SLUG_WORD_RE.finditer(slug_l):
+                w = m.group(0)
+                if len(w) > 2 and _add(w):
+                    budget_full = True
+                    break
+            if budget_full:
+                continue
+
+        if content:
+            snippet = content[:3000]
+            for m in _PROPER_NOUN_RE.finditer(snippet):
+                w = m.group(0)
+                if len(w) > 3 and _add(w.lower()):
+                    budget_full = True
+                    break
+            if budget_full:
+                continue
+            for m in _LOWER_WORD_RE.finditer(snippet.lower()):
+                w = m.group(0)
+                if w not in _STOP_WORDS and _add(w):
+                    budget_full = True
+                    break
+
+    return seen_ids, token_sample
+
+
 def _phase_ten_kg_boost(
     db: AnyConnection,
     results: list,
@@ -558,11 +641,12 @@ def _phase_ten_kg_boost(
 ) -> list:
     """Phase 10: KG concept/centrality boost — expand candidates via KG edges.
 
-    Extracts entity tokens from current result memory IDs (the slug after
-    the category prefix), looks up matching ``kg_entities``, traverses
-    1-hop edges, and adds memory IDs corresponding to the related entities
-    to the candidate set.  No-op when the KG is disabled, empty, or when
-    all related entities are already in the result set.
+    Extracts entity tokens from the query and top-ranked result memory IDs/content
+    deterministically (stopping once the 20-token budget is filled), looks up
+    matching ``kg_entities``, traverses 1-hop edges, and adds memory IDs
+    corresponding to the related entities to the candidate set.  No-op when the
+    KG is disabled, empty, or when all related entities are already in the result
+    set.
 
     Only fires when the candidate set is non-empty (no reason to traverse
     the KG from nothing), and caps the number of new candidates to
@@ -579,36 +663,8 @@ def _phase_ten_kg_boost(
         return results
 
     try:
-        seen_ids = set()
-        entity_tokens: set[str] = set()
-        for r in results:
-            if isinstance(r, dict):
-                mid = str(r.get("id", "") or r.get("memory_id", ""))
-                content = str(r.get("content", "") or r.get("text", ""))
-            elif isinstance(r, (list, tuple)):
-                mid = str(r[0]) if len(r) > 0 and r[0] is not None else ""
-                content = str(r[1]) if len(r) > 1 and r[1] is not None else ""
-            else:
-                mid = str(getattr(r, "id", ""))
-                content = str(getattr(r, "content", ""))
-
-            if mid:
-                seen_ids.add(mid)
-            if "/" in mid:
-                slug = mid.split("/", 1)[1]
-                entity_tokens.add(slug.lower())
-                for word in re.findall(r"\b[a-z0-9]+\b", slug.lower()):
-                    if len(word) > 2:
-                        entity_tokens.add(word)
-            if content:
-                for word in re.findall(r"\b[A-Z][a-z]+(?:\s+[A-Z][a-z]+)*\b", content[:3000]):
-                    if len(word) > 3:
-                        entity_tokens.add(word.lower())
-                for word in re.findall(r"[a-z0-9]{4,}", content[:3000].lower()):
-                    if word not in _STOP_WORDS and len(word) > 3:
-                        entity_tokens.add(word)
-
-        if not entity_tokens:
+        seen_ids, token_sample = _extract_kg_boost_tokens(results, query)
+        if not token_sample:
             return results
 
         # Look up matching KG entities (WARN-2: batched IN instead of per-token round trips).
@@ -616,7 +672,6 @@ def _phase_ten_kg_boost(
         et_e_sql, et_e_params = _tenant_where_clause("e", tenant_id, include_global)
         ed_t_sql, ed_t_params = _tenant_where_clause("ed", tenant_id, include_global)
         kg_entity_ids: set[int] = set()
-        token_sample = list(entity_tokens)[:20]
         if token_sample:
             kg_ph = ",".join("?" * len(token_sample))
             try:

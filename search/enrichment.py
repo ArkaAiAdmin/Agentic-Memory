@@ -23,11 +23,13 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import re
 import threading
 import time
 from collections import OrderedDict
-from typing import Any, Optional
+from types import MappingProxyType
+from typing import Any, Mapping, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -36,13 +38,52 @@ _enrichment_maps_local = threading.local()
 _ENRICH_MAP_TTL_S = 60.0
 _ENRICH_MAP_CACHE_MAX = 64
 _enrich_map_cache_lock = threading.Lock()
-_enrich_map_cache: OrderedDict[tuple, tuple[float, tuple, Any]] = OrderedDict()
+_enrich_map_cache: OrderedDict[tuple, tuple[float, tuple, Any, Any]] = OrderedDict()
 
 
 def clear_enrichment_caches() -> None:
     """Clear bounded TTL caches for concept and centrality maps."""
     with _enrich_map_cache_lock:
         _enrich_map_cache.clear()
+
+
+def _fast_disk_sig(
+    db_path: Any,
+) -> tuple[str, tuple[int, int, int, bytes, int, int, bytes]] | None:
+    """Compute (resolved_db, disk_sig) without checking out a pooled connection."""
+    target = str(db_path) if db_path else ""
+    if not target or target == ":memory:":
+        return None
+    try:
+        from infra.db_cache_guard import _read_file_header
+
+        resolved = os.path.realpath(target)
+        st = os.stat(resolved)
+        db_change_counter = _read_file_header(resolved, 24, 4)
+        wal_path = f"{resolved}-wal"
+        try:
+            wst = os.stat(wal_path)
+            wal_mtime_ns = wst.st_mtime_ns
+            wal_size = wst.st_size
+            wal_salt = _read_file_header(wal_path, 16, 8) if wal_size >= 24 else b""
+        except OSError:
+            wal_mtime_ns = 0
+            wal_size = 0
+            wal_salt = b""
+        return (
+            resolved,
+            (
+                st.st_ino,
+                st.st_mtime_ns,
+                st.st_size,
+                db_change_counter,
+                wal_mtime_ns,
+                wal_size,
+                wal_salt,
+            ),
+        )
+    except (OSError, TypeError, ValueError):
+        return None
 
 # -- Imported from search.scoring to avoid duplication --------------------
 from search.scoring import _CONCEPT_BOOST, _CENTRALITY_BOOST_FACTOR
@@ -78,12 +119,26 @@ def _apply_post_rank_metadata(
     _maps_key = (str(db_path), tenant_id, get_include_global())
     _memo_active = bool(getattr(_enrichment_maps_local, "active", False))
     _cached_maps = getattr(_enrichment_maps_local, "entry", None) if _memo_active else None
+    _concept_sig = ""
+    _max_centrality: Optional[float] = None
     try:
         if _cached_maps is not None and _cached_maps[0] == _maps_key:
             concept_map, centrality_map, temporal_priors = _cached_maps[1]
+            _concept_sig = _compute_concept_map_sig(concept_map) if concept_map else ""
         else:
-            concept_map = _load_concept_map(db_path, tenant_id=tenant_id)
-            centrality_map = _load_centrality_map(db_path, tenant_id=tenant_id)
+            if _load_concept_map is _ORIG_LOAD_CONCEPT_MAP:
+                concept_map, _concept_sig = _load_concept_map_ro_with_sig(
+                    db_path, tenant_id=tenant_id
+                )
+            else:
+                concept_map = _load_concept_map(db_path, tenant_id=tenant_id)
+                _concept_sig = _compute_concept_map_sig(concept_map) if concept_map else ""
+            if _load_centrality_map is _ORIG_LOAD_CENTRALITY_MAP:
+                centrality_map, _max_centrality = _load_centrality_map_ro_with_max(
+                    db_path, tenant_id=tenant_id
+                )
+            else:
+                centrality_map = _load_centrality_map(db_path, tenant_id=tenant_id)
             temporal_priors = _load_temporal_priors(db_path, tenant_id=tenant_id)
             if _memo_active:
                 _enrichment_maps_local.entry = (
@@ -94,8 +149,9 @@ def _apply_post_rank_metadata(
     except Exception as exc:  # pragma: no cover - best-effort envelope
         logger.warning("Enrichment metadata degraded to neutral (best-effort): %s", exc)
         concept_map, centrality_map, jaccard_map, temporal_priors = {}, {}, {}, {}
+        _concept_sig = ""
+        _max_centrality = None
 
-    _concept_sig = _compute_concept_map_sig(concept_map) if concept_map else ""
     from search.scoring import _resolve_temporal_decay_config
     _td_cfg = _resolve_temporal_decay_config()
     _decay_weight = 0.15
@@ -117,7 +173,9 @@ def _apply_post_rank_metadata(
         new_item["concept_boost"] = _concept_factor(
             new_item, query, concept_map, _map_sig=_concept_sig
         )
-        new_item["centrality_boost"] = _centrality_factor(new_item, centrality_map)
+        new_item["centrality_boost"] = _centrality_factor(
+            new_item, centrality_map, _max_centrality=_max_centrality
+        )
         new_item["jaccard_surprise"] = _jaccard_factor(item, query, jaccard_map)
         new_item["temporal_decay"] = _temporal_factor(
             item,
@@ -204,20 +262,35 @@ def compute_display_scores(
 # -- Table loaders (monkeypatchable in tests) -----------------------------
 
 
-def _load_concept_map(db_path: Any, tenant_id: Optional[str] = None) -> dict[str, set[int]]:
-    """Return ``{concept_note_id: set(entity_id)}`` for concept notes.
+def _load_concept_map_ro_with_sig(
+    db_path: Any, tenant_id: Optional[str] = None
+) -> tuple[Mapping[str, frozenset[int]], str]:
+    """Return read-only ``(MappingProxyType{concept_id: frozenset(entity_id)}, sig)``.
 
-    Uses a bounded in-process TTL cache keyed by
-    ``("concepts", resolved_db, db_inode, effective_tenant, include_global)``
-    and validated against the on-disk change signature captured before the read
-    so writes, rollbacks, ``ProxyConnection`` handles, and reopened connections
-    cannot return stale data while concurrent threads share one entry.
+    Fast-paths warm hits using an on-disk stat+header signature before checking
+    out a pooled connection, while preserving ``total_changes`` / ``in_transaction``
+    / ``ProxyConnection`` safety via ``db_cache_guard_signature`` on misses.
     """
     from infra._lazy_imports import connection_pool
     from infra.db import get_include_global
     from infra.db_cache_guard import db_cache_guard_signature, resolve_effective_tenant
 
     inc_global = bool(get_include_global())
+    if tenant_id is not None and str(tenant_id).strip():
+        fast = _fast_disk_sig(db_path)
+        if fast is not None:
+            resolved_db, disk_sig = fast
+            fast_key = ("concepts", resolved_db, disk_sig[0], str(tenant_id).strip(), inc_global)
+            now = time.monotonic()
+            with _enrich_map_cache_lock:
+                entry = _enrich_map_cache.get(fast_key)
+                if entry is not None:
+                    if (now - entry[0]) > _ENRICH_MAP_TTL_S:
+                        _enrich_map_cache.pop(fast_key, None)
+                    elif entry[1] == disk_sig:
+                        _enrich_map_cache.move_to_end(fast_key)
+                        return entry[2], entry[3]
+
     db = connection_pool.get(str(db_path), timeout=5.0, tenant_id=tenant_id)
     guard_before = None
     guard_after = None
@@ -236,7 +309,7 @@ def _load_concept_map(db_path: Any, tenant_id: Optional[str] = None) -> dict[str
                         _enrich_map_cache.pop(cache_key, None)
                     elif entry[1] == disk_sig:
                         _enrich_map_cache.move_to_end(cache_key)
-                        return {k: set(v) for k, v in entry[2].items()}
+                        return entry[2], entry[3]
         rows = db.execute(
             "SELECT id, metadata FROM memories WHERE category = 'concepts' AND deleted_at IS NULL"
         ).fetchall()
@@ -246,17 +319,19 @@ def _load_concept_map(db_path: Any, tenant_id: Optional[str] = None) -> dict[str
             connection_pool.put(db)
         except Exception:
             pass
-    concept_entities: dict[str, set[int]] = {}
+    concept_entities: dict[str, frozenset[int]] = {}
     for note_id, meta_json in rows:
         if not meta_json:
             continue
         try:
             meta = json.loads(meta_json) if isinstance(meta_json, str) else meta_json
-            concept_entities[note_id] = {
+            concept_entities[note_id] = frozenset(
                 int(e) for e in (meta.get("entities") or []) if e is not None
-            }
+            )
         except Exception:
             continue
+    ro_map: Mapping[str, frozenset[int]] = MappingProxyType(concept_entities)
+    map_sig = _compute_concept_map_sig(ro_map) if ro_map else ""
     if (
         cache_key is not None
         and guard_before is not None
@@ -264,22 +339,53 @@ def _load_concept_map(db_path: Any, tenant_id: Optional[str] = None) -> dict[str
         and guard_after[1] == guard_before[1]
         and guard_after[2] == guard_before[2]
     ):
-        stored_copy = {k: set(v) for k, v in concept_entities.items()}
         with _enrich_map_cache_lock:
-            _enrich_map_cache[cache_key] = (time.monotonic(), guard_before[1], stored_copy)
+            _enrich_map_cache[cache_key] = (time.monotonic(), guard_before[1], ro_map, map_sig)
             _enrich_map_cache.move_to_end(cache_key)
             while len(_enrich_map_cache) > _ENRICH_MAP_CACHE_MAX:
                 _enrich_map_cache.popitem(last=False)
-    return concept_entities
+    return ro_map, map_sig
 
 
-def _load_centrality_map(db_path: Any, tenant_id: Optional[str] = None) -> dict[int, float]:
-    """Return ``{entity_id: betweenness}`` for entities with centrality."""
+def _load_concept_map(db_path: Any, tenant_id: Optional[str] = None) -> dict[str, set[int]]:
+    """Return mutable ``{concept_note_id: set(entity_id)}`` for concept notes.
+
+    Backed by the immutable cached entry from :func:`_load_concept_map_ro_with_sig`
+    so caller mutations never corrupt the shared cache.
+    """
+    ro_map, _sig = _load_concept_map_ro_with_sig(db_path, tenant_id=tenant_id)
+    return {k: set(v) for k, v in ro_map.items()}
+
+
+def _load_centrality_map_ro_with_max(
+    db_path: Any, tenant_id: Optional[str] = None
+) -> tuple[Mapping[int, float], float]:
+    """Return read-only ``(MappingProxyType{entity_id: betweenness}, max_betweenness)``.
+
+    Filters ``betweenness > 0`` in SQL to avoid loading thousands of zero-weight
+    entities, and fast-paths warm hits via on-disk stat+header signature before
+    checking out a pooled connection.
+    """
     from infra._lazy_imports import connection_pool
     from infra.db import get_include_global
     from infra.db_cache_guard import db_cache_guard_signature, resolve_effective_tenant
 
     inc_global = bool(get_include_global())
+    if tenant_id is not None and str(tenant_id).strip():
+        fast = _fast_disk_sig(db_path)
+        if fast is not None:
+            resolved_db, disk_sig = fast
+            fast_key = ("centrality", resolved_db, disk_sig[0], str(tenant_id).strip(), inc_global)
+            now = time.monotonic()
+            with _enrich_map_cache_lock:
+                entry = _enrich_map_cache.get(fast_key)
+                if entry is not None:
+                    if (now - entry[0]) > _ENRICH_MAP_TTL_S:
+                        _enrich_map_cache.pop(fast_key, None)
+                    elif entry[1] == disk_sig:
+                        _enrich_map_cache.move_to_end(fast_key)
+                        return entry[2], entry[3]
+
     db = connection_pool.get(str(db_path), timeout=5.0, tenant_id=tenant_id)
     guard_before = None
     guard_after = None
@@ -298,9 +404,9 @@ def _load_centrality_map(db_path: Any, tenant_id: Optional[str] = None) -> dict[
                         _enrich_map_cache.pop(cache_key, None)
                     elif entry[1] == disk_sig:
                         _enrich_map_cache.move_to_end(cache_key)
-                        return dict(entry[2])
+                        return entry[2], entry[3]
         rows = db.execute(
-            "SELECT id, betweenness FROM kg_entities WHERE betweenness IS NOT NULL"
+            "SELECT id, betweenness FROM kg_entities WHERE betweenness > 0"
         ).fetchall()
         guard_after = db_cache_guard_signature(db, db_path) if guard_before is not None else None
     finally:
@@ -309,6 +415,8 @@ def _load_centrality_map(db_path: Any, tenant_id: Optional[str] = None) -> dict[
         except Exception:
             pass
     out = {int(eid): float(score) for eid, score in rows}
+    max_val = max(out.values()) if out else 0.0
+    ro_map: Mapping[int, float] = MappingProxyType(out)
     if (
         cache_key is not None
         and guard_before is not None
@@ -317,11 +425,17 @@ def _load_centrality_map(db_path: Any, tenant_id: Optional[str] = None) -> dict[
         and guard_after[2] == guard_before[2]
     ):
         with _enrich_map_cache_lock:
-            _enrich_map_cache[cache_key] = (time.monotonic(), guard_before[1], dict(out))
+            _enrich_map_cache[cache_key] = (time.monotonic(), guard_before[1], ro_map, max_val)
             _enrich_map_cache.move_to_end(cache_key)
             while len(_enrich_map_cache) > _ENRICH_MAP_CACHE_MAX:
                 _enrich_map_cache.popitem(last=False)
-    return out
+    return ro_map, max_val
+
+
+def _load_centrality_map(db_path: Any, tenant_id: Optional[str] = None) -> dict[int, float]:
+    """Return mutable ``{entity_id: betweenness}`` for entities with positive centrality."""
+    ro_map, _max_val = _load_centrality_map_ro_with_max(db_path, tenant_id=tenant_id)
+    return dict(ro_map)
 
 
 def _load_jaccard_map(items: list, query: str) -> dict:
@@ -344,7 +458,7 @@ _concept_factor_lock = threading.Lock()
 _concept_factor_cache: OrderedDict[tuple[str, str, str], float] = OrderedDict()
 
 
-def _compute_concept_map_sig(concept_map: dict[str, set[int]]) -> str:
+def _compute_concept_map_sig(concept_map: Mapping[str, Any]) -> str:
     """Compute a collision-resistant digest of concept_map once per call."""
     hasher = hashlib.blake2b(digest_size=16)
     for cid in sorted(concept_map):
@@ -359,7 +473,7 @@ def _compute_concept_map_sig(concept_map: dict[str, set[int]]) -> str:
 def _concept_factor(
     item: dict,
     query: str,
-    concept_map: dict[str, set[int]],
+    concept_map: Mapping[str, Any],
     *,
     _map_sig: str | None = None,
 ) -> float:
@@ -412,7 +526,12 @@ def _concept_factor(
     return result
 
 
-def _centrality_factor(item: dict, centrality_map: dict[int, float]) -> float:
+def _centrality_factor(
+    item: dict,
+    centrality_map: Mapping[int, float],
+    *,
+    _max_centrality: Optional[float] = None,
+) -> float:
     if not centrality_map:
         return 1.0
     try:
@@ -432,7 +551,9 @@ def _centrality_factor(item: dict, centrality_map: dict[int, float]) -> float:
     entity_centralities = [centrality_map[e] for e in result_entities if e in centrality_map]
     if not entity_centralities:
         return 1.0
-    max_centrality = max(centrality_map.values())
+    max_centrality = (
+        _max_centrality if _max_centrality is not None else max(centrality_map.values())
+    )
     avg = sum(entity_centralities) / len(entity_centralities)
     normalized = avg / max(max_centrality, 1e-9)
     boost = 1.0 + normalized * (_CENTRALITY_BOOST_FACTOR - 1.0)
@@ -530,3 +651,7 @@ def _load_temporal_priors(db_path: Any, tenant_id: Optional[str] = None) -> dict
             connection_pool.put(db)
         except Exception:
             pass
+
+
+_ORIG_LOAD_CONCEPT_MAP = _load_concept_map
+_ORIG_LOAD_CENTRALITY_MAP = _load_centrality_map

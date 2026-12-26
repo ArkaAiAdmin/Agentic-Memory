@@ -35,6 +35,7 @@ import threading
 import time
 import importlib.util
 from datetime import datetime
+from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional, cast
 
@@ -296,6 +297,7 @@ _RELATIVE_TIME_OFFSET_RE = re.compile(
 )
 
 
+@lru_cache(maxsize=256)
 def _extract_relative_time_offset_days(query: str) -> Optional[float]:
     """Extract past relative duration offset in days from natural query string.
 
@@ -503,6 +505,52 @@ def _apply_jaccard_surprise_penalty(scored_results: list, query: str) -> list:
 
 
 _UNSET = object()
+_EMPTY_FROZENSET: frozenset[str] = frozenset()
+
+
+@lru_cache(maxsize=256)
+def _extract_query_tokens(query: str) -> frozenset[str]:
+    if not query:
+        return _EMPTY_FROZENSET
+    return frozenset(t.lower() for t in _RERANK_TOKEN_RE.findall(query) if len(t) >= 3)
+
+
+@lru_cache(maxsize=4096)
+def _parse_tag_tokens_cached(tags_json: str) -> frozenset[str]:
+    tags_list = json.loads(tags_json)
+    if not tags_list:
+        return _EMPTY_FROZENSET
+    tag_tokens: set[str] = set()
+    for t in tags_list:
+        if not isinstance(t, str):
+            continue
+        for token in _RERANK_TOKEN_RE.findall(t):
+            if len(token) >= 3:
+                tag_tokens.add(token.lower())
+    return frozenset(tag_tokens) if tag_tokens else _EMPTY_FROZENSET
+
+
+def _parse_tag_tokens(tags_json: Any) -> frozenset[str]:
+    if not tags_json or tags_json == "[]":
+        return _EMPTY_FROZENSET
+    if not isinstance(tags_json, str):
+        try:
+            tag_tokens: set[str] = set()
+            for t in tags_json:
+                if not isinstance(t, str):
+                    continue
+                for token in _RERANK_TOKEN_RE.findall(t):
+                    if len(token) >= 3:
+                        tag_tokens.add(token.lower())
+            return frozenset(tag_tokens) if tag_tokens else _EMPTY_FROZENSET
+        except Exception:
+            logger.warning("Failed to parse tags JSON for tag scoring")
+            return _EMPTY_FROZENSET
+    try:
+        return _parse_tag_tokens_cached(tags_json)
+    except Exception:
+        logger.warning("Failed to parse tags JSON for tag scoring")
+        return _EMPTY_FROZENSET
 
 def _apply_temporal_decay(
     scored_results: list,
@@ -589,7 +637,13 @@ def _strong_match_float(rows):
     return strong + rest
 
 
-def _compute_final_score(ctx) -> float:
+def _compute_final_score(
+    ctx,
+    *,
+    relative_offset_days: Any = _UNSET,
+    now_ts: Any = _UNSET,
+    query_tokens: Any = _UNSET,
+) -> float:
     """Combine six retrieval channels into a single final score.
 
     Channels (default weights, sum to 1.0):
@@ -600,12 +654,15 @@ def _compute_final_score(ctx) -> float:
         recency:    0.10  temporal decay factor from created/accessed timestamps
         tag_match:  0.05  fraction of query tokens present in tags
 
-    ``now_ts`` is injectable for deterministic tests.
+    ``now_ts``, ``relative_offset_days``, and ``query_tokens`` are optional
+    precomputed overrides; when omitted, callers fall back to ``ctx`` fields
+    and bounded LRU caches for zero redundant per-row work.
     """
     weights = ctx.weights
     if weights is None:
         weights = _get_rerank_weights()
-    now_ts = ctx.now_ts
+    if now_ts is _UNSET:
+        now_ts = ctx.now_ts
     if now_ts is None:
         now_ts = time.time()
     # Defensively clamp rank to keep math.exp(rank) finite. SQLite FTS5
@@ -624,33 +681,26 @@ def _compute_final_score(ctx) -> float:
     importance_normalized = importance_val / 5.0
     pinned_bonus = 1.0 if ctx.pinned and ctx.boost_pinned else 0.0
     tag_match = 0.0
-    query_tokens = ctx.query_tokens if ctx.query_tokens is not None else {
-        t.lower() for t in _RERANK_TOKEN_RE.findall(ctx.query) if len(t) >= 3
-    }
+    query_str = getattr(ctx, "query", "") or ""
+    if query_tokens is _UNSET:
+        query_tokens = ctx.query_tokens
+    if query_tokens is None:
+        query_tokens = _extract_query_tokens(query_str)
     if query_tokens:
-        try:
-            tags_list = json.loads(ctx.tags_json) if ctx.tags_json else []
-        except Exception:
-            logger.warning("Failed to parse tags JSON for tag scoring")
-            tags_list = []
-        if tags_list:
-            # Normalize tags through the same regex as query tokens so tags
-            # like "node.js", ".net", "react.ts" match their query counterparts.
-            tag_tokens = set()
-            for t in tags_list:
-                if not isinstance(t, str):
-                    continue
-                for token in _RERANK_TOKEN_RE.findall(t):
-                    if len(token) >= 3:
-                        tag_tokens.add(token.lower())
+        tags_json = ctx.tags_json
+        if tags_json and tags_json != "[]":
+            tag_tokens = _parse_tag_tokens(tags_json)
             if tag_tokens:
                 hits = len(query_tokens & tag_tokens)
                 tag_match = min(1.0, hits / max(1, len(query_tokens)))
     # Calculate recency score using temporal decay factor or relative past time anchor
     created = getattr(ctx, "created", None) or ""
     last_accessed = getattr(ctx, "last_accessed", None)
-    query_str = getattr(ctx, "query", "") or ""
-    relative_offset_days = _extract_relative_time_offset_days(query_str)
+    if relative_offset_days is _UNSET:
+        ctx_rel = getattr(ctx, "relative_offset_days", _UNSET)
+        relative_offset_days = (
+            _extract_relative_time_offset_days(query_str) if ctx_rel is _UNSET else ctx_rel
+        )
     _td_cfg = getattr(ctx, "td_config", None)
     if relative_offset_days is not None and created and now_ts:
         c_ts = _parse_timestamp(created)
@@ -786,13 +836,16 @@ def compute_channel_weights(db_path: Path) -> Optional[dict]:
 
 
 def clear_scoring_caches() -> None:
-    """Clear CTR weights cache and cached exploration mode."""
+    """Clear CTR weights cache, cached exploration mode, and scoring LRU caches."""
     global _CTR_WEIGHTS_CACHE, _EXPLORATION_MODE, _EXPLORATION_MODE_RESOLVED
     with _CTR_WEIGHTS_CACHE_LOCK:
         _CTR_WEIGHTS_CACHE = None
     with _exploration_lock:
         _EXPLORATION_MODE = None
         _EXPLORATION_MODE_RESOLVED = False
+    _extract_relative_time_offset_days.cache_clear()
+    _extract_query_tokens.cache_clear()
+    _parse_tag_tokens_cached.cache_clear()
 
 
 

@@ -329,40 +329,15 @@ def _late_interaction_score(query: str, content: str) -> tuple[float, float]:
     c_tokens = _tokenize_for_ce(content)
     if not q_tokens or not c_tokens:
         return 0.0, len(c_tokens)
-    c_ngrams: list = []
-    for tok in c_tokens:
-        if len(tok) < 3:
-            c_ngrams.append(set())
-        else:
-            c_ngrams.append({tok[i : i + 3] for i in range(len(tok) - 2)})
-    total_score = 0.0
-    total_dist = 0
-    max_possible = 0.0
-    for qi, q_tok in enumerate(q_tokens):
-        if len(q_tok) < 3:
-            continue
-        q_ngrams = {q_tok[i : i + 3] for i in range(len(q_tok) - 2)}
-        max_possible += 1.0
-        best_sim = 0.0
-        best_dist = len(c_tokens)
-        for ci, c_ng in enumerate(c_ngrams):
-            if not c_ng or not q_ngrams:
-                continue
-            inter = len(q_ngrams & c_ng)
-            union = len(q_ngrams | c_ng)
-            sim = inter / union if union > 0 else 0.0
-            dist = abs(qi - ci)
-            proximity = 1.0 / (1.0 + dist * 0.1)
-            weighted = sim * proximity
-            if weighted > best_sim:
-                best_sim = weighted
-                best_dist = dist
-        total_score += best_sim
-        total_dist += best_dist
-    if max_possible <= 0:
-        return 0.0, float(len(c_tokens))
-    avg_dist = total_dist / max_possible
-    return min(1.0, total_score / max_possible), avg_dist
+    q_ngrams = [
+        {tok[i : i + 3] for i in range(len(tok) - 2)} if len(tok) >= 3 else set()
+        for tok in q_tokens
+    ]
+    c_ngrams = [
+        {tok[i : i + 3] for i in range(len(tok) - 2)} if len(tok) >= 3 else set()
+        for tok in c_tokens
+    ]
+    return _late_interaction_score_batch(q_ngrams, c_tokens, c_ngrams)
 
 
 def _precompute_query_ngrams(query: str) -> list:
@@ -390,36 +365,66 @@ def _late_interaction_score_batch(
     """Late-interaction score using pre-computed query ngrams.
 
     B15 fix: removes the per-call query ngram recomputation.
+    W2-B fix: replaces O(|Q|*|D|) intersection+union set allocations with an
+    inverted trigram posting index + inclusion-exclusion union size
+    (len(q) + len(d) - inter), preserving bit-exact float scores and
+    smallest-position tie-breaking.
     Returns ``(score, avg_best_dist)`` for callers that want the
     positional-coherence signal alongside the similarity score.
     """
+    n_tokens = len(c_tokens)
     if not query_ngrams or not c_tokens or not c_ngrams:
-        return 0.0, float(len(c_tokens))
+        return 0.0, float(n_tokens)
+    # Build inverted trigram index and token ngram lengths once per document.
+    inv: dict[str, list[int]] = {}
+    c_lens: list[int] = []
+    for ci, c_ng in enumerate(c_ngrams):
+        clen = len(c_ng)
+        c_lens.append(clen)
+        if not clen:
+            continue
+        for tri in c_ng:
+            posting = inv.get(tri)
+            if posting is None:
+                inv[tri] = [ci]
+            else:
+                posting.append(ci)
+    if not inv:
+        return 0.0, float(n_tokens)
     total_score = 0.0
     total_dist = 0
     max_possible = 0.0
+    hits: dict[int, int] = {}
+    inv_get = inv.get
     for qi, q_ngrams in enumerate(query_ngrams):
-        if not q_ngrams:
+        q_len = len(q_ngrams)
+        if not q_len:
             continue
         max_possible += 1.0
+        hits.clear()
+        for tri in q_ngrams:
+            posting = inv_get(tri)
+            if posting is not None:
+                for ci in posting:
+                    hits[ci] = hits.get(ci, 0) + 1
         best_sim = 0.0
-        best_dist = len(c_tokens)
-        for ci, c_ng in enumerate(c_ngrams):
-            if not c_ng or not q_ngrams:
-                continue
-            inter = len(q_ngrams & c_ng)
-            union = len(q_ngrams | c_ng)
-            sim = inter / union if union > 0 else 0.0
-            dist = abs(qi - ci)
-            proximity = 1.0 / (1.0 + dist * 0.1)
-            weighted = sim * proximity
-            if weighted > best_sim:
-                best_sim = weighted
-                best_dist = dist
+        best_dist = n_tokens
+        if hits:
+            best_ci = n_tokens
+            for ci, inter in hits.items():
+                union = q_len + c_lens[ci] - inter
+                sim = inter / union if union > 0 else 0.0
+                dist = qi - ci if qi >= ci else ci - qi
+                proximity = 1.0 / (1.0 + dist * 0.1)
+                weighted = sim * proximity
+                if weighted > best_sim or (weighted == best_sim and ci < best_ci):
+                    best_sim = weighted
+                    best_dist = dist
+                    best_ci = ci
         total_score += best_sim
         total_dist += best_dist
     if max_possible <= 0:
-        return 0.0, float(len(c_tokens))
+        return 0.0, float(n_tokens)
     avg_dist = total_dist / max_possible
     return min(1.0, total_score / max_possible), avg_dist
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import re
 import sqlite3
 from pathlib import Path
@@ -80,6 +81,16 @@ def _exec_fts_with_and_fallback(
     return merged
 
 
+def _use_rowid_fts_join() -> bool:
+    """Kill-switch for direct rowid FTS join (MEMORY_SEARCH_ROWID_JOIN, default '1')."""
+    return os.environ.get("MEMORY_SEARCH_ROWID_JOIN", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
 def _fts_search(
     db: AnyConnection,
     fts_query: str,
@@ -116,11 +127,19 @@ def _fts_search(
         _prefilter_params = ()
 
     _base_filter = repo_filter + tag_filter_sql + _tenant_sql + _project_sql + _prefilter_sql
-    try:
-        db.execute("SELECT 1 FROM tenant_memories LIMIT 0")
-        _target_table = "tenant_memories"
-    except Exception:
+    if _use_rowid_fts_join() and _tenant_sql:
+        # Direct B-tree INTEGER PRIMARY KEY seek on memories; explicit _tenant_sql
+        # already scopes rows to (tenant_id, include_global). Keep m.id = fts.id
+        # as an in-memory identity guard against any drifted FTS rowid.
         _target_table = "memories"
+        _join_sql = "JOIN memories m ON m.rowid = fts.rowid AND m.id = fts.id"
+    else:
+        try:
+            db.execute("SELECT 1 FROM tenant_memories LIMIT 0")
+            _target_table = "tenant_memories"
+        except Exception:
+            _target_table = "memories"
+        _join_sql = f"JOIN {_target_table} m ON m.id = fts.id"
 
     _order = "m.observed_at DESC" if recency_order else "fts.rank"
     _rest_params = tag_filter_params + _tenant_params + _project_params + _prefilter_params
@@ -131,7 +150,7 @@ def _fts_search(
         f"             {'m.fitness_score, m.importance, m.pinned' if has_fitness else 'NULL, NULL, NULL'}, m.last_accessed, m.metadata, m.access_count,\n"
         "             m.score\n"
         "      FROM memories_fts fts\n"
-        f"      JOIN {_target_table} m ON m.id = fts.id\n"
+        f"      {_join_sql}\n"
         f"      WHERE memories_fts MATCH ? AND m.deleted_at IS NULL{_base_filter}\n"
         f"      ORDER BY {_order}\n"
         "      LIMIT ?"
@@ -154,7 +173,7 @@ def _fts_search(
             f"             {'m.fitness_score, m.importance, m.pinned' if has_fitness else 'NULL, NULL, NULL'}, m.last_accessed, m.metadata, m.access_count,\n"
             "             m.score\n"
             "      FROM memories_fts fts\n"
-            f"      JOIN {_target_table} m ON m.id = fts.id\n"
+            f"      {_join_sql}\n"
             f"      WHERE memories_fts MATCH ? AND m.deleted_at IS NULL{_base_filter_fallback}\n"
             f"      ORDER BY {_order}\n"
             "      LIMIT ?"

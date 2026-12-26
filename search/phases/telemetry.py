@@ -51,16 +51,54 @@ _flusher_thread: threading.Thread | None = None
 _flusher_stop = threading.Event()
 
 
+_PATH_INODE_CACHE_MAX = 128
+_PATH_INODE_CACHE_TTL_S = max(
+    0.0, float(os.environ.get("MEMORY_TELEMETRY_PATH_CACHE_TTL", "5.0"))
+)
+_path_inode_lock = threading.Lock()
+_path_inode_cache: collections.OrderedDict[str, tuple[float, str, int | None]] = (
+    collections.OrderedDict()
+)
+
+
+def clear_path_inode_cache() -> None:
+    """Clear the bounded TTL memo used by :func:`_resolve_path_and_inode`."""
+    with _path_inode_lock:
+        _path_inode_cache.clear()
+
+
 def _resolve_path_and_inode(db_path: str | Path) -> tuple[str, int | None]:
-    """Resolve filesystem path and capture st_ino to detect DB replacement."""
+    """Resolve filesystem path and capture st_ino to detect DB replacement.
+
+    Uses a bounded TTL memo keyed by raw path string to eliminate ~45-50
+    ``Path.resolve()`` + ``os.stat()`` calls per search. ``flush_telemetry_buffer``
+    always re-stats the file fresh at flush time before writing.
+    """
+    raw_key = str(db_path)
+    ttl = _PATH_INODE_CACHE_TTL_S
+    if ttl > 0.0:
+        now = time.monotonic()
+        with _path_inode_lock:
+            entry = _path_inode_cache.get(raw_key)
+            if entry is not None:
+                if (now - entry[0]) <= ttl:
+                    _path_inode_cache.move_to_end(raw_key)
+                    return entry[1], entry[2]
+                _path_inode_cache.pop(raw_key, None)
     try:
         resolved = str(Path(db_path).resolve())
     except OSError:
-        resolved = str(db_path)
+        resolved = raw_key
     try:
         inode: int | None = os.stat(resolved).st_ino
     except OSError:
         inode = None
+    if ttl > 0.0:
+        with _path_inode_lock:
+            _path_inode_cache[raw_key] = (time.monotonic(), resolved, inode)
+            _path_inode_cache.move_to_end(raw_key)
+            while len(_path_inode_cache) > _PATH_INODE_CACHE_MAX:
+                _path_inode_cache.popitem(last=False)
     return resolved, inode
 
 
@@ -130,11 +168,20 @@ def _ensure_flusher_started() -> None:
         _flusher_thread.start()
 
 
-def _enqueue(kind: str, db_path: str, tenant_id: str, payload: tuple[Any, ...]) -> None:
+def _enqueue(
+    kind: str,
+    db_path: str,
+    tenant_id: str,
+    payload: tuple[Any, ...],
+    *,
+    _resolved: tuple[str, int | None] | None = None,
+) -> None:
     """Push one telemetry record into the bounded ring (drops oldest on overflow)."""
     if not db_path:
         return
-    resolved_path, inode = _resolve_path_and_inode(db_path)
+    resolved_path, inode = (
+        _resolved if _resolved is not None else _resolve_path_and_inode(db_path)
+    )
     _ensure_flusher_started()
     with _buffer_lock:
         _telemetry_ring.append((kind, resolved_path, inode, tenant_id or "default", payload))
@@ -403,6 +450,7 @@ def _record_search_telemetry(
     resolved_path = _infer_db_path(db, db_path)
     if not resolved_path:
         return
+    _resolved_pair = _resolve_path_and_inode(resolved_path)
     effective_tenant = _infer_tenant_id(db, tenant_id)
     now_ts = time.time()
     ranking = json.dumps({"weights": ctr_weights}) if ctr_weights else "{}"
@@ -419,18 +467,21 @@ def _record_search_telemetry(
             resolved_path,
             effective_tenant,
             (query_id, rid, now_ts, ranking),
+            _resolved=_resolved_pair,
         )
         _enqueue(
             "search_interaction",
             resolved_path,
             effective_tenant,
             (query_id, rid, effective_tenant, i + 1, qtype),
+            _resolved=_resolved_pair,
         )
         _enqueue(
             "access_log",
             resolved_path,
             effective_tenant,
             (rid, "search"),
+            _resolved=_resolved_pair,
         )
 
 
@@ -455,6 +506,7 @@ def _record_search_phase_latencies(
     resolved_path = _infer_db_path(db, db_path)
     if not resolved_path:
         return
+    _resolved_pair = _resolve_path_and_inode(resolved_path)
     effective_tenant = _infer_tenant_id(db, tenant_id)
     now_ts = time.time()
     for name, latency_ms in phase_latencies.items():
@@ -463,4 +515,5 @@ def _record_search_phase_latencies(
             resolved_path,
             effective_tenant,
             (query_id, name, latency_ms, now_ts),
+            _resolved=_resolved_pair,
         )
