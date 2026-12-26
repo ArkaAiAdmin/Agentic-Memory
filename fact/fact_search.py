@@ -265,32 +265,38 @@ def facts_list(
     # NULL matches ~80% of rows while non-NULL values match ~1 row each,
     # tricking the planner into scanning superseded_by + temp B-tree sort
     # after ANALYZE) when the v86 partial covering index can serve both the
-    # active filter and ORDER BY directly.
-    from_clause = "FROM kg_facts"
-    if (
+    # active filter and ORDER BY directly. Attempt INDEXED BY directly without
+    # a per-call sqlite_master probe so pre-v86 DBs, TEMP VIEW shadows, or
+    # planner rejections fall back cleanly via OperationalError.
+    use_index_hint = (
         has_superseded_and_invalid
         and resolved_tenant
         and belief_status is None
         and epistemic_source is None
         and fact_type is None
-    ):
-        try:
-            has_idx = conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='index' "
-                "AND name='idx_kg_facts_active_conf_mentions'"
-            ).fetchone()
-            if has_idx is not None:
-                from_clause = "FROM kg_facts INDEXED BY idx_kg_facts_active_conf_mentions"
-        except Exception:
-            pass
-    sql = (
+    )
+    where_clause = " AND ".join(conditions)
+    base_select = (
         "SELECT id, subject, predicate, object, confidence, locked, "
         "first_seen, last_seen, mention_count, source_memory "
-        f"{from_clause} WHERE {{}} "
-        "ORDER BY confidence DESC, mention_count DESC LIMIT ?"
-    ).format(" AND ".join(conditions))
+    )
+    order_clause = " ORDER BY confidence DESC, mention_count DESC LIMIT ?"
     params.append(limit)
-    rows = conn.execute(sql, params).fetchall()
+    if use_index_hint:
+        hinted_sql = (
+            f"{base_select}FROM kg_facts INDEXED BY idx_kg_facts_active_conf_mentions "
+            f"WHERE {where_clause}{order_clause}"
+        )
+        try:
+            rows = conn.execute(hinted_sql, params).fetchall()
+        except sqlite3.OperationalError as exc:
+            if "index" not in str(exc).lower():
+                raise
+            plain_sql = f"{base_select}FROM kg_facts WHERE {where_clause}{order_clause}"
+            rows = conn.execute(plain_sql, params).fetchall()
+    else:
+        plain_sql = f"{base_select}FROM kg_facts WHERE {where_clause}{order_clause}"
+        rows = conn.execute(plain_sql, params).fetchall()
     return [
         {
             "id": r[0],

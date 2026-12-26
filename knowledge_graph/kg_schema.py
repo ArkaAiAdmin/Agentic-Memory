@@ -84,7 +84,7 @@ CREATE TRIGGER IF NOT EXISTS kg_entities_fts_ad AFTER DELETE ON kg_entities BEGI
 END;
 
 CREATE TRIGGER IF NOT EXISTS kg_entities_fts_au
-AFTER UPDATE OF name, entity_type ON kg_entities BEGIN
+AFTER UPDATE OF id, name, entity_type ON kg_entities BEGIN
     INSERT INTO kg_entities_fts(kg_entities_fts, rowid, name, entity_type)
         VALUES('delete', old.id, old.name, old.entity_type);
     INSERT INTO kg_entities_fts(rowid, name, entity_type)

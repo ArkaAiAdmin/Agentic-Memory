@@ -1135,35 +1135,32 @@ def query_facts_changed_since(
       list of dicts, ordered by most-recent change first
       (COALESCE(invalid_at, transaction_time) DESC).
     """
+    _cols = (
+        "id, subject, predicate, object, "
+        "event_time, event_time_granularity, "
+        "valid_at, invalid_at, "
+        "superseded_by, supersedes, "
+        "invalidation_reason, contradiction_score, "
+        "transaction_time"
+    )
+    # Partition into pairwise-disjoint branches whose inner ORDER BY matches
+    # COALESCE(invalid_at, transaction_time) exactly so inner LIMITs can never
+    # discard top-ranked active rows when recently-inserted rows carry backdated
+    # invalid_at values. Every row in Branches 1+2 has COALESCE > since_ts.
     rows = conn.execute(
-        """
-        SELECT id, subject, predicate, object,
-               event_time, event_time_granularity,
-               valid_at, invalid_at,
-               superseded_by, supersedes,
-               invalidation_reason, contradiction_score,
-               transaction_time
+        f"""
+        SELECT {_cols}
         FROM (
             SELECT * FROM (
-                SELECT id, subject, predicate, object,
-                       event_time, event_time_granularity,
-                       valid_at, invalid_at,
-                       superseded_by, supersedes,
-                       invalidation_reason, contradiction_score,
-                       transaction_time
+                SELECT {_cols}
                 FROM kg_facts
-                WHERE transaction_time > ?
+                WHERE transaction_time > ? AND invalid_at IS NULL
                 ORDER BY transaction_time DESC
                 LIMIT ?
             )
-            UNION
+            UNION ALL
             SELECT * FROM (
-                SELECT id, subject, predicate, object,
-                       event_time, event_time_granularity,
-                       valid_at, invalid_at,
-                       superseded_by, supersedes,
-                       invalidation_reason, contradiction_score,
-                       transaction_time
+                SELECT {_cols}
                 FROM kg_facts
                 WHERE invalid_at IS NOT NULL AND invalid_at > ?
                 ORDER BY invalid_at DESC
@@ -1175,4 +1172,21 @@ def query_facts_changed_since(
         """,
         (since_ts, limit, since_ts, limit, limit),
     ).fetchall()
+    remaining = limit - len(rows)
+    if remaining > 0:
+        # Branch 3: backdated invalidations recorded since since_ts
+        # (COALESCE == invalid_at <= since_ts), strictly after Branches 1+2.
+        backdated = conn.execute(
+            f"""
+            SELECT {_cols}
+            FROM kg_facts
+            WHERE transaction_time > ?
+              AND invalid_at IS NOT NULL
+              AND invalid_at <= ?
+            ORDER BY invalid_at DESC
+            LIMIT ?
+            """,
+            (since_ts, since_ts, remaining),
+        ).fetchall()
+        rows = list(rows) + list(backdated)
     return [_row_to_dict(r, _FACT_COLUMNS) for r in rows]

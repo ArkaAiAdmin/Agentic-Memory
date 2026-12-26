@@ -1171,6 +1171,42 @@ class TestQueryFactsChangedSince:
         assert ids == [f_inv, f_both, f_new]
         assert len(ids) == len(set(ids))
 
+    def test_backdated_invalidations_do_not_drop_top_active_facts(self):
+        """P1 regression: backdated invalid_at on recent inserts must not displace top active rows."""
+        conn = _fresh_db()
+        # Exact reproduction: since_ts=100, limit=2
+        # Row 1: txn=1000, inv=200 (COALESCE=200)
+        # Row 2: txn=999,  inv=200 (COALESCE=200)
+        # Row 3: txn=998,  inv=NULL (COALESCE=998) <- must be #1
+        f1 = _upsert(conn, "A", "is_a", "old1", 0.9, 1000, "m1", "ctx")
+        f2 = _upsert(conn, "B", "is_a", "old2", 0.9, 999, "m2", "ctx")
+        f3 = _upsert(conn, "C", "is_a", "active", 0.9, 998, "m3", "ctx")
+        f4 = _upsert(conn, "D", "is_a", "backdated_low", 0.9, 950, "m4", "ctx")
+        f5 = _upsert(conn, "E", "is_a", "backdated_high", 0.9, 940, "m5", "ctx")
+        conn.execute("UPDATE kg_facts SET transaction_time = 1000, invalid_at = 200 WHERE id = ?", (f1,))
+        conn.execute("UPDATE kg_facts SET transaction_time = 999, invalid_at = 200 WHERE id = ?", (f2,))
+        conn.execute("UPDATE kg_facts SET transaction_time = 998, invalid_at = NULL WHERE id = ?", (f3,))
+        # Backdated invalidations with invalid_at <= since_ts (Branch 3 fallback).
+        conn.execute("UPDATE kg_facts SET transaction_time = 950, invalid_at = 50 WHERE id = ?", (f4,))
+        conn.execute("UPDATE kg_facts SET transaction_time = 940, invalid_at = 80 WHERE id = ?", (f5,))
+
+        top2 = ft.query_facts_changed_since(conn, 100, limit=2)
+        top2_ids = [f["id"] for f in top2]
+        assert top2_ids[0] == f3
+        assert top2_ids[1] in (f1, f2)
+        assert len(set(top2_ids)) == 2
+
+        # Larger limit fills from Branch 3 ordered by invalid_at DESC without duplicates.
+        all5 = ft.query_facts_changed_since(conn, 100, limit=10)
+        all5_ids = [f["id"] for f in all5]
+        assert all5_ids[0] == f3
+        assert set(all5_ids[1:3]) == {f1, f2}
+        assert all5_ids[3:] == [f5, f4]
+        assert len(all5_ids) == len(set(all5_ids))
+
+        # limit=0 returns empty list without running fallback.
+        assert ft.query_facts_changed_since(conn, 100, limit=0) == []
+
 
 # ---------------------------------------------------------------------------
 # T5: Memory-update handling (invalidate stale facts on edit)

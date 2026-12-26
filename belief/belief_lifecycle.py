@@ -18,6 +18,9 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+_INT64_MIN = -(1 << 63)
+_INT64_MAX = (1 << 63) - 1
+
 
 def ensure_belief_assertion(
     conn: AnyConnection,
@@ -309,16 +312,28 @@ def handle_evidence_chain_staleness(
             if isinstance(fid, bool):
                 continue
             if isinstance(fid, int):
-                norm_chain.append(fid)
-                all_fact_ids.add(fid)
-            elif isinstance(fid, str):
-                if fid.isdigit():
-                    ival = int(fid)
-                    norm_chain.append(ival)
-                    all_fact_ids.add(ival)
-                else:
+                if _INT64_MIN <= fid <= _INT64_MAX:
                     norm_chain.append(fid)
                     all_fact_ids.add(fid)
+            elif isinstance(fid, float):
+                if fid.is_integer():
+                    ival = int(fid)
+                    if _INT64_MIN <= ival <= _INT64_MAX:
+                        norm_chain.append(ival)
+                        all_fact_ids.add(ival)
+            elif isinstance(fid, str):
+                try:
+                    ival = int(fid.strip())
+                except ValueError:
+                    norm_chain.append(fid)
+                    all_fact_ids.add(fid)
+                else:
+                    if _INT64_MIN <= ival <= _INT64_MAX:
+                        norm_chain.append(ival)
+                        all_fact_ids.add(ival)
+                    else:
+                        norm_chain.append(fid)
+                        all_fact_ids.add(fid)
         parsed_rows.append((ba_id, fact_id, norm_chain))
 
     superseded_ids: set[Any] = set()

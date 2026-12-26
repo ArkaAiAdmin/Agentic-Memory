@@ -1,6 +1,8 @@
--- Migration 086: Add covering/partial/expression indexes for hot KG, fact,
--- belief, and concept queries, normalize legacy empty-string kg_facts.invalid_at
--- to NULL, and scope kg_entities_fts_au trigger to OF name, entity_type.
+-- Migration 086: Add perf covering/partial indexes, normalize invalid_at, and scope kg_entities_fts_au
+--
+-- Adds 7 covering/partial/expression indexes for hot KG, fact, belief, and
+-- concept queries, normalizes legacy empty-string kg_facts.invalid_at to NULL,
+-- and scopes kg_entities_fts_au trigger to OF id, name, entity_type.
 --
 -- Rule 19: strictly additive index/trigger changes plus canonical NULL
 -- normalization for legacy invalid_at='' rows (column type is REAL). Zero
@@ -15,7 +17,7 @@ UPDATE kg_facts SET invalid_at = NULL WHERE invalid_at = '';
 -- 2. Concept map loader (search/enrichment.py:_load_concept_map)
 --    Covering partial index eliminates full memories table scan.
 CREATE INDEX IF NOT EXISTS idx_memories_concepts_active
-    ON memories(id, metadata)
+    ON memories(tenant_id, id, metadata)
     WHERE category = 'concepts' AND deleted_at IS NULL;
 
 -- 3. Active facts list sorted by confidence DESC, mention_count DESC
@@ -48,7 +50,7 @@ CREATE INDEX IF NOT EXISTS idx_belief_due_review
 
 -- 7. Temporal fact change feed (fact/fact_temporal.py:query_facts_changed_since)
 CREATE INDEX IF NOT EXISTS idx_kg_facts_txn_time
-    ON kg_facts(transaction_time DESC);
+    ON kg_facts(transaction_time DESC, invalid_at);
 
 CREATE INDEX IF NOT EXISTS idx_kg_facts_invalid_at
     ON kg_facts(invalid_at DESC)
@@ -59,7 +61,7 @@ CREATE INDEX IF NOT EXISTS idx_kg_facts_invalid_at
 DROP TRIGGER IF EXISTS kg_entities_fts_au;
 
 CREATE TRIGGER IF NOT EXISTS kg_entities_fts_au
-AFTER UPDATE OF name, entity_type ON kg_entities BEGIN
+AFTER UPDATE OF id, name, entity_type ON kg_entities BEGIN
     INSERT INTO kg_entities_fts(kg_entities_fts, rowid, name, entity_type)
     VALUES ('delete', old.id, old.name, old.entity_type);
     INSERT INTO kg_entities_fts(rowid, name, entity_type)

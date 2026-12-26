@@ -95,7 +95,7 @@ Agentic Memory uses SQLite with FTS5 for full-text search. Schema version **86**
 | 83 | `083_drop_redundant_add_covering_indexes.sql` | Drop exact-duplicate & left-prefix redundant indexes (F-027 / P-009) |
 | 84 | `084_repair_backlinks_kg_entities_json_idx.sql` | Repair backlinks, kg_entities, and idx_memories_project (Wave 1 P0). |
 | 85 | `085_kg_fact_extraction_state.sql` | add kg_fact_extraction_state watermark table for incremental KG fact backfill. |
-| 86 | `086_perf_covering_partial_indexes.sql` | Add covering/partial/expression indexes for hot KG, fact, |
+| 86 | `086_perf_covering_partial_indexes.sql` | Add perf covering/partial indexes, normalize invalid_at, and scope kg_entities_fts_au |
 
 ## Detailed Migration Breakdown
 
@@ -4394,7 +4394,7 @@ CREATE TABLE kg_fact_extraction_state (
 
 ### Migration 86: `086_perf_covering_partial_indexes.sql`
 
-Add covering/partial/expression indexes for hot KG, fact,
+Add perf covering/partial indexes, normalize invalid_at, and scope kg_entities_fts_au
 
 
 **Index:** `idx_memories_concepts_active`

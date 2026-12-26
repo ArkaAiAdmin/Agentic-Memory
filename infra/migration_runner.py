@@ -274,7 +274,7 @@ def _migration_lock(conn: "AnyConnection | None" = None):
 # ON DELETE CASCADE FK to memories(id) (PR-7 incremental KG backfill).
 # 2026-12-26: bumped to 86 — add 7 covering/partial/expression indexes,
 # normalize legacy kg_facts.invalid_at='' to NULL, and scope
-# kg_entities_fts_au trigger to OF name, entity_type (10WH PR AM-D).
+# kg_entities_fts_au trigger to OF id, name, entity_type (10WH PR AM-D).
 SCHEMA_VERSION = 86
 
 # Schema is locked at the version above. Set to False when a new
