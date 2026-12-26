@@ -848,7 +848,7 @@ def backfill_full(
         # 2026-06-19: pass commit_every / progress_every so the
         # 2-3 hour LLM run is killable and observable.
         n_facts = _backfill_kg_facts(
-            conn, commit_every=commit_every, progress_every=progress_every
+            conn, commit_every=commit_every, progress_every=progress_every, full=True
         )
         stats["operations"].append(
             {"op": "kg_facts", "result": "rebuilt", "count": n_facts}
@@ -877,9 +877,9 @@ def backfill_full(
         safe_close_db(conn)
 
     # Vector indexes (must run strictly AFTER commit + close — Rule 3)
-    _backfill_vec_index_raw(db_path)
+    _backfill_vec_index_raw(db_path, force=True)
     stats["operations"].append({"op": "vec_index", "result": "rebuilt"})
-    _backfill_chunk_vec_index_raw(db_path)
+    _backfill_chunk_vec_index_raw(db_path, force=True)
     stats["operations"].append({"op": "chunk_vec_index", "result": "rebuilt"})
 
     stats["result"] = "completed"

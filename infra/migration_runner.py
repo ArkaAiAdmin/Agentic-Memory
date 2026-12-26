@@ -270,7 +270,9 @@ def _migration_lock(conn: "AnyConnection | None" = None):
 # 2026-12-25: bumped to 84 — repair backlinks recovery/FK/tenant_id, restore
 # kg_entities.centrality + 6 indexes + FTS triggers, and guard idx_memories_project
 # with json_valid(metadata) (Wave 1 P0-M1/M2/M3).
-SCHEMA_VERSION = 84
+# 2026-12-26: bumped to 85 — add kg_fact_extraction_state watermark table with
+# ON DELETE CASCADE FK to memories(id) (PR-7 incremental KG backfill).
+SCHEMA_VERSION = 85
 
 # Schema is locked at the version above. Set to False when a new
 # migration is intentionally added, then back to True once the
