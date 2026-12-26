@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gc
+import os
 import sqlite3
 import threading
 import traceback
@@ -11,11 +12,13 @@ from pathlib import Path
 
 import pytest
 
+from belief import belief_schema
 from belief.belief_schema import (
     _BELIEF_SCHEMA_GUARD,
     clear_beliefs_schema_cache,
     ensure_beliefs_schema,
 )
+from fact import fact_schema
 from fact.fact_schema import (
     _FACTS_SCHEMA_GUARD,
     clear_facts_schema_cache,
@@ -23,6 +26,7 @@ from fact.fact_schema import (
 )
 from infra.db import open_db
 from infra.db_write_queue import ProxyConnection
+from knowledge_graph import kg_schema
 from knowledge_graph.kg_crdt import (
     _KG_CRDT_SCHEMA_GUARD,
     _KG_ENTITY_REDIRECT_SCHEMA_GUARD,
@@ -33,7 +37,10 @@ from knowledge_graph.kg_crdt import (
 )
 from knowledge_graph.kg_schema import (
     _KG_SCHEMA_GUARD,
+    _KG_SCHEMA_STATEMENTS,
     _SCHEMA_CACHE_MAX,
+    _resolve_db_key,
+    _SchemaInitGuard,
     clear_kg_schema_cache,
     ensure_kg_schema,
 )
@@ -384,19 +391,250 @@ def test_clear_cache_helpers_force_reinit(tmp_path):
         raw.close()
 
 
+class _DummyTxnConn:
+    """Weakref-able dummy connection for exercising _SchemaInitGuard bounds."""
+
+    def __init__(self, in_transaction: bool) -> None:
+        self.in_transaction = in_transaction
+        self.db_list_calls = 0
+
+    def execute(self, sql: str, *args, **kwargs):
+        if "database_list" in sql.lower():
+            self.db_list_calls += 1
+        raise AssertionError(f"unexpected execute: {sql}")
+
+
 def test_cache_bound_enforced():
-    """Guard caches clear when reaching _SCHEMA_CACHE_MAX instead of growing unboundedly."""
-    guard = _FACTS_SCHEMA_GUARD
-    with guard._lock:
-        for i in range(_SCHEMA_CACHE_MAX + 10):
-            if len(guard._initialized) >= guard._max_size:
-                guard._initialized.clear()
-            guard._initialized.add((f"/fake/{i}.db", i, 87))
-        assert len(guard._initialized) <= _SCHEMA_CACHE_MAX
+    """Guard caches clear via run() when reaching _SCHEMA_CACHE_MAX."""
+    guard = _SchemaInitGuard(("t",), max_size=_SCHEMA_CACHE_MAX)
+
+    # _initialized bound
+    non_txn = _DummyTxnConn(in_transaction=False)
+    for i in range(_SCHEMA_CACHE_MAX + 10):
+        guard.run(non_txn, lambda _: True, db_key=(f"/fake/{i}.db", 1, i, 87))
+    assert len(guard._initialized) == 10
+    assert len(guard._initialized) <= _SCHEMA_CACHE_MAX
+
+    # _pending bound
+    in_txn = _DummyTxnConn(in_transaction=True)
+    for i in range(_SCHEMA_CACHE_MAX + 10):
+        guard.run(in_txn, lambda _: True, db_key=(f"/fake/p/{i}.db", 1, i, 87))
+    assert len(guard._pending) == 10
+    assert len(guard._pending) <= _SCHEMA_CACHE_MAX
+
+    # _mem_initialized bound (keep wrappers alive so WeakKeyDictionary does not drop them)
+    wrappers = [_DummyTxnConn(in_transaction=False) for _ in range(_SCHEMA_CACHE_MAX + 10)]
+    for w in wrappers:
+        guard.run(w, lambda _: True, db_key=None)
+    assert len(guard._mem_initialized) == 10
+    assert len(guard._mem_initialized) <= _SCHEMA_CACHE_MAX
+    assert all(w.db_list_calls == 0 for w in wrappers)
+
     assert _KG_SCHEMA_GUARD._max_size == _SCHEMA_CACHE_MAX
     assert _KG_CRDT_SCHEMA_GUARD._max_size == _SCHEMA_CACHE_MAX
     assert _KG_ENTITY_REDIRECT_SCHEMA_GUARD._max_size == _SCHEMA_CACHE_MAX
+    assert _FACTS_SCHEMA_GUARD._max_size == _SCHEMA_CACHE_MAX
     assert _BELIEF_SCHEMA_GUARD._max_size == _SCHEMA_CACHE_MAX
+
+
+def test_shared_guard_ssot_and_db_key_shape(tmp_path):
+    """fact_schema and belief_schema share the single _SchemaInitGuard implementation."""
+    assert fact_schema._SchemaInitGuard is kg_schema._SchemaInitGuard
+    assert belief_schema._SchemaInitGuard is kg_schema._SchemaInitGuard
+    assert fact_schema._UNSET is kg_schema._UNSET
+    assert belief_schema._UNSET is kg_schema._UNSET
+
+    db_path = tmp_path / "key_shape.db"
+    conn = sqlite3.connect(str(db_path))
+    try:
+        key = _resolve_db_key(conn)
+        assert key is not None
+        assert len(key) == 4
+        st = os.stat(os.path.realpath(str(db_path)))
+        assert key[0] == os.path.realpath(str(db_path))
+        assert key[1] == int(st.st_dev)
+        assert key[2] == int(st.st_ino)
+    finally:
+        conn.close()
+
+
+def _drop_crdt_and_redirect_tables(db_path: Path) -> None:
+    """Drop CRDT & redirect tables on an already-migrated DB to exercise fresh DDL."""
+    raw = sqlite3.connect(str(db_path))
+    try:
+        for table in (
+            "kg_entity_crdt",
+            "kg_edge_crdt",
+            "kg_entity_crdt_append",
+            "kg_edge_crdt_append",
+            "kg_entity_redirect",
+        ):
+            raw.execute(f"DROP TABLE IF EXISTS {table}")
+        raw.commit()
+    finally:
+        raw.close()
+
+
+def test_proxy_crdt_begin_immediate_rollback_atomicity(tmp_path):
+    """P1 #1: ensure_kg_crdt_schema inside ProxyConnection BEGIN IMMEDIATE never commits early."""
+    db_path = tmp_path / "proxy_crdt_saga.db"
+    with open_db(db_path) as conn:
+        conn.commit()
+    _drop_crdt_and_redirect_tables(db_path)
+    _clear_all_caches()
+
+    with open_db(db_path) as p:
+        p.execute("BEGIN IMMEDIATE")
+        assert p.in_transaction is True
+        ensure_kg_crdt_schema(p)
+        assert p.in_transaction is True, "ensure_kg_crdt_schema committed inside active txn"
+        p.rollback()
+        assert p.in_transaction is False
+
+    verify = sqlite3.connect(str(db_path))
+    try:
+        tables, _, _ = _schema_objects(verify)
+        assert "kg_entity_crdt" not in tables
+        assert "kg_edge_crdt" not in tables
+        assert "kg_entity_redirect" not in tables
+    finally:
+        verify.close()
+
+    # Subsequent non-txn call succeeds and commits both CRDT and redirect schemas.
+    with open_db(db_path) as p:
+        ensure_kg_crdt_schema(p)
+        assert p.in_transaction is False
+
+    verify2 = sqlite3.connect(str(db_path))
+    try:
+        tables, _, _ = _schema_objects(verify2)
+        assert {
+            "kg_entity_crdt",
+            "kg_edge_crdt",
+            "kg_entity_crdt_append",
+            "kg_edge_crdt_append",
+            "kg_entity_redirect",
+        } <= tables
+    finally:
+        verify2.close()
+
+
+def test_proxy_crdt_and_redirect_outside_txn_commit_cleanly(tmp_path):
+    """P1 #2: outside a txn, ProxyConnection schema helpers commit all DDL and leave no live txn."""
+    db_path = tmp_path / "proxy_crdt_autocommit.db"
+    with open_db(db_path) as conn:
+        conn.commit()
+    _drop_crdt_and_redirect_tables(db_path)
+    _clear_all_caches()
+
+    with open_db(db_path) as p:
+        assert p.in_transaction is False
+        ensure_kg_crdt_schema(p)
+        assert p.in_transaction is False
+        assert len(_KG_CRDT_SCHEMA_GUARD._initialized) == 1
+        assert len(_KG_CRDT_SCHEMA_GUARD._pending) == 0
+        assert len(_KG_ENTITY_REDIRECT_SCHEMA_GUARD._initialized) == 1
+        assert len(_KG_ENTITY_REDIRECT_SCHEMA_GUARD._pending) == 0
+
+        ext = sqlite3.connect(str(db_path))
+        try:
+            tables, _, _ = _schema_objects(ext)
+            assert "kg_entity_crdt" in tables
+            assert "kg_entity_redirect" in tables
+        finally:
+            ext.close()
+
+    # Standalone ensure_kg_entity_redirect_schema outside a txn on DB missing redirect table.
+    db_path2 = tmp_path / "proxy_redirect_standalone.db"
+    with open_db(db_path2) as conn:
+        conn.commit()
+    _drop_crdt_and_redirect_tables(db_path2)
+    _clear_all_caches()
+
+    with open_db(db_path2) as p2:
+        assert p2.in_transaction is False
+        ensure_kg_entity_redirect_schema(p2)
+        assert p2.in_transaction is False
+        assert len(_KG_ENTITY_REDIRECT_SCHEMA_GUARD._initialized) == 1
+        assert len(_KG_ENTITY_REDIRECT_SCHEMA_GUARD._pending) == 0
+
+        ext2 = sqlite3.connect(str(db_path2))
+        try:
+            tables2, _, _ = _schema_objects(ext2)
+            assert "kg_entity_redirect" in tables2
+        finally:
+            ext2.close()
+
+
+def test_swallowed_ddl_failure_does_not_poison_cache(tmp_path, monkeypatch):
+    """P1 #3: read-only / swallowed DDL failures must not poison _initialized."""
+    db_path = tmp_path / "ro_poison.db"
+    setup = sqlite3.connect(str(db_path))
+    try:
+        for stmt in _KG_SCHEMA_STATEMENTS:
+            setup.execute(stmt)
+        setup.commit()
+    finally:
+        setup.close()
+
+    # Read-only call sees core tables but fails on FTS5 + kg_extraction_stats.
+    ro_conn = sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True)
+    try:
+        ensure_kg_schema(ro_conn)
+    finally:
+        ro_conn.close()
+    assert len(_KG_SCHEMA_GUARD._initialized) == 0
+
+    # Writable follow-up must create FTS5 virtual table, triggers, and extraction stats.
+    rw_conn = sqlite3.connect(str(db_path))
+    try:
+        ensure_kg_schema(rw_conn)
+        rw_conn.commit()
+        tables, _, triggers = _schema_objects(rw_conn)
+        assert "kg_entities_fts" in tables
+        assert "kg_extraction_stats" in tables
+        assert {"kg_entities_fts_ai", "kg_entities_fts_ad", "kg_entities_fts_au"} <= triggers
+    finally:
+        rw_conn.close()
+    assert len(_KG_SCHEMA_GUARD._initialized) == 1
+
+    # Also verify CRDT swallowed tenant-column error skips caching.
+    crdt_db = tmp_path / "crdt_poison.db"
+    import knowledge_graph.kg_crdt as kg_crdt_mod
+
+    monkeypatch.setattr(kg_crdt_mod, "_ensure_kg_crdt_tenant_columns", lambda _c: False)
+    c1 = sqlite3.connect(str(crdt_db))
+    try:
+        ensure_kg_crdt_schema(c1)
+    finally:
+        c1.close()
+    assert len(_KG_CRDT_SCHEMA_GUARD._initialized) == 0
+    assert len(_KG_CRDT_SCHEMA_GUARD._pending) == 0
+
+    # Direct guard contract: init_fn returning False never caches in _mem_initialized either.
+    guard = _SchemaInitGuard(("t",))
+    w = _DummyTxnConn(in_transaction=False)
+    guard.run(w, lambda _: False, db_key=None)
+    assert len(guard._mem_initialized) == 0
+
+
+def test_clear_generation_prevents_stale_reinsert():
+    """NIT #6: clear() during in-flight init_fn prevents re-inserting the key."""
+    guard = _SchemaInitGuard(("t",))
+    key = ("/fake/gen.db", 1, 42, 87)
+
+    def init_and_clear(_conn):
+        guard.clear()
+        return True
+
+    non_txn = _DummyTxnConn(in_transaction=False)
+    guard.run(non_txn, init_and_clear, db_key=key)
+    assert key not in guard._initialized
+    assert key not in guard._pending
+
+    mem_conn = _DummyTxnConn(in_transaction=False)
+    guard.run(mem_conn, init_and_clear, db_key=None)
+    assert mem_conn not in guard._mem_initialized
 
 
 def test_concurrent_ensure_thread_safety(tmp_path):

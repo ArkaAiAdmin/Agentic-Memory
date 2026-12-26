@@ -17,6 +17,15 @@ logger = logging.getLogger(__name__)
 
 _SCHEMA_CACHE_MAX = 256
 
+DbKey = tuple[str, int, int, int]
+
+
+class _UnsetType:
+    pass
+
+
+_UNSET = _UnsetType()
+
 
 def _current_schema_version() -> int:
     try:
@@ -27,8 +36,8 @@ def _current_schema_version() -> int:
         return 0
 
 
-def _resolve_db_key(conn: AnyConnection) -> tuple[str, int, int] | None:
-    """Return ``(resolved_path, st_ino, schema_version)`` for file-backed DBs, else ``None``."""
+def _resolve_db_key(conn: AnyConnection) -> DbKey | None:
+    """Return ``(resolved_path, st_dev, st_ino, schema_version)`` for file-backed DBs, else ``None``."""
     try:
         rows = conn.execute("PRAGMA database_list").fetchall()
     except Exception:
@@ -44,22 +53,26 @@ def _resolve_db_key(conn: AnyConnection) -> tuple[str, int, int] | None:
         return None
     try:
         resolved = os.path.realpath(db_file)
-        st_ino = os.stat(resolved).st_ino
+        st = os.stat(resolved)
     except OSError:
         return None
-    return (resolved, int(st_ino), _current_schema_version())
+    return (resolved, int(st.st_dev), int(st.st_ino), _current_schema_version())
 
 
 class _SchemaInitGuard:
-    """Thread-safe bounded cache preventing redundant DDL per ``(path, st_ino, schema_version)``.
+    """Thread-safe bounded cache preventing redundant DDL per ``(path, st_dev, st_ino, schema_version)``.
 
     Transactional safety:
     - When ``init_fn`` completes with ``conn.in_transaction == True``, the key
       is staged in ``_pending`` instead of ``_initialized`` so a subsequent
       ``ROLLBACK`` cannot leave a stale cache entry.
+    - When ``init_fn`` returns ``False`` (e.g. a guarded DDL/backfill block
+      caught an error), nothing is cached so subsequent calls retry.
     - On the next call while a key is ``_pending``, a short-lived read-only
       connection checks committed ``sqlite_master``; only when all required
       objects are durably committed is the key promoted to ``_initialized``.
+    - A monotonic ``_generation`` counter prevents an in-flight ``run()`` from
+      re-inserting a key after a concurrent ``clear()``.
     - ``:memory:`` / unstat-able connections never alias via ``id(conn)``.
       Weakref-able wrappers (e.g. ``ProxyConnection``) are tracked in a bounded
       ``WeakKeyDictionary`` only when outside an active transaction.
@@ -73,14 +86,16 @@ class _SchemaInitGuard:
         self._required_objects = required_objects
         self._max_size = max_size
         self._lock = threading.Lock()
-        self._initialized: set[tuple[str, int, int]] = set()
-        self._pending: set[tuple[str, int, int]] = set()
+        self._generation = 0
+        self._initialized: set[DbKey] = set()
+        self._pending: set[DbKey] = set()
         self._mem_initialized: weakref.WeakKeyDictionary[Any, set[int]] = (
             weakref.WeakKeyDictionary()
         )
 
     def clear(self) -> None:
         with self._lock:
+            self._generation += 1
             self._initialized.clear()
             self._pending.clear()
             self._mem_initialized.clear()
@@ -108,18 +123,29 @@ class _SchemaInitGuard:
     def run(
         self,
         conn: AnyConnection,
-        init_fn: Callable[[AnyConnection], None],
+        init_fn: Callable[[AnyConnection], bool | None],
         *,
-        db_key: tuple[str, int, int] | None = None,
+        db_key: DbKey | None | _UnsetType = _UNSET,
+        in_outer: bool | None = None,
     ) -> None:
-        key = db_key if db_key is not None else _resolve_db_key(conn)
+        outer_txn = (
+            bool(getattr(conn, "in_transaction", False))
+            if in_outer is None
+            else in_outer
+        )
+        key: DbKey | None = (
+            _resolve_db_key(conn) if isinstance(db_key, _UnsetType) else db_key
+        )
         if key is not None:
             with self._lock:
+                gen = self._generation
                 if key in self._initialized:
                     return
                 is_pending = key in self._pending
             if is_pending and self._committed_objects_present(key[0]):
                 with self._lock:
+                    if self._generation != gen:
+                        return
                     self._pending.discard(key)
                     if len(self._initialized) >= self._max_size:
                         self._initialized.clear()
@@ -127,10 +153,14 @@ class _SchemaInitGuard:
                 return
             if is_pending:
                 with self._lock:
-                    self._pending.discard(key)
-            init_fn(conn)
+                    if self._generation == gen:
+                        self._pending.discard(key)
+            if init_fn(conn) is False:
+                return
             still_in_txn = bool(getattr(conn, "in_transaction", False))
             with self._lock:
+                if self._generation != gen:
+                    return
                 if still_in_txn:
                     if len(self._pending) >= self._max_size:
                         self._pending.clear()
@@ -143,19 +173,22 @@ class _SchemaInitGuard:
             return
 
         # :memory: or unstat-able connection — never alias via id(conn).
-        in_txn = bool(getattr(conn, "in_transaction", False))
         schema_ver = _current_schema_version()
-        if not in_txn:
-            with self._lock:
+        with self._lock:
+            gen = self._generation
+            if not outer_txn:
                 try:
                     versions = self._mem_initialized.get(conn)
                 except TypeError:
                     versions = None
                 if versions is not None and schema_ver in versions:
                     return
-        init_fn(conn)
+        if init_fn(conn) is False:
+            return
         if not bool(getattr(conn, "in_transaction", False)):
             with self._lock:
+                if self._generation != gen:
+                    return
                 try:
                     versions = self._mem_initialized.get(conn)
                     if versions is None:
@@ -386,8 +419,13 @@ def clear_kg_schema_cache() -> None:
     _KG_SCHEMA_GUARD.clear()
 
 
-def _init_kg_schema_unlocked(conn: AnyConnection) -> None:
-    """Execute KG DDL using individual ``execute()`` calls (never ``executescript()``)."""
+def _init_kg_schema_unlocked(conn: AnyConnection) -> bool:
+    """Execute KG DDL using individual ``execute()`` calls (never ``executescript()``).
+
+    Returns ``False`` if any guarded DDL/backfill block catches an exception so
+    the caller does not permanently cache a partial initialization.
+    """
+    ok = True
     for stmt in _KG_SCHEMA_STATEMENTS:
         conn.execute(stmt)
     # Schema evolution is managed exclusively by numbered SQL migrations (Rule 4).
@@ -418,6 +456,7 @@ def _init_kg_schema_unlocked(conn: AnyConnection) -> None:
                 sorted(missing_entities),
             )
     except Exception as exc:
+        ok = False
         logger.debug("KG schema column check skipped: %s", exc)
 
     # FTS5 entity search index
@@ -425,6 +464,7 @@ def _init_kg_schema_unlocked(conn: AnyConnection) -> None:
         for stmt in _KG_FTS5_STATEMENTS:
             conn.execute(stmt)
     except Exception as exc:
+        ok = False
         logger.debug("KG FTS5 DDL skipped: %s", exc)
 
     # Backfill FTS if table exists but FTS is empty (first migration)
@@ -439,6 +479,7 @@ def _init_kg_schema_unlocked(conn: AnyConnection) -> None:
                 "SELECT id, name, entity_type FROM kg_entities"
             )
     except Exception:
+        ok = False
         logger.warning("FTS5 table doesn't exist, skipping KG entities FTS backfill")
 
     # Extraction stats (P2a.2). The migration runner also creates this
@@ -449,17 +490,19 @@ def _init_kg_schema_unlocked(conn: AnyConnection) -> None:
         for stmt in _KG_EXTRACTION_STATS_STATEMENTS:
             conn.execute(stmt)
     except Exception as exc:
+        ok = False
         logger.debug("kg_extraction_stats table creation skipped: %s", exc)
+    return ok
 
 
 def ensure_kg_schema(
     conn: AnyConnection,
     *,
-    _db_key: tuple[str, int, int] | None = None,
+    _db_key: DbKey | None | _UnsetType = _UNSET,
 ) -> None:
     """Create KG tables if they don't exist. Also add temporal columns to existing tables.
 
-    Guarded per ``(resolved_db_path, st_ino, schema_version)`` and executes
+    Guarded per ``(resolved_db_path, st_dev, st_ino, schema_version)`` and executes
     individual statements without ``executescript()`` so active transactions
     and sagas are never implicitly committed.
     """

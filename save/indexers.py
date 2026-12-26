@@ -201,7 +201,7 @@ def _record_kg_crdt_ops(
     note_id: str,
     new_entity_ids: set[int] | None = None,
     *,
-    _db_key: tuple[str, int, int] | None = None,
+    _db_key: tuple[str, int, int, int] | None = None,
 ) -> None:
     """After entity/fact extraction, write CRDT ops for the written entities/edges.
 
