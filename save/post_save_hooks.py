@@ -677,29 +677,55 @@ def _ensure_task_queue_initialized(conn, db_path_obj: Path) -> None:
         _task_queue_init_cache.add(key)
 
 
+def _batch_task_enqueue_enabled() -> bool:
+    """Return True when batched background task enqueue is enabled (kill-switch: MEMORY_BATCH_TASK_ENQUEUE=0)."""
+    return os.environ.get("MEMORY_BATCH_TASK_ENQUEUE", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def _invalidate_task_queue_init_cache(db_path_obj: Path) -> None:
+    """Evict memoized task_queue init entries for ``db_path_obj`` (e.g. table dropped or DB replaced)."""
+    try:
+        resolved = str(db_path_obj.resolve())
+    except OSError:
+        resolved = str(db_path_obj)
+    with _task_queue_init_lock:
+        stale = [k for k in _task_queue_init_cache if k[0] == resolved]
+        for k in stale:
+            _task_queue_init_cache.discard(k)
+
+
 def _enqueue_background_tasks(db_path_obj: Path, note_id: str, conn=None) -> None:
     """Best-effort enqueue of entity-resolution and fact-consolidation tasks.
 
     Runs after the main save transaction has committed. The background
     worker polls the task_queue table on its own schedule, so the memory
     row is guaranteed visible by the time the worker picks up the task.
+
+    When ``MEMORY_BATCH_TASK_ENQUEUE`` is enabled (default ``"1"``), all
+    tasks are enqueued in a single ``enqueue_transaction()`` callback via
+    ``enqueue_tasks_batch()`` (one queue-depth check, one ``executemany``,
+    zero extra ``start_session()`` round-trips). Setting
+    ``MEMORY_BATCH_TASK_ENQUEUE=0`` restores the legacy individual loop.
     """
     _bq_conn = None
     _owns_conn = False
     try:
-        from background.background_queue import init_task_queue, enqueue_task
+        from background.background_queue import (
+            enqueue_task,
+            enqueue_tasks_batch,
+            init_task_queue,
+        )
         from infra._lazy_imports import get_config
 
         cfg = get_config()
         max_qs = getattr(cfg, "background_max_queue_size", 500)
         reject_pol = getattr(cfg, "background_reject_policy", "reject_new")
-
-        _bq_conn = conn
-        if _bq_conn is None:
-            from infra.db_write_queue import sqlite_write_queue
-            _bq_conn = sqlite_write_queue.start_session(db_path_obj)
-            _owns_conn = True
-        _ensure_task_queue_initialized(_bq_conn, db_path_obj)
+        use_batch = _batch_task_enqueue_enabled()
 
         def _check_enqueue(res, task_name):
             if isinstance(res, dict) and not res.get("queued", True):
@@ -710,66 +736,134 @@ def _enqueue_background_tasks(db_path_obj: Path, note_id: str, conn=None) -> Non
                     res,
                 )
 
-        def _safe_enqueue(task_type: str, payload: dict):
-            try:
-                return enqueue_task(
-                    _bq_conn, task_type, payload,
-                    max_queue_size=max_qs, reject_policy=reject_pol,
-                )
-            except Exception as _eq_exc:
-                if "no such table" in str(_eq_exc).lower():
-                    init_task_queue(_bq_conn)
+        def _run_enqueue_on_conn(target_conn) -> None:
+            _ensure_task_queue_initialized(target_conn, db_path_obj)
+
+            # fact_consolidation re-scans the whole corpus, so one pending (or
+            # in-flight) task already covers this save. Dedup by type to prevent
+            # an unbounded backlog on high-write sessions — 2026-07-31 incident
+            # left 482 queued fact_consolidation tasks, each a full-corpus pass.
+            def _check_consolidation_pending():
+                try:
+                    return target_conn.execute(
+                        "SELECT 1 FROM task_queue WHERE task_type = 'fact_consolidation' "
+                        "AND status IN ('pending', 'processing') LIMIT 1"
+                    ).fetchone()
+                except Exception as _fc_exc:
+                    if "no such table" in str(_fc_exc).lower():
+                        _invalidate_task_queue_init_cache(db_path_obj)
+                        _ensure_task_queue_initialized(target_conn, db_path_obj)
+                        return None
+                    raise
+
+            SKILL_ENRICH = True  # Sprint 3: always on; promote to config flag later
+
+            if use_batch:
+                tasks: list[tuple[str, dict, int]] = [
+                    ("entity_resolution", {"memory_id": note_id}, 0),
+                ]
+                if _check_consolidation_pending() is None:
+                    tasks.append(("fact_consolidation", {"memory_id": note_id}, 0))
+                if SKILL_ENRICH:
+                    tasks.extend(
+                        [
+                            (
+                                "entailment_chains",
+                                {"memory_id": note_id, "batch_size": 200, "min_confidence": 0.3},
+                                0,
+                            ),
+                            (
+                                "concept_compilation",
+                                {"memory_id": note_id, "min_confidence": 0.4},
+                                0,
+                            ),
+                            (
+                                "skill_enrichment",
+                                {"memory_id": note_id},
+                                0,
+                            ),
+                        ]
+                    )
+                try:
+                    results = enqueue_tasks_batch(
+                        target_conn,
+                        tasks,
+                        max_queue_size=max_qs,
+                        reject_policy=reject_pol,
+                    )
+                except Exception as _eq_exc:
+                    if "no such table" in str(_eq_exc).lower():
+                        _invalidate_task_queue_init_cache(db_path_obj)
+                        _ensure_task_queue_initialized(target_conn, db_path_obj)
+                        results = enqueue_tasks_batch(
+                            target_conn,
+                            tasks,
+                            max_queue_size=max_qs,
+                            reject_policy=reject_pol,
+                        )
+                    else:
+                        raise
+                for (task_name, _payload, _prio), res in zip(tasks, results):
+                    _check_enqueue(res, task_name)
+                return
+
+            def _safe_enqueue(task_type: str, payload: dict):
+                try:
                     return enqueue_task(
-                        _bq_conn, task_type, payload,
+                        target_conn, task_type, payload,
                         max_queue_size=max_qs, reject_policy=reject_pol,
                     )
-                raise
+                except Exception as _eq_exc:
+                    if "no such table" in str(_eq_exc).lower():
+                        _invalidate_task_queue_init_cache(db_path_obj)
+                        init_task_queue(target_conn)
+                        return enqueue_task(
+                            target_conn, task_type, payload,
+                            max_queue_size=max_qs, reject_policy=reject_pol,
+                        )
+                    raise
 
-        # Core KG indexing tasks
-        r1 = _safe_enqueue("entity_resolution", {"memory_id": note_id})
-        _check_enqueue(r1, "entity_resolution")
-        # fact_consolidation re-scans the whole corpus, so one pending (or
-        # in-flight) task already covers this save. Dedup by type to prevent
-        # an unbounded backlog on high-write sessions — 2026-07-31 incident
-        # left 482 queued fact_consolidation tasks, each a full-corpus pass.
-        try:
-            _consolidation_pending = _bq_conn.execute(
-                "SELECT 1 FROM task_queue WHERE task_type = 'fact_consolidation' "
-                "AND status IN ('pending', 'processing') LIMIT 1"
-            ).fetchone()
-        except Exception as _fc_exc:
-            if "no such table" in str(_fc_exc).lower():
-                init_task_queue(_bq_conn)
-                _consolidation_pending = None
+            # Core KG indexing tasks
+            r1 = _safe_enqueue("entity_resolution", {"memory_id": note_id})
+            _check_enqueue(r1, "entity_resolution")
+            if _check_consolidation_pending() is None:
+                r2 = _safe_enqueue("fact_consolidation", {"memory_id": note_id})
+                _check_enqueue(r2, "fact_consolidation")
+
+            # Sprint 3 — Knowledge Compilation
+            try:
+                if SKILL_ENRICH:
+                    r3 = _safe_enqueue(
+                        "entailment_chains",
+                        {"memory_id": note_id, "batch_size": 200, "min_confidence": 0.3},
+                    )
+                    _check_enqueue(r3, "entailment_chains")
+                    r4 = _safe_enqueue(
+                        "concept_compilation",
+                        {"memory_id": note_id, "min_confidence": 0.4},
+                    )
+                    _check_enqueue(r4, "concept_compilation")
+                    r5 = _safe_enqueue(
+                        "skill_enrichment",
+                        {"memory_id": note_id},
+                    )
+                    _check_enqueue(r5, "skill_enrichment")
+            except Exception as _enqueue_exc:
+                logger.debug("save_memory: Sprint3 task enqueue failed: %s", _enqueue_exc)
+
+        if conn is not None:
+            _run_enqueue_on_conn(conn)
+        else:
+            from infra.db_write_queue import sqlite_write_queue
+
+            if use_batch:
+                timeout_s = float(os.environ.get("MEMORY_WRITE_QUEUE_SESSION_TIMEOUT", "15.0"))
+                fut = sqlite_write_queue.enqueue_transaction(db_path_obj, _run_enqueue_on_conn)
+                fut.result(timeout=timeout_s)
             else:
-                raise
-        if _consolidation_pending is None:
-            r2 = _safe_enqueue("fact_consolidation", {"memory_id": note_id})
-            _check_enqueue(r2, "fact_consolidation")
-
-        # Sprint 3 — Knowledge Compilation
-        # Enqueue cross-memory entailment chain inference and concept
-        # compilation per-save. dedup keeps queue bounded.
-        try:
-            SKILL_ENRICH = True  # Sprint 3: always on; promote to config flag later
-            if SKILL_ENRICH:
-                r3 = _safe_enqueue(
-                    "entailment_chains",
-                    {"memory_id": note_id, "batch_size": 200, "min_confidence": 0.3},
-                )
-                _check_enqueue(r3, "entailment_chains")
-                r4 = _safe_enqueue(
-                    "concept_compilation",
-                    {"memory_id": note_id, "min_confidence": 0.4},
-                )
-                _check_enqueue(r4, "concept_compilation")
-                r5 = _safe_enqueue(
-                    "skill_enrichment",
-                    {"memory_id": note_id},
-                )
-                _check_enqueue(r5, "skill_enrichment")
-        except Exception as _enqueue_exc:
-            logger.debug("save_memory: Sprint3 task enqueue failed: %s", _enqueue_exc)
+                _bq_conn = sqlite_write_queue.start_session(db_path_obj)
+                _owns_conn = True
+                _run_enqueue_on_conn(_bq_conn)
     except Exception as _bqe:
         logger.debug("save_memory: background queue enqueue failed: %s", _bqe)
     finally:

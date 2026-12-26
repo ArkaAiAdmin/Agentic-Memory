@@ -18,8 +18,8 @@ Usage:
 from __future__ import annotations
 
 import logging
-
 import json
+from collections.abc import Sequence
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -27,6 +27,7 @@ logger = logging.getLogger(__name__)
 __all__ = [
     "init_task_queue",
     "enqueue_task",
+    "enqueue_tasks_batch",
     "dequeue_task",
     "complete_task",
     "fail_task",
@@ -91,9 +92,39 @@ CREATE INDEX IF NOT EXISTS idx_task_queue_priority ON task_queue(priority DESC, 
 """
 
 
+_TASK_QUEUE_DDL_STATEMENTS: tuple[str, ...] = (
+    """
+    CREATE TABLE IF NOT EXISTS task_queue (
+        id          INTEGER PRIMARY KEY AUTOINCREMENT,
+        task_type   TEXT NOT NULL,
+        payload     TEXT NOT NULL DEFAULT '{}',
+        status      TEXT NOT NULL DEFAULT 'pending',
+        priority    INTEGER NOT NULL DEFAULT 0,
+        created_at  TEXT NOT NULL DEFAULT (datetime('now')),
+        started_at  TEXT,
+        completed_at TEXT,
+        error       TEXT,
+        attempts    INTEGER NOT NULL DEFAULT 0,
+        max_attempts INTEGER NOT NULL DEFAULT 3
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_task_queue_status ON task_queue(status)",
+    "CREATE INDEX IF NOT EXISTS idx_task_queue_priority ON task_queue(priority DESC, created_at ASC)",
+)
+
+
 def init_task_queue(conn: AnyConnection) -> None:
-    """Create the task_queue table if it doesn't exist. Idempotent."""
-    conn.executescript(_TASK_QUEUE_DDL)
+    """Create the task_queue table if it doesn't exist. Idempotent.
+
+    Uses individual ``execute()`` calls instead of ``executescript()`` so
+    calling inside an active transaction (e.g. ``enqueue_transaction``)
+    does not trigger SQLite's implicit COMMIT.
+    """
+    in_outer = bool(getattr(conn, "in_transaction", False))
+    for stmt in _TASK_QUEUE_DDL_STATEMENTS:
+        conn.execute(stmt)
+    if not in_outer:
+        conn.commit()
 
 
 # ---------------------------------------------------------------------------
@@ -235,6 +266,270 @@ def enqueue_task(
     task_id = cur.lastrowid or 0
     logger.debug("enqueued task %d: %s", task_id, task_type)
     return task_id
+
+
+def _resolve_backpressure(
+    max_queue_size: int | None,
+    reject_policy: str | RejectPolicy | None,
+) -> tuple[int, RejectPolicy]:
+    """Normalize max_queue_size and reject_policy arguments."""
+    max_qs = max_queue_size if max_queue_size is not None else DEFAULT_MAX_QUEUE_SIZE
+    if isinstance(reject_policy, str):
+        try:
+            policy = RejectPolicy(reject_policy)
+        except ValueError:
+            policy = DEFAULT_REJECT_POLICY
+    else:
+        policy = reject_policy or DEFAULT_REJECT_POLICY
+    return max_qs, policy
+
+
+def _queue_full_result(task_type: str, pending: int, max_qs: int, retry_cache: dict[str, float]) -> dict[str, Any]:
+    """Build the standardized REJECT_NEW rejection dict with cached retry_after."""
+    if task_type not in retry_cache:
+        retry_after = 0.0
+        try:
+            from infra.rate_limiter import get_retry_after
+            retry_after = get_retry_after(task_type)
+        except Exception as e:
+            logger.warning("enqueue_tasks_batch retry_after lookup failed: %s", e)
+        retry_cache[task_type] = retry_after
+    return {
+        "queued": False,
+        "reason": "queue_full",
+        "pending": pending,
+        "max_queue_size": max_qs,
+        "retry_after": retry_cache[task_type],
+    }
+
+
+def enqueue_tasks_batch(
+    conn: AnyConnection,
+    tasks: Sequence[tuple[Any, ...]],
+    *,
+    max_queue_size: int | None = None,
+    reject_policy: str | RejectPolicy | None = None,
+) -> list[int | dict[str, Any]]:
+    """Insert multiple pending tasks in a single transaction with one depth check and executemany.
+
+    Each entry in ``tasks`` is ``(task_type, payload)`` or ``(task_type, payload, priority)``.
+    Preserves exact ``enqueue_task`` semantics:
+      - Deduplicates identical ``(task_type, canonical_payload_json)`` against
+        existing pending rows AND within the same batch (returning the task id).
+      - Applies ``max_queue_size`` and ``reject_policy`` (``reject_new``,
+        ``reject_old``, ``block``) using a single queue-depth query.
+      - Uses ``SAVEPOINT`` when already inside a transaction so outer
+        transactions (such as ``enqueue_transaction``) remain atomic.
+    """
+    if not tasks:
+        return []
+
+    normalized: list[tuple[str, str, int]] = []
+    for item in tasks:
+        if len(item) == 2:
+            task_type, payload = item
+            priority = 0
+        elif len(item) == 3:
+            task_type, payload, priority = item
+        else:
+            raise ValueError(
+                f"Expected task tuple of length 2 or 3, got {len(item)}"
+            )
+        payload_json = json.dumps(payload or {}, sort_keys=True, default=str)
+        normalized.append((str(task_type), payload_json, int(priority)))
+
+    max_qs, policy = _resolve_backpressure(max_queue_size, reject_policy)
+    in_outer = bool(getattr(conn, "in_transaction", False))
+    retry_cache: dict[str, float] = {}
+
+    if max_qs > 0 and policy == RejectPolicy.BLOCK:
+        pending_row = conn.execute(
+            "SELECT COUNT(*) FROM task_queue WHERE status = 'pending'"
+        ).fetchone()
+        pending = int(pending_row[0]) if pending_row is not None else 0
+        if pending >= max_qs:
+            import time as _time
+
+            deadline = _time.monotonic() + BLOCK_TIMEOUT_S
+            sleep_s = 0.05
+            while pending >= max_qs:
+                if _time.monotonic() > deadline:
+                    return [
+                        {
+                            "queued": False,
+                            "reason": "timeout",
+                            "pending": pending,
+                            "max_queue_size": max_qs,
+                            "retry_after": 0.0,
+                        }
+                        for _ in normalized
+                    ]
+                _time.sleep(sleep_s)
+                sleep_s = min(sleep_s * 2, BLOCK_TIMEOUT_S)
+                pending_row = conn.execute(
+                    "SELECT COUNT(*) FROM task_queue WHERE status = 'pending'"
+                ).fetchone()
+                pending = int(pending_row[0]) if pending_row is not None else 0
+
+    if in_outer:
+        conn.execute("SAVEPOINT enqueue_batch_sp")
+        sp_open = True
+    else:
+        conn.execute("BEGIN IMMEDIATE")
+        sp_open = False
+
+    try:
+        pending = 0
+        if max_qs > 0:
+            pending_row = conn.execute(
+                "SELECT COUNT(*) FROM task_queue WHERE status = 'pending'"
+            ).fetchone()
+            pending = int(pending_row[0]) if pending_row is not None else 0
+
+        # Single batch dedup lookup scoped to task_types present in this batch.
+        unique_types = list(dict.fromkeys(t for t, _, _ in normalized))
+        existing_map: dict[tuple[str, str], int] = {}
+        for i in range(0, len(unique_types), 900):
+            type_chunk = unique_types[i : i + 900]
+            ph = ",".join("?" for _ in type_chunk)
+            for row_id, row_type, row_payload in conn.execute(
+                f"SELECT id, task_type, payload FROM task_queue "
+                f"WHERE status = 'pending' AND task_type IN ({ph}) "
+                f"ORDER BY id ASC",
+                type_chunk,
+            ).fetchall():
+                existing_map.setdefault((row_type, row_payload), int(row_id))
+
+        results: list[int | dict[str, Any]] = [0] * len(normalized)
+        to_insert: list[tuple[str, str, int]] = []
+        batch_key_to_slot: dict[tuple[str, str], int] = {}
+        pending_slot_refs: list[tuple[int, int]] = []
+
+        if max_qs > 0 and policy == RejectPolicy.REJECT_NEW:
+            current_pending = pending
+            for idx, (ttype, pjson, prio) in enumerate(normalized):
+                if current_pending >= max_qs:
+                    results[idx] = _queue_full_result(ttype, current_pending, max_qs, retry_cache)
+                    continue
+                key = (ttype, pjson)
+                if key in existing_map:
+                    results[idx] = existing_map[key]
+                    continue
+                if key in batch_key_to_slot:
+                    pending_slot_refs.append((idx, batch_key_to_slot[key]))
+                    continue
+                slot = len(to_insert)
+                batch_key_to_slot[key] = slot
+                to_insert.append((ttype, pjson, prio))
+                pending_slot_refs.append((idx, slot))
+                current_pending += 1
+        elif max_qs > 0 and policy == RejectPolicy.REJECT_OLD:
+            # Evict oldest lowest-priority rows while inserting unique batch keys
+            # would exceed max_qs. Looping handles the edge case where an evicted
+            # row matched an existing_map entry (turning a dedup into a new insert).
+            batch_keys = list(dict.fromkeys((t, p) for t, p, _ in normalized))
+            while True:
+                new_count = sum(1 for k in batch_keys if k not in existing_map)
+                overflow = (pending + new_count) - max_qs
+                if overflow <= 0:
+                    break
+                evict_rows = conn.execute(
+                    "SELECT id FROM task_queue "
+                    "WHERE status = 'pending' "
+                    "ORDER BY priority ASC, created_at ASC, id ASC "
+                    "LIMIT ?",
+                    (overflow,),
+                ).fetchall()
+                evict_ids = [int(r[0]) for r in evict_rows]
+                if not evict_ids:
+                    break
+                for i in range(0, len(evict_ids), 900):
+                    id_chunk = evict_ids[i : i + 900]
+                    ph = ",".join("?" for _ in id_chunk)
+                    conn.execute(
+                        f"DELETE FROM task_queue WHERE id IN ({ph})",
+                        id_chunk,
+                    )
+                pending -= len(evict_ids)
+                evict_set = set(evict_ids)
+                existing_map = {
+                    k: v for k, v in existing_map.items() if v not in evict_set
+                }
+            for idx, (ttype, pjson, prio) in enumerate(normalized):
+                key = (ttype, pjson)
+                if key in existing_map:
+                    results[idx] = existing_map[key]
+                    continue
+                if key in batch_key_to_slot:
+                    pending_slot_refs.append((idx, batch_key_to_slot[key]))
+                    continue
+                slot = len(to_insert)
+                batch_key_to_slot[key] = slot
+                to_insert.append((ttype, pjson, prio))
+                pending_slot_refs.append((idx, slot))
+        else:
+            for idx, (ttype, pjson, prio) in enumerate(normalized):
+                key = (ttype, pjson)
+                if key in existing_map:
+                    results[idx] = existing_map[key]
+                    continue
+                if key in batch_key_to_slot:
+                    pending_slot_refs.append((idx, batch_key_to_slot[key]))
+                    continue
+                slot = len(to_insert)
+                batch_key_to_slot[key] = slot
+                to_insert.append((ttype, pjson, prio))
+                pending_slot_refs.append((idx, slot))
+
+        if to_insert:
+            max_id_row = conn.execute(
+                "SELECT COALESCE(MAX(id), 0) FROM task_queue"
+            ).fetchone()
+            prev_max_id = int(max_id_row[0]) if max_id_row is not None else 0
+            conn.executemany(
+                "INSERT INTO task_queue (task_type, payload, priority) VALUES (?, ?, ?)",
+                to_insert,
+            )
+            inserted_rows = conn.execute(
+                "SELECT id FROM task_queue WHERE id > ? ORDER BY id ASC",
+                (prev_max_id,),
+            ).fetchall()
+            inserted_ids = [int(r[0]) for r in inserted_rows]
+            if len(inserted_ids) != len(to_insert):
+                # Fallback lookup by (task_type, payload) if unexpected id gap/mismatch
+                id_by_key: dict[tuple[str, str], int] = {}
+                for i in range(0, len(unique_types), 900):
+                    type_chunk = unique_types[i : i + 900]
+                    ph = ",".join("?" for _ in type_chunk)
+                    for row_id, row_type, row_payload in conn.execute(
+                        f"SELECT id, task_type, payload FROM task_queue "
+                        f"WHERE status = 'pending' AND task_type IN ({ph}) "
+                        f"ORDER BY id DESC",
+                        type_chunk,
+                    ).fetchall():
+                        id_by_key.setdefault((row_type, row_payload), int(row_id))
+                inserted_ids = [id_by_key[(t, p)] for t, p, _ in to_insert]
+            for res_idx, slot in pending_slot_refs:
+                results[res_idx] = inserted_ids[slot]
+
+        if sp_open:
+            conn.execute("RELEASE SAVEPOINT enqueue_batch_sp")
+        else:
+            conn.commit()
+    except Exception as e:
+        logger.warning("enqueue_tasks_batch failed: %s", e)
+        if sp_open:
+            try:
+                conn.execute("ROLLBACK TO SAVEPOINT enqueue_batch_sp")
+                conn.execute("RELEASE SAVEPOINT enqueue_batch_sp")
+            except Exception:
+                pass
+        else:
+            conn.rollback()
+        raise
+
+    logger.debug("batch-enqueued %d task(s) (%d new)", len(normalized), len(to_insert))
+    return results
 
 
 # ---------------------------------------------------------------------------

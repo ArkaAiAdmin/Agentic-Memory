@@ -10,6 +10,7 @@ from __future__ import annotations
 import atexit
 import gc
 import hashlib
+import heapq
 import json
 import logging
 import math
@@ -232,6 +233,81 @@ _SQL_IN_CHUNK_SIZE = 900
 _DEFAULT_BULK_EMBED_CHUNK_SIZE = 512
 _DEFAULT_INDEX_CACHE_MAX = 4
 _DEFAULT_IDLE_UNLOAD_SECONDS = 600.0
+
+
+_SCAN_CHUNK_SIZE = 2048
+
+
+def _push_top_k(
+    heap: list[tuple[float, int]],
+    scores: Any,
+    row_indices: list[int],
+    limit: int,
+    np_mod: Any,
+) -> None:
+    """Merge finite scores into a bounded min-heap keeping top-`limit`.
+
+    Stores ``(score, -row_idx)`` so eviction drops lowest score first and,
+    on exact ties, drops the larger ``row_idx`` (preserving original row order).
+    Non-finite scores (NaN/inf) are skipped cleanly so ordering never corrupts.
+    """
+    n = len(row_indices)
+    if limit <= 0 or n == 0:
+        return
+    finite_mask = np_mod.isfinite(scores)
+    all_finite = bool(finite_mask.all())
+    if not all_finite:
+        if not bool(finite_mask.any()):
+            return
+        neg_inf = (
+            np_mod.float64(-np_mod.inf)
+            if scores.dtype == np_mod.float64
+            else np_mod.float32(-np_mod.inf)
+        )
+        scores = np_mod.where(finite_mask, scores, neg_inf)
+    if n > limit:
+        part = np_mod.argpartition(scores, -limit)
+        kth_val = scores[part[-limit]]
+        cand_pos = np_mod.flatnonzero(scores >= kth_val)
+    else:
+        cand_pos = range(n)
+    for pos in cand_pos:
+        if not all_finite and not bool(finite_mask[pos]):
+            continue
+        item = (float(scores[pos]), -row_indices[pos])
+        if len(heap) < limit:
+            heapq.heappush(heap, item)
+        elif item > heap[0]:
+            heapq.heapreplace(heap, item)
+
+
+def _score_blob_chunk(
+    np_mod: Any,
+    blobs: list[bytes],
+    row_indices: list[int],
+    q_vec: Any,
+    dim: int,
+    *,
+    normalize: bool = False,
+    norm_q: float = 1.0,
+    limit: int,
+    heap: list[tuple[float, int]],
+) -> None:
+    """Score a contiguous chunk of float32 embedding blobs via BLAS matvec."""
+    if not blobs or limit <= 0:
+        return
+    raw = b"".join(blobs)
+    mat = np_mod.frombuffer(raw, dtype=np_mod.float32).reshape(len(blobs), dim)
+    dots = mat @ q_vec
+    if normalize:
+        norms = np_mod.linalg.norm(mat, axis=1)
+        min_norm = np_mod.float32(1e-8)
+        denom = norm_q * np_mod.maximum(norms, min_norm)
+        with np_mod.errstate(invalid="ignore", divide="ignore"):
+            scores = dots / denom
+    else:
+        scores = dots
+    _push_top_k(heap, scores, row_indices, limit, np_mod)
 
 
 def _chunked(seq: list, size: int = _SQL_IN_CHUNK_SIZE):
@@ -2200,45 +2276,74 @@ class EmbeddingSearch:
         if not rows:
             return "No memories found."
 
-        # LEFT-JOIN the embedding cache strictly for tenant-authorized row IDs.
-        cached: dict = {}
-        allowed_ids = [r[0] for r in rows]
-        try:
-            for i in range(0, len(allowed_ids), 900):
-                chunk = allowed_ids[i : i + 900]
-                ph = ",".join("?" for _ in chunk)
-                for mid, chash, emb_blob, rev in db.execute(
-                    f"SELECT memory_id, content_hash, embedding, model_revision "
-                    f"FROM memory_embeddings WHERE memory_id IN ({ph})",
-                    chunk,
-                ).fetchall():
-                    cached[mid] = (chash, emb_blob, rev)
-        except sqlite3.OperationalError:
-            cached = {}
+        # Encode query once upfront so cached embedding blobs can be scored and
+        # discarded chunk-by-chunk instead of materializing the full N x dim matrix.
+        if query_vec is None:
+            query_vec = self._embed_query(query, category=category, tags=tags, source_file=source_file)
+        if query_vec is None:
+            return []
+        q_vec = np_mod.asarray(query_vec).reshape(-1)
+        if q_vec.dtype != np_mod.float64:
+            q_vec = q_vec.astype(np_mod.float32, copy=False)
+        expected_bytes = model_dim * 4
 
-        vectors: list[Any] = []
         to_save: list[tuple[str, str, Any, int, str]] = []
-        miss_positions: list[int] = []
-        miss_meta: list[tuple[str, str, str]] = []
+        miss_meta: list[tuple[int, str, str, str]] = []
         miss_texts: list[str] = []
         model_rev = self._effective_model_revision()
+        top_heap: list[tuple[float, int]] = []
+        can_query_cache = True
+        total_rows = len(rows)
 
-        for row in rows:
-            mid = row[0]
-            content = row[1]
-            row_tenant = (row[4] if has_mem_tenant and len(row) > 4 and row[4] else effective_tenant)
-            text = _cache_text(content)
-            chash = _content_hash(text)
-            entry = cached.get(mid)
-            if entry is not None and entry[0] == chash and entry[2] == model_rev:
-                vec = np_mod.frombuffer(entry[1], dtype=np_mod.float32)
-                if vec.size == model_dim:
-                    vectors.append(vec)
-                    continue
-            miss_positions.append(len(vectors))
-            miss_meta.append((mid, chash, row_tenant))
-            miss_texts.append(text)
-            vectors.append(None)
+        for chunk_start in range(0, total_rows, _SCAN_CHUNK_SIZE):
+            chunk_rows = rows[chunk_start : chunk_start + _SCAN_CHUNK_SIZE]
+            chunk_cached: dict = {}
+            if can_query_cache:
+                chunk_ids = [r[0] for r in chunk_rows]
+                try:
+                    for i in range(0, len(chunk_ids), 900):
+                        sub_ids = chunk_ids[i : i + 900]
+                        ph = ",".join("?" for _ in sub_ids)
+                        for mid, chash, emb_blob, rev in db.execute(
+                            f"SELECT memory_id, content_hash, embedding, model_revision "
+                            f"FROM memory_embeddings WHERE memory_id IN ({ph})",
+                            sub_ids,
+                        ).fetchall():
+                            chunk_cached[mid] = (chash, emb_blob, rev)
+                except sqlite3.OperationalError:
+                    chunk_cached = {}
+                    can_query_cache = False
+
+            hit_blobs: list[bytes] = []
+            hit_indices: list[int] = []
+            for offset, row in enumerate(chunk_rows):
+                row_idx = chunk_start + offset
+                mid = row[0]
+                content = row[1]
+                row_tenant = (row[4] if has_mem_tenant and len(row) > 4 and row[4] else effective_tenant)
+                text = _cache_text(content)
+                chash = _content_hash(text)
+                entry = chunk_cached.get(mid)
+                if entry is not None and entry[0] == chash and entry[2] == model_rev:
+                    blob = entry[1]
+                    if isinstance(blob, (bytes, bytearray, memoryview)) and len(blob) == expected_bytes:
+                        hit_blobs.append(blob if isinstance(blob, bytes) else bytes(blob))
+                        hit_indices.append(row_idx)
+                        continue
+                miss_meta.append((row_idx, mid, chash, row_tenant))
+                miss_texts.append(text)
+
+            if hit_blobs and limit > 0:
+                _score_blob_chunk(
+                    np_mod,
+                    hit_blobs,
+                    hit_indices,
+                    q_vec,
+                    model_dim,
+                    normalize=False,
+                    limit=limit,
+                    heap=top_heap,
+                )
 
         if miss_texts:
             encoded_via_daemon = None
@@ -2246,11 +2351,16 @@ class EmbeddingSearch:
                 encoded_via_daemon = self._encode_via_daemon(miss_texts)
             if encoded_via_daemon is not None:
                 model_rev = self._effective_model_revision()
-                for pos, (mid, chash, row_tenant), vec in zip(
-                    miss_positions, miss_meta, encoded_via_daemon
-                ):
-                    vectors[pos] = vec
+                miss_vecs = []
+                miss_idx_list = []
+                for (row_idx, mid, chash, row_tenant), vec in zip(miss_meta, encoded_via_daemon):
+                    miss_vecs.append(vec)
+                    miss_idx_list.append(row_idx)
                     to_save.append((mid, chash, vec, int(vec.size), row_tenant))
+                if miss_vecs and limit > 0:
+                    miss_mat = np_mod.stack(miss_vecs)
+                    miss_scores = miss_mat @ q_vec
+                    _push_top_k(top_heap, miss_scores, miss_idx_list, limit, np_mod)
             else:
                 if not self._ensure_model():
                     return "Embedding model not loaded."
@@ -2262,7 +2372,6 @@ class EmbeddingSearch:
                     for start in range(0, len(miss_texts), embed_chunk_size):
                         self._touch_last_used()
                         sub_texts = miss_texts[start : start + embed_chunk_size]
-                        sub_positions = miss_positions[start : start + embed_chunk_size]
                         sub_meta = miss_meta[start : start + embed_chunk_size]
                         try:
                             encoded_batch = snap_model.encode(
@@ -2270,23 +2379,21 @@ class EmbeddingSearch:
                             )
                         except TypeError:
                             encoded_batch = snap_model.encode(sub_texts)
-                        for pos, (mid, chash, row_tenant), vec in zip(sub_positions, sub_meta, encoded_batch):
-                            vectors[pos] = vec
+                        miss_vecs = []
+                        miss_idx_list = []
+                        for (row_idx, mid, chash, row_tenant), vec in zip(sub_meta, encoded_batch):
+                            miss_vecs.append(vec)
+                            miss_idx_list.append(row_idx)
                             to_save.append((mid, chash, vec, model_dim, row_tenant))
+                        if miss_vecs and limit > 0:
+                            miss_mat = np_mod.stack(miss_vecs)
+                            miss_scores = miss_mat @ q_vec
+                            _push_top_k(top_heap, miss_scores, miss_idx_list, limit, np_mod)
                 finally:
                     self._release_model_snapshot()
 
-        # Single matrix-multiply. We handle the n=1 case explicitly
-        # because np.stack of one vector gives shape (1, dim), and the
-        # search hot path must not choke on small DBs.
-        content_vecs = (
-            np_mod.stack(vectors)
-            if vectors
-            else np_mod.empty((0, model_dim), dtype=np_mod.float32)
-        )
-
         # Best-effort save-back. Wrapped in a single transaction so it's
-        # fast; failures here are non-fatal because we already have the
+        # fast; failures here are non-fatal because we already scored the
         # in-memory vectors for this call.
         _allow_writeback = self._can_write_embeddings(db)
         if to_save and _allow_writeback:
@@ -2331,30 +2438,20 @@ class EmbeddingSearch:
                 else:
                     logger.warning("failed to write embeddings back: %s", e)
 
-        # Encode the query and guard the ndim so a 1-row DB doesn't
-        # collapse similarities into a scalar.
-        if query_vec is None:
-            query_vec = self._embed_query(query, category=category, tags=tags, source_file=source_file)
-
-        if content_vecs.shape[0] == 0:
+        if not top_heap:
             return []
 
-        similarities = self.np.dot(content_vecs, query_vec.T).squeeze()
-        if similarities.ndim == 0:
-            similarities = self.np.array([float(similarities)])
-
-        # Sort by similarity.
-        top_indices = self.np.argsort(similarities)[::-1][:limit]
+        top_heap.sort(key=lambda x: (-x[0], -x[1]))
 
         results = []
-        for idx in top_indices:
-            row = rows[idx]
+        for score, neg_idx in top_heap:
+            row = rows[-neg_idx]
             results.append(
                 {
                     "id": row[0],
                     "source": row[2],
                     "tags": json.loads(row[3]) if row[3] else [],
-                    "score": float(similarities[idx]),
+                    "score": score,
                     "preview": row[1][:200] if row[1] else "",
                 }
             )
@@ -2386,7 +2483,6 @@ class EmbeddingSearch:
         try:
             if own_db:
                 db.execute("PRAGMA busy_timeout = 30000;")
-                db.execute("PRAGMA journal_mode = WAL;")
             effective_tenant = _resolve_tenant_id(db, tenant_id)
             idx, meta = self._load_vec_index(db_path, db)
             if idx is not None and meta is not None and meta.get("n_vectors", 0) > 0:
@@ -2518,28 +2614,59 @@ class EmbeddingSearch:
             ).fetchall()
         except sqlite3.OperationalError:
             return []
-        if not rows:
+        if not rows or limit <= 0:
             return []
-        norm_q = self.np.linalg.norm(query_vec)
-        if norm_q < 1e-8:
+        np_mod = self.np
+        q_vec = np_mod.asarray(query_vec).reshape(-1)
+        if q_vec.size == 0:
             return []
-        scored = []
-        for mid, blob in rows:
-            try:
-                vec = self.np.frombuffer(blob, dtype=self.np.float32)
-                sim = float(
-                    self.np.dot(query_vec, vec)
-                    / (norm_q * max(self.np.linalg.norm(vec), 1e-8))
-                )
-                scored.append((sim, mid))
-            except Exception:
-                logger.warning("Failed to compute similarity for memory %s", mid)
+        norm_q = float(np_mod.linalg.norm(q_vec))
+        if not math.isfinite(norm_q) or norm_q < 1e-8:
+            return []
+        if q_vec.dtype != np_mod.float64:
+            q_vec = q_vec.astype(np_mod.float32, copy=False)
+        dim = int(q_vec.size)
+        expected_bytes = dim * 4
+        top_heap: list[tuple[float, int]] = []
+        chunk_blobs: list[bytes] = []
+        chunk_indices: list[int] = []
+        for idx, (mid, blob) in enumerate(rows):
+            if not isinstance(blob, (bytes, bytearray, memoryview)) or len(blob) != expected_bytes:
+                logger.warning("Skipping embedding with invalid size for memory %s", mid)
                 continue
-        scored.sort(key=lambda x: x[0], reverse=True)
-        results = []
-        for sim, mid in scored[:limit]:
-            results.append({"id": mid, "score": sim, "preview": ""})
-        return results
+            chunk_blobs.append(blob if isinstance(blob, bytes) else bytes(blob))
+            chunk_indices.append(idx)
+            if len(chunk_blobs) >= _SCAN_CHUNK_SIZE:
+                _score_blob_chunk(
+                    np_mod,
+                    chunk_blobs,
+                    chunk_indices,
+                    q_vec,
+                    dim,
+                    normalize=True,
+                    norm_q=norm_q,
+                    limit=limit,
+                    heap=top_heap,
+                )
+                chunk_blobs = []
+                chunk_indices = []
+        if chunk_blobs:
+            _score_blob_chunk(
+                np_mod,
+                chunk_blobs,
+                chunk_indices,
+                q_vec,
+                dim,
+                normalize=True,
+                norm_q=norm_q,
+                limit=limit,
+                heap=top_heap,
+            )
+        top_heap.sort(key=lambda x: (-x[0], -x[1]))
+        return [
+            {"id": rows[-neg_idx][0], "score": score, "preview": ""}
+            for score, neg_idx in top_heap
+        ]
 
     def search(
         self,
@@ -2592,7 +2719,6 @@ class EmbeddingSearch:
                 if cached is not None:
                     return cached
             db.execute("PRAGMA busy_timeout = 30000;")
-            db.execute("PRAGMA journal_mode = WAL;")
             # Try the indexed path first. Any failure inside
             # _search_via_index returns None, which we treat as
             # "fall back to full scan".
@@ -2974,7 +3100,6 @@ class EmbeddingSearch:
         try:
             if own_db:
                 _db.execute("PRAGMA busy_timeout = 30000;")
-                _db.execute("PRAGMA journal_mode = WAL;")
             effective_tenant = _resolve_tenant_id(_db, tenant_id)
             if not self._CHUNK_SEARCH_ENABLED:
                 return self._search_chunks_full_scan(
