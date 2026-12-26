@@ -11,17 +11,21 @@ cron/cron_check_config_drift.py, memory_health_check.
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import logging
 import os
 import socket
+import threading
 import time
+from collections import OrderedDict
 from dataclasses import dataclass, field, asdict
 from enum import Enum
 from pathlib import Path
 from typing import Any, Optional
 
+from infra import config as _config
 from infra.config import (
     _resolve,
     _TOML_PATH,
@@ -88,17 +92,22 @@ _HARDCODE_DEFAULTS: dict[str, DriftSeverity] = dict(_FLAG_TIERS)
 
 def set_flag_tier(env_key: str, severity: DriftSeverity) -> None:
     """Extend the tier table at runtime. Used by deployment-specific code."""
-    _FLAG_TIERS[env_key] = severity
+    with _drift_cache_lock:
+        _FLAG_TIERS[env_key] = severity
+        clear_drift_report_cache()
 
 
 def reset_flag_tiers() -> None:
     """Restore _FLAG_TIERS to the canonical hardcoded defaults (drops TOML/runtime overrides)."""
-    _FLAG_TIERS.clear()
-    _FLAG_TIERS.update(_HARDCODE_DEFAULTS)
+    with _drift_cache_lock:
+        _FLAG_TIERS.clear()
+        _FLAG_TIERS.update(_HARDCODE_DEFAULTS)
+        clear_drift_report_cache()
 
 
 def _tier_for(env_key: str) -> DriftSeverity:
-    return _FLAG_TIERS.get(env_key, DriftSeverity.NEUTRAL)
+    with _drift_cache_lock:
+        return _FLAG_TIERS.get(env_key, DriftSeverity.NEUTRAL)
 
 
 # ---------------------------------------------------------------------------
@@ -163,7 +172,7 @@ class DriftReport:
             "host": self.host,
             "agent_id": self.agent_id,
             "total_flags": self.total_flags,
-            "drift_count_by_severity": self.drift_count_by_severity,
+            "drift_count_by_severity": dict(self.drift_count_by_severity),
             "entries": [_entry_to_dict(e) for e in self.entries],
         }
 
@@ -236,9 +245,15 @@ def _all_flag_specs() -> list[FlagSpec]:
 # ---------------------------------------------------------------------------
 
 
-def _decompose(spec: FlagSpec) -> FlagSource:
+_UNSET: Any = object()
+
+
+def _decompose(spec: FlagSpec, *, _toml_data: Any = _UNSET) -> FlagSource:
     """Pull all four sources for one flag from the live process state."""
-    toml_data = _read_toml(_TOML_PATH) if _TOML_PATH.exists() else {}
+    if _toml_data is _UNSET:
+        toml_data = _read_toml(_TOML_PATH) if _TOML_PATH.exists() else {}
+    else:
+        toml_data = _toml_data
     env_raw = os.environ.get(spec.env_var)
     toml_path = spec.toml_path or ""
     toml_value = _deep_get(toml_data or {}, toml_path) if toml_path else None
@@ -353,12 +368,188 @@ def _hash_effective(value: Any) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Top-level report builder.
+# Top-level report builder (with thread-safe bounded cache).
 # ---------------------------------------------------------------------------
+
+_DRIFT_REPORT_CACHE_MAX_SIZE = 16
+_DRIFT_REPORT_CACHE_TTL_S = 30.0
+
+_drift_cache_lock = threading.RLock()
+_cache_generation = 0
+_drift_report_cache: OrderedDict[tuple[Any, ...], tuple[float, DriftReport, bool]] = OrderedDict()
+
+
+def clear_drift_report_cache() -> None:
+    """Clear cached DriftReport snapshots."""
+    global _cache_generation
+    with _drift_cache_lock:
+        _cache_generation += 1
+        _drift_report_cache.clear()
+
+
+def _stat_toml_sig(
+    path_str: str,
+) -> tuple[
+    str,
+    Optional[int],
+    Optional[int],
+    Optional[int],
+    Optional[int],
+    Optional[int],
+]:
+    try:
+        st = os.stat(path_str)
+    except OSError:
+        return (path_str, None, None, None, None, None)
+    return (
+        path_str,
+        st.st_dev,
+        st.st_ino,
+        st.st_size,
+        st.st_mtime_ns,
+        st.st_ctime_ns,
+    )
+
+
+_HAS_ENVIRONB = hasattr(os, "environb")
+_SENTINEL = object()
+
+
+def _env_snapshot() -> tuple[tuple[Any, Any], ...]:
+    use_bytes = (
+        _HAS_ENVIRONB
+        and getattr(os.environ, "_data", None)
+        is getattr(os.environb, "_data", _SENTINEL)
+    )
+    if use_bytes:
+        data = getattr(os.environb, "_data", None)
+        if isinstance(data, dict):
+            return tuple(
+                sorted(
+                    (k, v)
+                    for k, v in data.copy().items()
+                    if k.startswith(b"MEMORY_")
+                )
+            )
+    mapping: Any = os.environb if use_bytes else os.environ
+    prefix: Any = b"MEMORY_" if use_bytes else "MEMORY_"
+    while True:
+        try:
+            items = list(mapping.items())
+            break
+        except RuntimeError:
+            continue
+    return tuple(sorted((k, v) for k, v in items if k.startswith(prefix)))
+
+
+def _tier_snapshot() -> tuple[tuple[str, str], ...]:
+    with _drift_cache_lock:
+        return tuple(sorted((k, v.value) for k, v in _FLAG_TIERS.items()))
+
+
+def _report_has_mutable_sources(report: DriftReport) -> bool:
+    for e in report.entries:
+        src = e.sources
+        if (
+            isinstance(src.effective, (dict, list, set))
+            or isinstance(src.default, (dict, list, set))
+            or isinstance(src.toml_value, (dict, list, set))
+        ):
+            return True
+    return False
+
+
+def _clone_flag_source(src: FlagSource) -> FlagSource:
+    eff = src.effective
+    default = src.default
+    toml_val = src.toml_value
+    if isinstance(eff, (dict, list, set)):
+        eff = copy.deepcopy(eff)
+    if isinstance(default, (dict, list, set)):
+        default = copy.deepcopy(default)
+    if isinstance(toml_val, (dict, list, set)):
+        toml_val = copy.deepcopy(toml_val)
+    if eff is src.effective and default is src.default and toml_val is src.toml_value:
+        return src
+    return FlagSource(
+        effective=eff,
+        default=default,
+        toml_value=toml_val,
+        env_raw=src.env_raw,
+        source=src.source,
+    )
+
+
+def _clone_drift_report(report: DriftReport, has_mutable_sources: bool) -> DriftReport:
+    if has_mutable_sources:
+        entries = [
+            DriftEntry(
+                flag=e.flag,
+                toml_path=e.toml_path,
+                severity=e.severity,
+                sources=_clone_flag_source(e.sources),
+                drift_verdicts=list(e.drift_verdicts),
+                effective_hash=e.effective_hash,
+            )
+            for e in report.entries
+        ]
+    else:
+        entries = [
+            DriftEntry(
+                flag=e.flag,
+                toml_path=e.toml_path,
+                severity=e.severity,
+                sources=e.sources,
+                drift_verdicts=list(e.drift_verdicts),
+                effective_hash=e.effective_hash,
+            )
+            for e in report.entries
+        ]
+    return DriftReport(
+        generated_at=report.generated_at,
+        schema_version=report.schema_version,
+        host=report.host,
+        agent_id=report.agent_id,
+        entries=entries,
+        total_flags=report.total_flags,
+        drift_count_by_severity=dict(report.drift_count_by_severity),
+    )
 
 
 def build_drift_report() -> DriftReport:
-    """Compute a DriftReport from live process state. Pure function (no I/O)."""
+    """Compute a DriftReport from live process state (cached & mutation-safe).
+
+    Cache key captures ``_TOML_PATH`` stat signature (dev, ino, size, mtime_ns,
+    ctime_ns), all ``MEMORY_*`` environment variables, and ``_FLAG_TIERS``. Any
+    change invalidates immediately; entries also expire after a short TTL.
+    Callers always receive a cloned DriftReport so mutating it cannot corrupt
+    cached state.
+    """
+    toml_path = _TOML_PATH
+    toml_path_str = os.fspath(toml_path)
+    toml_sig = _stat_toml_sig(toml_path_str)
+    env_snap = _env_snapshot()
+    now = time.monotonic()
+
+    with _drift_cache_lock:
+        tiers_copy = dict(_FLAG_TIERS)
+        tier_snap = tuple(sorted((k, v.value) for k, v in tiers_copy.items()))
+        cache_key = (toml_sig, env_snap, tier_snap)
+        gen = _cache_generation
+        cached = _drift_report_cache.get(cache_key)
+        if cached is not None:
+            cached_at, cached_report, has_mutable = cached
+            if (now - cached_at) < _DRIFT_REPORT_CACHE_TTL_S:
+                _drift_report_cache.move_to_end(cache_key)
+                return _clone_drift_report(cached_report, has_mutable)
+            _drift_report_cache.pop(cache_key, None)
+
+    if toml_sig[1] is not None:
+        _config._TOML_CACHE.pop(toml_path_str, None)
+        toml_data = _read_toml(toml_path)
+    else:
+        toml_data = {}
+
     specs = _all_flag_specs()
     cfg = get_config()
     agent_id = getattr(cfg.general, "agent_id", "") or ""
@@ -367,9 +558,9 @@ def build_drift_report() -> DriftReport:
     drift_count: dict[str, int] = {s.value: 0 for s in DriftSeverity}
 
     for spec in specs:
-        sources = _decompose(spec)
+        sources = _decompose(spec, _toml_data=toml_data)
         verdicts = _verdicts(spec, sources)
-        severity = _tier_for(spec.env_var).value
+        severity = tiers_copy.get(spec.env_var, DriftSeverity.NEUTRAL).value
 
         if verdicts:
             drift_count[severity] += 1
@@ -383,7 +574,7 @@ def build_drift_report() -> DriftReport:
             effective_hash=_hash_effective(sources.effective),
         ))
 
-    return DriftReport(
+    report = DriftReport(
         generated_at=time.time(),
         schema_version=1,
         host=socket.gethostname(),
@@ -392,6 +583,30 @@ def build_drift_report() -> DriftReport:
         total_flags=len(entries),
         drift_count_by_severity=drift_count,
     )
+    has_mutable = _report_has_mutable_sources(report)
+
+    final_toml_sig = _stat_toml_sig(toml_path_str)
+    final_env_snap = _env_snapshot()
+    with _drift_cache_lock:
+        if _cache_generation == gen:
+            final_tier_snap = tuple(
+                sorted((k, v.value) for k, v in _FLAG_TIERS.items())
+            )
+            if (
+                final_toml_sig == toml_sig
+                and final_env_snap == env_snap
+                and final_tier_snap == tier_snap
+            ):
+                _drift_report_cache[cache_key] = (
+                    time.monotonic(),
+                    report,
+                    has_mutable,
+                )
+                _drift_report_cache.move_to_end(cache_key)
+                while len(_drift_report_cache) > _DRIFT_REPORT_CACHE_MAX_SIZE:
+                    _drift_report_cache.popitem(last=False)
+
+    return _clone_drift_report(report, has_mutable)
 
 
 # ---------------------------------------------------------------------------

@@ -33,6 +33,7 @@ __all__ = [
 ]
 
 import argparse
+import os
 import sqlite3
 import sys
 import time
@@ -1152,6 +1153,52 @@ from memory_integrity_repair import (
 # ---------------------------------------------------------------------------
 
 
+def _scan_existing_rel_paths(memory_root: Path) -> tuple[bool, set[str]]:
+    """Collect existing relative POSIX paths under ``memory_root`` via ``os.scandir``.
+
+    Returns ``(scan_ok, existing)``:
+    - ``scan_ok`` is False when ``memory_root`` cannot be traversed/listed (or an
+      entry cannot be inspected), telling the caller to fall back to ``Path.exists()``.
+    - ``existing`` holds exact-case relative POSIX paths for every entry in
+      searchable directories and valid (non-broken) symlinks encountered directly.
+      Callers treat ``existing`` strictly as a positive fast-path and verify any
+      miss with ``Path.exists()`` to preserve full OS semantics (case/Unicode
+      normalization, symlinked directories, ``..``/``.``/trailing slashes, etc.).
+    """
+    existing: set[str] = set()
+    root_str = os.fspath(memory_root)
+    if not os.access(root_str, os.X_OK):
+        return False, set()
+    stack: list[tuple[str, str]] = [(root_str, "")]
+
+    while stack:
+        cur_dir, prefix = stack.pop()
+        try:
+            with os.scandir(cur_dir) as it:
+                for entry in it:
+                    rel = f"{prefix}{entry.name}" if prefix else entry.name
+                    try:
+                        is_link = entry.is_symlink()
+                    except OSError:
+                        return False, set()
+                    if is_link:
+                        if os.path.exists(entry.path):
+                            existing.add(rel)
+                        continue
+                    existing.add(rel)
+                    try:
+                        is_dir = entry.is_dir(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if is_dir and os.access(entry.path, os.X_OK):
+                        stack.append((entry.path, f"{rel}/"))
+        except OSError:
+            if not prefix:
+                return False, set()
+
+    return True, existing
+
+
 def find_orphan_files(
     db: AnyConnection, memory_root: Path
 ) -> list[dict[str, Any]]:
@@ -1179,6 +1226,11 @@ def find_orphan_files(
     except sqlite3.DatabaseError as e:
         logger.warning("find_orphan_files: SELECT failed: %s", e)
         return findings
+    if not rows:
+        return findings
+
+    scan_ok, existing = _scan_existing_rel_paths(memory_root)
+
     for r in rows:
         (
             mid,
@@ -1191,22 +1243,26 @@ def find_orphan_files(
             pinned,
             importance,
         ) = r
+        if scan_ok and source_file in existing:
+            continue
         md_path = memory_root / source_file
-        if not md_path.exists():
-            findings.append(
-                {
-                    "memory_id": mid,
-                    "source_file": source_file,
-                    "content": content,
-                    "tags_json": tags_json,
-                    "created_at": created_at,
-                    "updated_at": updated_at,
-                    "observed_at": observed_at,
-                    "pinned": bool(pinned),
-                    "importance": importance,
-                    "md_path": str(md_path),
-                }
-            )
+        if md_path.exists():
+            continue
+
+        findings.append(
+            {
+                "memory_id": mid,
+                "source_file": source_file,
+                "content": content,
+                "tags_json": tags_json,
+                "created_at": created_at,
+                "updated_at": updated_at,
+                "observed_at": observed_at,
+                "pinned": bool(pinned),
+                "importance": importance,
+                "md_path": str(md_path),
+            }
+        )
     return findings
 
 
