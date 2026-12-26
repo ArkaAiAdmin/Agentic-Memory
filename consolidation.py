@@ -8,6 +8,7 @@ Opt-in via MEMORY_CONSOLIDATION=1.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
@@ -43,11 +44,18 @@ ALLOWED_CONSOLIDATION_TRANSITIONS: dict[str, tuple[str, ...]] = {
 # ---------------------------------------------------------------------------
 
 
+_NON_WORD_RE = re.compile(r"\W+")
+_ASCII_NON_WORD_TABLE = str.maketrans(
+    {chr(i): " " for i in range(128) if not re.match(r"\w", chr(i))}
+)
+
+
 def _normalize_text(text: str) -> str:
     """Lowercase, strip punctuation, normalize whitespace."""
-    text = text.lower()
-    text = re.sub(r"[^\w\s]", " ", text)
-    return re.sub(r"\s+", " ", text).strip()
+    lowered = text.lower()
+    if lowered.isascii():
+        return " ".join(lowered.translate(_ASCII_NON_WORD_TABLE).split())
+    return _NON_WORD_RE.sub(" ", lowered).strip()
 
 
 def _tokenize(text: str) -> set[str]:
@@ -61,13 +69,12 @@ def _jaccard_similarity(a: set, b: set) -> float:
         return 1.0
     if not a or not b:
         return 0.0
-    return len(a & b) / len(a | b)
+    inter = len(a & b)
+    return inter / (len(a) + len(b) - inter)
 
 
 def _content_hash(text: str) -> str:
     """SHA-256 of normalized content for fast duplicate check."""
-    import hashlib
-
     return hashlib.sha256(_normalize_text(text).encode()).hexdigest()
 
 
@@ -90,15 +97,21 @@ def detect_duplicates(
     if len(rows) < 2:
         return []
 
-    # Pre-compute tokens and hashes
-    token_cache = {}
-    hash_cache = {}
+    # Normalize each memory once; only build token sets when the near-dup pass runs.
+    # Safety: cap at 500 notes to avoid O(N²) blowup on large corpora.
+    check_near = len(rows) <= min(limit * 2, 500)
+    token_cache: dict[Any, set[str]] = {}
+    hash_cache: dict[Any, bytes] = {}
+    norm_fn = _normalize_text
+    sha256 = hashlib.sha256
     for mid, content in rows:
-        token_cache[mid] = _tokenize(content or "")
-        hash_cache[mid] = _content_hash(content or "")
+        norm = norm_fn(content or "")
+        if check_near:
+            token_cache[mid] = set(norm.split())
+        hash_cache[mid] = sha256(norm.encode()).digest()
 
     # Exact hash matches first
-    exact_dupes: dict[str, list[str]] = {}
+    exact_dupes: dict[bytes, list[str]] = {}
     for mid, h in hash_cache.items():
         exact_dupes.setdefault(h, []).append(mid)
 
@@ -107,10 +120,13 @@ def detect_duplicates(
 
     # Exact duplicates
     for h, mids in exact_dupes.items():
-        if len(mids) > 1:
-            for i in range(len(mids)):
-                for j in range(i + 1, len(mids)):
-                    pair = tuple(sorted([mids[i], mids[j]]))
+        n_mids = len(mids)
+        if n_mids > 1:
+            for i in range(n_mids):
+                a = mids[i]
+                for j in range(i + 1, n_mids):
+                    b = mids[j]
+                    pair = (a, b) if a <= b else (b, a)
                     if pair not in seen_pairs:
                         seen_pairs.add(pair)
                         duplicates.append(
@@ -123,15 +139,32 @@ def detect_duplicates(
                         )
 
     # Near-duplicates (only check if under limit)
-    # Safety: cap at 500 notes to avoid O(N²) blowup on large corpora.
-    if len(rows) <= min(limit * 2, 500):
+    if check_near:
         ids = list(token_cache.keys())
-        for i in range(len(ids)):
-            for j in range(i + 1, len(ids)):
-                pair = tuple(sorted([ids[i], ids[j]]))
+        tokens = [token_cache[mid] for mid in ids]
+        lengths = [len(t) for t in tokens]
+        n_ids = len(ids)
+        for i in range(n_ids):
+            id_i = ids[i]
+            tok_i = tokens[i]
+            len_i = lengths[i]
+            for j in range(i + 1, n_ids):
+                id_j = ids[j]
+                pair = (id_i, id_j) if id_i <= id_j else (id_j, id_i)
                 if pair in seen_pairs:
                     continue
-                sim = _jaccard_similarity(token_cache[ids[i]], token_cache[ids[j]])
+                len_j = lengths[j]
+                if not len_i and not len_j:
+                    sim = 1.0
+                elif not len_i or not len_j:
+                    sim = 0.0
+                else:
+                    min_len = len_i if len_i <= len_j else len_j
+                    max_len = len_j if len_i <= len_j else len_i
+                    if threshold > 0.0 and min_len < max_len * (threshold - 1e-12):
+                        continue
+                    inter = len(tok_i & tokens[j])
+                    sim = inter / (len_i + len_j - inter)
                 if sim >= threshold:
                     seen_pairs.add(pair)
                     duplicates.append(
@@ -292,25 +325,36 @@ def consolidation_stats(conn: AnyConnection) -> dict:
             "SELECT content FROM memories WHERE deleted_at IS NULL"
         ).fetchall()
 
-        hashes: dict[str, int] = {}
+        hashes: dict[bytes, int] = {}
+        norm_fn = _normalize_text
+        sha256 = hashlib.sha256
         for (content,) in rows:
-            h = _content_hash(content or "")
-            hashes.setdefault(h, 0)
-            hashes[h] += 1
+            h = sha256(norm_fn(content or "").encode()).digest()
+            hashes[h] = hashes.get(h, 0) + 1
 
-        exact_groups = sum(1 for cnt in hashes.values() if cnt > 1)
-        exact_dupes = sum(cnt - 1 for cnt in hashes.values() if cnt > 1)
+        exact_groups = 0
+        exact_dupes = 0
+        for cnt in hashes.values():
+            if cnt > 1:
+                exact_groups += 1
+                exact_dupes += cnt - 1
 
         # Tag distribution
         tag_rows = conn.execute(
             "SELECT tags FROM memories WHERE deleted_at IS NULL AND tags IS NOT NULL"
         ).fetchall()
         all_tags = set()
+        seen_valid_tag_strs: set[str] = set()
         for (tags_str,) in tag_rows:
+            if not isinstance(tags_str, str):
+                continue
+            if tags_str in seen_valid_tag_strs:
+                continue
             try:
-                tags = json.loads(tags_str) if isinstance(tags_str, str) else []
+                tags = json.loads(tags_str)
                 if isinstance(tags, list):
                     all_tags.update(tags)
+                    seen_valid_tag_strs.add(tags_str)
             except (json.JSONDecodeError, TypeError):
                 logger.warning("consolidation: failed to parse tags for stats, skipping entry")
 
