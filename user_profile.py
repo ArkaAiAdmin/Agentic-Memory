@@ -11,7 +11,6 @@ from __future__ import annotations
 import logging
 logger = logging.getLogger(__name__)
 
-import copy
 import json
 import os
 import threading
@@ -81,6 +80,21 @@ def _profile_cache_key(
     return (resolved, inode, window_days, epoch, tenant_id)
 
 
+def _clone_profile(profile: dict) -> dict:
+    """Return an isolated shallow-structural clone of a user profile dict.
+
+    ``top_categories``, ``top_tags``, and ``top_notes`` store immutable
+    ``(str, float | int)`` tuples, so copying the outer dict and each list
+    provides full mutation isolation without ``copy.deepcopy`` overhead.
+    """
+    cloned = dict(profile)
+    for key in ("top_categories", "top_tags", "top_notes"):
+        val = cloned.get(key)
+        if isinstance(val, list):
+            cloned[key] = list(val)
+    return cloned
+
+
 def _store_profile_cache(
     cache_key: tuple[str, int | None, int, int, str], profile: dict
 ) -> None:
@@ -89,7 +103,7 @@ def _store_profile_cache(
     with _profile_cache_lock:
         if _profile_write_epochs.get(resolved, 0) != expected_epoch:
             return
-        _profile_cache[cache_key] = (time.monotonic(), copy.deepcopy(profile))
+        _profile_cache[cache_key] = (time.monotonic(), _clone_profile(profile))
         _profile_cache.move_to_end(cache_key)
         while len(_profile_cache) > _PROFILE_CACHE_MAX:
             _profile_cache.popitem(last=False)
@@ -227,7 +241,7 @@ def get_user_profile(
         cached = _profile_cache.get(cache_key)
         if cached is not None and (now_mono - cached[0]) < _PROFILE_CACHE_TTL_SEC:
             _profile_cache.move_to_end(cache_key)
-            return copy.deepcopy(cached[1])
+            return _clone_profile(cached[1])
 
     try:
         from infra.db import connection_pool
@@ -266,7 +280,7 @@ def get_user_profile(
                 "active_days": 0,
             }
             _store_profile_cache(cache_key, empty_profile)
-            return copy.deepcopy(empty_profile)
+            return _clone_profile(empty_profile)
 
         now = time.time()
         cat_scores: dict[str, float] = {}
@@ -300,7 +314,7 @@ def get_user_profile(
             "active_days": len(active_days),
         }
         _store_profile_cache(cache_key, profile)
-        return copy.deepcopy(profile)
+        return _clone_profile(profile)
     except Exception as e:
         logger.warning("get_user_profile failed: %s", e)
         return {"enabled": True, "error": str(e)}
