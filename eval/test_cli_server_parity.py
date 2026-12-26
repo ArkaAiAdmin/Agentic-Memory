@@ -392,6 +392,9 @@ class TestCliServerMainParity:
         fake_memory_mcp._maybe_acquire_mcp_singleton = (  # type: ignore[attr-defined]
             real_memory_mcp._maybe_acquire_mcp_singleton
         )
+        fake_memory_mcp._install_post_initialize_wal_checkpoint = (  # type: ignore[attr-defined]
+            real_memory_mcp._install_post_initialize_wal_checkpoint
+        )
 
         with patch.dict(sys.modules, {"memory_mcp": fake_memory_mcp}):
             with patch.object(
@@ -440,6 +443,9 @@ class TestCliServerMainParity:
         )
         fake_memory_mcp._maybe_acquire_mcp_singleton = (  # type: ignore[attr-defined]
             real_memory_mcp._maybe_acquire_mcp_singleton
+        )
+        fake_memory_mcp._install_post_initialize_wal_checkpoint = (  # type: ignore[attr-defined]
+            real_memory_mcp._install_post_initialize_wal_checkpoint
         )
 
         with patch.dict(sys.modules, {"memory_mcp": fake_memory_mcp}):
