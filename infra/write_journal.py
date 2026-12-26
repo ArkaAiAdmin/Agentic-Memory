@@ -755,18 +755,23 @@ def mark_applied_and_hooks_completed_batch(journal_path: Path, entry_ids: list[i
     if not entry_ids:
         return 0
     conn = _get_journal_conn(journal_path)
+    conn.execute("BEGIN IMMEDIATE")
     updated = 0
-    for start in range(0, len(entry_ids), 500):
-        chunk = entry_ids[start : start + 500]
-        placeholders = ",".join("?" for _ in chunk)
-        cur = conn.execute(
-            f"UPDATE write_journal "
-            f"SET status='applied', processed_at=datetime('now'), hooks_completed=1 "
-            f"WHERE id IN ({placeholders})",
-            chunk,
-        )
-        updated += max(0, cur.rowcount or 0)
-    conn.commit()
+    try:
+        for start in range(0, len(entry_ids), 500):
+            chunk = entry_ids[start : start + 500]
+            placeholders = ",".join("?" for _ in chunk)
+            cur = conn.execute(
+                f"UPDATE write_journal "
+                f"SET status='applied', processed_at=datetime('now'), hooks_completed=1 "
+                f"WHERE id IN ({placeholders})",
+                chunk,
+            )
+            updated += max(0, cur.rowcount or 0)
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
     return updated
 
 
@@ -1029,6 +1034,37 @@ def process_pending_journal_entries(
     )
     processed = 0
     applied_ids: list[int] = []
+    last_flush_ts = time.monotonic()
+
+    def _flush_applied_ids() -> None:
+        nonlocal last_flush_ts
+        if not applied_ids:
+            return
+        batch = applied_ids[:]
+        applied_ids.clear()
+        last_flush_ts = time.monotonic()
+        try:
+            mark_applied_and_hooks_completed_batch(journal_path, batch)
+        except Exception as _batch_exc:
+            logger.error(
+                "reconciler worker %d/%d: batch mark_applied failed for %d entries: %s",
+                worker_id,
+                n_workers,
+                len(batch),
+                _batch_exc,
+            )
+            for _eid in batch:
+                try:
+                    mark_applied_and_hooks_completed(journal_path, _eid)
+                except Exception as _row_exc:
+                    logger.error(
+                        "reconciler worker %d/%d: fallback mark_applied failed for entry id=%s: %s",
+                        worker_id,
+                        n_workers,
+                        _eid,
+                        _row_exc,
+                    )
+
     try:
         for entry in entries:
             try:
@@ -1053,22 +1089,11 @@ def process_pending_journal_entries(
                     entry.get("note_id", "?"),
                     exc,
                 )
+            if applied_ids and (
+                len(applied_ids) >= 10 or (time.monotonic() - last_flush_ts) >= 0.25
+            ):
+                _flush_applied_ids()
     finally:
-        if applied_ids:
-            try:
-                mark_applied_and_hooks_completed_batch(journal_path, applied_ids)
-            except Exception as _batch_exc:
-                logger.error(
-                    "reconciler worker %d/%d: batch mark_applied failed for %d entries: %s",
-                    worker_id,
-                    n_workers,
-                    len(applied_ids),
-                    _batch_exc,
-                )
-                for _eid in applied_ids:
-                    try:
-                        mark_applied_and_hooks_completed(journal_path, _eid)
-                    except Exception:
-                        pass
+        _flush_applied_ids()
     return processed
 

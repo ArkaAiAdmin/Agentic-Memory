@@ -67,19 +67,19 @@ def test_coord_lock_context_is_thread_local(monkeypatch: pytest.MonkeyPatch) -> 
     released: list[str] = []
     verified_lock = threading.Lock()
 
-    def _verify(file_path: str, version: int) -> bool:
+    def _verify(file_path: str, version: int, db_path=None) -> bool:
         with verified_lock:
             verified.append((file_path, version))
         return True
 
     fake_hooks = types.SimpleNamespace(
-        acquire_save_lock=lambda file_path, block=True, timeout=30.0: {
+        acquire_save_lock=lambda file_path, block=True, timeout=30.0, db_path=None: {
             "acquired": True,
             "version": versions[file_path],
             "holder": threading.current_thread().name,
         },
         verify_save_lock=_verify,
-        release_save_lock=lambda file_path: released.append(file_path),
+        release_save_lock=lambda file_path, db_path=None: released.append(file_path),
     )
     monkeypatch.setitem(sys.modules, "coordination.hooks", fake_hooks)
 

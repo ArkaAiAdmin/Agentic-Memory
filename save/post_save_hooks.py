@@ -654,11 +654,11 @@ def _run_post_save_hooks(
 
 _task_queue_init_lock = threading.Lock()
 _task_queue_init_cache: set[tuple[str, int]] = set()
+_TASK_QUEUE_INIT_CACHE_MAX = 256
 
 
 def _ensure_task_queue_initialized(conn, db_path_obj: Path) -> None:
     """Initialize task_queue once per (resolved_path, st_ino) to avoid DDL/executescript per save."""
-    import os
     from background.background_queue import init_task_queue
 
     try:
@@ -672,6 +672,8 @@ def _ensure_task_queue_initialized(conn, db_path_obj: Path) -> None:
             return
     init_task_queue(conn)
     with _task_queue_init_lock:
+        if len(_task_queue_init_cache) >= _TASK_QUEUE_INIT_CACHE_MAX:
+            _task_queue_init_cache.clear()
         _task_queue_init_cache.add(key)
 
 

@@ -162,6 +162,82 @@ class TestPoolTenantViewCaching:
             pool.put(c2)
             pool.close(str(db_path))
 
+    def test_external_drop_view_and_trigger_detected_and_rebuilt(self, tmp_path: Path) -> None:
+        import infra.db as infra_db
+
+        db_path = tmp_path / "pool_drop_temp.db"
+        _bootstrap_db(db_path)
+        pool = infra_db._ConnectionPool(max_size=4)
+        try:
+            c1 = pool.get(str(db_path), tenant_id="default")
+            # Drop temp view externally on the pooled connection -> temp.schema_version bumps
+            c1.execute("DROP VIEW IF EXISTS tenant_memories")
+            pool.put(c1)
+
+            c2 = pool.get(str(db_path), tenant_id="default")
+            # Must have rebuilt tenant_memories view cleanly
+            c2.execute("SELECT COUNT(*) FROM tenant_memories").fetchone()
+            guard_triggers = [
+                r[0]
+                for r in c2.execute(
+                    "SELECT name FROM sqlite_temp_master WHERE type='trigger' AND name LIKE '_guard_tenant_%'"
+                ).fetchall()
+            ]
+            # Drop a guard trigger if present, otherwise drop tenant_memories_update trigger
+            target_trigger = (
+                guard_triggers[0]
+                if guard_triggers
+                else (
+                    c2.execute(
+                        "SELECT name FROM sqlite_temp_master WHERE type='trigger' LIMIT 1"
+                    ).fetchone()
+                    or [None]
+                )[0]
+            )
+            assert target_trigger is not None
+            c2.execute(f'DROP TRIGGER "{target_trigger}"')
+            pool.put(c2)
+
+            c3 = pool.get(str(db_path), tenant_id="default")
+            rebuilt_triggers = {
+                r[0]
+                for r in c3.execute(
+                    "SELECT name FROM sqlite_temp_master WHERE type='trigger'"
+                ).fetchall()
+            }
+            assert target_trigger in rebuilt_triggers
+            pool.put(c3)
+        finally:
+            pool.close_all()
+
+    def test_put_rolls_back_active_transaction_before_view_reset(self, tmp_path: Path) -> None:
+        import infra.db as infra_db
+
+        db_path = tmp_path / "pool_rb.db"
+        _bootstrap_db(db_path)
+        pool = infra_db._ConnectionPool(max_size=4)
+        try:
+            ca = pool.get(str(db_path), tenant_id="tenant-a")
+            ca.execute(
+                "INSERT INTO memories (id, content, source_file, tenant_id) "
+                "VALUES ('lessons/uncommitted', 'ghost', 'lessons/uncommitted.md', 'tenant-a')"
+            )
+            assert ca.in_transaction
+            pool.put(ca)
+
+            c_check = pool.get(str(db_path), tenant_id="default")
+            assert not c_check.in_transaction
+            assert c_check.execute("SELECT tenant_id()").fetchone()[0] == "default"
+            assert (
+                c_check.execute(
+                    "SELECT COUNT(*) FROM memories WHERE id='lessons/uncommitted'"
+                ).fetchone()[0]
+                == 0
+            )
+            pool.put(c_check)
+        finally:
+            pool.close_all()
+
 
 class TestCoordinationDecouplingAndDbPath:
     def test_make_conn_honors_explicit_db_path_over_env(self, tmp_path: Path, monkeypatch) -> None:
@@ -216,6 +292,94 @@ class TestCoordinationDecouplingAndDbPath:
                 safety_wiring=False,
             )
         assert note_id == "lessons/lock-free-enq"
+
+    def test_custom_db_path_save_lock_isolation(self, tmp_path: Path, monkeypatch) -> None:
+        from save import pipeline
+
+        custom_db = tmp_path / "custom.db"
+        prod_db = tmp_path / "prod_must_stay_clean.db"
+        _bootstrap_db(custom_db)
+        _bootstrap_db(prod_db)
+        monkeypatch.setenv("MEMORY_DB_PATH", str(prod_db))
+
+        target_file = str(tmp_path / "lessons" / "isolated.md")
+        pipeline._coordination_acquire_lock(target_file, custom_db)
+        try:
+            assert pipeline._coordination_verify_fence(target_file, custom_db) is True
+            c_custom = sqlite3.connect(str(custom_db))
+            c_prod = sqlite3.connect(str(prod_db))
+            try:
+                assert c_custom.execute("SELECT COUNT(*) FROM file_locks").fetchone()[0] == 1
+                assert c_prod.execute("SELECT COUNT(*) FROM file_locks").fetchone()[0] == 0
+            finally:
+                c_custom.close()
+                c_prod.close()
+        finally:
+            pipeline._coordination_release_lock(target_file, custom_db)
+
+        c_custom = sqlite3.connect(str(custom_db))
+        c_prod = sqlite3.connect(str(prod_db))
+        try:
+            assert c_custom.execute("SELECT COUNT(*) FROM file_locks").fetchone()[0] == 0
+            assert c_prod.execute("SELECT COUNT(*) FROM file_locks").fetchone()[0] == 0
+        finally:
+            c_custom.close()
+            c_prod.close()
+
+    def test_materialize_journal_once_clears_activity_on_saga_failure(self, tmp_path: Path) -> None:
+        import json
+        from infra.write_journal import init_journal_db
+        from save.journal import _materialize_journal_once
+
+        mem_dir = tmp_path / "mem"
+        mem_dir.mkdir()
+        (mem_dir / "lessons").mkdir()
+        db_path = mem_dir / "memory.db"
+        _bootstrap_db(db_path)
+        jpath = tmp_path / "journal.db"
+        init_journal_db(jpath)
+
+        entry = {
+            "id": 1,
+            "note_id": "lessons/saga-boom",
+            "category": "lessons",
+            "title_slug": "saga-boom",
+            "content": "trigger saga failure",
+            "tags": "[]",
+            "pinned": 0,
+            "is_global": 0,
+            "importance": 3,
+            "tenant_id": "tenant-a",
+            "epistemic_source": "agent",
+            "belief_status": "active",
+            "asserting_agent_id": "",
+            "fact_type": "observation",
+            "defer_expensive": 1,
+            "data_subject_sub": None,
+            "metadata": "{}",
+            "safety_wiring": 0,
+        }
+        with mock.patch(
+            "save.pipeline._persist_via_saga",
+            side_effect=RuntimeError("boom"),
+        ):
+            try:
+                _materialize_journal_once(
+                    entry, mem_dir, "lessons/saga-boom", jpath, _defer_mark_applied=True
+                )
+                raise AssertionError("expected RuntimeError")
+            except RuntimeError as exc:
+                assert "boom" in str(exc)
+
+        check = sqlite3.connect(str(db_path))
+        try:
+            row = check.execute(
+                "SELECT value FROM project_state WHERE project_id='tenant-a' AND key LIKE 'agent:%:status'"
+            ).fetchone()
+            assert row is not None
+            assert json.loads(row[0])["activity"] == "idle"
+        finally:
+            check.close()
 
 
 class TestBacklinksDirectViewAndBatchMark:
@@ -281,9 +445,21 @@ class TestBacklinksDirectViewAndBatchMark:
             )
             conn.commit()
 
+            # Default include_fts=False must NOT invoke _auto_fts_backlinks (no double-run in sync callers).
+            with mock.patch("save.backlinks._auto_fts_backlinks") as fts_mock:
+                _auto_semantic_backlinks(
+                    conn, "lessons/a2", "quasar nebula observation", db_path=str(db_path)
+                )
+                fts_mock.assert_not_called()
+
             # No embedding row exists, yet include_fts=True still creates tenant-scoped FTS backlinks.
             _auto_semantic_backlinks(
-                conn, "lessons/a2", "quasar nebula observation", db_path=str(db_path)
+                conn,
+                "lessons/a2",
+                "quasar nebula observation",
+                db_path=str(db_path),
+                include_fts=True,
+                tenant_id="tenant-a",
             )
             conn.commit()
             pairs = {
@@ -293,6 +469,254 @@ class TestBacklinksDirectViewAndBatchMark:
             assert ("lessons/a2", "lessons/a1") in pairs
             assert ("lessons/a1", "lessons/a2") in pairs
             assert ("lessons/a2", "lessons/b1") not in pairs
+        finally:
+            conn.close()
+
+    def test_deferred_fts_backlinks_fail_closed_and_handler_forwards_tenant(self, tmp_path: Path) -> None:
+        from background.background_worker import handle_semantic_backlinks
+        from save.backlinks import _auto_semantic_backlinks
+
+        db_path = tmp_path / "fail_closed_fts.db"
+        _bootstrap_db(db_path)
+        conn = sqlite3.connect(str(db_path))
+        try:
+            conn.execute(
+                "INSERT INTO memories (id, content, source_file, tenant_id) "
+                "VALUES ('lessons/def1', 'cobalt magnet spectrum', 'lessons/def1.md', 'default')"
+            )
+            conn.execute(
+                "INSERT INTO memories (id, content, source_file, tenant_id, deleted_at) "
+                "VALUES ('lessons/ta_del', 'cobalt magnet deleted', 'lessons/ta_del.md', 'tenant-a', '2026-01-01T00:00:00Z')"
+            )
+            conn.commit()
+
+            # Deleted row without explicit tenant_id must fail closed (must NOT link into 'default').
+            _auto_semantic_backlinks(
+                conn,
+                "lessons/ta_del",
+                "cobalt magnet deleted",
+                db_path=str(db_path),
+                include_fts=True,
+            )
+            conn.commit()
+            assert conn.execute("SELECT COUNT(*) FROM backlinks").fetchone()[0] == 0
+
+            # Worker handler forwards tenant_id and include_fts=True explicitly.
+            with mock.patch("save.backlinks._auto_semantic_backlinks") as sem_mock:
+                handle_semantic_backlinks(
+                    {
+                        "memory_id": "lessons/ta1",
+                        "content": "cobalt magnet note",
+                        "tenant_id": "tenant-a",
+                    },
+                    conn,
+                    db_path,
+                )
+                sem_mock.assert_called_once_with(
+                    conn,
+                    "lessons/ta1",
+                    "cobalt magnet note",
+                    db_path=str(db_path),
+                    include_fts=True,
+                    tenant_id="tenant-a",
+                )
+        finally:
+            conn.close()
+
+    def test_acquire_direct_closes_conn_on_view_setup_failure(self, tmp_path: Path) -> None:
+        from save.pipeline import _acquire_db_connection
+
+        db_path = tmp_path / "direct_fail.db"
+        _bootstrap_db(db_path)
+        closed_flags: list[bool] = []
+        real_connect = sqlite3.connect
+
+        class TrackingConn:
+            def __init__(self, inner):
+                self._inner = inner
+
+            def __getattr__(self, name):
+                return getattr(self._inner, name)
+
+            def close(self):
+                closed_flags.append(True)
+                return self._inner.close()
+
+        with (
+            mock.patch(
+                "sqlite3.connect",
+                side_effect=lambda *a, **kw: TrackingConn(real_connect(*a, **kw)),
+            ),
+            mock.patch(
+                "infra.db._setup_tenant_view",
+                side_effect=RuntimeError("view fail"),
+            ) as setup_mock,
+        ):
+            try:
+                _acquire_db_connection(
+                    db_path, "lessons", "s", 0.0, direct=True, tenant_id="tenant-a"
+                )
+                raise AssertionError("expected RuntimeError")
+            except RuntimeError as exc:
+                assert "view fail" in str(exc)
+            assert setup_mock.call_args.kwargs.get("fail_closed") is True
+            assert closed_flags == [True]
+
+    def test_mark_applied_batch_uses_begin_immediate_and_rolls_back(self, tmp_path: Path) -> None:
+        from infra.write_journal import (
+            _get_journal_conn,
+            enqueue_write,
+            init_journal_db,
+            mark_applied_and_hooks_completed_batch,
+        )
+        from save.pipeline import SaveRequest
+
+        jpath = tmp_path / "journal_rb.db"
+        init_journal_db(jpath)
+        enqueue_write(
+            journal_path=jpath,
+            req=SaveRequest(
+                content="rb test",
+                category="lessons",
+                title_slug="rb-0",
+                tenant_id="default",
+                defer_expensive=True,
+                safety_wiring=False,
+            ),
+            agent_id="default",
+        )
+        jconn = _get_journal_conn(jpath)
+        eid = jconn.execute("SELECT id FROM write_journal").fetchone()[0]
+
+        class FailingCommitConn:
+            def __init__(self, inner):
+                self._inner = inner
+                self.statements: list[str] = []
+                self.rolled_back = False
+
+            def execute(self, sql, *args):
+                self.statements.append(sql)
+                return self._inner.execute(sql, *args)
+
+            def commit(self):
+                raise sqlite3.OperationalError("simulated commit failure")
+
+            def rollback(self):
+                self.rolled_back = True
+                return self._inner.rollback()
+
+        wrapped = FailingCommitConn(jconn)
+        with mock.patch("infra.write_journal._get_journal_conn", return_value=wrapped):
+            try:
+                mark_applied_and_hooks_completed_batch(jpath, [eid])
+                raise AssertionError("expected OperationalError")
+            except sqlite3.OperationalError:
+                pass
+        assert wrapped.statements[0] == "BEGIN IMMEDIATE"
+        assert wrapped.rolled_back is True
+        assert not jconn.in_transaction
+
+    def test_process_pending_journal_entries_subbatch_flush_and_fallback(self, tmp_path: Path, caplog) -> None:
+        import logging
+        from infra.write_journal import (
+            _get_journal_conn,
+            enqueue_write,
+            init_journal_db,
+            process_pending_journal_entries,
+        )
+        from save.pipeline import SaveRequest
+
+        jpath = tmp_path / "journal_drain.db"
+        init_journal_db(jpath)
+        target_base = tmp_path / "mem"
+        target_base.mkdir()
+        for i in range(12):
+            enqueue_write(
+                journal_path=jpath,
+                req=SaveRequest(
+                    content=f"drain entry {i}",
+                    category="lessons",
+                    title_slug=f"drain-{i}",
+                    tenant_id="default",
+                    defer_expensive=True,
+                    safety_wiring=False,
+                ),
+                agent_id="default",
+            )
+
+        batch_sizes: list[int] = []
+        import infra.write_journal as wj
+
+        real_batch = wj.mark_applied_and_hooks_completed_batch
+
+        def spy_batch(jp, ids):
+            batch_sizes.append(len(ids))
+            return real_batch(jp, ids)
+
+        with (
+            mock.patch("save.pipeline.materialize_journal_entry", return_value="ok"),
+            mock.patch(
+                "infra.write_journal.mark_applied_and_hooks_completed_batch",
+                side_effect=spy_batch,
+            ),
+        ):
+            processed = process_pending_journal_entries(jpath, target_base)
+        assert processed == 12
+        # 12 entries -> sub-batch flush of 10 mid-loop, then remaining 2 in finally
+        assert batch_sizes == [10, 2]
+
+        # Now verify batch failure triggers fallback loop and logs errors explicitly
+        for i in range(12, 15):
+            enqueue_write(
+                journal_path=jpath,
+                req=SaveRequest(
+                    content=f"fb entry {i}",
+                    category="lessons",
+                    title_slug=f"fb-{i}",
+                    tenant_id="default",
+                    defer_expensive=True,
+                    safety_wiring=False,
+                ),
+                agent_id="default",
+            )
+        with (
+            caplog.at_level(logging.ERROR),
+            mock.patch("save.pipeline.materialize_journal_entry", return_value="ok"),
+            mock.patch(
+                "infra.write_journal.mark_applied_and_hooks_completed_batch",
+                side_effect=RuntimeError("batch boom"),
+            ),
+            mock.patch(
+                "infra.write_journal.mark_applied_and_hooks_completed",
+                side_effect=RuntimeError("row boom"),
+            ) as row_fb,
+        ):
+            processed_fb = process_pending_journal_entries(jpath, target_base)
+        assert processed_fb == 3
+        assert row_fb.call_count == 3
+        assert any("fallback mark_applied failed" in rec.message for rec in caplog.records)
+        assert _get_journal_conn(jpath).execute("SELECT COUNT(*) FROM write_journal").fetchone()[0] == 15
+
+    def test_task_queue_init_cache_is_bounded(self, tmp_path: Path) -> None:
+        from save import post_save_hooks as psh
+
+        db_path = tmp_path / "tq_cap.db"
+        _bootstrap_db(db_path)
+        conn = sqlite3.connect(str(db_path))
+        try:
+            with psh._task_queue_init_lock:
+                orig = set(psh._task_queue_init_cache)
+                psh._task_queue_init_cache.clear()
+                for i in range(psh._TASK_QUEUE_INIT_CACHE_MAX):
+                    psh._task_queue_init_cache.add((f"/fake/{i}", i))
+            try:
+                psh._ensure_task_queue_initialized(conn, db_path)
+                with psh._task_queue_init_lock:
+                    assert len(psh._task_queue_init_cache) == 1
+            finally:
+                with psh._task_queue_init_lock:
+                    psh._task_queue_init_cache.clear()
+                    psh._task_queue_init_cache.update(orig)
         finally:
             conn.close()
 

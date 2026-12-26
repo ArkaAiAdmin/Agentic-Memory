@@ -110,11 +110,19 @@ def _stat_inode_and_exists(path: str) -> tuple[bool, int]:
         return False, 0
 
 
-def _get_schema_version(conn: Any) -> int | None:
-    """Return ``PRAGMA schema_version`` or ``None`` if unavailable (fail-closed)."""
+def _get_schema_versions(conn: Any) -> tuple[int, int] | None:
+    """Return ``(PRAGMA schema_version, PRAGMA temp.schema_version)`` or ``None`` (fail-closed)."""
     try:
-        row = conn.execute("PRAGMA schema_version").fetchone()
-        return int(row[0]) if row is not None and row[0] is not None else None
+        main_row = conn.execute("PRAGMA schema_version").fetchone()
+        temp_row = conn.execute("PRAGMA temp.schema_version").fetchone()
+        if (
+            main_row is None
+            or main_row[0] is None
+            or temp_row is None
+            or temp_row[0] is None
+        ):
+            return None
+        return (int(main_row[0]), int(temp_row[0]))
     except Exception:
         return None
 
@@ -340,11 +348,11 @@ class _ConnectionPool:
         # inode forever. get() compares the stored inode against the
         # current st_ino and evicts + reopens on mismatch.
         self._inodes: dict[tuple[str, int, str], int] = {}
-        # Cache last applied (tenant_id, include_global, schema_version) per conn id
-        # so idle pool checkout/return skips redundant _setup_tenant_view DDL while
-        # remaining strictly fail-closed on tenant, scope, schema, or external change.
+        # Cache last applied (tenant_id, include_global, main_schema_version, temp_schema_version)
+        # per conn id so idle pool checkout/return skips redundant _setup_tenant_view DDL while
+        # remaining strictly fail-closed on tenant, scope, main/temp schema, or external change.
         self._view_lock = threading.Lock()
-        self._view_state: dict[int, tuple[str, bool, int]] = {}
+        self._view_state: dict[int, tuple[str, bool, int, int]] = {}
         # Intra-process serialization is handled by per-thread connection
         # keys in the pool; inter-process serialization uses flock files.
         self._reval_thread = threading.Thread(target=self._revalidate_loop, daemon=True)
@@ -415,11 +423,11 @@ class _ConnectionPool:
         with self._view_lock:
             self._view_state.pop(conn_id, None)
 
-    def _get_view_state(self, conn_id: int) -> tuple[str, bool, int] | None:
+    def _get_view_state(self, conn_id: int) -> tuple[str, bool, int, int] | None:
         with self._view_lock:
             return self._view_state.get(conn_id)
 
-    def _set_view_state(self, conn_id: int, state: tuple[str, bool, int]) -> None:
+    def _set_view_state(self, conn_id: int, state: tuple[str, bool, int, int]) -> None:
         with self._view_lock:
             self._view_state[conn_id] = state
 
@@ -745,7 +753,7 @@ class _ConnectionPool:
         pt_key = (path, current_thread)
         bind_conn: sqlite3.Connection | None = None
         bind_tenant: str = "default"
-        bind_view_state: tuple[str, bool, int] | None = None
+        bind_view_state: tuple[str, bool, int, int] | None = None
         evicted_conns: list[sqlite3.Connection] = []
         key: tuple[str, int, str]
 
@@ -916,19 +924,24 @@ class _ConnectionPool:
                 raise
         if not _is_journal_db_path(path):
             cur_ig = get_include_global()
-            cur_sv = _get_schema_version(bind_conn)
+            cur_sv = _get_schema_versions(bind_conn)
             prev_state = None if is_new_conn else bind_view_state
             if (
                 prev_state is None
                 or cur_sv is None
-                or prev_state != (bind_tenant, cur_ig, cur_sv)
+                or prev_state != (bind_tenant, cur_ig, cur_sv[0], cur_sv[1])
             ):
                 try:
                     _setup_tenant_view(
                         bind_conn, bind_tenant, fail_closed=True, _from_pool=True
                     )
-                    if cur_sv is not None:
-                        self._set_view_state(id(bind_conn), (bind_tenant, cur_ig, cur_sv))
+                    # Re-read both schema versions AFTER DDL finishes because creating
+                    # temp views/triggers increments temp.schema_version.
+                    post_sv = _get_schema_versions(bind_conn)
+                    if post_sv is not None:
+                        self._set_view_state(
+                            id(bind_conn), (bind_tenant, cur_ig, post_sv[0], post_sv[1])
+                        )
                     else:
                         self._clear_view_state(id(bind_conn))
                 except Exception:
@@ -1110,7 +1123,7 @@ class _ConnectionPool:
         conn_id = id(conn)
         reset_key: tuple[str, int, str] | None = None
         reset_inode: int = 0
-        reset_view_state: tuple[str, bool, int] | None = None
+        reset_view_state: tuple[str, bool, int, int] | None = None
         with self._lock:
             key = self._conn_key.get(conn_id)
             if key is not None and self._pool.get(key) is conn:
@@ -1153,20 +1166,37 @@ class _ConnectionPool:
             self._evict_and_close_conn(reset_key, conn)
             return
 
+        # Roll back any uncommitted transaction before inspecting/resetting temp
+        # views so temp DDL cannot be rolled back later while _view_state stays cached.
+        if getattr(conn, "in_transaction", False):
+            try:
+                conn.rollback()
+            except Exception as rb_exc:
+                logger.warning(
+                    "db: rollback failed during pool put for %s — evicting connection: %s",
+                    reset_key[0],
+                    rb_exc,
+                )
+                self._evict_and_close_conn(reset_key, conn)
+                return
+
         # Reset tenant view/context before the connection becomes idle;
         # evict and close on failure so a stale tenant binding can never leak.
         if not _is_journal_db_path(reset_key[0]):
             cur_ig = get_include_global()
-            cur_sv = _get_schema_version(conn)
+            cur_sv = _get_schema_versions(conn)
             if (
                 reset_view_state is None
                 or cur_sv is None
-                or reset_view_state != ("default", cur_ig, cur_sv)
+                or reset_view_state != ("default", cur_ig, cur_sv[0], cur_sv[1])
             ):
                 try:
                     _setup_tenant_view(conn, "default", fail_closed=True, _from_pool=True)
-                    if cur_sv is not None:
-                        self._set_view_state(conn_id, ("default", cur_ig, cur_sv))
+                    post_sv = _get_schema_versions(conn)
+                    if post_sv is not None:
+                        self._set_view_state(
+                            conn_id, ("default", cur_ig, post_sv[0], post_sv[1])
+                        )
                     else:
                         self._clear_view_state(conn_id)
                 except Exception as reset_exc:

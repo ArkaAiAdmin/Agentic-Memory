@@ -951,7 +951,8 @@ def _update_memory_index_incremental(
                                              fact_type=fact_type,
                                              conn=conn,
                                              category=category,
-                                             tags=tags)
+                                             tags=tags,
+                                             tenant_id=tenant_id)
     except Exception as e:
         if external_db:
             raise
@@ -983,6 +984,7 @@ def _defer_indexing_background_tasks(
     conn=None,
     category: str = "",
     tags: list | None = None,
+    tenant_id: str | None = None,
 ) -> None:
     """Enqueue expensive indexing operations as background tasks.
 
@@ -1023,7 +1025,7 @@ def _defer_indexing_background_tasks(
         enqueue_task(
             bq_conn,
             "semantic_backlinks",
-            {"memory_id": note_id, "content": content},
+            {"memory_id": note_id, "content": content, "tenant_id": tenant_id},
             max_queue_size=max_qs,
             reject_policy=reject_pol,
         )
@@ -1199,14 +1201,21 @@ def _acquire_db_connection(
     if direct:
         import sqlite3 as _sqlite3
         conn = _sqlite3.connect(str(db_path_obj), timeout=30)
-        conn.row_factory = _sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA busy_timeout=30000")
-        from infra.db_migrations import run_schema_setup
-        run_schema_setup(conn)
-        from infra.db import _setup_tenant_view
-        _setup_tenant_view(conn, tenant_id or "default")
-        return conn
+        try:
+            conn.row_factory = _sqlite3.Row
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA busy_timeout=30000")
+            from infra.db_migrations import run_schema_setup
+            run_schema_setup(conn)
+            from infra.db import _setup_tenant_view
+            _setup_tenant_view(conn, tenant_id or "default", fail_closed=True)
+            return conn
+        except Exception:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            raise
     last_err: Exception | None = None
     for _attempt in range(2):
         try:
@@ -1841,7 +1850,9 @@ def _coordination_acquire_lock(file_path: str, db_path_obj: Path | None = None) 
         return
     try:
         from coordination.hooks import acquire_save_lock
-        lock = acquire_save_lock(file_path, block=True, timeout=30.0)
+        lock = acquire_save_lock(
+            file_path, block=True, timeout=30.0, db_path=db_path_obj
+        )
         if not lock["acquired"]:
             logger.warning("coordination: could not acquire save lock for %s (held by %s)", file_path, lock.get("holder", "?"))
             return
@@ -1851,7 +1862,7 @@ def _coordination_acquire_lock(file_path: str, db_path_obj: Path | None = None) 
         logger.debug("coordination: acquire_save_lock skipped: %s", exc)
 
 
-def _coordination_verify_fence(file_path: str) -> bool:
+def _coordination_verify_fence(file_path: str, db_path_obj: Path | None = None) -> bool:
     """Verify fencing token hasn't changed. Logs and returns False if stolen."""
     lock_ctx: dict[str, Any] | None = getattr(_coord_lock_local, "context", None)
     if not lock_ctx:
@@ -1861,7 +1872,7 @@ def _coordination_verify_fence(file_path: str) -> bool:
         return True
     try:
         from coordination.hooks import verify_save_lock
-        ok = verify_save_lock(file_path, version)
+        ok = verify_save_lock(file_path, version, db_path=db_path_obj)
         if not ok:
             logger.critical("coordination: LOCK STOLEN on %s (version %d)", file_path, version)
         return ok
@@ -1875,7 +1886,7 @@ def _coordination_release_lock(file_path: str, db_path_obj: Path | None = None) 
         if not file_path:
             return
         from coordination.hooks import release_save_lock
-        release_save_lock(file_path)
+        release_save_lock(file_path, db_path=db_path_obj)
     except Exception as exc:
         logger.debug("coordination: release_save_lock skipped: %s", exc)
     finally:
@@ -2126,7 +2137,7 @@ def _save_memory_core(
             # tool-complete event continues normally — the two surfaces are
             # intentionally decoupled.
             # Fencing check: ensure no one stole our lock before writing
-            _coordination_verify_fence(_file_path_str)
+            _coordination_verify_fence(_file_path_str, db_path_obj)
 
             note_id, conn = _persist_via_saga(
                 conn=conn,
