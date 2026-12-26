@@ -229,3 +229,88 @@ class TestSpladeAblation:
         assert len(results) > 0
         assert results[0][0] == "mem_python"
         conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Disabled flag guard (Option 1 follow-up #2)
+# ---------------------------------------------------------------------------
+
+
+class TestSpladeDisabledGuard:
+    def test_config_exposes_splade_enabled_default_false(self):
+        from infra.config import get_config, reset_config
+
+        reset_config()
+        cfg = get_config()
+        assert cfg.search.splade_enabled is False
+
+    def test_worker_skips_splade_index_when_disabled(self, tmp_path):
+        from types import SimpleNamespace
+        from unittest import mock
+        from background.background_worker import _lazy_splade_index
+
+        db = tmp_path / "memory.db"
+        conn = sqlite3.connect(str(db))
+        conn.execute("CREATE TABLE memories (id TEXT PRIMARY KEY, content TEXT)")
+        conn.execute("INSERT INTO memories VALUES ('m1', 'hello world')")
+        conn.commit()
+
+        disabled_cfg = SimpleNamespace(search=SimpleNamespace(splade_enabled=False))
+        with mock.patch("infra._lazy_imports.get_config", return_value=disabled_cfg):
+            msg = _lazy_splade_index({"memory_id": "m1"}, conn, db)
+
+        assert msg == "splade_index: skipped (disabled)"
+        # Table should not even be created when disabled.
+        tbl = conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='splade_tokens'"
+        ).fetchone()
+        assert tbl is None
+
+        # Even if table already exists, zero rows are written.
+        conn.execute(
+            "CREATE TABLE splade_tokens (id INTEGER PRIMARY KEY, memory_id TEXT, vocab_id INTEGER, weight REAL, created_at REAL)"
+        )
+        conn.commit()
+        with mock.patch("infra._lazy_imports.get_config", return_value=disabled_cfg):
+            msg2 = _lazy_splade_index({"memory_id": "m1"}, conn, db)
+        assert msg2 == "splade_index: skipped (disabled)"
+        assert conn.execute("SELECT COUNT(*) FROM splade_tokens").fetchone()[0] == 0
+        conn.close()
+
+    def test_defer_enqueue_respects_splade_enabled_flag(self, tmp_path):
+        from types import SimpleNamespace
+        from unittest import mock
+        from save.pipeline import _defer_indexing_background_tasks
+
+        db = tmp_path / "memory.db"
+        conn = sqlite3.connect(str(db))
+
+        for flag, expect_enqueued in ((False, False), (True, True)):
+            cfg = SimpleNamespace(
+                search=SimpleNamespace(splade_enabled=flag),
+                background_max_queue_size=500,
+                background_reject_policy="reject_new",
+            )
+            with mock.patch("infra._lazy_imports.get_config", return_value=cfg), \
+                 mock.patch("background.background_queue.init_task_queue"), \
+                 mock.patch("background.background_queue.enqueue_task") as mock_enq:
+                _defer_indexing_background_tasks(
+                    db, "lessons/t1", "hello world", "lessons/t1.md", conn=conn
+                )
+            task_types = [call.args[1] for call in mock_enq.call_args_list]
+            if expect_enqueued:
+                assert "splade_index" in task_types
+            else:
+                assert "splade_index" not in task_types
+        conn.close()
+
+    def test_sync_indexer_skips_when_disabled(self):
+        from types import SimpleNamespace
+        from unittest import mock
+        from save.indexers import _index_splade
+
+        disabled_cfg = SimpleNamespace(search=SimpleNamespace(splade_enabled=False))
+        with mock.patch("infra._lazy_imports.get_config", return_value=disabled_cfg), \
+             mock.patch("search.splade_index.index_memory_splade") as mock_idx:
+            _index_splade(None, "lessons/t1", "hello world", "lessons", [], "lessons/t1.md")
+        mock_idx.assert_not_called()

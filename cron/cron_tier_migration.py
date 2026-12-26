@@ -79,8 +79,14 @@ def main(argv: list[str] | None = None) -> int:
             sync_db_tiers,
         )
 
+        # Resolve DB path up front so session consolidation and tier sync share one target.
+        env_db = os.environ.get("MEMORY_DB_PATH")
+        db_path = Path(env_db) if env_db else memory_dir / "memory.db"
+
         # Warm/consolidated tier: consolidate session logs (7-90 days)
-        consolidate_consolidated_sessions(memory_dir, dry_run=args.dry_run)
+        consolidate_consolidated_sessions(
+            memory_dir, dry_run=args.dry_run, db_path=db_path
+        )
 
         # Cold tier: archive >90 days
         cold_stats = archive_cold_files(memory_dir, dry_run=args.dry_run)
@@ -89,8 +95,6 @@ def main(argv: list[str] | None = None) -> int:
         prune_stats = prune_superseded(memory_dir, dry_run=args.dry_run)
 
         # Sync DB memories.tier ('hot'/'warm'/'cold') matching self_directed.py
-        env_db = os.environ.get("MEMORY_DB_PATH")
-        db_path = Path(env_db) if env_db else memory_dir / "memory.db"
         tier_stats = sync_db_tiers(
             memory_dir, dry_run=args.dry_run, db_path=db_path
         )

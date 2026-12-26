@@ -93,10 +93,14 @@ def _resolve_effective_tenant(
     req_tenant_id: str | None,
     principal_id: str | None,
     db_path_obj: Path | None,
+    *,
+    is_global: bool = False,
 ) -> str:
-    """Resolve tenant_id when caller omitted it: bound principal tenant > agent_id > 'default'."""
+    """Resolve tenant_id when caller omitted it: explicit > global('default') > bound principal > agent_id > 'default'."""
     if req_tenant_id is not None:
         return req_tenant_id
+    if is_global:
+        return "default"
     registered_tenant = _resolve_registered_principal_tenant(principal_id, db_path_obj)
     if registered_tenant is not None:
         return registered_tenant
@@ -218,7 +222,9 @@ def save_memory_journal(
     # Resolve effective_tenant first so mcp_authorize enforces tenant scoping.
     principal_id = _resolve_journal_principal_id()
     auth_db_path_obj = _resolve_auth_db_path(req.db_path, req.is_global)
-    effective_tenant = _resolve_effective_tenant(req.tenant_id, principal_id, auth_db_path_obj)
+    effective_tenant = _resolve_effective_tenant(
+        req.tenant_id, principal_id, auth_db_path_obj, is_global=req.is_global
+    )
     auth_err = _authorize_journal_write(principal_id, auth_db_path_obj, tenant_id=effective_tenant)
     if auth_err is not None:
         return auth_err
@@ -240,7 +246,7 @@ def save_memory_journal(
 
     # Re-authorize if _resolve_save_paths resolved a different DB than the pre-check.
     if auth_db_path_obj is None or db_path_obj.resolve() != auth_db_path_obj.resolve():
-        if req.tenant_id is None:
+        if req.tenant_id is None and not req.is_global:
             registered_tenant = _resolve_registered_principal_tenant(principal_id, db_path_obj)
             if registered_tenant is not None:
                 effective_tenant = registered_tenant

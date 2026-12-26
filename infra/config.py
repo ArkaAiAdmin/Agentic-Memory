@@ -363,6 +363,7 @@ class SearchConfig:
     deep_rerank_timeout: float = 30.0
     contextual_retrieval: bool = False
     contextual_enrichment: bool = False
+    splade_enabled: bool = False
     forgetting_curve: bool = True
     forgetting_curve_half_life: float = 30.0
     vec_rebuild_threshold: int = 15
@@ -987,6 +988,7 @@ _CONFIG_FIELD_SPECS: tuple[tuple[str, str, str, str, type | None, Any], ...] = (
     ("search", "deep_rerank_timeout", "MEMORY_DEEP_RERANK_TIMEOUT", "search.deep_rerank_timeout", float, 30.0),
     ("search", "contextual_retrieval", "MEMORY_CONTEXTUAL_RETRIEVAL", "search.contextual_retrieval", bool, False),
     ("search", "contextual_enrichment", "MEMORY_CONTEXTUAL_ENRICHMENT", "search.contextual_enrichment", bool, False),
+    ("search", "splade_enabled", "MEMORY_SPLADE_ENABLED", "search.splade_enabled", bool, False),
     ("search", "forgetting_curve", "MEMORY_FORGETTING_CURVE", "search.forgetting_curve", bool, True),
     ("search", "forgetting_curve_half_life", "MEMORY_FORGETTING_CURVE_HALF_LIFE", "search.forgetting_curve_half_life", float, 30.0),
     ("search", "vec_rebuild_threshold", "MEMORY_VEC_REBUILD_THRESHOLD", "search.vec_rebuild_threshold", int, 15),

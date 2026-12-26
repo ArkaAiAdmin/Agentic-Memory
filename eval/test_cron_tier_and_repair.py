@@ -135,10 +135,12 @@ def test_cron_tier_migration_imports_and_runs_with_db_sync(tmp_path: Path, monke
     conn.commit()
     conn.close()
 
-    # Check source uses consolidated name rather than removed/renamed warm name.
+    # Check source uses consolidated name rather than removed/renamed warm name,
+    # and passes db_path through to consolidate_consolidated_sessions.
     cron_src = (REPO_ROOT / "cron" / "cron_tier_migration.py").read_text(encoding="utf-8")
     assert "consolidate_warm_sessions" not in cron_src
     assert "consolidate_consolidated_sessions" in cron_src
+    assert "db_path=db_path" in cron_src
 
     monkeypatch.setenv("MEMORY_DB_PATH", str(db_path))
     monkeypatch.setattr(cron_tier_migration, "acquire_lock_or_exit", lambda *_a, **_kw: None)

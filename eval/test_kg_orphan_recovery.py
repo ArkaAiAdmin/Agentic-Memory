@@ -590,6 +590,78 @@ class TestHardDeleteRegression(_KgTestBase):
             self._count("kg_facts", "source_memory = ?", ("lessons/foo",)), 0
         )
 
+    def test_hard_delete_prunes_fact_orphan_edges_and_memory_entity(self) -> None:
+        from memory_delete import hard_delete_note
+
+        with open_db(self.db_path) as conn:
+            conn.execute(
+                "INSERT INTO memories (id, content, source_file, created_at, "
+                "updated_at, observed_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    "lessons/foo",
+                    "old content",
+                    "lessons/foo.md",
+                    "2020-01-01T00:00:00Z",
+                    "2020-01-01T00:00:00Z",
+                    "2020-01-01T00:00:00Z",
+                ),
+            )
+        e1 = self._seed_entity("alpha")
+        e2 = self._seed_entity("beta")
+        mem_ent = self._seed_entity("lessons/foo", entity_type="memory")
+        fact_edge = self._seed_edge(e1, e2)
+        mem_edge = self._seed_edge(mem_ent, e1)
+        self._seed_fact("alpha", "beta", "lessons/foo")
+
+        ok = hard_delete_note(self.db_path, "lessons/foo")
+        self.assertTrue(ok)
+        self.assertEqual(self._count("kg_facts", "source_memory = ?", ("lessons/foo",)), 0)
+        self.assertEqual(self._count("kg_edges", "id = ?", (fact_edge,)), 0)
+        self.assertEqual(self._count("kg_edges", "id = ?", (mem_edge,)), 0)
+        self.assertEqual(self._count("kg_entities", "id = ?", (mem_ent,)), 0)
+        # Non-memory shared entities remain by contract (see test_does_not_delete_kg_entities).
+        self.assertEqual(self._count("kg_entities", "name IN ('alpha', 'beta')"), 2)
+
+    def test_hard_delete_in_memory_db_passes_none_memory_dir(self) -> None:
+        from contextlib import contextmanager
+        from unittest import mock
+        from memory_delete import hard_delete_note
+
+        conn = sqlite3.connect(":memory:")
+        conn.execute(
+            "CREATE TABLE memories (id TEXT PRIMARY KEY, created_at TEXT, "
+            "deleted_at TEXT, tenant_id TEXT DEFAULT 'default')"
+        )
+        conn.execute(
+            "CREATE TABLE backlinks (source_id TEXT, target_id TEXT)"
+        )
+        conn.execute(
+            "INSERT INTO memories (id, created_at, deleted_at, tenant_id) "
+            "VALUES ('lessons/mem', '2020-01-01T00:00:00Z', NULL, 'default')"
+        )
+
+        @contextmanager
+        def _fake_open_db(_path):
+            yield conn
+
+        captured: dict = {}
+
+        def _fake_purge(note_id, memory_dir=None):
+            captured["note_id"] = note_id
+            captured["memory_dir"] = memory_dir
+
+        try:
+            with (
+                mock.patch("memory_delete.open_db", side_effect=_fake_open_db),
+                mock.patch("memory_delete._purge_markdown_file", side_effect=_fake_purge),
+            ):
+                ok = hard_delete_note(":memory:", "lessons/mem", tenant_id="default")
+        finally:
+            conn.close()
+
+        self.assertTrue(ok)
+        self.assertEqual(captured, {"note_id": "lessons/mem", "memory_dir": None})
+
 
 class TestMigrationCascade(_KgTestBase):
     """Verify the migration 017 .sql file's effect (parser-level test)."""

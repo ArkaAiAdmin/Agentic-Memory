@@ -123,7 +123,7 @@ _LIFECYCLE_WRITE_ENGINES: dict[str, int] = {
     "belief/belief_lifecycle.py": 19,
     "crdt/crdt_merge.py": 11,
     "infra/gdpr.py": 6,
-    "memory_delete.py": 17,
+    "memory_delete.py": 16,
     "reasoning/compile.py": 6,
     "rebuild_index.py": 2,
 }

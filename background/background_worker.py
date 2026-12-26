@@ -819,6 +819,11 @@ def _lazy_colbert_index(payload: dict, conn: AnyConnection, db_path: Path) -> st
 
 
 def _lazy_splade_index(payload: dict, conn: AnyConnection, db_path: Path) -> str:
+    from infra._lazy_imports import get_config
+
+    if not getattr(getattr(get_config(), "search", None), "splade_enabled", False):
+        return "splade_index: skipped (disabled)"
+
     from search.splade_index import index_memory_splade, _ensure_splade_schema
 
     _ensure_splade_schema(conn)

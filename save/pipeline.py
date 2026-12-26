@@ -1035,14 +1035,15 @@ def _defer_indexing_background_tasks(
             max_queue_size=max_qs,
             reject_policy=reject_pol,
         )
-        enqueue_task(
-            bq_conn,
-            "splade_index",
-            {"memory_id": note_id, "content": content, "category": category,
-             "tags": tags or [], "source_file": source_file},
-            max_queue_size=max_qs,
-            reject_policy=reject_pol,
-        )
+        if getattr(getattr(cfg, "search", None), "splade_enabled", False):
+            enqueue_task(
+                bq_conn,
+                "splade_index",
+                {"memory_id": note_id, "content": content, "category": category,
+                 "tags": tags or [], "source_file": source_file},
+                max_queue_size=max_qs,
+                reject_policy=reject_pol,
+            )
     except Exception as _e:
         logger.warning("save: background task enqueue failed: %s", _e)
     finally:

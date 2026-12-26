@@ -61,16 +61,292 @@ def is_pinned(metadata: dict) -> bool:
     return bool(metadata.get("pinned", False))
 
 
-def consolidate_consolidated_sessions(memory_dir: Path, dry_run: bool = False):
+def _lookup_session_db_rows(
+    db_path: Path, old_source_file: str, old_note_id: str
+) -> list[dict[str, Any]] | None:
+    """Read-only lookup of DB rows matching a session markdown file.
+
+    Returns ``None`` on DB errors so callers fail closed instead of
+    treating an unreadable database as "untracked".
+    """
+    import sqlite3
+
+    if not db_path.exists():
+        return []
+    ro_uri = f"{db_path.resolve().as_uri()}?mode=ro"
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = sqlite3.connect(ro_uri, uri=True, timeout=30.0)
+        conn.execute("PRAGMA busy_timeout = 30000")
+        cols = {
+            row[1] for row in conn.execute("PRAGMA table_info(memories)").fetchall()
+        }
+        if not cols or "id" not in cols:
+            return []
+        has_source = "source_file" in cols
+        has_tenant = "tenant_id" in cols
+        has_importance = "importance" in cols
+        has_tags = "tags" in cols
+        has_deleted = "deleted_at" in cols
+        has_pinned = "pinned" in cols
+
+        sel = [
+            "id",
+            "tenant_id" if has_tenant else "'default'",
+            "importance" if has_importance else "2",
+            "tags" if has_tags else "'[]'",
+            "deleted_at" if has_deleted else "NULL",
+            "pinned" if has_pinned else "0",
+        ]
+        if has_source:
+            where = "source_file = ? OR id = ?"
+            params: tuple[str, ...] = (old_source_file, old_note_id)
+        else:
+            where = "id = ?"
+            params = (old_note_id,)
+
+        rows = conn.execute(
+            f"SELECT {', '.join(sel)} FROM memories WHERE {where}",
+            params,
+        ).fetchall()
+        result: list[dict[str, Any]] = []
+        for rid, tenant_id, importance, tags_raw, deleted_at, pinned in rows:
+            parsed_tags: list[str] | None = None
+            if isinstance(tags_raw, str):
+                try:
+                    loaded = json.loads(tags_raw)
+                    if isinstance(loaded, list):
+                        parsed_tags = [str(t) for t in loaded]
+                except (json.JSONDecodeError, TypeError, ValueError):
+                    parsed_tags = None
+            elif isinstance(tags_raw, list):
+                parsed_tags = [str(t) for t in tags_raw]
+            result.append(
+                {
+                    "id": str(rid),
+                    "tenant_id": str(tenant_id) if tenant_id else "default",
+                    "importance": int(importance) if importance is not None else 2,
+                    "tags": parsed_tags,
+                    "deleted_at": deleted_at,
+                    "pinned": bool(pinned),
+                }
+            )
+        return result
+    except Exception as e:
+        logger.warning(
+            "consolidate_consolidated_sessions: DB lookup failed for %s: %s",
+            old_note_id,
+            e,
+        )
+        return None
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+def _lesson_id_exists_in_db(db_path: Path, lesson_id: str) -> bool | None:
+    """Return True if *lesson_id* exists in DB, False if absent, None on error."""
+    import sqlite3
+
+    if not db_path.exists():
+        return False
+    ro_uri = f"{db_path.resolve().as_uri()}?mode=ro"
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = sqlite3.connect(ro_uri, uri=True, timeout=30.0)
+        conn.execute("PRAGMA busy_timeout = 30000")
+        cols = {
+            row[1] for row in conn.execute("PRAGMA table_info(memories)").fetchall()
+        }
+        if not cols or "id" not in cols:
+            return False
+        if "source_file" in cols:
+            row = conn.execute(
+                "SELECT 1 FROM memories WHERE id = ? OR source_file = ? LIMIT 1",
+                (lesson_id, f"{lesson_id}.md"),
+            ).fetchone()
+        else:
+            row = conn.execute(
+                "SELECT 1 FROM memories WHERE id = ? LIMIT 1",
+                (lesson_id,),
+            ).fetchone()
+        return row is not None
+    except Exception as e:
+        logger.warning(
+            "consolidate_consolidated_sessions: DB collision check failed for %s: %s",
+            lesson_id,
+            e,
+        )
+        return None
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+def _resolve_lesson_slug(
+    title: str,
+    note_date: datetime.date,
+    lessons_dir: Path,
+    resolved_db: Path,
+) -> str | None:
+    """Pick a non-colliding lesson slug checking disk and DB, or None on DB error."""
+    try:
+        from infra.config import get_config
+
+        max_slug = int(get_config().save_max_slug_len)
+    except Exception:
+        max_slug = 128
+
+    alt_lessons_dir: Path | None = None
+    if resolved_db.exists():
+        try:
+            db_parent = resolved_db.resolve().parent
+            if db_parent != lessons_dir.resolve().parent:
+                alt_lessons_dir = db_parent / "lessons"
+        except OSError:
+            alt_lessons_dir = None
+
+    def _is_available(candidate: str) -> bool | None:
+        if (lessons_dir / f"{candidate}.md").exists():
+            return False
+        if alt_lessons_dir is not None and (alt_lessons_dir / f"{candidate}.md").exists():
+            return False
+        if resolved_db.exists():
+            exists_in_db = _lesson_id_exists_in_db(resolved_db, f"lessons/{candidate}")
+            if exists_in_db is None:
+                return None
+            if exists_in_db:
+                return False
+        return True
+
+    def _with_suffix(suffix: str) -> str:
+        budget = max(1, max_slug - len(suffix))
+        return f"{title[:budget]}{suffix}"
+
+    date_suffix = f"-session-{note_date.strftime('%Y%m%d')}"
+    for candidate in (title, _with_suffix(date_suffix)):
+        avail = _is_available(candidate)
+        if avail is None:
+            return None
+        if avail:
+            return candidate
+
+    counter = 2
+    while True:
+        candidate = _with_suffix(f"{date_suffix}-{counter}")
+        avail = _is_available(candidate)
+        if avail is None:
+            return None
+        if avail:
+            return candidate
+        counter += 1
+
+
+def _sync_consolidated_session_db(
+    *,
+    resolved_db: Path,
+    old_rows: list[dict[str, Any]],
+    title: str,
+    lesson_body: str,
+    fallback_tags: list[Any],
+) -> bool:
+    """Persist consolidated lesson via saga and retire old session row(s).
+
+    Routes writes exclusively through ``save_memory`` (Rule 1) and
+    ``soft_delete_note``/``hard_delete_note`` (Rule 14/19). Never unlinks
+    the source session file unless the lesson persisted and the old row is
+    no longer active in SQLite.
+    """
+    from memory_delete import hard_delete_note, soft_delete_note
+    from save.pipeline import save_memory
+
+    primary = old_rows[0]
+    row_tenant = primary["tenant_id"]
+    tags = primary["tags"] if primary["tags"] is not None else fallback_tags
+    importance = primary["importance"] if primary["importance"] is not None else 2
+
+    # Note: is_global=False is safe when resolved_db.parent == memory_dir
+    # because db_path pins target_base inside save_memory._resolve_save_paths.
+    saved_id = save_memory(
+        lesson_body,
+        category="lessons",
+        title_slug=title,
+        tags=tags,
+        pinned=False,
+        is_global=False,
+        safety_wiring=False,
+        db_path=str(resolved_db),
+        importance=importance,
+        tenant_id=row_tenant,
+    )
+    if not isinstance(saved_id, str) or not saved_id or saved_id.startswith("Error"):
+        logger.warning(
+            "consolidate_consolidated_sessions: save_memory failed for lessons/%s: %s",
+            title,
+            saved_id,
+        )
+        return False
+
+    all_retired = True
+    for row in old_rows:
+        old_id = row["id"]
+        if old_id == saved_id:
+            continue
+        row_tid = row["tenant_id"]
+        try:
+            if row["deleted_at"] is None:
+                soft_ok = soft_delete_note(
+                    resolved_db,
+                    old_id,
+                    deleted_by="tier_migration",
+                    tenant_id=row_tid,
+                )
+                if not soft_ok:
+                    logger.warning(
+                        "consolidate_consolidated_sessions: soft_delete_note returned False for %s",
+                        old_id,
+                    )
+                    all_retired = False
+                    continue
+            hard_ok = hard_delete_note(
+                resolved_db,
+                old_id,
+                tenant_id=row_tid,
+            )
+            if not hard_ok:
+                logger.warning(
+                    "consolidate_consolidated_sessions: %s soft-deleted; hard_delete_note returned False",
+                    old_id,
+                )
+        except ValueError as ve:
+            logger.warning(
+                "consolidate_consolidated_sessions: invalid note_id %s for delete: %s",
+                old_id,
+                ve,
+            )
+            all_retired = False
+    return all_retired
+
+
+def consolidate_consolidated_sessions(
+    memory_dir: Path, dry_run: bool = False, db_path: Path | None = None
+):
     """Consolidate session logs (7-90 days old) into lesson summaries.
 
     P0-9 fix (2026-06-23): renamed from ``consolidate_warm_sessions``
     to use the new file-system stage naming ("fresh/consolidated/
     archived") instead of the DB-tier names ("hot/warm/cold").
+
+    When ``db_path`` (or ``memory_dir / 'memory.db'``) exists and tracks
+    a consolidated session, persists the lesson via ``save_memory`` (Rule 1)
+    and retires the old ``sessions/`` DB row via ``soft_delete_note`` +
+    ``hard_delete_note`` so SQLite and disk stay in sync with zero
+    ``missing_md_file`` warnings.
     """
     today = datetime.date.today()
     sessions_dir = memory_dir / "sessions"
     lessons_dir = memory_dir / "lessons"
+    resolved_db = Path(db_path) if db_path is not None else memory_dir / "memory.db"
     if not dry_run:
         lessons_dir.mkdir(parents=True, exist_ok=True)
 
@@ -97,6 +373,46 @@ def consolidate_consolidated_sessions(memory_dir: Path, dry_run: bool = False):
 
         # Create a lesson summary from the session
         title = session_file.stem
+        old_note_id = f"sessions/{title}"
+        old_source_file = f"sessions/{title}.md"
+        old_rows = (
+            _lookup_session_db_rows(resolved_db, old_source_file, old_note_id)
+            if resolved_db.exists()
+            else []
+        )
+        if old_rows is None:
+            logger.warning(
+                "consolidate_consolidated_sessions: skipping %s due to DB lookup error",
+                old_note_id,
+            )
+            continue
+        if any(row["pinned"] for row in old_rows):
+            continue
+
+        if old_rows and resolved_db.exists():
+            try:
+                if resolved_db.resolve().parent != memory_dir.resolve():
+                    logger.warning(
+                        "consolidate_consolidated_sessions: resolved_db.parent (%s) != memory_dir (%s); save_memory uses db_path.parent with is_global=False",
+                        resolved_db.resolve().parent,
+                        memory_dir.resolve(),
+                    )
+            except OSError:
+                pass
+
+        lesson_slug = _resolve_lesson_slug(title, note_date, lessons_dir, resolved_db)
+        if lesson_slug is None:
+            logger.warning(
+                "consolidate_consolidated_sessions: skipping %s due to DB collision check error",
+                old_note_id,
+            )
+            continue
+
+        lesson_body = (
+            f"# Consolidated Session: {title}\n\n"
+            f"*Consolidated on {today.isoformat()} from session dated {note_date.isoformat()}*\n\n"
+            f"{body}\n"
+        )
         lesson_content = f"""---
 created: {datetime.datetime.now().isoformat()}
 updated: {datetime.datetime.now().isoformat()}
@@ -105,20 +421,29 @@ pinned: false
 importance: 2
 ---
 
-# Consolidated Session: {title}
-
-*Consolidated on {today.isoformat()} from session dated {note_date.isoformat()}*
-
-{body}
-"""
-        lesson_file = lessons_dir / f"{title}.md"
+{lesson_body}"""
+        lesson_file = lessons_dir / f"{lesson_slug}.md"
         if not dry_run:
             try:
-                temp_file = lesson_file.with_suffix(".md.tmp")
-                temp_file.write_text(lesson_content, encoding="utf-8")
-                os.replace(str(temp_file), str(lesson_file))
-                session_file.unlink()
-                consolidated_count += 1
+                if old_rows:
+                    retired = _sync_consolidated_session_db(
+                        resolved_db=resolved_db,
+                        old_rows=old_rows,
+                        title=lesson_slug,
+                        lesson_body=lesson_body,
+                        fallback_tags=metadata.get("tags", []),
+                    )
+                    if not retired:
+                        continue
+                    if session_file.exists():
+                        session_file.unlink()
+                    consolidated_count += 1
+                else:
+                    temp_file = lesson_file.with_suffix(".md.tmp")
+                    temp_file.write_text(lesson_content, encoding="utf-8")
+                    os.replace(str(temp_file), str(lesson_file))
+                    session_file.unlink()
+                    consolidated_count += 1
             except Exception as e:
                 print(f"  Warning: Failed to consolidate {session_file}: {e}")
         else:
@@ -456,7 +781,7 @@ def run_tier_migration(memory_dir: Path, dry_run: bool = False, db_path: Path | 
     """Run full tier migration: consolidate warm, archive cold, sync DB tiers."""
     print(f"Running tier migration on {memory_dir}... (dry_run={dry_run})")
 
-    consolidate_consolidated_sessions(memory_dir, dry_run)
+    consolidate_consolidated_sessions(memory_dir, dry_run, db_path=db_path)
     stats = archive_cold_files(memory_dir, dry_run)
     tier_stats = sync_db_tiers(memory_dir, dry_run=dry_run, db_path=db_path)
 
@@ -644,7 +969,9 @@ if __name__ == "__main__":
         memory_dir = Path(args.path)
     else:
         _, memory_dir, _ = get_memory_paths()
-    run_tier_migration(memory_dir, args.dry_run)
+    env_db = os.environ.get("MEMORY_DB_PATH")
+    db_path = Path(env_db) if env_db else memory_dir / "memory.db"
+    run_tier_migration(memory_dir, args.dry_run, db_path=db_path)
 
 
 # P0-9 fix (2026-06-23): backward-compat aliases for the renamed

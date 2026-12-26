@@ -427,3 +427,91 @@ class TestSaveMemoryAutoFallback:
             mock_journal.assert_called_once()
             mock_sync.assert_not_called()
 
+
+class TestJournalGlobalTenantParity:
+    """save_memory_journal(..., is_global=True) must resolve tenant_id='default'
+    and enforce RBAC parity with save/pipeline.py (Option 1 follow-up #3).
+    """
+
+    def _setup_tenant_db(self, tmp_path: Path) -> Path:
+        from infra.db_migrations import run_schema_setup
+        from infra.rbac import grant_role, seed_default_roles
+
+        db_path = tmp_path / "memory.db"
+        conn = sqlite3.connect(str(db_path))
+        conn.execute("PRAGMA journal_mode=WAL")
+        run_schema_setup(conn)
+        seed_default_roles(conn, tenant_id="default")
+        conn.execute(
+            "INSERT OR IGNORE INTO principals (id, kind, tenant_id, display_name) "
+            "VALUES ('agent-a', 'agent', 'agent-a', 'agent-a')"
+        )
+        for rname in ("memory:read", "memory:write", "memory:delete"):
+            row = conn.execute(
+                "SELECT id FROM roles WHERE name = ? AND tenant_id = 'default'",
+                (rname,),
+            ).fetchone()
+            assert row is not None
+            grant_role(conn, "agent-a", row[0])
+        conn.commit()
+        conn.close()
+        return db_path
+
+    def test_resolve_effective_tenant_respects_is_global(self, tmp_path: Path):
+        from save.journal import _resolve_effective_tenant
+
+        db_path = self._setup_tenant_db(tmp_path)
+        assert _resolve_effective_tenant(None, "agent-a", db_path, is_global=False) == "agent-a"
+        assert _resolve_effective_tenant(None, "agent-a", db_path, is_global=True) == "default"
+        assert _resolve_effective_tenant("custom-t", "agent-a", db_path, is_global=True) == "custom-t"
+
+    def test_global_write_denied_for_non_admin_and_allowed_as_default_for_ops_admin(
+        self, tmp_path: Path, monkeypatch
+    ):
+        from agent_context import clear_agent, init_agent
+        from infra.rbac import grant_role
+        from infra.write_journal import dequeue_pending
+        from save.journal import save_memory_journal
+
+        db_path = self._setup_tenant_db(tmp_path)
+        journal_path = tmp_path / "journal.db"
+        monkeypatch.setenv("MEMORY_DB_PATH", str(db_path))
+        monkeypatch.setenv("MEMORY_AUTH_MODE", "closed")
+        init_agent("agent-a", namespace="agent-a")
+        try:
+            # 1. Non-admin tenant-scoped principal denied writing to global ('default').
+            denied = save_memory_journal(
+                "attempt global poison",
+                category="lessons",
+                title_slug="global-denied",
+                is_global=True,
+                db_path=str(db_path),
+            )
+            assert denied.startswith("Error [AUTHORIZATION_DENIED]"), f"expected denial, got {denied!r}"
+            assert not journal_path.exists() or dequeue_pending(journal_path) == []
+
+            # 2. Grant global ops:admin (tenant_id='default') -> succeeds with tenant_id='default'.
+            with sqlite3.connect(str(db_path)) as conn:
+                row = conn.execute(
+                    "SELECT id FROM roles WHERE name = 'ops:admin' AND tenant_id = 'default'"
+                ).fetchone()
+                assert row is not None
+                grant_role(conn, "agent-a", row[0])
+                conn.commit()
+
+            saved = save_memory_journal(
+                "authorized global write",
+                category="lessons",
+                title_slug="global-allowed",
+                is_global=True,
+                db_path=str(db_path),
+            )
+            assert saved == "lessons/global-allowed", f"expected note_id, got {saved!r}"
+            pending = dequeue_pending(journal_path)
+            assert len(pending) == 1
+            assert pending[0]["tenant_id"] == "default"
+            assert pending[0]["is_global"] == 1
+        finally:
+            clear_agent()
+
+

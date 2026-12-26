@@ -504,5 +504,434 @@ class TestPruneSuperseded(unittest.TestCase):
                 self.assertIsInstance(v, int)
 
 
+class TestConsolidateSessionDBSync(unittest.TestCase):
+    """Verify session->lesson consolidation keeps SQLite and disk in sync."""
+
+    def setUp(self):
+        self.tmpdir = Path(tempfile.mkdtemp(prefix="tier_dbsync_"))
+        self.memdir = self.tmpdir / "memory"
+        self.memdir.mkdir()
+        self.db_path = self.memdir / "memory.db"
+        self._old_env = os.environ.get("MEMORY_DB_PATH")
+        self._old_auth = os.environ.get("MEMORY_AUTH_MODE")
+        os.environ["MEMORY_DB_PATH"] = str(self.db_path)
+        os.environ["MEMORY_AUTH_MODE"] = "open"
+
+        import sqlite3
+        from infra.db_migrations import run_schema_setup
+
+        conn = sqlite3.connect(str(self.db_path))
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA foreign_keys=ON")
+        run_schema_setup(conn)
+        conn.commit()
+        conn.close()
+
+    def tearDown(self):
+        from infra._lazy_imports import connection_pool
+
+        try:
+            connection_pool.clear()
+        except Exception:
+            pass
+        if self._old_env is None:
+            os.environ.pop("MEMORY_DB_PATH", None)
+        else:
+            os.environ["MEMORY_DB_PATH"] = self._old_env
+        if self._old_auth is None:
+            os.environ.pop("MEMORY_AUTH_MODE", None)
+        else:
+            os.environ["MEMORY_AUTH_MODE"] = self._old_auth
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def _seed_session(self, slug: str, body: str, age_days: int = 15) -> str:
+        import sqlite3
+        from save.pipeline import save_memory
+
+        saved_id = save_memory(
+            body,
+            category="sessions",
+            title_slug=slug,
+            tags=["session-tag"],
+            pinned=False,
+            is_global=False,
+            safety_wiring=False,
+            db_path=str(self.db_path),
+            importance=2,
+            tenant_id="default",
+        )
+        self.assertEqual(saved_id, f"sessions/{slug}")
+
+        # Backdate frontmatter so the session sits in the 7-90 day window.
+        session_md = self.memdir / "sessions" / f"{slug}.md"
+        _write_note(session_md, age_days=age_days, content_body=body)
+
+        # Add dependent relations (chunks, chunk embeddings, backlink, KG fact)
+        # to prove retirement leaves zero orphans.
+        conn = sqlite3.connect(str(self.db_path))
+        conn.execute("PRAGMA foreign_keys=ON")
+        tables = {
+            r[0]
+            for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+        }
+        if "memory_chunks" in tables:
+            cur = conn.execute(
+                "INSERT OR IGNORE INTO memory_chunks "
+                "(parent_id, chunk_idx, start_offset, end_offset, content) "
+                "VALUES (?, 0, 0, ?, ?)",
+                (saved_id, len(body), body),
+            )
+            chunk_row_id = cur.lastrowid or conn.execute(
+                "SELECT id FROM memory_chunks WHERE parent_id = ? AND chunk_idx = 0",
+                (saved_id,),
+            ).fetchone()[0]
+            if "memory_chunk_embeddings" in tables:
+                conn.execute(
+                    "INSERT OR IGNORE INTO memory_chunk_embeddings "
+                    "(chunk_id, parent_id, content_hash, embedding, model_revision, dim, updated_at) "
+                    "VALUES (?, ?, 'hash0', ?, 'test-rev', 4, 0.0)",
+                    (chunk_row_id, saved_id, b"\x00" * 16),
+                )
+        if "backlinks" in tables:
+            conn.execute(
+                "INSERT OR IGNORE INTO backlinks (source_id, target_id, tenant_id) "
+                "VALUES (?, 'lessons/nonexistent-target', 'default')",
+                (saved_id,),
+            )
+        if "kg_facts" in tables:
+            conn.execute(
+                "INSERT INTO kg_facts (subject, predicate, object, source_memory, confidence, tenant_id) "
+                "VALUES ('UniqueSessionEntityXYZ', 'noted', 'UniqueSessionValXYZ', ?, 0.9, 'default')",
+                (saved_id,),
+            )
+        conn.commit()
+        conn.close()
+        return saved_id
+
+    def test_consolidation_syncs_db_and_leaves_zero_orphans(self):
+        import sqlite3
+        from memory_integrity import find_orphan_files, find_kg_orphans
+
+        body = "Key debugging finding from session alpha-unique-marker."
+        old_id = self._seed_session("session-alpha", body, age_days=15)
+
+        # Dry-run leaves disk and DB untouched.
+        tier_migration.consolidate_consolidated_sessions(
+            self.memdir, dry_run=True, db_path=self.db_path
+        )
+        self.assertTrue((self.memdir / "sessions" / "session-alpha.md").exists())
+        self.assertFalse((self.memdir / "lessons" / "session-alpha.md").exists())
+
+        conn = sqlite3.connect(str(self.db_path))
+        self.assertIsNotNone(
+            conn.execute("SELECT id FROM memories WHERE id = ?", (old_id,)).fetchone()
+        )
+        conn.close()
+
+        # Live consolidation moves file AND syncs SQLite via saga.
+        tier_migration.consolidate_consolidated_sessions(
+            self.memdir, dry_run=False, db_path=self.db_path
+        )
+        self.assertFalse((self.memdir / "sessions" / "session-alpha.md").exists())
+        self.assertTrue((self.memdir / "lessons" / "session-alpha.md").exists())
+
+        conn = sqlite3.connect(str(self.db_path))
+        old_row = conn.execute(
+            "SELECT id FROM memories WHERE id = ?", (old_id,)
+        ).fetchone()
+        new_row = conn.execute(
+            "SELECT id, source_file, content FROM memories WHERE id = 'lessons/session-alpha'"
+        ).fetchone()
+        self.assertIsNone(old_row, "old session row should be retired")
+        self.assertIsNotNone(new_row, "new lesson row must exist in SQLite")
+        self.assertEqual(new_row[1], "lessons/session-alpha.md")
+        self.assertIn("alpha-unique-marker", new_row[2])
+
+        # Verify zero orphan dependent rows for the retired session ID.
+        tables = {
+            r[0]
+            for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+        }
+        if "memory_chunks" in tables:
+            self.assertEqual(
+                conn.execute(
+                    "SELECT COUNT(*) FROM memory_chunks WHERE parent_id = ?", (old_id,)
+                ).fetchone()[0],
+                0,
+            )
+        if "memory_chunk_embeddings" in tables:
+            self.assertEqual(
+                conn.execute(
+                    "SELECT COUNT(*) FROM memory_chunk_embeddings WHERE parent_id = ?",
+                    (old_id,),
+                ).fetchone()[0],
+                0,
+            )
+        if "memory_chunk_vec_keys" in tables:
+            self.assertEqual(
+                conn.execute(
+                    "SELECT COUNT(*) FROM memory_chunk_vec_keys WHERE parent_id = ?",
+                    (old_id,),
+                ).fetchone()[0],
+                0,
+            )
+        if "memory_embeddings" in tables:
+            self.assertEqual(
+                conn.execute(
+                    "SELECT COUNT(*) FROM memory_embeddings WHERE memory_id = ?",
+                    (old_id,),
+                ).fetchone()[0],
+                0,
+            )
+        if "memory_vec_keys" in tables:
+            self.assertEqual(
+                conn.execute(
+                    "SELECT COUNT(*) FROM memory_vec_keys WHERE memory_id = ?",
+                    (old_id,),
+                ).fetchone()[0],
+                0,
+            )
+        if "backlinks" in tables:
+            self.assertEqual(
+                conn.execute(
+                    "SELECT COUNT(*) FROM backlinks WHERE source_id = ?", (old_id,)
+                ).fetchone()[0],
+                0,
+            )
+        if "kg_facts" in tables:
+            self.assertEqual(
+                conn.execute(
+                    "SELECT COUNT(*) FROM kg_facts WHERE source_memory = ?", (old_id,)
+                ).fetchone()[0],
+                0,
+            )
+        kg_orphans = find_kg_orphans(conn)
+        self.assertEqual(kg_orphans.get("kg_entities", []), [])
+        self.assertEqual(kg_orphans.get("kg_edges", []), [])
+
+        missing = find_orphan_files(conn, self.memdir)
+        conn.close()
+        self.assertEqual(missing, [], f"unexpected missing_md_file orphans: {missing}")
+
+    def test_failed_save_preserves_session_file_and_db_row(self):
+        import sqlite3
+        from unittest import mock
+
+        old_id = self._seed_session("session-keep", "must not be lost", age_days=20)
+        with mock.patch(
+            "save.pipeline.save_memory",
+            return_value="Error [DB_ERROR]: simulated failure",
+        ):
+            tier_migration.consolidate_consolidated_sessions(
+                self.memdir, dry_run=False, db_path=self.db_path
+            )
+
+        self.assertTrue((self.memdir / "sessions" / "session-keep.md").exists())
+        conn = sqlite3.connect(str(self.db_path))
+        self.assertIsNotNone(
+            conn.execute("SELECT id FROM memories WHERE id = ?", (old_id,)).fetchone()
+        )
+        conn.close()
+
+    def test_hard_delete_only_purges_markdown_in_target_db_dir(self):
+        import sqlite3
+        from unittest import mock
+        from memory_delete import hard_delete_note, soft_delete_note
+
+        other_dir = self.tmpdir / "other_memory"
+        other_md = other_dir / "sessions" / "same-name.md"
+        other_md.parent.mkdir(parents=True, exist_ok=True)
+        other_md.write_text("unrelated file must survive", encoding="utf-8")
+
+        old_id = self._seed_session("same-name", "target file", age_days=15)
+        self.assertTrue(
+            soft_delete_note(
+                self.db_path, old_id, deleted_by="test", tenant_id="default"
+            )
+        )
+        with mock.patch(
+            "mcp_surface.mcp_common.get_memory_paths",
+            return_value=(self.tmpdir, other_dir, other_dir),
+        ):
+            self.assertTrue(
+                hard_delete_note(self.db_path, old_id, tenant_id="default")
+            )
+
+        self.assertTrue(other_md.exists(), "must not unlink .md in unrelated dir")
+        self.assertFalse((self.memdir / "sessions" / "same-name.md").exists())
+        conn = sqlite3.connect(str(self.db_path))
+        self.assertIsNone(
+            conn.execute("SELECT id FROM memories WHERE id = ?", (old_id,)).fetchone()
+        )
+        conn.close()
+
+    def test_db_lookup_error_fails_closed_preserves_session_file(self):
+        import sqlite3
+        from unittest import mock
+
+        old_id = self._seed_session("locked-session", "keep me safe", age_days=20)
+        with mock.patch(
+            "sqlite3.connect",
+            side_effect=sqlite3.OperationalError("database is locked"),
+        ):
+            rows = tier_migration._lookup_session_db_rows(
+                self.db_path,
+                "sessions/locked-session.md",
+                old_id,
+            )
+            self.assertIsNone(rows)
+            tier_migration.consolidate_consolidated_sessions(
+                self.memdir, dry_run=False, db_path=self.db_path
+            )
+
+        self.assertTrue((self.memdir / "sessions" / "locked-session.md").exists())
+        self.assertFalse((self.memdir / "lessons" / "locked-session.md").exists())
+        conn = sqlite3.connect(str(self.db_path))
+        self.assertIsNotNone(
+            conn.execute("SELECT id FROM memories WHERE id = ?", (old_id,)).fetchone()
+        )
+        conn.close()
+
+    def test_collision_with_pinned_lesson_disambiguates_and_preserves_existing(self):
+        import sqlite3
+        from memory_integrity import find_orphan_files
+        from save.pipeline import save_memory
+
+        pinned_body = "Original pinned lesson content MUST survive."
+        pinned_id = save_memory(
+            pinned_body,
+            category="lessons",
+            title_slug="shared-topic",
+            tags=["keep-tag"],
+            pinned=True,
+            is_global=False,
+            safety_wiring=False,
+            db_path=str(self.db_path),
+            importance=5,
+            tenant_id="default",
+        )
+        self.assertEqual(pinned_id, "lessons/shared-topic")
+
+        session_body = "Session log that happens to share the same slug."
+        old_id = self._seed_session("shared-topic", session_body, age_days=20)
+        session_md = self.memdir / "sessions" / "shared-topic.md"
+        meta, _ = tier_migration.parse_frontmatter(
+            session_md.read_text(encoding="utf-8")
+        )
+        note_date = tier_migration.get_note_date(meta, session_md)
+        expected_slug = f"shared-topic-session-{note_date.strftime('%Y%m%d')}"
+
+        tier_migration.consolidate_consolidated_sessions(
+            self.memdir, dry_run=False, db_path=self.db_path
+        )
+
+        # Pinned lesson preserved untouched on disk and in DB.
+        self.assertTrue((self.memdir / "lessons" / "shared-topic.md").exists())
+        self.assertIn(
+            pinned_body,
+            (self.memdir / "lessons" / "shared-topic.md").read_text(encoding="utf-8"),
+        )
+        self.assertFalse(session_md.exists())
+        self.assertTrue((self.memdir / "lessons" / f"{expected_slug}.md").exists())
+
+        conn = sqlite3.connect(str(self.db_path))
+        pinned_row = conn.execute(
+            "SELECT pinned, content FROM memories WHERE id = 'lessons/shared-topic'"
+        ).fetchone()
+        self.assertIsNotNone(pinned_row)
+        self.assertEqual(pinned_row[0], 1)
+        self.assertIn(pinned_body, pinned_row[1])
+        self.assertIsNone(
+            conn.execute("SELECT id FROM memories WHERE id = ?", (old_id,)).fetchone()
+        )
+        new_row = conn.execute(
+            "SELECT id, source_file, content FROM memories WHERE id = ?",
+            (f"lessons/{expected_slug}",),
+        ).fetchone()
+        self.assertIsNotNone(new_row)
+        self.assertEqual(new_row[1], f"lessons/{expected_slug}.md")
+        self.assertIn(session_body, new_row[2])
+        self.assertEqual(find_orphan_files(conn, self.memdir), [])
+        conn.close()
+
+        # Second collision on the same slug and date increments suffix to -2.
+        old_id_2 = self._seed_session("shared-topic", "Second colliding session.", age_days=20)
+        session_md_2 = self.memdir / "sessions" / "shared-topic.md"
+        meta_2, _ = tier_migration.parse_frontmatter(
+            session_md_2.read_text(encoding="utf-8")
+        )
+        note_date_2 = tier_migration.get_note_date(meta_2, session_md_2)
+        expected_slug_2 = f"shared-topic-session-{note_date_2.strftime('%Y%m%d')}-2"
+        tier_migration.consolidate_consolidated_sessions(
+            self.memdir, dry_run=False, db_path=self.db_path
+        )
+        self.assertTrue((self.memdir / "lessons" / f"{expected_slug_2}.md").exists())
+        conn = sqlite3.connect(str(self.db_path))
+        self.assertIsNone(
+            conn.execute("SELECT id FROM memories WHERE id = ?", (old_id_2,)).fetchone()
+        )
+        self.assertIsNotNone(
+            conn.execute(
+                "SELECT id FROM memories WHERE id = ?",
+                (f"lessons/{expected_slug_2}",),
+            ).fetchone()
+        )
+        self.assertEqual(find_orphan_files(conn, self.memdir), [])
+        conn.close()
+
+    def test_cli_main_passes_memory_db_path(self):
+        import ast
+        import os
+        import sys
+        from unittest import mock
+
+        custom_db = self.tmpdir / "custom_dir" / "custom.db"
+        captured: dict = {}
+
+        def _fake_run(memory_dir, dry_run=False, db_path=None):
+            captured["memory_dir"] = memory_dir
+            captured["dry_run"] = dry_run
+            captured["db_path"] = db_path
+
+        src = Path(tier_migration.__file__).read_text(encoding="utf-8")
+        tree = ast.parse(src, filename=str(tier_migration.__file__))
+        main_nodes = [
+            node
+            for node in tree.body
+            if isinstance(node, ast.If)
+            and isinstance(node.test, ast.Compare)
+            and isinstance(node.test.left, ast.Name)
+            and node.test.left.id == "__name__"
+        ]
+        self.assertEqual(len(main_nodes), 1, "expected one __main__ block")
+        mod = ast.Module(body=main_nodes, type_ignores=[])
+        code = compile(mod, str(tier_migration.__file__), "exec")
+
+        ns = {
+            "__name__": "__main__",
+            "Path": Path,
+            "os": os,
+            "get_memory_paths": tier_migration.get_memory_paths,
+            "run_tier_migration": _fake_run,
+        }
+        with (
+            mock.patch.dict(os.environ, {"MEMORY_DB_PATH": str(custom_db)}),
+            mock.patch.object(
+                sys,
+                "argv",
+                [str(Path(tier_migration.__file__)), "--dry-run", str(self.memdir)],
+            ),
+        ):
+            exec(code, ns)
+
+        self.assertEqual(captured.get("memory_dir"), self.memdir)
+        self.assertTrue(captured.get("dry_run"))
+        self.assertEqual(captured.get("db_path"), custom_db)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

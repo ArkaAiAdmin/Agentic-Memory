@@ -651,15 +651,16 @@ def _purge_fts5_if_no_trigger(conn: AnyConnection, note_id: str) -> None:
         logger.warning("manual FTS5 delete in hard_delete_note(%s): %s", note_id, exc)
 
 
-def _purge_markdown_file(note_id: str) -> None:
+def _purge_markdown_file(note_id: str, memory_dir: Path | None = None) -> None:
     """P0-4 fix: also remove the on-disk .md file. Best-effort — log
     and continue if it fails. Extracted 2026-06-22.
     """
     try:
-        from mcp_surface.mcp_common import get_memory_paths
+        if memory_dir is None:
+            from mcp_surface.mcp_common import get_memory_paths
 
-        paths = get_memory_paths()  # (project_root, local_mem, global_mem)
-        memory_dir = paths[1] if len(paths) > 1 else paths[0] / "memory"
+            paths = get_memory_paths()  # (project_root, local_mem, global_mem)
+            memory_dir = paths[1] if len(paths) > 1 else paths[0] / "memory"
         if memory_dir and "/" in note_id:
             cat, slug = note_id.split("/", 1)
             md_path = Path(memory_dir) / cat / f"{slug}.md"
@@ -796,24 +797,39 @@ def hard_delete_note(db_path, note_id: str, *, tenant_id: str | None = None) -> 
             except _SkipDelete:
                 return False
 
+            effective_tid = tenant_id if tenant_id is not None else resolved_tid
+            from save.cleanup import (
+                cleanup_memory_relations,
+                remove_chunks_and_embeddings_for_note,
+            )
+
+            remove_chunks_and_embeddings_for_note(
+                cast(sqlite3.Connection, conn), note_id, tenant_id=effective_tid
+            )
+            # B-3 fix (2026-06-22 follow-up): delegate the orphan
+            # cleanup to the shared helper BEFORE _remove_from_indices
+            # deletes kg_facts, so remove_kg_relations_for_note captures
+            # affected_entity_ids and prunes fact-derived orphan kg_edges
+            # (and CRDT append rows) with tenant scoping (Rule 14).
+            cleanup_memory_relations(
+                cast(sqlite3.Connection, conn), note_id, tenant_id=effective_tid
+            )
             _cascading_delete_relations(conn, note_id)
             _remove_from_indices(conn, note_id)
-            # B-3 fix (2026-06-22 follow-up): delegate the orphan
-            # cleanup to the shared helper so the saga rollback path
-            # has the same behaviour.  The helper covers kg_facts,
-            # orphan kg_edges, and backlinks — the same set this
-            # function used to handle inline via _purge_orphaned_kg +
-            # the duplicate _cascading_delete_relations.
-            from save.cleanup import cleanup_memory_relations
-
-            cleanup_memory_relations(cast(sqlite3.Connection, conn), note_id)
             _purge_fts5_if_no_trigger(conn, note_id)
-            if tenant_id is not None:
-                conn.execute("DELETE FROM memories WHERE id = ? AND tenant_id = ?", (note_id, tenant_id))
-            else:
-                conn.execute("DELETE FROM memories WHERE id = ? AND tenant_id = ?", (note_id, _resolve_tenant()))
+            conn.execute(
+                "DELETE FROM memories WHERE id = ? AND tenant_id = ?",
+                (note_id, effective_tid),
+            )
             conn.commit()
-            _purge_markdown_file(note_id)
+            _purge_markdown_file(
+                note_id,
+                memory_dir=(
+                    Path(db_path).parent
+                    if db_path and str(db_path) != ":memory:"
+                    else None
+                ),
+            )
             return True
     except ValueError:
         raise

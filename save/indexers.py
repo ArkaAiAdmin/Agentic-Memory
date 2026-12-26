@@ -106,8 +106,12 @@ def _index_colbert(
 def _index_splade(
     conn, note_id: str, content: str, category: str, tags: list, source_file: str
 ):
-    """Index SPLADE sparse vectors for a single memory."""
+    """Index SPLADE sparse vectors for a single memory when enabled."""
     try:
+        from infra._lazy_imports import get_config
+
+        if not getattr(getattr(get_config(), "search", None), "splade_enabled", False):
+            return
         from search.splade_index import index_memory_splade
 
         index_memory_splade(conn, note_id, content)
