@@ -341,7 +341,7 @@ def _resolve_temporal_decay_config() -> tuple[str, bool, float, float]:
         fc_hl = float(cast(Any, raw_fc_hl)) if raw_fc_hl is not None else 30.0
         raw_td_hl = getattr(cfg, "temporal_half_life", 180)
         td_hl = float(cast(Any, raw_td_hl)) if raw_td_hl is not None else 180.0
-        return (str(td_mode), fc_enabled, fc_hl, td_hl)
+        return (str(td_mode or "exponential"), fc_enabled, fc_hl, td_hl)
     except Exception:
         return ("exponential", False, 30.0, 180.0)
 

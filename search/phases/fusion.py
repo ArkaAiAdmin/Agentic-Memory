@@ -168,8 +168,22 @@ def _search_chunks_enhanced(
                 or_rows = db.execute(sql, (fts_query, *t_params, limit)).fetchall()
                 if not and_rows:
                     return or_rows
-                seen = {(r[0], r[1]) for r in and_rows}
-                merged = list(and_rows)
+                if not or_rows:
+                    return and_rows
+                # Take fts.rank strictly from or_rows so two incompatible BM25 scales are never mixed.
+                or_by_key = {(r[0], r[1]): r for r in or_rows}
+                merged: list = []
+                seen: set = set()
+                for row in and_rows:
+                    k = (row[0], row[1])
+                    if k in seen:
+                        continue
+                    or_row = or_by_key.get(k)
+                    if or_row is not None:
+                        seen.add(k)
+                        merged.append(or_row)
+                        if len(merged) >= limit:
+                            return merged
                 for row in or_rows:
                     k = (row[0], row[1])
                     if k not in seen:

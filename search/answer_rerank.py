@@ -210,6 +210,9 @@ def answer_rerank(
         tenant_id: Tenant namespace for strict cache isolation.
         max_candidates: Optional cap on how many top candidates are scored;
             any trailing candidates past the cap are preserved untouched.
+            Requires pre-sorted input and does NOT keep head and tail ``r[6]``
+            scores on a comparable scale; callers that re-sort globally must
+            truncate to ``max_candidates`` or partition head and tail.
 
     Returns:
         Re-ranked list with blended scores.

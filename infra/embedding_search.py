@@ -89,7 +89,7 @@ def clear_vec_cache() -> None:
 
 _UNINDEXED_CHECK_CACHE_MAX = 64
 _unindexed_check_lock = _threading.Lock()
-_unindexed_check_cache: _OrderedDict[tuple, tuple[int, int, tuple, bool]] = _OrderedDict()
+_unindexed_check_cache: _OrderedDict[tuple, tuple[tuple, tuple, bool]] = _OrderedDict()
 
 
 def clear_unindexed_check_cache() -> None:
@@ -121,31 +121,26 @@ def _has_unindexed_memories(
 ) -> bool:
     """Fast check for whether any active memory lacks a row in memory_vec_keys.
 
-    Caches a clean (False) result per connection keyed by (conn_id, db_inode)
-    and validated against (PRAGMA data_version, conn.total_changes, index meta)
-    so same-connection writes, cross-connection commits, index rebuilds, and DB
-    replacements all invalidate immediately while steady-state novel searches
-    skip the 60k ``NOT EXISTS`` scan.
+    Caches per DB keyed by ``(resolved_db, db_inode)`` and validated against
+    the on-disk change signature captured before the read (plus index meta) so
+    same-connection writes, cross-connection commits, rollbacks,
+    ``ProxyConnection`` handles, reopened connections reusing ``id(conn)``,
+    index rebuilds, and DB replacements all invalidate immediately while
+    steady-state novel searches skip the 60k ``NOT EXISTS`` scan.
     """
-    db_inode = _db_inode_for_conn(db, db_path)
+    from infra.db_cache_guard import db_cache_guard_signature
+
     meta_sig = (meta.get("built_at"), meta.get("blob_len"), meta.get("n_vectors"))
-    dv: int | None = None
-    tc: int | None = None
-    if db_inode is not None:
-        try:
-            dv_row = db.execute("PRAGMA data_version").fetchone()
-            dv = int(dv_row[0]) if dv_row is not None else 0
-            tc = int(getattr(db, "total_changes", 0))
-        except Exception:
-            dv = None
-            tc = None
-    cache_key = (id(db), db_inode)
-    if dv is not None and tc is not None and db_inode is not None:
+    guard_before = db_cache_guard_signature(db, db_path)
+    cache_key = None
+    if guard_before is not None:
+        resolved_db, disk_sig, _tc_before = guard_before
+        cache_key = (resolved_db, disk_sig[0])
         with _unindexed_check_lock:
             entry = _unindexed_check_cache.get(cache_key)
-            if entry is not None and entry[0] == dv and entry[1] == tc and entry[2] == meta_sig:
+            if entry is not None and entry[0] == disk_sig and entry[1] == meta_sig:
                 _unindexed_check_cache.move_to_end(cache_key)
-                return entry[3]
+                return entry[2]
     try:
         row = db.execute(
             "SELECT 1 FROM memories m "
@@ -157,12 +152,18 @@ def _has_unindexed_memories(
         has_unindexed = row is not None
     except sqlite3.OperationalError:
         return True
-    if dv is not None and tc is not None and db_inode is not None:
-        with _unindexed_check_lock:
-            _unindexed_check_cache[cache_key] = (dv, tc, meta_sig, has_unindexed)
-            _unindexed_check_cache.move_to_end(cache_key)
-            while len(_unindexed_check_cache) > _UNINDEXED_CHECK_CACHE_MAX:
-                _unindexed_check_cache.popitem(last=False)
+    if cache_key is not None and guard_before is not None:
+        guard_after = db_cache_guard_signature(db, db_path)
+        if (
+            guard_after is not None
+            and guard_after[1] == guard_before[1]
+            and guard_after[2] == guard_before[2]
+        ):
+            with _unindexed_check_lock:
+                _unindexed_check_cache[cache_key] = (guard_before[1], meta_sig, has_unindexed)
+                _unindexed_check_cache.move_to_end(cache_key)
+                while len(_unindexed_check_cache) > _UNINDEXED_CHECK_CACHE_MAX:
+                    _unindexed_check_cache.popitem(last=False)
     return has_unindexed
 
 
@@ -1596,6 +1597,64 @@ class EmbeddingSearch:
     # Vector index (usearch) integration — Sprint 4 / P2 #8
     # ------------------------------------------------------------------
 
+    def _resolve_vec_model_id(self) -> tuple[str, bool]:
+        """Resolve ``(current_model_id, has_known_model_id)`` consistently."""
+        current_model_id = os.environ.get("MEMORY_EMBEDDING_MODEL_ID")
+        if not current_model_id and self.model is not None:
+            current_model_id = (
+                getattr(self.model, "model_id", None)
+                or getattr(self.model, "model_name", None)
+            )
+        if not current_model_id:
+            current_model_id = getattr(self, "_model_id", None)
+        if not current_model_id:
+            try:
+                from infra._lazy_imports import get_config
+
+                cfg_model_id = getattr(get_config(), "embedding_model_id", None)
+                if cfg_model_id:
+                    current_model_id = str(cfg_model_id)
+            except Exception as cfg_exc:
+                logger.debug("_load_vec_index config model_id lookup failed: %s", cfg_exc)
+        if not current_model_id:
+            current_model_id = MODEL_ID
+        has_known_model_id = bool(
+            os.environ.get("MEMORY_EMBEDDING_MODEL_ID")
+            or self.model is not None
+            or getattr(self, "_model_id", None)
+        )
+        return current_model_id, has_known_model_id
+
+    def _drop_vec_index_ver(self, cache_key: str) -> None:
+        with self._index_cache_lock:
+            _ver_map = getattr(self, "_vec_index_ver", None)
+            if _ver_map is not None:
+                _ver_map.pop(cache_key, None)
+
+    def _store_vec_index_ver(
+        self,
+        cache_key: str,
+        guard_before: tuple | None,
+        guard_after: tuple | None,
+    ) -> None:
+        if (
+            guard_before is None
+            or guard_after is None
+            or guard_after[1] != guard_before[1]
+            or guard_after[2] != guard_before[2]
+        ):
+            self._drop_vec_index_ver(cache_key)
+            return
+        with self._index_cache_lock:
+            _ver_map = getattr(self, "_vec_index_ver", None)
+            if _ver_map is None:
+                _ver_map = OrderedDict()
+                self._vec_index_ver = _ver_map
+            _ver_map[cache_key] = guard_before[1]
+            _ver_map.move_to_end(cache_key)
+            while len(_ver_map) > 64:
+                _ver_map.popitem(last=False)
+
     def _load_vec_index(
         self, db_path, db
     ) -> tuple[Any, dict | None] | tuple[None, None]:
@@ -1610,44 +1669,36 @@ class EmbeddingSearch:
         (10K vectors is ~5MB; parsing that per call would erase the
         ANN speedup).
 
-        Cache invalidation: when the singleton row's `built_at` or the
-        BLOB length changes, we know a rebuild happened and we reload.
+        Cache invalidation: validates against the on-disk cross-process change
+        signature captured before any SELECT (plus built_at / blob_len /
+        model_id / dim checks) so writes, rollbacks, ProxyConnection handles,
+        and reopened connections cannot return stale data.
         """
+        from infra.db_cache_guard import db_cache_guard_signature
+
         cache_key = str(db_path)
         _vec_cache_obj = getattr(self, "_vec_index_cache", None)
         if _vec_cache_obj is None:
             return None, None
+        guard_before = db_cache_guard_signature(db, db_path)
         cached_fast = self._index_cache_get(_vec_cache_obj, cache_key)
-        db_inode = _db_inode_for_conn(db, db_path) if cached_fast is not None else None
-        conn_ver_key = (cache_key, id(db), db_inode)
-        dv: int | None = None
-        tc: int | None = None
-        if cached_fast is not None and db_inode is not None:
-            try:
-                dv_row = db.execute("PRAGMA data_version").fetchone()
-                dv = int(dv_row[0]) if dv_row is not None else 0
-                tc = int(getattr(db, "total_changes", 0))
-            except Exception:
-                dv = None
-                tc = None
-            if dv is not None and tc is not None:
-                with self._index_cache_lock:
-                    _ver_map = getattr(self, "_vec_index_ver", None)
-                    _stored_ver = _ver_map.get(conn_ver_key) if _ver_map is not None else None
-                if _stored_ver is not None and _stored_ver == (dv, tc):
-                    _stored_mid = cached_fast[1].get("model_id") or ""
-                    _cur_mid = (
-                        os.environ.get("MEMORY_EMBEDDING_MODEL_ID")
-                        or (
-                            (getattr(self.model, "model_id", None) or getattr(self.model, "model_name", None))
-                            if self.model is not None
-                            else None
-                        )
-                        or getattr(self, "_model_id", None)
-                        or ""
-                    )
-                    if not _cur_mid or not _stored_mid or _stored_mid == _cur_mid:
-                        return cached_fast
+        if cached_fast is not None and guard_before is not None:
+            with self._index_cache_lock:
+                _ver_map = getattr(self, "_vec_index_ver", None)
+                _stored_sig = _ver_map.get(cache_key) if _ver_map is not None else None
+            if _stored_sig is not None and _stored_sig == guard_before[1]:
+                _fast_meta = cached_fast[1]
+                _fast_dim = _fast_meta.get("dim")
+                _fast_mid = _fast_meta.get("model_id") or ""
+                _cur_mid, _has_known_mid = self._resolve_vec_model_id()
+                _dim_ok = self.model is None or _fast_dim == int(self.model.dim)
+                _mid_ok = (
+                    not _has_known_mid
+                    or not _fast_mid
+                    or _fast_mid == _cur_mid
+                )
+                if _dim_ok and _mid_ok:
+                    return cached_fast
         try:
             row = db.execute(
                 "SELECT n_vectors, dim, metric, quantization, connectivity, "
@@ -1656,8 +1707,10 @@ class EmbeddingSearch:
                 "FROM memory_vec_idx WHERE id=1"
             ).fetchone()
         except sqlite3.OperationalError:
+            self._drop_vec_index_ver(cache_key)
             return None, None  # table missing
         if row is None:
+            self._drop_vec_index_ver(cache_key)
             return None, None  # no index built yet
         (
             n_vectors,
@@ -1689,33 +1742,7 @@ class EmbeddingSearch:
         # produce the same built_at; the BLOB length is the tiebreaker.)
         # Also reject the cache when the embedding model changed — the
         # persisted vectors are stale if model_id differs.
-        # Resolve active model_id from env override, loaded model, or config
-        # so model2vec/config deployments do not falsely drift against MODEL_ID.
-        current_model_id = os.environ.get("MEMORY_EMBEDDING_MODEL_ID")
-        if not current_model_id and self.model is not None:
-            current_model_id = (
-                getattr(self.model, "model_id", None)
-                or getattr(self.model, "model_name", None)
-            )
-        if not current_model_id:
-            current_model_id = getattr(self, "_model_id", None)
-        if not current_model_id:
-            try:
-                from infra._lazy_imports import get_config
-
-                cfg_model_id = getattr(get_config(), "embedding_model_id", None)
-                if cfg_model_id:
-                    current_model_id = str(cfg_model_id)
-            except Exception as cfg_exc:
-                logger.debug("_load_vec_index config model_id lookup failed: %s", cfg_exc)
-        if not current_model_id:
-            current_model_id = MODEL_ID
-
-        has_known_model_id = bool(
-            os.environ.get("MEMORY_EMBEDDING_MODEL_ID")
-            or self.model is not None
-            or getattr(self, "_model_id", None)
-        )
+        current_model_id, has_known_model_id = self._resolve_vec_model_id()
         cached = self._index_cache_get(self._vec_index_cache, cache_key)
         if (
             cached is not None
@@ -1723,23 +1750,17 @@ class EmbeddingSearch:
             and cached[1]["blob_len"] == blob_len
             and cached[1].get("model_id") == stored_model_id
             and (not has_known_model_id or not stored_model_id or stored_model_id == current_model_id)
+            and (self.model is None or dim == int(self.model.dim))
         ):
-            if dv is not None and tc is not None and db_inode is not None:
-                with self._index_cache_lock:
-                    _ver_map = getattr(self, "_vec_index_ver", None)
-                    if _ver_map is None:
-                        _ver_map = OrderedDict()
-                        self._vec_index_ver = _ver_map
-                    _ver_map[conn_ver_key] = (dv, tc)
-                    _ver_map.move_to_end(conn_ver_key)
-                    while len(_ver_map) > 64:
-                        _ver_map.popitem(last=False)
+            guard_after = db_cache_guard_signature(db, db_path) if guard_before is not None else None
+            self._store_vec_index_ver(cache_key, guard_before, guard_after)
             return cached
 
         # Model_id drift: embeddings were built with a different model.
         # Invalidate the index so the caller falls back to full scan /
         # rebuild (applies to daemon-propagated _model_id even when model is None).
         if stored_model_id and has_known_model_id and stored_model_id != current_model_id:
+            self._drop_vec_index_ver(cache_key)
             logger.warning(
                 "vec index model_id drift: stored=%r current=%r — index invalidated",
                 stored_model_id,
@@ -1750,6 +1771,7 @@ class EmbeddingSearch:
         # Dim mismatch between persisted index and current model —
         # refuse to use the index. Caller will fall back to full scan.
         if self.model is not None and dim != int(self.model.dim):
+            self._drop_vec_index_ver(cache_key)
             return None, None
 
         # Load the BLOB via immutable content-addressed mmap sidecar when possible.
@@ -1776,31 +1798,13 @@ class EmbeddingSearch:
             # in the bytes, missing usearch, whatever. Caller falls
             # back to full scan; we DO NOT cache the failure so the
             # next call gets a fresh attempt.
+            self._drop_vec_index_ver(cache_key)
             logger.warning("usearch index load failed for %s: %s", db_path, e)
             return None, None
 
         self._index_cache_put(self._vec_index_cache, cache_key, (idx, meta), self._vec_index_cache_max)
-        if db_inode is None:
-            db_inode = _db_inode_for_conn(db, db_path)
-            conn_ver_key = (cache_key, id(db), db_inode)
-        if dv is None and db_inode is not None:
-            try:
-                dv_row = db.execute("PRAGMA data_version").fetchone()
-                dv = int(dv_row[0]) if dv_row is not None else 0
-                tc = int(getattr(db, "total_changes", 0))
-            except Exception:
-                dv = None
-                tc = None
-        if dv is not None and tc is not None and db_inode is not None:
-            with self._index_cache_lock:
-                _ver_map = getattr(self, "_vec_index_ver", None)
-                if _ver_map is None:
-                    _ver_map = OrderedDict()
-                    self._vec_index_ver = _ver_map
-                _ver_map[conn_ver_key] = (dv, tc)
-                _ver_map.move_to_end(conn_ver_key)
-                while len(_ver_map) > 64:
-                    _ver_map.popitem(last=False)
+        guard_after = db_cache_guard_signature(db, db_path) if guard_before is not None else None
+        self._store_vec_index_ver(cache_key, guard_before, guard_after)
         return idx, meta
 
     def _search_via_index(
@@ -2009,8 +2013,9 @@ class EmbeddingSearch:
             try:
                 placeholders = ",".join("?" for _ in miss_mids)
                 for m_id, m_content in db.execute(
-                    f"SELECT id, content FROM memories WHERE id IN ({placeholders})",
-                    miss_mids,
+                    f"SELECT id, content FROM memories "
+                    f"WHERE id IN ({placeholders}) AND deleted_at IS NULL{tenant_filter}",
+                    (*miss_mids, *fetch_tparams),
                 ).fetchall():
                     miss_content[m_id] = m_content
             except sqlite3.OperationalError:
@@ -2096,21 +2101,34 @@ class EmbeddingSearch:
         top_scored = scored[:limit]
         if not top_scored:
             return []
-        top_mids = [mid for _sim, mid in top_scored]
         meta_by_id: dict = {}
-        try:
-            for mid_chunk in _chunked(top_mids, _SQL_IN_CHUNK_SIZE):
-                placeholders = ",".join("?" for _ in mid_chunk)
-                for mid, src, tags_json, preview in db.execute(
-                    f"SELECT id, source_file, tags, substr(content, 1, 200) "
-                    f"FROM memories WHERE id IN ({placeholders}) AND deleted_at IS NULL{tenant_filter}",
-                    (*mid_chunk, *fetch_tparams),
-                ).fetchall():
-                    meta_by_id[mid] = (src, tags_json, preview)
-        except sqlite3.OperationalError:
+
+        def _fetch_meta(mids: list) -> bool:
+            try:
+                for mid_chunk in _chunked(mids, _SQL_IN_CHUNK_SIZE):
+                    placeholders = ",".join("?" for _ in mid_chunk)
+                    for mid, src, tags_json, preview in db.execute(
+                        f"SELECT id, source_file, tags, substr(content, 1, 200) "
+                        f"FROM memories WHERE id IN ({placeholders}) AND deleted_at IS NULL{tenant_filter}",
+                        (*mid_chunk, *fetch_tparams),
+                    ).fetchall():
+                        meta_by_id[mid] = (src, tags_json, preview)
+                return True
+            except sqlite3.OperationalError:
+                return False
+
+        if not _fetch_meta([mid for _sim, mid in top_scored]):
             return []
+        # Backfill from scored[limit:] if any top candidate was concurrently deleted.
+        cursor = limit
+        while len(meta_by_id) < len(top_scored) and cursor < len(scored):
+            needed = len(top_scored) - len(meta_by_id)
+            batch_mids = [mid for _sim, mid in scored[cursor : cursor + max(needed, 16)]]
+            cursor += len(batch_mids)
+            if not _fetch_meta(batch_mids):
+                break
         results = []
-        for sim, mid in top_scored:
+        for sim, mid in scored:
             m_row = meta_by_id.get(mid)
             if m_row is None:
                 continue
@@ -2124,6 +2142,8 @@ class EmbeddingSearch:
                     "preview": preview if preview else "",
                 }
             )
+            if len(results) >= limit:
+                break
         return results
 
     def _search_full_scan(

@@ -23,7 +23,6 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import re
 import sqlite3
 import threading
@@ -40,7 +39,7 @@ logger = logging.getLogger(__name__)
 _SUGGESTION_CACHE_TTL_S = 60.0
 _SUGGESTION_CACHE_MAX = 64
 _suggestion_cache_lock = threading.Lock()
-_suggestion_cache: OrderedDict[tuple, tuple[float, dict[int, tuple[int, int]], list]] = OrderedDict()
+_suggestion_cache: OrderedDict[tuple, tuple[float, tuple, list]] = OrderedDict()
 
 
 def clear_query_parser_caches() -> None:
@@ -49,63 +48,41 @@ def clear_query_parser_caches() -> None:
         _suggestion_cache.clear()
 
 
-def _resolve_db_id(db_path: Any) -> tuple[str, int | None]:
-    p_str = str(db_path)
-    if p_str == ":memory:":
-        return (p_str, None)
-    try:
-        resolved = os.path.realpath(p_str)
-        return (resolved, os.stat(resolved).st_ino)
-    except OSError:
-        return (p_str, None)
-
-
-def _conn_version_token(conn: Any) -> tuple[int, int] | None:
-    """Return (data_version, total_changes) for immediate write invalidation."""
-    try:
-        dv_row = conn.execute("PRAGMA data_version").fetchone()
-        dv = int(dv_row[0]) if dv_row is not None else 0
-        tc = int(getattr(conn, "total_changes", 0))
-        return (dv, tc)
-    except Exception:
-        return None
-
-
-def _suggestion_cache_get(cache_key: tuple, conn: Any) -> list | None:
-    token = _conn_version_token(conn)
-    if token is None:
+def _suggestion_cache_get(cache_key: tuple, disk_sig: tuple | None) -> list | None:
+    if disk_sig is None:
         return None
     now = time.monotonic()
-    conn_key = id(conn)
     with _suggestion_cache_lock:
         entry = _suggestion_cache.get(cache_key)
         if entry is None:
             return None
-        ts, conn_tokens, value = entry
+        ts, stored_sig, value = entry
         if (now - ts) > _SUGGESTION_CACHE_TTL_S:
             _suggestion_cache.pop(cache_key, None)
             return None
-        stored = conn_tokens.get(conn_key)
-        if stored is not None and stored == token:
+        if stored_sig == disk_sig:
             _suggestion_cache.move_to_end(cache_key)
-            return list(value)
+            return [dict(r) for r in value]
         return None
 
 
-def _suggestion_cache_put(cache_key: tuple, conn: Any, value: list) -> None:
-    token = _conn_version_token(conn)
-    if token is None:
+def _suggestion_cache_put(
+    cache_key: tuple,
+    guard_before: tuple | None,
+    guard_after: tuple | None,
+    value: list,
+) -> None:
+    if (
+        guard_before is None
+        or guard_after is None
+        or guard_after[1] != guard_before[1]
+        or guard_after[2] != guard_before[2]
+    ):
         return
     now = time.monotonic()
-    conn_key = id(conn)
+    stored_rows = [dict(r) for r in value]
     with _suggestion_cache_lock:
-        existing = _suggestion_cache.get(cache_key)
-        if existing is not None and (now - existing[0]) <= _SUGGESTION_CACHE_TTL_S:
-            # Refresh token map only if writer didn't change it; safer to replace
-            conn_tokens = {conn_key: token}
-        else:
-            conn_tokens = {conn_key: token}
-        _suggestion_cache[cache_key] = (now, conn_tokens, list(value))
+        _suggestion_cache[cache_key] = (now, guard_before[1], stored_rows)
         _suggestion_cache.move_to_end(cache_key)
         while len(_suggestion_cache) > _SUGGESTION_CACHE_MAX:
             _suggestion_cache.popitem(last=False)
@@ -1183,14 +1160,20 @@ def _top_recent_tags(db_path, limit: int = 5, tenant_id: str = "default") -> lis
         return []
     try:
         from infra.db import get_include_global
+        from infra.db_cache_guard import db_cache_guard_signature, resolve_effective_tenant
 
-        resolved_db, db_inode = _resolve_db_id(db_path)
-        cache_key = ("tags", resolved_db, db_inode, tenant_id, bool(get_include_global()), int(limit))
+        inc_global = bool(get_include_global())
         conn = connection_pool.get(str(db_path), tenant_id=tenant_id)
         try:
-            cached = _suggestion_cache_get(cache_key, conn)
-            if cached is not None:
-                return cached
+            eff_tenant = resolve_effective_tenant(conn, tenant_id)
+            guard_before = db_cache_guard_signature(conn, db_path)
+            cache_key = None
+            if guard_before is not None:
+                resolved_db, disk_sig, _tc = guard_before
+                cache_key = ("tags", resolved_db, disk_sig[0], eff_tenant, inc_global, int(limit))
+                cached = _suggestion_cache_get(cache_key, disk_sig)
+                if cached is not None:
+                    return cached
             rows = conn.execute(
                 """
                 SELECT tags, MAX(observed_at) as latest
@@ -1202,8 +1185,10 @@ def _top_recent_tags(db_path, limit: int = 5, tenant_id: str = "default") -> lis
             """,
                 (limit,),
             ).fetchall()
+            guard_after = db_cache_guard_signature(conn, db_path) if guard_before is not None else None
             out = [{"tag": r[0], "latest_observed_at": r[1] if len(r) > 1 else ""} for r in rows]
-            _suggestion_cache_put(cache_key, conn, out)
+            if cache_key is not None:
+                _suggestion_cache_put(cache_key, guard_before, guard_after, out)
             return out
         finally:
             safe_close_db(conn)
@@ -1244,23 +1229,38 @@ def _top_recent_source_files(db_path, limit: int = 5, tenant_id: str = "default"
         return []
     try:
         from infra.db import get_include_global
+        from infra.db_cache_guard import db_cache_guard_signature, resolve_effective_tenant
 
-        resolved_db, db_inode = _resolve_db_id(db_path)
-        cache_key = ("source_files", resolved_db, db_inode, tenant_id, bool(get_include_global()), int(limit))
+        inc_global = bool(get_include_global())
         conn = connection_pool.get(str(db_path), tenant_id=tenant_id)
         try:
-            cached = _suggestion_cache_get(cache_key, conn)
-            if cached is not None:
-                return cached
+            eff_tenant = resolve_effective_tenant(conn, tenant_id)
+            guard_before = db_cache_guard_signature(conn, db_path)
+            cache_key = None
+            if guard_before is not None:
+                resolved_db, disk_sig, _tc = guard_before
+                cache_key = (
+                    "source_files",
+                    resolved_db,
+                    disk_sig[0],
+                    eff_tenant,
+                    inc_global,
+                    int(limit),
+                )
+                cached = _suggestion_cache_get(cache_key, disk_sig)
+                if cached is not None:
+                    return cached
             rows = conn.execute(
                 "\n                SELECT source_file, COUNT(*) as cnt, MAX(observed_at) as latest\n                FROM tenant_memories\n                GROUP BY source_file\n                ORDER BY latest DESC\n                LIMIT ?\n            ",
                 (limit,),
             ).fetchall()
+            guard_after = db_cache_guard_signature(conn, db_path) if guard_before is not None else None
             out = [
                 {"source_file": r[0], "count": r[1], "latest_observed_at": r[2]}
                 for r in rows
             ]
-            _suggestion_cache_put(cache_key, conn, out)
+            if cache_key is not None:
+                _suggestion_cache_put(cache_key, guard_before, guard_after, out)
             return out
         finally:
             safe_close_db(conn)
@@ -1529,14 +1529,17 @@ def _extract_inference_entity(query: str) -> tuple[str | None, list[str]]:
     return entity, concept_words
 
 
-_EXPLICIT_FTS_OP_RE = re.compile(r"\b(?:OR|NOT|NEAR)\b|(?:^|\s)-\S")
+_EXPLICIT_FTS_OP_RE = re.compile(r"\b(?:OR|NOT|NEAR)\b|(?:^|[\s(])-\S|[:*^()\[\]{}]")
+_SIMPLE_FTS_WORD_RE = re.compile(r"^\w+$", flags=re.UNICODE)
 
 
 def _build_and_fts_query(raw_query: str) -> str | None:
     """Build a selective AND-only FTS5 probe for unquoted multi-term queries.
 
     Returns ``None`` when the query contains quoted phrases, explicit boolean
-    operators (``OR``/``NOT``/``NEAR``/``-term``), or fewer than 2 content terms.
+    or FTS5 syntax operators (``OR``/``NOT``/``NEAR``/``-term``/``[:*^()\\[\\]{}]``),
+    or fewer than 2 content terms. Non-word tokens (containing ``.``, ``@``,
+    ``#``, ``+``, ``-``) are phrase-quoted so FTS5 never raises a syntax error.
     Callers run this probe first and fall back to the broad OR ``fts_query``
     when the AND probe returns fewer hits than required.
     """
@@ -1560,7 +1563,10 @@ def _build_and_fts_query(raw_query: str) -> str | None:
         if wl in _STOP_WORDS or wl in seen:
             continue
         seen.add(wl)
-        content_terms.append(_escape_fts_query(clean_w))
+        if _SIMPLE_FTS_WORD_RE.match(clean_w):
+            content_terms.append(_escape_fts_query(clean_w))
+        else:
+            content_terms.append(_escape_phrase(clean_w))
     if len(content_terms) < 2:
         return None
     return " AND ".join(content_terms)

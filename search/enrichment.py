@@ -23,7 +23,6 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-import os
 import re
 import threading
 import time
@@ -37,34 +36,13 @@ _enrichment_maps_local = threading.local()
 _ENRICH_MAP_TTL_S = 60.0
 _ENRICH_MAP_CACHE_MAX = 64
 _enrich_map_cache_lock = threading.Lock()
-_enrich_map_cache: OrderedDict[tuple, tuple[float, dict[int, tuple[int, int]], Any]] = OrderedDict()
+_enrich_map_cache: OrderedDict[tuple, tuple[float, tuple, Any]] = OrderedDict()
 
 
 def clear_enrichment_caches() -> None:
     """Clear bounded TTL caches for concept and centrality maps."""
     with _enrich_map_cache_lock:
         _enrich_map_cache.clear()
-
-
-def _enrich_db_id(db_path: Any) -> tuple[str, int | None]:
-    p_str = str(db_path)
-    if p_str == ":memory:":
-        return (p_str, None)
-    try:
-        resolved = os.path.realpath(p_str)
-        return (resolved, os.stat(resolved).st_ino)
-    except OSError:
-        return (p_str, None)
-
-
-def _enrich_conn_token(conn: Any) -> tuple[int, int] | None:
-    try:
-        dv_row = conn.execute("PRAGMA data_version").fetchone()
-        dv = int(dv_row[0]) if dv_row is not None else 0
-        tc = int(getattr(conn, "total_changes", 0))
-        return (dv, tc)
-    except Exception:
-        return None
 
 # -- Imported from search.scoring to avoid duplication --------------------
 from search.scoring import _CONCEPT_BOOST, _CENTRALITY_BOOST_FACTOR
@@ -230,30 +208,39 @@ def _load_concept_map(db_path: Any, tenant_id: Optional[str] = None) -> dict[str
     """Return ``{concept_note_id: set(entity_id)}`` for concept notes.
 
     Uses a bounded in-process TTL cache keyed by
-    ``(resolved_db, db_inode, tenant_id)`` and validated against
-    ``(PRAGMA data_version, conn.total_changes)`` so writes invalidate
-    immediately.
+    ``("concepts", resolved_db, db_inode, effective_tenant, include_global)``
+    and validated against the on-disk change signature captured before the read
+    so writes, rollbacks, ``ProxyConnection`` handles, and reopened connections
+    cannot return stale data while concurrent threads share one entry.
     """
     from infra._lazy_imports import connection_pool
+    from infra.db import get_include_global
+    from infra.db_cache_guard import db_cache_guard_signature, resolve_effective_tenant
 
-    resolved_db, db_inode = _enrich_db_id(db_path)
-    cache_key = ("concepts", resolved_db, db_inode, tenant_id)
+    inc_global = bool(get_include_global())
     db = connection_pool.get(str(db_path), timeout=5.0, tenant_id=tenant_id)
+    guard_before = None
+    guard_after = None
+    cache_key = None
     try:
-        token = _enrich_conn_token(db)
-        conn_key = id(db)
-        if token is not None and db_inode is not None:
+        eff_tenant = resolve_effective_tenant(db, tenant_id)
+        guard_before = db_cache_guard_signature(db, db_path)
+        if guard_before is not None:
+            resolved_db, disk_sig, _tc_before = guard_before
+            cache_key = ("concepts", resolved_db, disk_sig[0], eff_tenant, inc_global)
             now = time.monotonic()
             with _enrich_map_cache_lock:
                 entry = _enrich_map_cache.get(cache_key)
-                if entry is not None and (now - entry[0]) <= _ENRICH_MAP_TTL_S:
-                    stored = entry[1].get(conn_key)
-                    if stored is not None and stored == token:
+                if entry is not None:
+                    if (now - entry[0]) > _ENRICH_MAP_TTL_S:
+                        _enrich_map_cache.pop(cache_key, None)
+                    elif entry[1] == disk_sig:
                         _enrich_map_cache.move_to_end(cache_key)
-                        return entry[2]
+                        return {k: set(v) for k, v in entry[2].items()}
         rows = db.execute(
             "SELECT id, metadata FROM memories WHERE category = 'concepts' AND deleted_at IS NULL"
         ).fetchall()
+        guard_after = db_cache_guard_signature(db, db_path) if guard_before is not None else None
     finally:
         try:
             connection_pool.put(db)
@@ -270,9 +257,16 @@ def _load_concept_map(db_path: Any, tenant_id: Optional[str] = None) -> dict[str
             }
         except Exception:
             continue
-    if token is not None and db_inode is not None:
+    if (
+        cache_key is not None
+        and guard_before is not None
+        and guard_after is not None
+        and guard_after[1] == guard_before[1]
+        and guard_after[2] == guard_before[2]
+    ):
+        stored_copy = {k: set(v) for k, v in concept_entities.items()}
         with _enrich_map_cache_lock:
-            _enrich_map_cache[cache_key] = (time.monotonic(), {conn_key: token}, concept_entities)
+            _enrich_map_cache[cache_key] = (time.monotonic(), guard_before[1], stored_copy)
             _enrich_map_cache.move_to_end(cache_key)
             while len(_enrich_map_cache) > _ENRICH_MAP_CACHE_MAX:
                 _enrich_map_cache.popitem(last=False)
@@ -282,34 +276,48 @@ def _load_concept_map(db_path: Any, tenant_id: Optional[str] = None) -> dict[str
 def _load_centrality_map(db_path: Any, tenant_id: Optional[str] = None) -> dict[int, float]:
     """Return ``{entity_id: betweenness}`` for entities with centrality."""
     from infra._lazy_imports import connection_pool
+    from infra.db import get_include_global
+    from infra.db_cache_guard import db_cache_guard_signature, resolve_effective_tenant
 
-    resolved_db, db_inode = _enrich_db_id(db_path)
-    cache_key = ("centrality", resolved_db, db_inode, tenant_id)
+    inc_global = bool(get_include_global())
     db = connection_pool.get(str(db_path), timeout=5.0, tenant_id=tenant_id)
+    guard_before = None
+    guard_after = None
+    cache_key = None
     try:
-        token = _enrich_conn_token(db)
-        conn_key = id(db)
-        if token is not None and db_inode is not None:
+        eff_tenant = resolve_effective_tenant(db, tenant_id)
+        guard_before = db_cache_guard_signature(db, db_path)
+        if guard_before is not None:
+            resolved_db, disk_sig, _tc_before = guard_before
+            cache_key = ("centrality", resolved_db, disk_sig[0], eff_tenant, inc_global)
             now = time.monotonic()
             with _enrich_map_cache_lock:
                 entry = _enrich_map_cache.get(cache_key)
-                if entry is not None and (now - entry[0]) <= _ENRICH_MAP_TTL_S:
-                    stored = entry[1].get(conn_key)
-                    if stored is not None and stored == token:
+                if entry is not None:
+                    if (now - entry[0]) > _ENRICH_MAP_TTL_S:
+                        _enrich_map_cache.pop(cache_key, None)
+                    elif entry[1] == disk_sig:
                         _enrich_map_cache.move_to_end(cache_key)
-                        return entry[2]
+                        return dict(entry[2])
         rows = db.execute(
             "SELECT id, betweenness FROM kg_entities WHERE betweenness IS NOT NULL"
         ).fetchall()
+        guard_after = db_cache_guard_signature(db, db_path) if guard_before is not None else None
     finally:
         try:
             connection_pool.put(db)
         except Exception:
             pass
     out = {int(eid): float(score) for eid, score in rows}
-    if token is not None and db_inode is not None:
+    if (
+        cache_key is not None
+        and guard_before is not None
+        and guard_after is not None
+        and guard_after[1] == guard_before[1]
+        and guard_after[2] == guard_before[2]
+    ):
         with _enrich_map_cache_lock:
-            _enrich_map_cache[cache_key] = (time.monotonic(), {conn_key: token}, out)
+            _enrich_map_cache[cache_key] = (time.monotonic(), guard_before[1], dict(out))
             _enrich_map_cache.move_to_end(cache_key)
             while len(_enrich_map_cache) > _ENRICH_MAP_CACHE_MAX:
                 _enrich_map_cache.popitem(last=False)

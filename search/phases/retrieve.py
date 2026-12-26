@@ -54,8 +54,22 @@ def _exec_fts_with_and_fallback(
     or_rows = db.execute(sql, (fts_query, *rest_params, fetch_limit)).fetchall()
     if not and_rows:
         return or_rows
-    seen = {r[dedup_key_idx] for r in and_rows}
-    merged = list(and_rows)
+    if not or_rows:
+        return and_rows
+    # Take fts.rank strictly from or_rows so two incompatible BM25 scales are never mixed.
+    or_by_key = {r[dedup_key_idx]: r for r in or_rows}
+    merged: list = []
+    seen: set = set()
+    for row in and_rows:
+        k = row[dedup_key_idx]
+        if k in seen:
+            continue
+        or_row = or_by_key.get(k)
+        if or_row is not None:
+            seen.add(k)
+            merged.append(or_row)
+            if len(merged) >= fetch_limit:
+                return merged
     for row in or_rows:
         k = row[dedup_key_idx]
         if k not in seen:
@@ -122,13 +136,14 @@ def _fts_search(
         f"      ORDER BY {_order}\n"
         "      LIMIT ?"
     )
+    _eff_and_query = None if recency_order else and_fts_query
     res = _exec_fts_with_and_fallback(
         db,
         _sql,
         fts_query,
         _rest_params,
         _fetch_limit,
-        and_fts_query=and_fts_query,
+        and_fts_query=_eff_and_query,
         min_and_hits=_eff_min_hits,
     )
     if not res and tag_filter_sql:
@@ -150,7 +165,7 @@ def _fts_search(
             fts_query,
             _rest_fallback,
             _fetch_limit,
-            and_fts_query=and_fts_query,
+            and_fts_query=_eff_and_query,
             min_and_hits=_eff_min_hits,
         )
     return res
