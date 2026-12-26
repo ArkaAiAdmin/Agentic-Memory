@@ -21,6 +21,11 @@ from pathlib import Path
 from typing import Any
 
 REPO = Path(__file__).resolve().parent.parent
+if str(REPO) not in sys.path:
+    sys.path.insert(0, str(REPO))
+
+from scripts._repo_walk import iter_repo_files  # noqa: E402
+
 AGENTS_MD = REPO / "AGENTS.md"
 
 MARKER_START = "<!--AUTO-GEN:START"
@@ -92,14 +97,14 @@ def _count_hooks() -> int:
     return len([f for f in hooks_dir.glob("*.py") if not f.stem.startswith("_")])
 
 
-def get_meta_for_json() -> dict[str, Any]:
+def get_meta_for_json(gather_data: dict[str, Any] | None = None) -> dict[str, Any]:
     """Return a flat, _meta.json-compatible dict from the single canonical live-code gatherer.
 
     This is the ONLY entry point for live meta collection. Other scripts
     (gen_doc_meta.py, verify_doc_meta.py) must import this — never
     re-implement their own collection logic.
     """
-    data = gather()
+    data = gather() if gather_data is None else gather_data
     tc = data["tool_counts"]
     return {
         "schema_version": data["schema_version"],
@@ -232,7 +237,7 @@ _EXCLUDE_DIRS = {
 def _compute_test_loc() -> int:
     """Approximate test LOC by summing all Python files under eval/."""
     total = 0
-    for f in (REPO / "eval").rglob("*.py"):
+    for f in iter_repo_files(REPO / "eval", suffix=".py"):
         try:
             total += f.read_text(encoding="utf-8", errors="replace").count("\n")
         except OSError:
@@ -247,12 +252,12 @@ def _compute_production_loc() -> int:
     caches, and tooling/SDK dirs so the number tracks real source code.
     """
     total = 0
-    for f in REPO.rglob("*.py"):
-        rel = f.relative_to(REPO)
-        if any(part in _EXCLUDE_DIRS for part in rel.parts):
-            continue
-        if any(part.startswith(".") for part in rel.parts):
-            continue
+    for f in iter_repo_files(
+        REPO,
+        suffix=".py",
+        extra_skip_dirs=_EXCLUDE_DIRS,
+        skip_hidden=True,
+    ):
         try:
             total += f.read_text(encoding="utf-8", errors="replace").count("\n")
         except OSError:
@@ -352,15 +357,20 @@ def _update_markers(text: str, data: dict[str, Any]) -> str:
 # ---------------------------------------------------------------------------
 
 
-def main() -> None:
-    dry_run = "--dry-run" in sys.argv
+def main(
+    argv: list[str] | None = None,
+    *,
+    gather_data: dict[str, Any] | None = None,
+) -> int:
+    args = sys.argv[1:] if argv is None else argv
+    dry_run = "--dry-run" in args
 
-    data = gather()
+    data = gather() if gather_data is None else gather_data
     text = AGENTS_MD.read_text(encoding="utf-8")
 
     if "<!--AUTO-GEN:START" not in text:
         print("No AUTO-GEN markers found in AGENTS.md. Add markers before running.")
-        sys.exit(1)
+        return 1
 
     updated = _update_markers(text, data)
 
@@ -371,7 +381,7 @@ def main() -> None:
             if o != n:
                 print(f"  line {i}: {repr(o)}")
                 print(f"     -> {repr(n)}")
-        return
+        return 0
 
     if updated != text:
         AGENTS_MD.write_text(updated, encoding="utf-8")
@@ -383,7 +393,8 @@ def main() -> None:
     ts_path = REPO / "docs" / "_auto_gen_timestamps.json"
     ts = data.get("auto_gen_section_timestamps", {})
     ts_path.write_text(json.dumps(ts, indent=2) + "\n", encoding="utf-8")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

@@ -18,8 +18,12 @@ import re
 import sys
 from pathlib import Path
 
+REPO_ROOT = Path(__file__).resolve().parent.parent
 # scripts/ runs from repo root for imports to work
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from scripts._repo_walk import iter_repo_files  # noqa: E402
 
 # ---------------------------------------------------------------------------
 # Counters
@@ -30,7 +34,7 @@ def count_search_phases() -> tuple[int, list[str], list[str]]:
 
     Source: orchestrator.py docstring (the canonical hybrid pipeline).
     """
-    path = Path("search/orchestrator.py")
+    path = REPO_ROOT / "search" / "orchestrator.py"
     content = path.read_text()
 
     # Parse docstring header: """N-phase hybrid search orchestrator...
@@ -70,14 +74,14 @@ def count_tools() -> dict[str, int]:
 
 
 def _count_agentic_memory_files() -> int:
-    pkg = Path("agentic_memory")
-    return len(list(pkg.rglob("*.py"))) if pkg.is_dir() else 0
+    pkg = REPO_ROOT / "agentic_memory"
+    return len(iter_repo_files(pkg, suffix=".py")) if pkg.is_dir() else 0
 
 
 def _count_cli_scripts() -> int:
     import tomllib
 
-    pyproject = Path("pyproject.toml")
+    pyproject = REPO_ROOT / "pyproject.toml"
     if not pyproject.is_file():
         return 0
     data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
@@ -92,32 +96,33 @@ def count_schema_version() -> int:
 
 def count_migrations() -> int:
     """Count numbered migration pairs (each must have a .down.sql)."""
-    return len(list(Path("migrations").glob("*.down.sql")))
+    return len(list((REPO_ROOT / "migrations").glob("*.down.sql")))
 
 
 def count_cron_scripts() -> int:
     """Count scheduled cron jobs from the JOBS registry, not raw files."""
-    jobs_mod = Path("cron/jobs.py")
+    cron_dir = REPO_ROOT / "cron"
+    jobs_mod = cron_dir / "jobs.py"
     if not jobs_mod.is_file():
-        return len(list(Path("cron").glob("cron_*.py")))
+        return len(list(cron_dir.glob("cron_*.py")))
     import importlib.util as _ilu
     spec = _ilu.spec_from_file_location("_cron_jobs_count", str(jobs_mod))
     if spec is None or spec.loader is None:
-        return len(list(Path("cron").glob("cron_*.py")))
+        return len(list(cron_dir.glob("cron_*.py")))
     mod = _ilu.module_from_spec(spec)
     try:
         spec.loader.exec_module(mod)
     except Exception:
-        return len(list(Path("cron").glob("cron_*.py")))
+        return len(list(cron_dir.glob("cron_*.py")))
     jobs = getattr(mod, "JOBS", None)
     if isinstance(jobs, (dict, list, tuple)):
         return len(jobs)
-    return len(list(Path("cron").glob("cron_*.py")))
+    return len(list(cron_dir.glob("cron_*.py")))
 
 
 def count_hooks() -> int:
     return len([
-        f for f in Path("hooks").glob("*.py")
+        f for f in (REPO_ROOT / "hooks").glob("*.py")
         if not f.stem.startswith("_")
     ])
 
@@ -376,7 +381,7 @@ def _numbered_list(names: list[str]) -> str:
 
 
 def _module_count() -> int:
-    py_files = list(Path(".").glob("*.py"))
+    py_files = list(REPO_ROOT.glob("*.py"))
     return len([f for f in py_files if f.name not in {
         # exclude obvious build/test artifacts
         # (keep it simple: count all .py at repo root)
@@ -387,11 +392,12 @@ def _module_count() -> int:
 # CLI
 # ---------------------------------------------------------------------------
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    args = sys.argv[1:] if argv is None else argv
     doc = generate_doc()
-    target = Path("docs/architecture.md")
+    target = REPO_ROOT / "docs" / "architecture.md"
 
-    if "--check" in sys.argv:
+    if "--check" in args:
         existing = target.read_text() if target.exists() else ""
         if existing.strip() == doc.strip():
             print("✅ docs/architecture.md is in sync with live code.")

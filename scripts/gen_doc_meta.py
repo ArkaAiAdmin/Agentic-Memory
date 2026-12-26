@@ -15,17 +15,19 @@ from __future__ import annotations
 import argparse
 import copy
 import json
-import re
-import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(REPO_ROOT / "infra"))
-sys.path.insert(0, str(REPO_ROOT / "scripts"))
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+for _p in (str(REPO_ROOT / "scripts"), str(REPO_ROOT / "infra")):
+    if _p not in sys.path:
+        sys.path.append(_p)
 
 from agents_md_generator import get_meta_for_json  # sole source of truth
+from scripts._repo_walk import get_pytest_test_count  # noqa: E402
 from verify_doc_meta import _parse_iso_date
 
 META_PATH = REPO_ROOT / "docs" / "_meta.json"
@@ -82,25 +84,10 @@ def _build_num_total_tools_note(meta: dict) -> str:
     return PROVENANCE_BLOCK["num_total_tools_note"]
 
 
-def _collect_pytest_count() -> int | None:
-    """Return total collected pytest tests under eval/, or None if unavailable."""
-    try:
-        result = subprocess.run(
-            [sys.executable, "-m", "pytest", "eval/", "--collect-only", "-q"],
-            capture_output=True,
-            text=True,
-            cwd=REPO_ROOT,
-            timeout=120,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return None
-    if result.returncode != 0:
-        return None
-    for stream in (result.stdout, result.stderr):
-        m = re.search(r"(\d+)\s+tests?\s+collected", stream)
-        if m:
-            return int(m.group(1))
-    return None
+def _collect_pytest_count(no_cache: bool = False) -> int | None:
+    """Return total collected pytest tests under eval/ using fail-closed SHA-256 cache."""
+    count, _err = get_pytest_test_count(REPO_ROOT, no_cache=no_cache)
+    return count
 
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -119,15 +106,38 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Target _meta.json path (defaults to docs/_meta.json).",
     )
+    parser.add_argument(
+        "--no-cache",
+        action="store_true",
+        default=False,
+        help="Bypass the SHA-256 eval test-count cache.",
+    )
     return parser.parse_args(argv)
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(
+    argv: list[str] | None = None,
+    *,
+    gather_data: dict | None = None,
+    test_count_override: int | None = None,
+    test_count_result: tuple[int | None, str] | None = None,
+) -> int:
     args = _parse_args(argv)
     meta_path = args.meta_path if args.meta_path is not None else META_PATH
 
-    live = get_meta_for_json()
-    collected = _collect_pytest_count()
+    live = (
+        get_meta_for_json()
+        if gather_data is None
+        else get_meta_for_json(gather_data=gather_data)
+    )
+    if test_count_result is not None:
+        collected, _err = test_count_result
+    elif test_count_override is not None:
+        collected = test_count_override
+    elif args.no_cache:
+        collected = _collect_pytest_count(no_cache=True)
+    else:
+        collected = _collect_pytest_count()
     if collected is not None:
         live["num_tests"] = collected
 

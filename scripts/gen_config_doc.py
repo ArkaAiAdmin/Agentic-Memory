@@ -17,6 +17,23 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
 
+
+def _canonical_repo_root() -> Path:
+    """Resolve the main repository root when running inside a linked git worktree."""
+    dot_git = ROOT / ".git"
+    if dot_git.is_file():
+        try:
+            first_line = dot_git.read_text(encoding="utf-8").splitlines()[0].strip()
+        except (OSError, IndexError):
+            return ROOT
+        if first_line.startswith("gitdir:"):
+            gitdir = Path(first_line.split(":", 1)[1].strip())
+            if not gitdir.is_absolute():
+                gitdir = (ROOT / gitdir).resolve()
+            if gitdir.parent.name == "worktrees" and gitdir.parent.parent.name == ".git":
+                return gitdir.parent.parent.parent.resolve()
+    return ROOT
+
 from _docgen_markers import assemble, extract_manual  # noqa: E402
 
 
@@ -404,8 +421,9 @@ def generate_doc() -> str:
                 body_parts.append(f"## {sec_title}\n\n{table}\n")
 
     # TOML config section
+    display_toml_path = _canonical_repo_root() / "memory.toml"
     body_parts.append("## memory.toml\n\n")
-    body_parts.append(f"Located at `{toml_path}`:\n\n")
+    body_parts.append(f"Located at `{display_toml_path}`:\n\n")
     body_parts.append("```toml\n")
     body_parts.append(toml_path.read_text(encoding="utf-8"))
     if not toml_path.read_text(encoding="utf-8").endswith("\n"):

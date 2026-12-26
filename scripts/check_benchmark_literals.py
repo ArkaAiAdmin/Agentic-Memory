@@ -16,6 +16,12 @@ import re
 import sys
 from pathlib import Path
 
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from scripts._repo_walk import iter_repo_files
+
 _SKIP_DIRS = frozenset(
     {
         ".git",
@@ -80,15 +86,11 @@ _SELF_NAME = "check_benchmark_literals.py"
 
 
 def _iter_python_files(root: Path) -> list[Path]:
-    files: list[Path] = []
-    for path in sorted(root.rglob("*.py")):
-        if path.name == _SELF_NAME:
-            continue
-        rel_parts = path.relative_to(root).parts
-        if any(part in _SKIP_DIRS for part in rel_parts):
-            continue
-        files.append(path)
-    return files
+    return [
+        path
+        for path in iter_repo_files(root, suffix=".py", extra_skip_dirs=_SKIP_DIRS)
+        if path.name != _SELF_NAME
+    ]
 
 
 def scan_paths(paths: list[Path], base_dir: Path | None = None) -> list[str]:

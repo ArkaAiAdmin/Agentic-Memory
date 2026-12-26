@@ -16,6 +16,11 @@ from pathlib import Path
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from scripts._repo_walk import get_pytest_test_count  # noqa: E402
+
 META_PATH = REPO_ROOT / "docs" / "_meta.json"
 _ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
@@ -35,31 +40,13 @@ def _parse_iso_date(value: Any) -> date | None:
         return None
 
 
-def _get_pytest_test_count() -> tuple[int | None, str]:
-    """Collect test count via pytest --collect-only.
+def _get_pytest_test_count(no_cache: bool = False) -> tuple[int | None, str]:
+    """Collect test count via pytest --collect-only with fail-closed SHA-256 cache.
 
     Returns ``(count, diagnostic_output)``. On non-zero exit or unparseable
     output, returns ``(None, diagnostic_output)`` so callers fail closed.
     """
-    result = subprocess.run(
-        [sys.executable, "-m", "pytest", "eval/", "--collect-only", "-q"],
-        capture_output=True,
-        text=True,
-        cwd=REPO_ROOT,
-        timeout=120,
-    )
-    combined = "\n".join(
-        part for part in (result.stderr.strip(), result.stdout.strip()) if part
-    )
-    if result.returncode != 0:
-        return None, combined or f"pytest exited with code {result.returncode}"
-    for stream in (result.stderr, result.stdout):
-        for line in reversed(stream.strip().splitlines()):
-            # e.g. "6051 tests collected in 5.28s" or "1 test collected in 0.1s"
-            m = re.match(r"(\d+)\s+tests?\s+collected", line.strip())
-            if m:
-                return int(m.group(1)), ""
-    return None, combined or "pytest output did not report a collected test count"
+    return get_pytest_test_count(REPO_ROOT, no_cache=no_cache)
 
 
 def _count_lines(pattern: list[str]) -> int:
@@ -85,20 +72,38 @@ def _count_files(glob_pattern: str) -> int:
     return len(list(REPO_ROOT.glob(glob_pattern)))
 
 
-def _get_live_values() -> tuple[dict[str, Any], dict[str, str]]:
+def _get_live_values(
+    *,
+    gather_data: dict[str, Any] | None = None,
+    no_cache: bool = False,
+    test_count_result: tuple[int | None, str] | None = None,
+) -> tuple[dict[str, Any], dict[str, str]]:
     """Extract live values from the single canonical gatherer (agents_md_generator).
 
     Returns ``(live_values, errors_by_field)``.
     """
     errors: dict[str, str] = {}
-    sys.path.insert(0, str(REPO_ROOT / "infra"))
+    if str(REPO_ROOT / "infra") not in sys.path:
+        sys.path.insert(0, str(REPO_ROOT / "infra"))
     try:
         from agents_md_generator import get_meta_for_json  # type: ignore[import-untyped]
-        live = get_meta_for_json()
+        live = (
+            get_meta_for_json()
+            if gather_data is None
+            else get_meta_for_json(gather_data=gather_data)
+        )
     except ImportError:
-        return _get_live_values_fallback()
+        return _get_live_values_fallback(
+            no_cache=no_cache,
+            test_count_result=test_count_result,
+        )
     if live.get("num_tests") is None:
-        collected, err = _get_pytest_test_count()
+        if test_count_result is not None:
+            collected, err = test_count_result
+        elif no_cache:
+            collected, err = _get_pytest_test_count(no_cache=True)
+        else:
+            collected, err = _get_pytest_test_count()
         if collected is not None:
             live["num_tests"] = collected
         else:
@@ -106,7 +111,11 @@ def _get_live_values() -> tuple[dict[str, Any], dict[str, str]]:
     return live, errors
 
 
-def _get_live_values_fallback() -> tuple[dict[str, Any], dict[str, str]]:
+def _get_live_values_fallback(
+    *,
+    no_cache: bool = False,
+    test_count_result: tuple[int | None, str] | None = None,
+) -> tuple[dict[str, Any], dict[str, str]]:
     """Legacy collector — safety net only, should not be reached in normal operation."""
     live: dict[str, Any] = {}
     errors: dict[str, str] = {}
@@ -136,7 +145,12 @@ def _get_live_values_fallback() -> tuple[dict[str, Any], dict[str, str]]:
     live["num_cron_scripts"] = _count_files("cron/cron_*.py")
 
     # Test count
-    collected, err = _get_pytest_test_count()
+    if test_count_result is not None:
+        collected, err = test_count_result
+    elif no_cache:
+        collected, err = _get_pytest_test_count(no_cache=True)
+    else:
+        collected, err = _get_pytest_test_count()
     live["num_tests"] = collected
     if collected is None:
         errors["num_tests"] = err
@@ -214,7 +228,12 @@ def _print_markdown(meta: dict, live: dict) -> None:
     print(f"\nLast verified: {meta.get('last_verified', 'unknown')}")
 
 
-def main() -> int:
+def main(
+    argv: list[str] | None = None,
+    *,
+    gather_data: dict[str, Any] | None = None,
+    test_count_result: tuple[int | None, str] | None = None,
+) -> int:
     parser = argparse.ArgumentParser(
         description="Verify docs/_meta.json matches live code."
     )
@@ -223,14 +242,27 @@ def main() -> int:
         action="store_true",
         help="Print a markdown dashboard instead of the human-readable report.",
     )
-    args = parser.parse_args()
+    parser.add_argument(
+        "--no-cache",
+        action="store_true",
+        default=False,
+        help="Bypass the SHA-256 eval test-count cache.",
+    )
+    args = parser.parse_args(argv)
 
     if not META_PATH.exists():
         print(f"ERROR: {META_PATH} not found", file=sys.stderr)
         return 1
 
     meta = json.loads(META_PATH.read_text())
-    live, field_errors = _get_live_values()
+    if gather_data is None and not args.no_cache and test_count_result is None:
+        live, field_errors = _get_live_values()
+    else:
+        live, field_errors = _get_live_values(
+            gather_data=gather_data,
+            no_cache=args.no_cache,
+            test_count_result=test_count_result,
+        )
 
     failures = []
     unavailable = []

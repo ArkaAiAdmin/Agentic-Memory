@@ -70,46 +70,45 @@ def check_architecture_md() -> list[str]:
         return errors
 
     import difflib
-    import subprocess
-    import tempfile
+    import importlib.util
 
-    with tempfile.TemporaryDirectory(prefix="doc_drift_arch_") as tmpdir:
-        tmp_out = Path(tmpdir) / "architecture.md"
-        helper = (
-            "import importlib.util, pathlib, sys; "
-            "spec = importlib.util.spec_from_file_location('gen_arch', sys.argv[1]); "
-            "mod = importlib.util.module_from_spec(spec); "
-            "spec.loader.exec_module(mod); "
-            "pathlib.Path(sys.argv[2]).write_text(mod.generate_doc(), encoding='utf-8')"
+    saved_sys_path = sys.path[:]
+    if str(REPO) not in sys.path:
+        sys.path.insert(0, str(REPO))
+
+    try:
+        spec = importlib.util.spec_from_file_location(
+            "_doc_drift_generate_architecture_md", generator
         )
-        result = subprocess.run(
-            [sys.executable, "-c", helper, str(generator), str(tmp_out)],
-            cwd=str(REPO),
-            capture_output=True,
-            text=True,
-        )
-        if result.returncode != 0:
-            errors.append(f"Generator failed: {result.stderr.strip()}")
+        if spec is None or spec.loader is None:
+            errors.append("Failed to load scripts/generate_architecture_md.py")
             return errors
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        generated = mod.generate_doc()
+    except (Exception, SystemExit) as exc:
+        errors.append(f"Generator failed: {exc}")
+        return errors
+    finally:
+        sys.path[:] = saved_sys_path
 
-        generated = tmp_out.read_text(encoding="utf-8")
-        checked_in = arch_path.read_text(encoding="utf-8")
-        if generated.strip() != checked_in.strip():
-            diff_lines = list(
-                difflib.unified_diff(
-                    checked_in.splitlines(),
-                    generated.splitlines(),
-                    fromfile="docs/architecture.md",
-                    tofile="<generated>",
-                    lineterm="",
-                    n=2,
-                )
+    checked_in = arch_path.read_text(encoding="utf-8")
+    if generated.strip() != checked_in.strip():
+        diff_lines = list(
+            difflib.unified_diff(
+                checked_in.splitlines(),
+                generated.splitlines(),
+                fromfile="docs/architecture.md",
+                tofile="<generated>",
+                lineterm="",
+                n=2,
             )
-            preview = "\n    ".join(diff_lines[:12])
-            msg = "docs/architecture.md has drifted — run: python scripts/generate_architecture_md.py"
-            if preview:
-                msg = f"{msg}\n    {preview}"
-            errors.append(msg)
+        )
+        preview = "\n    ".join(diff_lines[:12])
+        msg = "docs/architecture.md has drifted — run: python scripts/generate_architecture_md.py"
+        if preview:
+            msg = f"{msg}\n    {preview}"
+        errors.append(msg)
     return errors
 
 
@@ -275,7 +274,7 @@ def _replace_auto_gen(text: str, key: str, replacement: str) -> str:
 # ---------------------------------------------------------------------------
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     all_errors: list[str] = []
 
     import argparse
@@ -286,7 +285,7 @@ def main() -> int:
         action="store_true",
         help="Regenerate AUTO-GEN spans (e.g. MCP_SURFACE.md schema version) before checking",
     )
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     if args.fix:
         fix_errors = regenerate_mcp_surface_md()

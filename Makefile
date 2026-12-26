@@ -16,15 +16,7 @@ doc-drift: ## Check docs against live code without mutating tracked files
 	$(PYTHON) scripts/doc_drift_check.py
 
 verify-rules: ## Rule 16/17/18/22/23/24 guards: worktrees, TODO/secret scan, AGENTS.md contract, doc drift, benchmark literals
-	$(PYTHON) scripts/check_worktrees.py
-	$(PYTHON) scripts/check_todo_markers.py
-	$(PYTHON) scripts/check_secrets.py
-	$(PYTHON) scripts/check_agents_md.py
-	$(PYTHON) scripts/check_benchmark_literals.py
-	$(PYTHON) scripts/doc_drift_check.py
-	$(PYTHON) scripts/verify_doc_meta.py
-	$(PYTHON) scripts/check_ts_sdk_drift.py
-	@echo "All rule guards pass (16, 17, 18, 22, 23, 24, benchmark-literals, ts-sdk)."
+	$(PYTHON) scripts/verify_rules_all.py
 
 lint: ## Ruff lint check over entire codebase
 	$(PYTHON) -m ruff check . --config pyproject.toml
@@ -63,9 +55,8 @@ update-agents-md: ## Regenerate AUTO-GEN sections in AGENTS.md + docs/_meta.json
 # Run these when the relevant source of truth changes.
 # Always run `make update-docs` after significant code changes.
 
-update-docs: update-agents-md update-architecture update-mcp-tools update-readme update-mcp-surface update-schema update-config update-repowiki ## Regenerate all kernel docs and verify IDE contract read-only (run before every commit)
-	$(PYTHON) scripts/gen_ide_memory_tools.py --check
-	@echo "All kernel docs regenerated and IDE contract verified read-only."
+update-docs: ## Regenerate all kernel docs and verify IDE contract read-only (run before every commit)
+	$(PYTHON) scripts/update_docs_all.py
 
 update-ide-tools: ## Regenerate TypeScript tool definitions for IDE bridge
 	$(PYTHON) scripts/gen_ide_memory_tools.py
