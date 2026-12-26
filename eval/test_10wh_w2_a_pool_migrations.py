@@ -65,14 +65,19 @@ class TestZeroDdlTenantSwitching:
         pool = infra_db._ConnectionPool(max_size=1)
         try:
             cw = pool.get(str(db_path), tenant_id="default")
-            assert id(cw) in infra_db._TENANT_CELLS
+            assert id(cw) in pool._tenant_cells
+            assert pool._tenant_cells[id(cw)][0] is cw
             pool.put(cw)
 
             ddl_stmts: list[str] = []
+            sv_pragmas = 0
 
             def tracer(sql: str) -> None:
+                nonlocal sv_pragmas
                 if _is_ddl(sql):
                     ddl_stmts.append(sql)
+                if "schema_version" in sql:
+                    sv_pragmas += 1
 
             cw.set_trace_callback(tracer)
             try:
@@ -104,10 +109,13 @@ class TestZeroDdlTenantSwitching:
                 cw.set_trace_callback(None)
 
             assert ddl_stmts == [], f"Unexpected DDL on zero-DDL switch path: {ddl_stmts}"
+            # 33 rounds * 3 checkouts (99 get+put); tenant_a & tenant_b each run 4 PRAGMAs
+            # (2 on get + 2 on put), default hits _view_state with 2+2=4 PRAGMAs -> <= 396 total.
+            assert sv_pragmas <= 99 * 4, f"Expected <=4 schema_version PRAGMAs/checkout, got {sv_pragmas}"
         finally:
             pool.close_all()
 
-        assert id(cw) not in infra_db._TENANT_CELLS
+        assert id(cw) not in pool._tenant_cells
 
     def test_nested_same_thread_checkouts_remain_isolated(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -277,7 +285,7 @@ class TestZeroDdlTenantSwitching:
             c0 = pool.get(str(db_path), tenant_id="default")
             pool.put(c0)
             old_id = id(c0)
-            assert old_id in infra_db._TENANT_CELLS
+            assert old_id in pool._tenant_cells
 
             # Direct _setup_tenant_view failure under MEMORY_AUTH_MODE=closed must raise
             bad_conn = mock.MagicMock()
@@ -294,7 +302,7 @@ class TestZeroDdlTenantSwitching:
                 with pytest.raises(RuntimeError, match="view setup denied"):
                     pool.get(str(db_path), tenant_id="tenant_a")
 
-            assert old_id not in infra_db._TENANT_CELLS
+            assert old_id not in pool._tenant_cells
             assert pool.get_state()["idle"] == 0
             assert pool.get_state()["active"] == 0
         finally:
@@ -316,9 +324,7 @@ class TestZeroDdlTenantSwitching:
             c0.set_trace_callback(lambda sql: ddl_stmts.append(sql) if _is_ddl(sql) else None)
             try:
                 with mock.patch("infra.db._get_schema_versions", return_value=None):
-                    infra_db._setup_tenant_view(
-                        c0, "tenant_a", fail_closed=True, _from_pool=True
-                    )
+                    pool._bind_tenant_view_from_pool(c0, "tenant_a", None)
             finally:
                 c0.set_trace_callback(None)
 
@@ -444,7 +450,7 @@ class TestZeroDdlTenantSwitching:
         pool = infra_db._ConnectionPool(max_size=1)
         try:
             c0 = pool.get(str(db_path), tenant_id="default")
-            assert id(c0) not in infra_db._TENANT_CELLS
+            assert id(c0) not in pool._tenant_cells
             pool.put(c0)
 
             ddl_stmts: list[str] = []
@@ -467,7 +473,7 @@ class TestZeroDdlTenantSwitching:
                 c0.set_trace_callback(None)
 
             assert len(ddl_stmts) > 0
-            assert id(c0) not in infra_db._TENANT_CELLS
+            assert id(c0) not in pool._tenant_cells
         finally:
             pool.close_all()
 
@@ -481,20 +487,98 @@ class TestZeroDdlTenantSwitching:
         _bootstrap_db(db2)
 
         pool = infra_db._ConnectionPool(max_size=4)
-        c1 = pool.get(str(db1), tenant_id="tenant_a")
-        c2 = pool.get(str(db2), tenant_id="tenant_b")
-        pool.put(c1)
-        pool.put(c2)
-        id1, id2 = id(c1), id(c2)
-        assert id1 in infra_db._TENANT_CELLS
-        assert id2 in infra_db._TENANT_CELLS
+        try:
+            c1 = pool.get(str(db1), tenant_id="tenant_a")
+            c2 = pool.get(str(db2), tenant_id="tenant_b")
+            pool.put(c1)
+            pool.put(c2)
+            id1, id2 = id(c1), id(c2)
+            assert id1 in pool._tenant_cells
+            assert id2 in pool._tenant_cells
 
-        pool.close(str(db1))
-        assert id1 not in infra_db._TENANT_CELLS
-        assert id2 in infra_db._TENANT_CELLS
+            pool.close(str(db1))
+            assert id1 not in pool._tenant_cells
+            assert id2 in pool._tenant_cells
 
-        pool.clear(optimize=False)
-        assert id2 not in infra_db._TENANT_CELLS
+            pool.clear(optimize=False)
+            assert id2 not in pool._tenant_cells
+        finally:
+            pool.close_all()
+
+    def test_recycled_conn_identity_mismatch_forces_full_rebuild(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("MEMORY_POOL_FAST_TENANT_SWITCH", "1")
+        db_path = tmp_path / "identity_guard.db"
+        _bootstrap_db(db_path)
+
+        pool = infra_db._ConnectionPool(max_size=1)
+        try:
+            c0 = pool.get(str(db_path), tenant_id="default")
+            sv = infra_db._get_schema_versions(c0)
+            assert sv is not None
+            # Simulate a stale cell left behind by a recycled Python id(conn).
+            fake_owner = object()
+            pool._tenant_cells[id(c0)] = (
+                fake_owner,
+                ["stale-tenant"],
+                sv[0],
+                sv[1],
+                frozenset({"_tenant_memories_update"}),
+                frozenset({"memories"}),
+            )
+            ddl_stmts: list[str] = []
+            c0.set_trace_callback(
+                lambda sql: ddl_stmts.append(sql) if _is_ddl(sql) else None
+            )
+            try:
+                pool._bind_tenant_view_from_pool(c0, "tenant_a", sv)
+            finally:
+                c0.set_trace_callback(None)
+
+            assert len(ddl_stmts) > 0
+            assert pool._tenant_cells[id(c0)][0] is c0
+            assert c0.execute("SELECT tenant_id()").fetchone()[0] == "tenant_a"
+            pool.put(c0)
+        finally:
+            pool.close_all()
+
+    def test_concurrent_put_and_clear_leaves_no_zombie_conn_or_cell(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("MEMORY_POOL_FAST_TENANT_SWITCH", "1")
+        db_path = tmp_path / "race_put_clear.db"
+        _bootstrap_db(db_path)
+
+        pool = infra_db._ConnectionPool(max_size=2)
+        try:
+            c = pool.get(str(db_path), tenant_id="tenant_a")
+            entered = threading.Event()
+            proceed = threading.Event()
+            real_setup = infra_db._setup_tenant_view
+
+            def blocking_setup(conn, tenant_id, *, fail_closed=None, _from_pool=False):
+                entered.set()
+                assert proceed.wait(timeout=5)
+                return real_setup(
+                    conn, tenant_id, fail_closed=fail_closed, _from_pool=_from_pool
+                )
+
+            with mock.patch("infra.db._setup_tenant_view", side_effect=blocking_setup):
+                t_put = threading.Thread(target=pool.put, args=(c,))
+                t_put.start()
+                assert entered.wait(timeout=5)
+                pool.clear(optimize=False)
+                proceed.set()
+                t_put.join(timeout=5)
+                assert not t_put.is_alive()
+
+            assert pool._pool == {}
+            assert pool._pooled_ids == set()
+            assert pool._view_state == {}
+            assert pool._tenant_cells == {}
+        finally:
+            pool.close_all()
 
 
 class TestIsJournalDbPath:
@@ -534,7 +618,12 @@ class TestMigrationDirStateMemoization:
             scan_count += 1
             return real_scandir(path)
 
-        with mock.patch("infra.db_migrations.os.scandir", side_effect=counting_scandir):
+        # Advance wall clock past the 50ms racy-tick window so manifest caching activates.
+        aged_time_ns = time.time_ns() + 200_000_000
+        with (
+            mock.patch("infra.db_migrations.os.scandir", side_effect=counting_scandir),
+            mock.patch("infra.db_migrations.time.time_ns", return_value=aged_time_ns),
+        ):
             s1 = db_migrations._compute_migration_dir_state()
             assert s1 is not None
             assert [e[0] for e in s1[2]] == ["001_init.sql"]
@@ -594,6 +683,69 @@ class TestMigrationDirStateMemoization:
             assert s7 == s6
             assert scan_count == 6
 
+    def test_racy_tick_bypasses_manifest_cache(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        mig_dir = tmp_path / "racy_migrations"
+        mig_dir.mkdir()
+        (mig_dir / "001_init.sql").write_text("SELECT 1;", encoding="utf-8")
+        monkeypatch.setattr(migration_runner, "MIGRATIONS_DIR", mig_dir)
+        db_migrations.clear_migration_check_cache()
+
+        real_scandir = os.scandir
+        scan_count = 0
+
+        def counting_scandir(path="."):
+            nonlocal scan_count
+            scan_count += 1
+            return real_scandir(path)
+
+        # Freshly modified directory is inside the 50ms racy-tick window -> no cache read/write
+        with mock.patch("infra.db_migrations.os.scandir", side_effect=counting_scandir):
+            s1 = db_migrations._compute_migration_dir_state()
+            s2 = db_migrations._compute_migration_dir_state()
+        assert s1 is not None and s2 == s1
+        assert scan_count == 2
+        assert str(mig_dir.resolve()) not in db_migrations._MIGRATION_DIR_STATE_CACHE
+
+    def test_deleted_cached_sql_evicts_and_falls_back_to_scandir(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        mig_dir = tmp_path / "del_migrations"
+        mig_dir.mkdir()
+        f1 = mig_dir / "001_init.sql"
+        f2 = mig_dir / "002_gone.sql"
+        f1.write_text("SELECT 1;", encoding="utf-8")
+        f2.write_text("SELECT 2;", encoding="utf-8")
+        monkeypatch.setattr(migration_runner, "MIGRATIONS_DIR", mig_dir)
+        db_migrations.clear_migration_check_cache()
+
+        aged_time_ns = time.time_ns() + 200_000_000
+        real_stat = os.stat
+        triggered = False
+
+        def stat_with_race_delete(path, *args, **kwargs):
+            nonlocal triggered
+            if not triggered and str(path).endswith("002_gone.sql"):
+                triggered = True
+                f2.unlink()
+                raise FileNotFoundError(str(path))
+            return real_stat(path, *args, **kwargs)
+
+        with mock.patch("infra.db_migrations.time.time_ns", return_value=aged_time_ns):
+            s1 = db_migrations._compute_migration_dir_state()
+            assert s1 is not None
+            assert [e[0] for e in s1[2]] == ["001_init.sql", "002_gone.sql"]
+
+            # Even if dir_st appears unchanged during the race, FileNotFoundError
+            # must evict the stale entry and fall back to os.scandir() (never sticky None).
+            with mock.patch("infra.db_migrations.os.stat", side_effect=stat_with_race_delete):
+                s2 = db_migrations._compute_migration_dir_state()
+
+        assert triggered
+        assert s2 is not None
+        assert [e[0] for e in s2[2]] == ["001_init.sql"]
+
     def test_missing_or_file_dir_returns_none_without_caching(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -641,8 +793,12 @@ class TestW2ABenchmarks:
             finally:
                 pool.close_all()
 
-        off_ms, off_ddl = measure_alt_99("0")
-        on_ms, on_ddl = measure_alt_99("1")
+        off_samples = [measure_alt_99("0") for _ in range(3)]
+        on_samples = [measure_alt_99("1") for _ in range(3)]
+        off_ms = sorted(s[0] for s in off_samples)[1]
+        on_ms = sorted(s[0] for s in on_samples)[1]
+        off_ddl = off_samples[0][1]
+        on_ddl = on_samples[0][1]
         assert off_ddl > 0
         assert on_ddl == 0
         assert on_ms < off_ms
@@ -657,7 +813,7 @@ class TestW2ABenchmarks:
         warm_ms = (time.perf_counter() - t0) * 1000.0
         assert st0 is not None and len(st0[2]) > 0
         print(
-            f"\n[W2-A BENCH] pool_99_alt_tenant: off={off_ms:.2f}ms (ddl={off_ddl}) "
+            f"\n[W2-A BENCH] pool_99_alt_tenant (median of 3): off={off_ms:.2f}ms (ddl={off_ddl}) "
             f"-> on={on_ms:.2f}ms (ddl={on_ddl}) | speedup={off_ms / max(on_ms, 1e-6):.1f}x"
         )
         print(
