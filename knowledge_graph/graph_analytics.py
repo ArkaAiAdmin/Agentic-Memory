@@ -246,8 +246,10 @@ def compute_betweenness(
     sigma = [0.0] * N
     delta = [0.0] * N
     dist = [-1] * N
-    # Level-synchronous BFS over dense 0..N-1 adjacency eliminates deque ops,
-    # per-node predecessor lists P[w] (append/clear), and flat stack indexing.
+    P: list[list[int]] = [[] for _ in range(N)]
+    # Level-synchronous BFS over dense 0..N-1 adjacency avoids deque overhead
+    # while keeping predecessor lists P[w] so the backward pass iterates only
+    # shortest-path DAG edges O(|E_dag|) instead of scanning all adj[w] O(2|E|).
     for s in pivots:
         sigma[s] = 1.0
         dist[s] = 0
@@ -267,20 +269,22 @@ def compute_betweenness(
                     if dw < 0:
                         dist[w_v] = d
                         sigma[w_v] = sv
+                        P[w_v].append(v)
                         nxt_append(w_v)
                     elif dw == d:
                         sigma[w_v] += sv
+                        P[w_v].append(v)
             frontier = nxt
 
         # Walk levels strictly bottom-up, stopping at level 1 so s (level 0)
-        # is never compared against unvisited nodes (dist == -1).
+        # is never added to betweenness.
         for level_idx in range(len(levels) - 1, 0, -1):
-            dw_prev = level_idx - 1
             for w in levels[level_idx]:
                 coeff = (1.0 + delta[w]) / sigma[w]
-                for v in adj[w]:
-                    if dist[v] == dw_prev:
-                        delta[v] += sigma[v] * coeff
+                pw = P[w]
+                for v in pw:
+                    delta[v] += sigma[v] * coeff
+                pw.clear()
                 betweenness[w] += delta[w]
                 sigma[w] = 0.0
                 delta[w] = 0.0

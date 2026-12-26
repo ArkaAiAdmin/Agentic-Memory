@@ -135,6 +135,39 @@ _GUARDED_TENANT_TABLES: tuple[str, ...] = (
     "sessions",
     "belief_assertions",
 )
+_GUARDED_TABLES_PLACEHOLDERS = ",".join("?" for _ in _GUARDED_TENANT_TABLES)
+_GUARDED_TABLES_QUERY = (
+    f"SELECT name FROM sqlite_master WHERE type='table' AND name IN ({_GUARDED_TABLES_PLACEHOLDERS})"
+)
+_TENANT_MEMORIES_UPDATE_COLS = ", ".join(f"NEW.{c}" for c in _MEMORIES_COLUMNS)
+_TENANT_MEMORIES_UPDATE_COL_LIST = ", ".join(_MEMORIES_COLUMNS)
+_TENANT_MEMORIES_UPDATE_SQL = (
+    f"CREATE TEMP TRIGGER _tenant_memories_update "
+    f"INSTEAD OF UPDATE ON tenant_memories BEGIN "
+    f"UPDATE memories SET "
+    f"({_TENANT_MEMORIES_UPDATE_COL_LIST}) = (SELECT {_TENANT_MEMORIES_UPDATE_COLS}) "
+    f"WHERE id = OLD.id; END"
+)
+_GUARD_TENANT_TRIGGER_SQL: tuple[tuple[str, str, str, str, str], ...] = tuple(
+    (
+        tbl,
+        f"_guard_tenant_insert_{tbl}",
+        f"_guard_tenant_update_{tbl}",
+        (
+            f"CREATE TEMP TRIGGER IF NOT EXISTS _guard_tenant_insert_{tbl} "
+            f"BEFORE INSERT ON {tbl} FOR EACH ROW "
+            f"WHEN NEW.tenant_id IS NULL OR NEW.tenant_id = '' "
+            f"BEGIN SELECT RAISE(ABORT, 'tenant_id isolation violation'); END;"
+        ),
+        (
+            f"CREATE TEMP TRIGGER IF NOT EXISTS _guard_tenant_update_{tbl} "
+            f"BEFORE UPDATE ON {tbl} FOR EACH ROW "
+            f"WHEN NEW.tenant_id IS NULL OR NEW.tenant_id = '' "
+            f"BEGIN SELECT RAISE(ABORT, 'tenant_id isolation violation'); END;"
+        ),
+    )
+    for tbl in _GUARDED_TENANT_TABLES
+)
 
 # Thread-local binding context passed from _ConnectionPool.get()/put() into
 # _setup_tenant_view() without altering _setup_tenant_view's public signature.
@@ -170,11 +203,10 @@ def _verify_tenant_view_objects(
         }
         if not expected_triggers.issubset(existing_triggers):
             return False
-        placeholders = ",".join("?" for _ in _GUARDED_TENANT_TABLES)
         existing_tables = {
             r[0]
             for r in conn.execute(
-                f"SELECT name FROM sqlite_master WHERE type='table' AND name IN ({placeholders})",
+                _GUARDED_TABLES_QUERY,
                 _GUARDED_TENANT_TABLES,
             ).fetchall()
         }
@@ -213,7 +245,7 @@ def _setup_tenant_view(
     Returns the post-call ``(main_schema_version, temp_schema_version)`` tuple
     when available on the pooled fast-switch path (else ``None``).
     """
-    conn_id = id(conn)
+    conn_id = id(conn) if _from_pool else 0
     bind_ctx = getattr(_POOL_BIND_LOCAL, "active", None) if _from_pool else None
     active_pool = bind_ctx[0] if bind_ctx is not None else None
     supplied_sv: Any = bind_ctx[1] if bind_ctx is not None else _UNSET_SV
@@ -229,8 +261,12 @@ def _setup_tenant_view(
         if fail_closed is not None
         else (os.environ.get("MEMORY_AUTH_MODE", "").strip().lower() == "closed")
     )
-    fast_enabled = _fast_tenant_switch_enabled()
-    if fast_enabled and _from_pool and active_pool is not None:
+    fast_enabled = (
+        _fast_tenant_switch_enabled()
+        if (_from_pool and active_pool is not None)
+        else False
+    )
+    if fast_enabled and active_pool is not None:
         entry = active_pool._get_tenant_cell(conn_id)
         if entry is not None:
             stored_conn, cell, saved_main_sv, saved_temp_sv, expected_triggers, expected_tables = entry
@@ -273,52 +309,61 @@ def _setup_tenant_view(
                 active_pool._clear_tenant_cell(conn_id)
     try:
         cell = [effective_tenant]
-        conn.create_function("tenant_id", 0, lambda _c=cell: _c[0])
-        conn.create_function("is_global", 0, lambda: int(get_include_global()))
+        # SQLITE_DETERMINISTIC lets SQLite evaluate each 0-arg UDF once per
+        # statement execution (guarded by bytecode Once, reset on sqlite3_reset)
+        # instead of per row, and enables index seeks on the IN predicate.
+        conn.create_function(
+            "tenant_id", 0, lambda _c=cell: _c[0], deterministic=True
+        )
+        conn.create_function(
+            "is_global", 0, lambda: int(get_include_global()), deterministic=True
+        )
+        conn.create_function(
+            "tenant_id_global",
+            0,
+            lambda _c=cell: "default" if get_include_global() else _c[0],
+            deterministic=True,
+        )
         conn.execute("DROP VIEW IF EXISTS tenant_memories")
         conn.execute(
             "CREATE TEMP VIEW tenant_memories AS "
             "SELECT * FROM memories "
-            "WHERE tenant_id = tenant_id() OR (is_global() = 1 AND tenant_id = 'default')"
+            "WHERE tenant_id IN (tenant_id(), tenant_id_global())"
         )
         # INSTEAD OF UPDATE trigger: redirect writes to the base table.
-        cols = ", ".join(f"NEW.{c}" for c in _MEMORIES_COLUMNS)
-        col_list = ", ".join(_MEMORIES_COLUMNS)
         conn.execute("DROP TRIGGER IF EXISTS _tenant_memories_update")
-        conn.execute(
-            f"CREATE TEMP TRIGGER _tenant_memories_update "
-            f"INSTEAD OF UPDATE ON tenant_memories BEGIN "
-            f"UPDATE memories SET "
-            f"({col_list}) = (SELECT {cols}) "
-            f"WHERE id = OLD.id; END"
-        )
+        conn.execute(_TENANT_MEMORIES_UPDATE_SQL)
 
         # Engine-level defense-in-depth: BEFORE INSERT/UPDATE triggers enforcing non-empty tenant_id
-        created_tables: set[str] = set()
-        created_triggers: set[str] = {"_tenant_memories_update"}
-        for tbl in _GUARDED_TENANT_TABLES:
-            if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (tbl,)).fetchone():
-                created_tables.add(tbl)
-                ins_trig = f"_guard_tenant_insert_{tbl}"
-                upd_trig = f"_guard_tenant_update_{tbl}"
-                conn.execute(
-                    f"CREATE TEMP TRIGGER IF NOT EXISTS {ins_trig} "
-                    f"BEFORE INSERT ON {tbl} FOR EACH ROW "
-                    f"WHEN NEW.tenant_id IS NULL OR NEW.tenant_id = '' "
-                    f"BEGIN SELECT RAISE(ABORT, 'tenant_id isolation violation'); END;"
-                )
-                conn.execute(
-                    f"CREATE TEMP TRIGGER IF NOT EXISTS {upd_trig} "
-                    f"BEFORE UPDATE ON {tbl} FOR EACH ROW "
-                    f"WHEN NEW.tenant_id IS NULL OR NEW.tenant_id = '' "
-                    f"BEGIN SELECT RAISE(ABORT, 'tenant_id isolation violation'); END;"
-                )
-                created_triggers.add(ins_trig)
-                created_triggers.add(upd_trig)
+        existing_guarded = {
+            r[0]
+            for r in conn.execute(
+                _GUARDED_TABLES_QUERY,
+                _GUARDED_TENANT_TABLES,
+            ).fetchall()
+        }
+        track_pool_state = active_pool is not None and fast_enabled
+        created_tables: set[str] | None = set() if track_pool_state else None
+        created_triggers: set[str] | None = (
+            {"_tenant_memories_update"} if track_pool_state else None
+        )
+        for tbl, ins_trig, upd_trig, ins_sql, upd_sql in _GUARD_TENANT_TRIGGER_SQL:
+            if tbl in existing_guarded:
+                conn.execute(ins_sql)
+                conn.execute(upd_sql)
+                if created_tables is not None and created_triggers is not None:
+                    created_tables.add(tbl)
+                    created_triggers.add(ins_trig)
+                    created_triggers.add(upd_trig)
         post_sv: tuple[int, int] | None = None
         if active_pool is not None:
             post_sv = _get_schema_versions(conn)
-            if fast_enabled and post_sv is not None:
+            if (
+                fast_enabled
+                and post_sv is not None
+                and created_triggers is not None
+                and created_tables is not None
+            ):
                 active_pool._set_tenant_cell(
                     conn_id,
                     (
