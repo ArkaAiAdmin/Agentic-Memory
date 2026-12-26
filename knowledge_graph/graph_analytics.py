@@ -234,7 +234,7 @@ def compute_betweenness(
     del adj_sets
 
     use_sampling = max_pivots is not None and N > pivot_threshold and max_pivots < N
-    if use_sampling:
+    if use_sampling and max_pivots is not None:
         k = max(1, int(max_pivots))
         pivots = random.Random(seed).sample(range(N), k)
         scale = N / k

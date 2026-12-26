@@ -2219,12 +2219,9 @@ def _save_memory_core(
             _save_errored = True
             raise
         finally:
-            # Coordination: release lock and clear activity
-            _coord_file = _file_path_str if isinstance(_file_path_str, str) else ""
-            _coordination_release_lock(_coord_file, db_path_obj)
-            _coordination_clear_activity(_coord_file, tenant_id, db_path_obj)
-            # C3: release the per-DB-path flock acquired above.
-            release_db_path_flock(db_path_obj)
+            # Release the write-queue session / uncommitted transaction BEFORE
+            # opening separate connections for coordination cleanup, otherwise
+            # DELETE FROM file_locks self-deadlocks against our own BEGIN IMMEDIATE.
             if conn is not None and _conn is None:
                 try:
                     if not _saga_session_closed:
@@ -2238,6 +2235,12 @@ def _save_memory_core(
                     logger.warning(
                         "save_memory: safe_close_db in finally failed: %s", _close_err
                     )
+            # Coordination: release lock and clear activity
+            _coord_file = _file_path_str if isinstance(_file_path_str, str) else ""
+            _coordination_release_lock(_coord_file, db_path_obj)
+            _coordination_clear_activity(_coord_file, tenant_id, db_path_obj)
+            # C3: release the per-DB-path flock acquired above.
+            release_db_path_flock(db_path_obj)
             if not _save_errored and deferred_writes:
                 from infra.memory_common import safe_atomic_write
                 for _dw in deferred_writes:

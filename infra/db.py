@@ -32,7 +32,7 @@ logger = logging.getLogger(__name__)
 from collections import OrderedDict
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Iterator, Optional, Union
+from typing import Any, Iterator, Optional, Union, cast
 
 from infra.db_write_queue import (
     ProxyConnection,
@@ -755,7 +755,7 @@ class _ConnectionPool:
             post_sv = getattr(_POOL_BIND_LOCAL, "post_sv", _UNSET_SV)
             if post_sv is _UNSET_SV:
                 return _get_schema_versions(conn)
-            return post_sv
+            return cast("tuple[int, int] | None", post_sv)
         finally:
             if prev_active is None:
                 if hasattr(_POOL_BIND_LOCAL, "active"):
