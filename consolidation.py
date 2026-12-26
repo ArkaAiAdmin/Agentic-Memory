@@ -344,19 +344,17 @@ def consolidation_stats(conn: AnyConnection) -> dict:
             "SELECT tags FROM memories WHERE deleted_at IS NULL AND tags IS NOT NULL"
         ).fetchall()
         all_tags = set()
-        parsed_tags_cache: dict[str, list[Any]] = {}
+        seen_valid_tag_strs: set[str] = set()
         for (tags_str,) in tag_rows:
             if not isinstance(tags_str, str):
                 continue
-            cached_tags = parsed_tags_cache.get(tags_str)
-            if cached_tags is not None:
-                all_tags.update(cached_tags)
+            if tags_str in seen_valid_tag_strs:
                 continue
             try:
                 tags = json.loads(tags_str)
                 if isinstance(tags, list):
-                    parsed_tags_cache[tags_str] = tags
                     all_tags.update(tags)
+                    seen_valid_tag_strs.add(tags_str)
             except (json.JSONDecodeError, TypeError):
                 logger.warning("consolidation: failed to parse tags for stats, skipping entry")
 

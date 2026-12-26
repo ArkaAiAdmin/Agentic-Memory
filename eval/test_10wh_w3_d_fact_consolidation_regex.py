@@ -61,7 +61,7 @@ class TestFactExtractHoistedRegex:
         text = (
             "## Search Engine\n\n"
             "**Query Parser:** Handles boolean operators and phrase matching.\n"
-            "**Status:** yes\n"
+            "**Feature Flag:** yes\n"
             "**Count:** 123-456\n"
             "- Cache Layer — Stores hot query plans for fast lookup.\n"
             "AgenticMemory is a cognitive memory engine for coding agents.\n"
@@ -86,9 +86,9 @@ class TestFactExtractHoistedRegex:
         assert ("Scheduler builds background jobs", "validates", "schema metadata") in triples
 
         # Filters must still drop trivial/numeric-only descriptions & colon values
-        assert not any(s == "Status" and o.lower() == "yes" for s, _, o in triples)
-        assert not any(s == "Count" and o == "123-456" for s, _, o in triples)
-        assert not any(s == "Port Number" and o == "12345" for s, _, o in triples)
+        assert not any(s.rstrip(":") == "Feature Flag" and o.lower() == "yes" for s, _, o in triples)
+        assert not any(s.rstrip(":") == "Count" and o == "123-456" for s, _, o in triples)
+        assert not any(s.rstrip(":") == "Port Number" and o == "12345" for s, _, o in triples)
 
         # Short or empty inputs return []
         assert fact_extract.extract_facts("") == []
@@ -220,6 +220,57 @@ class TestConsolidationNormalizationAndDedup:
         assert dupes == [
             {"id_a": "m-0000", "id_b": "m-0001", "similarity": 1.0, "type": "exact"}
         ]
+
+    def test_detect_duplicates_asymmetric_length_exact_threshold(self) -> None:
+        rows = [
+            ("n4", "alpha beta gamma delta", "[]", None),
+            ("n5", "alpha beta gamma delta epsilon", "[]", None),
+            ("n3", "alpha beta gamma", "[]", None),
+        ]
+        conn = _make_mem_db(rows)
+        dupes = consolidation.detect_duplicates(conn, threshold=0.80, limit=50)
+        # 4/5 = 0.80 exact boundary included; 3/5 = 0.60 and 3/4 = 0.75 excluded
+        assert dupes == [
+            {
+                "id_a": "n4",
+                "id_b": "n5",
+                "similarity": 0.8,
+                "type": "near",
+            }
+        ]
+
+    def test_consolidation_stats_repeated_unhashable_tags(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        monkeypatch.setenv("MEMORY_CONSOLIDATION", "1")
+        rows: list[tuple[str, str | None, str | None, float | None]] = [
+            ("u1", "note one", json.dumps([["nested"]]), None),
+            ("u2", "note two", json.dumps([["nested"]]), None),
+            ("u3", "note three", json.dumps([{"k": "v"}]), None),
+            ("u4", "note four", json.dumps([{"k": "v"}]), None),
+            ("u5", "note five", json.dumps(["valid"]), None),
+            ("u6", "note six", json.dumps(["valid"]), None),
+        ]
+        conn = _make_mem_db(rows)
+
+        with caplog.at_level("WARNING", logger=consolidation.logger.name):
+            stats = consolidation.consolidation_stats(conn)
+
+        assert stats == {
+            "enabled": True,
+            "total_notes": 6,
+            "exact_duplicate_groups": 0,
+            "exact_duplicate_count": 0,
+            "unique_tags": 1,
+        }
+        warn_msgs = [
+            r.message
+            for r in caplog.records
+            if "failed to parse tags for stats" in r.message
+        ]
+        assert len(warn_msgs) == 4
 
     def test_consolidation_stats_parity_and_tag_cache(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("MEMORY_CONSOLIDATION", "1")
