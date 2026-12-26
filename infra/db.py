@@ -168,6 +168,8 @@ __all__ = [
     "safe_close_db",
     "open_db",
     "wal_checkpoint_idle",
+    "schedule_startup_wal_checkpoint",
+    "stop_startup_wal_checkpoint",
     "count_rows",
     "AnyConnection",
     "resolve_process_role",
@@ -1329,6 +1331,9 @@ def _resolve_mmap_size() -> int:
 
 _startup_checkpoint_lock = threading.Lock()
 _STARTUP_CHECKPOINT_DONE: bool = False
+_startup_checkpoint_shutdown: bool = False
+_startup_checkpoint_stop: threading.Event | None = None
+_startup_checkpoint_thread: threading.Thread | None = None
 
 
 class PoolExhaustedError(Exception):
@@ -1393,9 +1398,18 @@ def wal_checkpoint_idle(db_path: Path, wal_size_threshold_mb: float = 10.0) -> d
             "wal_size_mb": round(wal_size_mb, 2),
             "threshold_mb": wal_size_threshold_mb,
         }
+    if not db_path.is_file():
+        return {
+            "status": "skipped",
+            "ok": False,
+            "reason": "db_missing",
+            "wal_size_mb": 0.0,
+            "threshold_mb": wal_size_threshold_mb,
+        }
     conn = None
     try:
-        conn = sqlite3.connect(str(db_path), timeout=30.0)
+        db_uri = f"{db_path.resolve().as_uri()}?mode=rw"
+        conn = sqlite3.connect(db_uri, uri=True, timeout=30.0)
         conn.execute("PRAGMA busy_timeout = 30000;")
         row = conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
         if row and len(row) >= 4:
@@ -1433,37 +1447,101 @@ def wal_checkpoint_idle(db_path: Path, wal_size_threshold_mb: float = 10.0) -> d
                 pass
 
 
-def _maybe_checkpoint_on_startup(path: Path) -> None:
-    """One-shot PASSIVE checkpoint on first ``open_db()`` call per process.
+def _wal_exceeds_threshold(path: Path, wal_size_threshold_mb: float) -> bool:
+    """Fast stat-only check to skip spawning a checkpoint thread for tiny/absent WALs."""
+    if not path.name or str(path) == ":memory:":
+        return False
+    if not path.parent or not path.parent.exists():
+        return False
+    wal_path = path.parent / (path.name + "-wal")
+    if not wal_path.exists():
+        return False
+    try:
+        wal_size_mb = wal_path.stat().st_size / (1024 * 1024)
+    except OSError:
+        return False
+    return wal_size_mb >= wal_size_threshold_mb
 
-    Runs only once (guarded by ``_STARTUP_CHECKPOINT_DONE``) and only
-    when ``MEMORY_WAL_CHECKPOINT_STARTUP=1`` env var is set.
-    Errors are swallowed — startup must never fail because of a checkpoint.
+
+def schedule_startup_wal_checkpoint(
+    path: Path,
+    *,
+    wal_size_threshold_mb: float = 10.0,
+) -> threading.Thread | None:
+    """Schedule a one-shot PASSIVE WAL checkpoint on a background daemon thread.
+
+    Sets ``_STARTUP_CHECKPOINT_DONE`` atomically before returning so startup
+    and the first tool call (``memory_session_start`` / ``memory_search``)
+    never block on checkpointing or hold ``db_path_flock`` during I/O.
+    Returns the spawned thread, or ``None`` if disabled, already run, or
+    skipped because the WAL is absent/below threshold.
     """
-
-    global _STARTUP_CHECKPOINT_DONE
+    global _STARTUP_CHECKPOINT_DONE, _startup_checkpoint_stop, _startup_checkpoint_thread
     # Resolve the config flag *before* claiming the one-shot so that
     # workers whose config has wal_checkpoint_startup=False don't
     # accidentally mark the global as "done" and skip later processes'
-    # checkpoints. This was the bug classified as H3 in the audit:
-    # the previous code set _STARTUP_CHECKPOINT_DONE outside the
-    # config check, causing one process to silently disarm the
-    # checkpoint for the entire daemon lifecycle.
+    # checkpoints (audit H3).
     from infra._lazy_imports import get_config
 
     if not get_config().wal_checkpoint_startup:
-        return
+        return None
+
+    target = Path(path)
     with _startup_checkpoint_lock:
-        if _STARTUP_CHECKPOINT_DONE:
-            return
+        if _STARTUP_CHECKPOINT_DONE or _startup_checkpoint_shutdown:
+            return None
         _STARTUP_CHECKPOINT_DONE = True
-    try:
-        result = wal_checkpoint_idle(path, wal_size_threshold_mb=10.0)
-        if result.get("status") != "skipped":
-            logging.getLogger(__name__).info("startup WAL checkpoint: %s", result)
-    except Exception:
-        logger.warning("db: wal checkpoint_startup_failed")
-        pass
+
+    if not _wal_exceeds_threshold(target, wal_size_threshold_mb):
+        return None
+
+    stop_event = threading.Event()
+
+    def _worker() -> None:
+        if stop_event.is_set():
+            return
+        try:
+            result = wal_checkpoint_idle(target, wal_size_threshold_mb=wal_size_threshold_mb)
+            if result.get("status") != "skipped":
+                logging.getLogger(__name__).info("startup WAL checkpoint: %s", result)
+        except Exception:
+            logger.warning("db: wal checkpoint_startup_failed")
+
+    with _startup_checkpoint_lock:
+        if _startup_checkpoint_shutdown:
+            return None
+        _startup_checkpoint_stop = stop_event
+        thread = threading.Thread(
+            target=_worker,
+            name="wal-checkpoint-startup",
+            daemon=True,
+        )
+        _startup_checkpoint_thread = thread
+        thread.start()
+        return thread
+
+
+def stop_startup_wal_checkpoint(timeout_s: float = 0.5) -> None:
+    """Signal the startup WAL checkpoint thread to skip/stop and join briefly."""
+    global _startup_checkpoint_shutdown
+    with _startup_checkpoint_lock:
+        _startup_checkpoint_shutdown = True
+        if _startup_checkpoint_stop is not None:
+            _startup_checkpoint_stop.set()
+        thread = _startup_checkpoint_thread
+    if thread is not None and thread.is_alive():
+        thread.join(timeout=max(0.0, float(timeout_s)))
+
+
+def _maybe_checkpoint_on_startup(path: Path) -> None:
+    """One-shot non-blocking PASSIVE checkpoint on first ``open_db()`` call per process.
+
+    Runs only once (guarded by ``_STARTUP_CHECKPOINT_DONE``) and only
+    when ``wal_checkpoint_startup`` config / ``MEMORY_WAL_CHECKPOINT_STARTUP=1``
+    is enabled. Dispatches on a background daemon thread so callers never
+    block while holding ``db_path_flock``.
+    """
+    schedule_startup_wal_checkpoint(path, wal_size_threshold_mb=10.0)
 
 
 def get_db_connection(

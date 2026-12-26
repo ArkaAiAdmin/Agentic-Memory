@@ -95,6 +95,20 @@ def _effective_sync_token() -> str:
     return SYNC_AUTH_TOKEN
 
 
+def _token_required_for_host(host: str) -> bool:
+    """Return True when sync auth token enforcement is required for *host*."""
+    allow_unauth = _effective_allow_unauth_loopback()
+    token_required_env = os.environ.get("MEMORY_SYNC_TOKEN_REQUIRED", "")
+    if token_required_env:
+        token_required = token_required_env.lower() in ("1", "true", "yes", "on")
+    else:
+        token_required = not allow_unauth
+    # Non-loopback MUST ALWAYS require token authentication regardless of TOKEN_REQUIRED=0.
+    if not _is_loopback(host):
+        return True
+    return token_required
+
+
 def _effective_allow_unauth_loopback() -> bool:
     if "MEMORY_SYNC_ALLOW_UNAUTHENTICATED_LOOPBACK" in os.environ:
         return os.environ["MEMORY_SYNC_ALLOW_UNAUTHENTICATED_LOOPBACK"].lower() in (
@@ -2322,16 +2336,7 @@ class SyncServer:
             )
 
         effective_token = _effective_sync_token()
-        allow_unauth = _effective_allow_unauth_loopback()
-        token_required_env = os.environ.get("MEMORY_SYNC_TOKEN_REQUIRED", "")
-        if token_required_env:
-            token_required = token_required_env.lower() in ("1", "true", "yes", "on")
-        else:
-            token_required = not allow_unauth
-
-        # Non-loopback MUST ALWAYS require token authentication regardless of TOKEN_REQUIRED=0.
-        if not _is_loopback(self.host):
-            token_required = True
+        token_required = _token_required_for_host(self.host)
 
         if not effective_token and not _is_loopback(self.host):
             logger.error(
@@ -2548,6 +2553,21 @@ def start_server_from_config(db_path: str | Path) -> Optional[SyncServer]:
 
     agent_id = _crdt_agent_id()
     port = _resolve_agent_sync_port(cfg, agent_id)
+    effective_token = _effective_sync_token()
+    if _token_required_for_host(cfg.sync_listen_host) and not effective_token:
+        if _is_loopback(cfg.sync_listen_host):
+            logger.debug(
+                "sync_server: skipping startup on loopback %s:%d (no sync token configured)",
+                cfg.sync_listen_host,
+                port,
+            )
+        else:
+            logger.error(
+                "sync_server: MEMORY_SYNC_TOKEN is required when bound to "
+                "non-loopback %s. Refusing to start without authentication.",
+                cfg.sync_listen_host,
+            )
+        return None
 
     server = SyncServer(
         db_path=str(db_path),
@@ -2555,7 +2575,9 @@ def start_server_from_config(db_path: str | Path) -> Optional[SyncServer]:
         host=cfg.sync_listen_host,
         port=port,
     )
-    server.start()
+    started = server.start()
+    if started is False:
+        return None
     logger.info(
         "sync server started: agent=%s port=%d", agent_id, port
     )

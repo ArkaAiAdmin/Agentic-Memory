@@ -144,6 +144,7 @@ def server_main() -> None:
     except Exception:
         logger.info("sync server not started")
 
+    memory_mcp._install_post_initialize_wal_checkpoint(_mcp_app, effective_db)
     signal.signal(signal.SIGPIPE, signal.SIG_IGN)
     try:
         _mcp_app.run()
@@ -871,9 +872,23 @@ def install_mcp_main() -> None:
       Claude Code     ~/.claude.json  or  ~/.claude/settings.json
 
     The entry uses ``agentic-memory-server`` when available, otherwise
-    falls back to ``python -m memory_mcp``.
+    falls back to ``python -m memory_mcp``, and enables the shared
+    Unix-socket embedding daemon fast-path (``MEMORY_SHARED_EMBEDDING_DAEMON=1``)
+    with instant fail-open fallback when the daemon is unavailable.
+    Pass ``--no-daemon`` (or set ``MEMORY_NO_DAEMON_INSTALL=1``) to skip
+    LaunchAgent setup.
     """
     import json
+
+    from infra.embedding_daemon_installer import (
+        build_mcp_daemon_env,
+        ensure_embedding_daemon,
+        merge_mcp_entry_env,
+    )
+
+    no_daemon = "--no-daemon" in sys.argv[1:] or os.environ.get(
+        "MEMORY_NO_DAEMON_INSTALL", ""
+    ).strip().lower() in {"1", "true", "yes", "on"}
 
     # Resolve launch command: prefer installed console script, fall back to
     # venv python + module, then system python.
@@ -895,18 +910,29 @@ def install_mcp_main() -> None:
             command = sys.executable
             args = ["-m", "memory_mcp"]
 
+    daemon_env = build_mcp_daemon_env(enabled=not no_daemon)
     entry: dict[str, object] = {
         "command": command,
         "args": args,
         "description": "Agentic Memory: local-first hybrid agent memory system",
     }
+    if daemon_env:
+        entry["env"] = dict(daemon_env)
     updated: list[str] = []
 
     def _update(path: Path) -> bool:
         data = json.loads(path.read_text())
         servers = data.setdefault("mcpServers", {})
         if "agentic-memory" in servers:
-            return False
+            existing = servers["agentic-memory"]
+            if not daemon_env or not isinstance(existing, dict):
+                return False
+            merged, changed = merge_mcp_entry_env(existing, daemon_env)
+            if not changed:
+                return False
+            servers["agentic-memory"] = merged
+            path.write_text(json.dumps(data, indent=4) + "\n")
+            return True
         servers["agentic-memory"] = entry
         path.write_text(json.dumps(data, indent=4) + "\n")
         return True
@@ -954,6 +980,21 @@ def install_mcp_main() -> None:
     else:
         print("No harness config found. Add this to your MCP config:\n")
         print(json.dumps({"agentic-memory": entry}, indent=4))
+
+    if not no_daemon:
+        daemon_status = ensure_embedding_daemon(install_launchagent=True)
+        if daemon_status.get("daemon_healthy"):
+            print(f"\nShared embedding daemon: healthy ({daemon_status['socket_path']})")
+        elif daemon_status.get("installed"):
+            print(
+                f"\nShared embedding daemon: LaunchAgent {daemon_status['status']} "
+                "(MCP will fail open to in-process encoding until ready)."
+            )
+        else:
+            print(
+                f"\nShared embedding daemon: unavailable ({daemon_status.get('reason', 'fallback')}); "
+                "MCP will fail open to in-process encoding."
+            )
     print("\nRestart your harness to pick up the new MCP server.")
 
 
