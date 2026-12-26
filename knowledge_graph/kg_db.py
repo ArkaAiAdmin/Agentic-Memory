@@ -298,14 +298,22 @@ def _upsert_entities_batch(
                 still_missing.append(key)
         missing = still_missing
 
-    # 3. Fuzzy Jaccard match (candidate lists cached per entity_type_norm).
-    to_insert: list[tuple[str, str]] = []
+    # 3. Fuzzy Jaccard match (candidate lists cached per entity_type_norm)
+    # plus intra-batch fingerprint & fuzzy deduplication against already-queued items.
+    insert_groups: dict[str, list[tuple[str, str]]] = {}
+    pending_queued_aliases: list[tuple[tuple[str, str], str]] = []
     if missing:
         name_cand_cache: dict[str, list[tuple[int, str]]] = {}
         alias_cand_cache: dict[str, list[tuple[int, str]]] = {}
+        queued_by_type: dict[str, list[tuple[tuple[str, str], str]]] = {}
+        queued_fp_canon: dict[str, tuple[str, str]] = {}
         new_aliases: list[tuple[int, str]] = []
         for key in missing:
             normalized, entity_type_norm, _, fp, count = entries[key]
+            # Intra-batch fingerprint collision (e.g., collapsed whitespace or NFKC).
+            if fp in queued_fp_canon:
+                insert_groups[fp].append(key)
+                continue
             if entity_type_norm not in name_cand_cache:
                 name_cand_cache[entity_type_norm] = conn.execute(
                     "SELECT id, name FROM kg_entities WHERE LOWER(entity_type) = ? "
@@ -338,8 +346,24 @@ def _upsert_entities_batch(
                 new_aliases.append((eid_int, normalized))
                 resolved_ids[key] = eid_int
                 backfill_updates.append((count, fp, eid_int, tenant_id))
+                continue
+            # Match against earlier canonical items queued in this same batch.
+            best_queued_key: tuple[str, str] | None = None
+            best_queued_sim = 0.0
+            for qkey, qnorm in queued_by_type.get(entity_type_norm, ()):
+                sim = _jaccard_similarity(normalized, qnorm)
+                if sim > best_queued_sim:
+                    best_queued_sim = sim
+                    best_queued_key = qkey
+            if best_queued_sim >= 0.85 and best_queued_key is not None:
+                canon_fp = entries[best_queued_key][3]
+                insert_groups[canon_fp].append(key)
+                if normalized != entries[best_queued_key][0]:
+                    pending_queued_aliases.append((best_queued_key, normalized))
             else:
-                to_insert.append(key)
+                queued_fp_canon[fp] = key
+                insert_groups[fp] = [key]
+                queued_by_type.setdefault(entity_type_norm, []).append((key, normalized))
         if new_aliases:
             try:
                 conn.executemany(
@@ -349,22 +373,55 @@ def _upsert_entities_batch(
             except Exception as e:
                 logger.warning("_upsert_entities_batch alias insert failed: %s", e)
 
-    # Batch INSERT brand-new entities and fetch their IDs.
-    if to_insert:
+    # Batch INSERT brand-new entities (one row per unique canonical fingerprint).
+    if insert_groups:
+        unique_fps = list(insert_groups.keys())
         insert_rows = [
-            (entries[k][0], entries[k][2], entries[k][3], tenant_id)
-            for k in to_insert
+            (entries[insert_groups[fp][0]][0], entries[insert_groups[fp][0]][2], fp, tenant_id)
+            for fp in unique_fps
         ]
-        conn.executemany(
-            "INSERT OR IGNORE INTO kg_entities "
-            "(name, entity_type, fingerprint, created_at, updated_at, tenant_id) "
-            "VALUES (?, ?, ?, datetime('now'), datetime('now'), ?)",
-            insert_rows,
-        )
-        ins_fps = list(dict.fromkeys(entries[k][3] for k in to_insert))
+        use_sp = False
+        try:
+            conn.execute("SAVEPOINT kg_batch_ins")
+            use_sp = True
+        except sqlite3.OperationalError:
+            use_sp = False
+        try:
+            ins_cur = conn.executemany(
+                "INSERT OR IGNORE INTO kg_entities "
+                "(name, entity_type, fingerprint, created_at, updated_at, tenant_id) "
+                "VALUES (?, ?, ?, datetime('now'), datetime('now'), ?)",
+                insert_rows,
+            )
+            rowcount = getattr(ins_cur, "rowcount", -1)
+            all_inserted = rowcount == len(insert_rows)
+            all_ignored = rowcount == 0
+            per_row_inserted: dict[str, bool] = {}
+            if use_sp and not all_inserted and not all_ignored:
+                conn.execute("ROLLBACK TO SAVEPOINT kg_batch_ins")
+                for row, fp in zip(insert_rows, unique_fps):
+                    rc = conn.execute(
+                        "INSERT OR IGNORE INTO kg_entities "
+                        "(name, entity_type, fingerprint, created_at, updated_at, tenant_id) "
+                        "VALUES (?, ?, ?, datetime('now'), datetime('now'), ?)",
+                        row,
+                    )
+                    per_row_inserted[fp] = getattr(rc, "rowcount", 0) > 0
+                conn.execute("RELEASE SAVEPOINT kg_batch_ins")
+            elif use_sp:
+                conn.execute("RELEASE SAVEPOINT kg_batch_ins")
+        except Exception:
+            if use_sp:
+                try:
+                    conn.execute("ROLLBACK TO SAVEPOINT kg_batch_ins")
+                    conn.execute("RELEASE SAVEPOINT kg_batch_ins")
+                except Exception:
+                    pass
+            raise
+
         fp_id_map: dict[str, int] = {}
-        for i in range(0, len(ins_fps), _ENTITY_BATCH_CHUNK):
-            chunk = ins_fps[i : i + _ENTITY_BATCH_CHUNK]
+        for i in range(0, len(unique_fps), _ENTITY_BATCH_CHUNK):
+            chunk = unique_fps[i : i + _ENTITY_BATCH_CHUNK]
             ph = ",".join("?" for _ in chunk)
             rows = conn.execute(
                 f"SELECT fingerprint, id FROM kg_entities WHERE fingerprint IN ({ph}) AND tenant_id = ?",
@@ -373,24 +430,76 @@ def _upsert_entities_batch(
             for fp, eid in rows:
                 if eid is not None:
                     fp_id_map[fp] = int(eid)
+
+        resolved_fps = [fp for fp in unique_fps if fp in fp_id_map]
+        unresolved_count = len(unique_fps) - len(resolved_fps)
+        fallback_all_ignored = False
+        if (
+            not use_sp
+            and not all_inserted
+            and not all_ignored
+            and isinstance(rowcount, int)
+            and rowcount >= 0
+            and resolved_fps
+        ):
+            r_ignored = len(insert_rows) - rowcount - unresolved_count
+            if r_ignored >= len(resolved_fps):
+                fallback_all_ignored = True
+            elif r_ignored > 0:
+                logger.debug(
+                    "_upsert_entities_batch: %d/%d rows ignored without savepoint",
+                    r_ignored,
+                    len(resolved_fps),
+                )
+
         extra_mentions: list[tuple[int, int, str]] = []
-        unresolved_after_insert: list[tuple[str, str]] = []
-        for key in to_insert:
-            _, _, _, fp, count = entries[key]
+        unresolved_after_insert: list[tuple[str, list[tuple[str, str]], int]] = []
+        for fp in unique_fps:
+            group_keys = insert_groups[fp]
+            total_count = sum(entries[k][4] for k in group_keys)
             eid_opt = fp_id_map.get(fp)
             if eid_opt is not None:
-                resolved_ids[key] = eid_opt
-                if count > 1:
-                    extra_mentions.append((count - 1, eid_opt, tenant_id))
+                for k in group_keys:
+                    resolved_ids[k] = eid_opt
+                if fp in per_row_inserted:
+                    was_inserted = per_row_inserted[fp]
+                elif all_inserted:
+                    was_inserted = True
+                elif all_ignored or fallback_all_ignored:
+                    was_inserted = False
+                else:
+                    was_inserted = True
+                extra = total_count - 1 if was_inserted else total_count
+                if extra > 0:
+                    extra_mentions.append((extra, eid_opt, tenant_id))
             else:
-                unresolved_after_insert.append(key)
+                unresolved_after_insert.append((fp, group_keys, total_count))
         if extra_mentions:
             fp_updates.extend(extra_mentions)
         # Fallback for concurrent race where winning row had a NULL/different fingerprint.
-        for key in unresolved_after_insert:
-            normalized, _, entity_type, _, count = entries[key]
+        for _fp, group_keys, total_count in unresolved_after_insert:
+            canon_key = group_keys[0]
+            normalized, _, entity_type, _, _ = entries[canon_key]
             eid_int = _upsert_entity(conn, normalized, entity_type, now, tenant_id=tenant_id)
-            resolved_ids[key] = eid_int
+            for k in group_keys:
+                resolved_ids[k] = eid_int
+            if total_count > 1:
+                fp_updates.append((total_count - 1, eid_int, tenant_id))
+
+        if pending_queued_aliases:
+            queued_alias_rows = [
+                (resolved_ids[qkey], alias_norm)
+                for qkey, alias_norm in pending_queued_aliases
+                if qkey in resolved_ids
+            ]
+            if queued_alias_rows:
+                try:
+                    conn.executemany(
+                        "INSERT OR IGNORE INTO kg_entity_aliases (entity_id, alias) VALUES (?, ?)",
+                        queued_alias_rows,
+                    )
+                except Exception as e:
+                    logger.warning("_upsert_entities_batch queued alias insert failed: %s", e)
 
     if fp_updates:
         conn.executemany(

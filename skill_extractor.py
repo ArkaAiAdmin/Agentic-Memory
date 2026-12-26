@@ -121,15 +121,15 @@ def _resolve_and_validate_skill_db_key(conn: AnyConnection) -> _DbKey | None:
     for row in rows:
         if len(row) >= 3 and row[1] == "main":
             main_file = str(row[2] or "")
-            if main_file and (
-                main_file.strip() == "None" or Path(main_file).name == "None"
-            ):
-                raise ValueError(
-                    f"Refusing to initialize memory_skills schema on invalid database path: {main_file!r}"
-                )
             break
     if not main_file and rows and len(rows[0]) >= 3:
         main_file = str(rows[0][2] or "")
+    if main_file and (
+        main_file.strip() == "None" or Path(main_file).name == "None"
+    ):
+        raise ValueError(
+            f"Refusing to initialize memory_skills schema on invalid database path: {main_file!r}"
+        )
     if not main_file or main_file == ":memory:":
         return None
     try:

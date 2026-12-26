@@ -93,6 +93,11 @@ def _release_conn(conn: sqlite3.Connection | None, is_pooled: bool) -> None:
         return
     try:
         if is_pooled:
+            if getattr(conn, "in_transaction", False):
+                try:
+                    conn.rollback()
+                except Exception as rb_exc:
+                    logger.debug("coordination hook: rollback before pool put failed: %s", rb_exc)
             from infra._lazy_imports import connection_pool
             connection_pool.put(conn)
         else:
@@ -102,15 +107,24 @@ def _release_conn(conn: sqlite3.Connection | None, is_pooled: bool) -> None:
 
 
 def _make_conn(db_path: Path | str | None = None) -> sqlite3.Connection | None:
-    """Return a database connection (reusing ``connection_pool`` when available).
+    """Create a dedicated non-pooled database connection. Returns None if DB not available.
 
+    Callers own the returned connection and must close it with ``conn.close()``.
     Precedence: explicit ``db_path`` arg -> ``MEMORY_DB_PATH`` env var ->
     ``resolve_active_memory_dir() / memory.db``. This ensures the
     coordination hook connects to the correct DB regardless of which
     agent's hooks are running.
     """
-    conn, _ = _acquire_conn(db_path=db_path)
-    return conn
+    try:
+        resolved = _resolve_db_path(db_path)
+        if resolved is None:
+            return None
+        conn = sqlite3.connect(str(resolved), timeout=30)
+        conn.execute("PRAGMA journal_mode=WAL")
+        return conn
+    except Exception as e:
+        logger.debug("coordination hook: cannot create conn: %s", e)
+        return None
 
 
 def _get_agent_id() -> str:
@@ -384,25 +398,28 @@ def create_contradiction_tasks(contradictions: list[dict], conn: sqlite3.Connect
     Only dispatches if the target agent has a recent heartbeat (is alive).
     """
     count = 0
-    for c in contradictions:
-        src = c.get("source", "")
-        tgt = c.get("target", "")
-        if not src or not tgt or src == tgt:
-            continue
-        confidence = c.get("confidence", "unknown")
-        desc = f"Resolve contradiction between '{src}' and '{tgt}' (confidence: {confidence})"
+    own_conn = conn is None
+    work_conn: sqlite3.Connection | None = conn
+    is_pooled = False
+    target_agent = "drift-investigator"
+    try:
+        from coordination.durability import check_agent_alive
+        for c in contradictions:
+            src = c.get("source", "")
+            tgt = c.get("target", "")
+            if not src or not tgt or src == tgt:
+                continue
+            if own_conn and work_conn is None:
+                work_conn, is_pooled = _acquire_conn()
+                if not work_conn:
+                    return count
+            if work_conn is None:
+                return count
+            confidence = c.get("confidence", "unknown")
+            desc = f"Resolve contradiction between '{src}' and '{tgt}' (confidence: {confidence})"
 
-        # Guard: check if target agent is alive before dispatching
-        target_agent = "drift-investigator"
-        own_conn = conn is None
-        is_pooled = False
-        if own_conn:
-            conn, is_pooled = _acquire_conn()
-        if not conn:
-            return count
-        try:
-            from coordination.durability import check_agent_alive
-            if not check_agent_alive(conn, target_agent):
+            # Guard: check if target agent is alive before dispatching
+            if not check_agent_alive(work_conn, target_agent):
                 # Create as pending (unassigned) instead of dispatching to dead agent
                 task_id = create_coordination_task(
                     task_type="resolve_contradiction",
@@ -410,7 +427,7 @@ def create_contradiction_tasks(contradictions: list[dict], conn: sqlite3.Connect
                     project_id="knowledge_graph",
                     assigned_to=None,
                     created_by="cron_contradictions",
-                    conn=conn,
+                    conn=work_conn,
                 )
             else:
                 task_id = create_and_dispatch_task(
@@ -419,13 +436,15 @@ def create_contradiction_tasks(contradictions: list[dict], conn: sqlite3.Connect
                     target_agent=target_agent,
                     project_id="knowledge_graph",
                     created_by="cron_contradictions",
-                    conn=conn,
+                    conn=work_conn,
                 )
-        finally:
-            if own_conn:
-                _release_conn(conn, is_pooled)
-        if task_id:
-            count += 1
+            if task_id:
+                count += 1
+        if own_conn and work_conn is not None:
+            work_conn.commit()
+    finally:
+        if own_conn and work_conn is not None:
+            _release_conn(work_conn, is_pooled)
     return count
 
 

@@ -175,7 +175,8 @@ class TestPoolInodeTracking(unittest.TestCase):
         """Get the pool's internal key for *(path, thread, tenant_id)* on the current thread."""
         import threading
 
-        return (path, threading.current_thread().ident or 0, tenant_id)
+        resolved = str(Path(path).resolve()) if path != ":memory:" else path
+        return (resolved, threading.current_thread().ident or 0, tenant_id)
 
 
 if __name__ == "__main__":

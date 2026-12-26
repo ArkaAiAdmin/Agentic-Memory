@@ -281,38 +281,122 @@ def _auto_semantic_backlinks(
         ]
         if not scores:
             return
-        # Batch ensure relation + memory entities exist
+        # Query existing relation + memory entities first (earliest id ASC)
+        # so migrated DBs without UNIQUE(name, entity_type) never duplicate rows
+        # or overwrite canonical IDs with newly inserted NULL-fingerprint rows.
         mem_names = list(dict.fromkeys([note_id, *(tid for tid, _ in scores)]))
-        entity_rows = [("semantically_related", "relation")] + [
-            (n, "memory") for n in mem_names
-        ]
-        db.executemany(
-            "INSERT OR IGNORE INTO kg_entities (name, entity_type) VALUES (?, ?)",
-            entity_rows,
-        )
+        has_kg_tenant = _has_column(db, "kg_entities", "tenant_id")
+        sem_tenant: str | None = None
+        if has_kg_tenant:
+            sem_tenant = (
+                str(tenant_id).strip()
+                if tenant_id is not None and str(tenant_id).strip()
+                else None
+            )
+            if sem_tenant is None and _has_column(db, "memories", "tenant_id"):
+                try:
+                    trow = db.execute(
+                        "SELECT tenant_id FROM memories WHERE id = ?",
+                        (note_id,),
+                    ).fetchone()
+                    if trow and trow[0]:
+                        sem_tenant = str(trow[0]).strip() or None
+                except sqlite3.Error:
+                    pass
+            if sem_tenant is None:
+                sem_tenant = "default"
+
         rel_id = None
         mem_id_map: dict[str, int] = {}
-        for i in range(0, len(mem_names), 499):
-            chunk = mem_names[i : i + 499]
-            ph = ",".join("?" for _ in chunk)
-            if i == 0:
-                rows = db.execute(
-                    f"SELECT name, entity_type, id FROM kg_entities "
-                    f"WHERE (entity_type = 'relation' AND name = 'semantically_related') "
-                    f"OR (entity_type = 'memory' AND name IN ({ph}))",
-                    chunk,
-                ).fetchall()
+
+        def _lookup_entities(target_names: list[str], include_rel: bool) -> None:
+            nonlocal rel_id
+            if not target_names and not include_rel:
+                return
+            if not target_names:
+                if has_kg_tenant:
+                    rows = db.execute(
+                        "SELECT name, entity_type, id FROM kg_entities "
+                        "WHERE tenant_id = ? AND entity_type = 'relation' "
+                        "AND name = 'semantically_related' ORDER BY id ASC",
+                        (sem_tenant,),
+                    ).fetchall()
+                else:
+                    rows = db.execute(
+                        "SELECT name, entity_type, id FROM kg_entities "
+                        "WHERE entity_type = 'relation' "
+                        "AND name = 'semantically_related' ORDER BY id ASC",
+                    ).fetchall()
+                for r_name, r_type, r_id in rows:
+                    if r_type == "relation" and r_name == "semantically_related" and rel_id is None:
+                        rel_id = r_id
+                return
+            for i in range(0, len(target_names), 499):
+                chunk = target_names[i : i + 499]
+                ph = ",".join("?" for _ in chunk)
+                if include_rel and i == 0:
+                    if has_kg_tenant:
+                        sql = (
+                            f"SELECT name, entity_type, id FROM kg_entities "
+                            f"WHERE tenant_id = ? AND ("
+                            f"(entity_type = 'relation' AND name = 'semantically_related') "
+                            f"OR (entity_type = 'memory' AND name IN ({ph}))) "
+                            f"ORDER BY id ASC"
+                        )
+                        params: list[object] = [sem_tenant, *chunk]
+                    else:
+                        sql = (
+                            f"SELECT name, entity_type, id FROM kg_entities "
+                            f"WHERE (entity_type = 'relation' AND name = 'semantically_related') "
+                            f"OR (entity_type = 'memory' AND name IN ({ph})) "
+                            f"ORDER BY id ASC"
+                        )
+                        params = list(chunk)
+                else:
+                    if has_kg_tenant:
+                        sql = (
+                            f"SELECT name, entity_type, id FROM kg_entities "
+                            f"WHERE tenant_id = ? AND entity_type = 'memory' AND name IN ({ph}) "
+                            f"ORDER BY id ASC"
+                        )
+                        params = [sem_tenant, *chunk]
+                    else:
+                        sql = (
+                            f"SELECT name, entity_type, id FROM kg_entities "
+                            f"WHERE entity_type = 'memory' AND name IN ({ph}) "
+                            f"ORDER BY id ASC"
+                        )
+                        params = list(chunk)
+                for r_name, r_type, r_id in db.execute(sql, params).fetchall():
+                    if r_type == "relation" and r_name == "semantically_related":
+                        if rel_id is None:
+                            rel_id = r_id
+                    elif r_type == "memory":
+                        mem_id_map.setdefault(r_name, r_id)
+
+        _lookup_entities(mem_names, include_rel=True)
+        need_rel = rel_id is None
+        missing_mems = [n for n in mem_names if n not in mem_id_map]
+        if need_rel or missing_mems:
+            if has_kg_tenant:
+                entity_rows_t: list[tuple[str, str, str]] = []
+                if need_rel:
+                    entity_rows_t.append(("semantically_related", "relation", sem_tenant or "default"))
+                entity_rows_t.extend((n, "memory", sem_tenant or "default") for n in missing_mems)
+                db.executemany(
+                    "INSERT OR IGNORE INTO kg_entities (name, entity_type, tenant_id) VALUES (?, ?, ?)",
+                    entity_rows_t,
+                )
             else:
-                rows = db.execute(
-                    f"SELECT name, entity_type, id FROM kg_entities "
-                    f"WHERE entity_type = 'memory' AND name IN ({ph})",
-                    chunk,
-                ).fetchall()
-            for r_name, r_type, r_id in rows:
-                if r_type == "relation" and r_name == "semantically_related":
-                    rel_id = r_id
-                elif r_type == "memory":
-                    mem_id_map[r_name] = r_id
+                entity_rows: list[tuple[str, str]] = []
+                if need_rel:
+                    entity_rows.append(("semantically_related", "relation"))
+                entity_rows.extend((n, "memory") for n in missing_mems)
+                db.executemany(
+                    "INSERT OR IGNORE INTO kg_entities (name, entity_type) VALUES (?, ?)",
+                    entity_rows,
+                )
+            _lookup_entities(missing_mems, include_rel=need_rel)
         if rel_id is None:
             return
         src_id = mem_id_map.get(note_id)

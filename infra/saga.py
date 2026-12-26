@@ -486,6 +486,12 @@ class Saga:
         post_commit_hooks: Optional[List[Callable[[], None]]] = None,
         db_path: Optional[Union[str, Path]] = None,
     ) -> None:
+        """Initialize a Saga.
+
+        When *db_path* is supplied alongside *conn*, it must refer to the
+        same SQLite database file as *conn* because ``ensure_saga_log_table``
+        keys its schema-init cache from *db_path*.
+        """
         if not steps:
             raise ValueError(f"Saga({name!r}) requires at least one step")
         self.name = name
@@ -1469,7 +1475,8 @@ def saga_save_memory(
         note_id: Canonical note id (``"category/title_slug"``).
         file_path: Destination path for the markdown file.
         markdown_content: The full markdown body to write.
-        db_path: Path to the sqlite DB, used for logging only.
+        db_path: Path to the sqlite DB matching ``conn`` (used for logging and
+            schema-init cache keying; must point to the same database as ``conn``).
         do_upsert_db: Callable that performs the SQLite write.
         do_write_vec_key: Callable that inserts the memory_vec_keys row.
         do_write_file: Callable that writes the markdown file (use

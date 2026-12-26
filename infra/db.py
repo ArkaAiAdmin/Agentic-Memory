@@ -1004,6 +1004,8 @@ class _ConnectionPool:
         an outer caller's live ``tenant_memories`` view.
         """
         path = _validate_db_path(path)
+        if path != ":memory:":
+            path = str(Path(path).resolve())
         current_thread = threading.current_thread().ident or 0
         pt_key = (path, current_thread)
         bind_conn: sqlite3.Connection | None = None
@@ -1491,7 +1493,7 @@ class _ConnectionPool:
         resolved_path = str(Path(path).resolve()) if path != ":memory:" else path
         with self._lock:
             for key in list(self._pool):
-                if key[0] == path:
+                if key[0] == resolved_path or key[0] == path:
                     conn = self._pool.pop(key)
                     conn_id = id(conn)
                     self._conn_key.pop(conn_id, None)
@@ -1503,10 +1505,10 @@ class _ConnectionPool:
                     self._clear_view_state(conn_id)
                     to_close.append(conn)
             for key in list(self._tenant_stack):
-                if key[0] == path:
+                if key[0] == resolved_path or key[0] == path:
                     self._tenant_stack.pop(key, None)
             for pt_key in list(self._active_by_path_thread):
-                if pt_key[0] == path:
+                if pt_key[0] == resolved_path or pt_key[0] == path:
                     self._active_by_path_thread.pop(pt_key, None)
             for rkey in list(self._ro_pool):
                 if rkey[0] == resolved_path or rkey[0] == path:
