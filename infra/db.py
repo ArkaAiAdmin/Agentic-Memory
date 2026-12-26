@@ -127,35 +127,153 @@ def _get_schema_versions(conn: Any) -> tuple[int, int] | None:
         return None
 
 
+_GUARDED_TENANT_TABLES: tuple[str, ...] = (
+    "memories",
+    "kg_facts",
+    "kg_entities",
+    "kg_edges",
+    "sessions",
+    "belief_assertions",
+)
+
+# Thread-local binding context passed from _ConnectionPool.get()/put() into
+# _setup_tenant_view() without altering _setup_tenant_view's public signature.
+# Keeps tenant cells pool-owned (no module-global id(conn) registry) and avoids
+# redundant PRAGMA schema_version queries on zero-DDL switches.
+_POOL_BIND_LOCAL = threading.local()
+_UNSET_SV = object()
+
+
+def _fast_tenant_switch_enabled() -> bool:
+    """Return True unless ``MEMORY_POOL_FAST_TENANT_SWITCH`` disables zero-DDL switching."""
+    raw = os.environ.get("MEMORY_POOL_FAST_TENANT_SWITCH", "1").strip().lower()
+    return raw not in ("0", "false", "no", "off")
+
+
+def _verify_tenant_view_objects(
+    conn: Any,
+    expected_triggers: frozenset[str],
+    expected_tables: frozenset[str],
+) -> bool:
+    """Return True iff temp view, all guard triggers, and guarded table set match."""
+    try:
+        view_row = conn.execute(
+            "SELECT 1 FROM sqlite_temp_master WHERE type='view' AND name='tenant_memories'"
+        ).fetchone()
+        if view_row is None:
+            return False
+        existing_triggers = {
+            r[0]
+            for r in conn.execute(
+                "SELECT name FROM sqlite_temp_master WHERE type='trigger'"
+            ).fetchall()
+        }
+        if not expected_triggers.issubset(existing_triggers):
+            return False
+        placeholders = ",".join("?" for _ in _GUARDED_TENANT_TABLES)
+        existing_tables = {
+            r[0]
+            for r in conn.execute(
+                f"SELECT name FROM sqlite_master WHERE type='table' AND name IN ({placeholders})",
+                _GUARDED_TENANT_TABLES,
+            ).fetchall()
+        }
+        if existing_tables != expected_tables:
+            return False
+        return True
+    except Exception:
+        return False
+
+
 def _setup_tenant_view(
     conn: Any,
     tenant_id: str,
     *,
     fail_closed: bool | None = None,
     _from_pool: bool = False,
-) -> None:
+) -> tuple[int, int] | None:
     """Register tenant_id() UDF and create the tenant_memories view.
 
     Creates an INSTEAD OF UPDATE trigger so that helpers like
     ``_crdt_bump_version`` and ``_enrich_context`` can write through
     the view transparently (SQLite views are not directly writable).
 
+    For pooled connections (``_from_pool=True``) with
+    ``MEMORY_POOL_FAST_TENANT_SWITCH`` enabled (default ``"1"``), subsequent
+    tenant switches update a pool-owned per-connection mutable cell in-place
+    with zero DDL once the view and temp triggers are verified intact against
+    ``(PRAGMA schema_version, PRAGMA temp.schema_version)`` and object identity
+    (``stored_conn is conn``). Any temp schema change or missing object fails
+    closed and runs a full DDL rebuild.
+
     The view respects thread-local ``set_include_global()``: when enabled,
     it returns the active tenant's memories plus global (``'default'``)
     memories, never another tenant's private rows.
+
+    Returns the post-call ``(main_schema_version, temp_schema_version)`` tuple
+    when available on the pooled fast-switch path (else ``None``).
     """
+    conn_id = id(conn)
+    bind_ctx = getattr(_POOL_BIND_LOCAL, "active", None) if _from_pool else None
+    active_pool = bind_ctx[0] if bind_ctx is not None else None
+    supplied_sv: Any = bind_ctx[1] if bind_ctx is not None else _UNSET_SV
+
     if not _from_pool:
         _pool_ref = globals().get("connection_pool")
         if _pool_ref is not None:
             _pool_ref.invalidate_view_state(conn)
+
     effective_tenant = str(tenant_id or "default")
     should_fail_closed = (
         fail_closed
         if fail_closed is not None
         else (os.environ.get("MEMORY_AUTH_MODE", "").strip().lower() == "closed")
     )
+    fast_enabled = _fast_tenant_switch_enabled()
+    if fast_enabled and _from_pool and active_pool is not None:
+        entry = active_pool._get_tenant_cell(conn_id)
+        if entry is not None:
+            stored_conn, cell, saved_main_sv, saved_temp_sv, expected_triggers, expected_tables = entry
+            if stored_conn is conn:
+                cur_sv = (
+                    _get_schema_versions(conn)
+                    if supplied_sv is _UNSET_SV
+                    else supplied_sv
+                )
+                if cur_sv is not None:
+                    if cur_sv == (saved_main_sv, saved_temp_sv):
+                        cell[0] = effective_tenant
+                        if bind_ctx is not None:
+                            _POOL_BIND_LOCAL.post_sv = cur_sv
+                        return cur_sv
+                    if (
+                        cur_sv[1] == saved_temp_sv
+                        and cur_sv[0] != saved_main_sv
+                        and _verify_tenant_view_objects(
+                            conn, expected_triggers, expected_tables
+                        )
+                    ):
+                        cell[0] = effective_tenant
+                        active_pool._set_tenant_cell(
+                            conn_id,
+                            (
+                                conn,
+                                cell,
+                                cur_sv[0],
+                                cur_sv[1],
+                                expected_triggers,
+                                expected_tables,
+                            ),
+                            expected_entry=entry,
+                        )
+                        if bind_ctx is not None:
+                            _POOL_BIND_LOCAL.post_sv = cur_sv
+                        return cur_sv
+            else:
+                active_pool._clear_tenant_cell(conn_id)
     try:
-        conn.create_function("tenant_id", 0, lambda: effective_tenant)
+        cell = [effective_tenant]
+        conn.create_function("tenant_id", 0, lambda _c=cell: _c[0])
         conn.create_function("is_global", 0, lambda: int(get_include_global()))
         conn.execute("DROP VIEW IF EXISTS tenant_memories")
         conn.execute(
@@ -176,21 +294,50 @@ def _setup_tenant_view(
         )
 
         # Engine-level defense-in-depth: BEFORE INSERT/UPDATE triggers enforcing non-empty tenant_id
-        for tbl in ("memories", "kg_facts", "kg_entities", "kg_edges", "sessions", "belief_assertions"):
+        created_tables: set[str] = set()
+        created_triggers: set[str] = {"_tenant_memories_update"}
+        for tbl in _GUARDED_TENANT_TABLES:
             if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (tbl,)).fetchone():
+                created_tables.add(tbl)
+                ins_trig = f"_guard_tenant_insert_{tbl}"
+                upd_trig = f"_guard_tenant_update_{tbl}"
                 conn.execute(
-                    f"CREATE TEMP TRIGGER IF NOT EXISTS _guard_tenant_insert_{tbl} "
+                    f"CREATE TEMP TRIGGER IF NOT EXISTS {ins_trig} "
                     f"BEFORE INSERT ON {tbl} FOR EACH ROW "
                     f"WHEN NEW.tenant_id IS NULL OR NEW.tenant_id = '' "
                     f"BEGIN SELECT RAISE(ABORT, 'tenant_id isolation violation'); END;"
                 )
                 conn.execute(
-                    f"CREATE TEMP TRIGGER IF NOT EXISTS _guard_tenant_update_{tbl} "
+                    f"CREATE TEMP TRIGGER IF NOT EXISTS {upd_trig} "
                     f"BEFORE UPDATE ON {tbl} FOR EACH ROW "
                     f"WHEN NEW.tenant_id IS NULL OR NEW.tenant_id = '' "
                     f"BEGIN SELECT RAISE(ABORT, 'tenant_id isolation violation'); END;"
                 )
+                created_triggers.add(ins_trig)
+                created_triggers.add(upd_trig)
+        post_sv: tuple[int, int] | None = None
+        if active_pool is not None:
+            post_sv = _get_schema_versions(conn)
+            if fast_enabled and post_sv is not None:
+                active_pool._set_tenant_cell(
+                    conn_id,
+                    (
+                        conn,
+                        cell,
+                        post_sv[0],
+                        post_sv[1],
+                        frozenset(created_triggers),
+                        frozenset(created_tables),
+                    ),
+                )
+            else:
+                active_pool._clear_tenant_cell(conn_id)
+            if bind_ctx is not None:
+                _POOL_BIND_LOCAL.post_sv = post_sv
+        return post_sv
     except Exception as exc:
+        if active_pool is not None:
+            active_pool._clear_tenant_cell(conn_id)
         logger.warning(
             "_setup_tenant_view failed for tenant=%s on %s: %s",
             effective_tenant,
@@ -199,6 +346,7 @@ def _setup_tenant_view(
         )
         if should_fail_closed:
             raise
+        return None
 
 __all__ = [
     "connection_pool",
@@ -316,7 +464,7 @@ def _has_memories_table(conn: Any) -> bool:
 
 
 def _is_journal_db_path(path: str | Path) -> bool:
-    return Path(path).name == "journal.db"
+    return os.path.basename(str(path)) == "journal.db"
 
 
 class _ConnectionPool:
@@ -353,6 +501,13 @@ class _ConnectionPool:
         # remaining strictly fail-closed on tenant, scope, main/temp schema, or external change.
         self._view_lock = threading.Lock()
         self._view_state: dict[int, tuple[str, bool, int, int]] = {}
+        # Pool-owned tenant UDF cells keyed by id(conn), storing
+        # (conn, [tenant_id], main_sv, temp_sv, expected_triggers, expected_tables).
+        # Storing the owning conn lets fast-switch verify `stored_conn is conn`
+        # so recycled Python object IDs can never alias another handle.
+        self._tenant_cells: dict[
+            int, tuple[Any, list[str], int, int, frozenset[str], frozenset[str]]
+        ] = {}
         # Intra-process serialization is handled by per-thread connection
         # keys in the pool; inter-process serialization uses flock files.
         self._reval_thread = threading.Thread(target=self._revalidate_loop, daemon=True)
@@ -419,9 +574,35 @@ class _ConnectionPool:
                         except Exception:
                             pass
 
+    def _clear_tenant_cell(self, conn_id: int) -> None:
+        with self._view_lock:
+            self._tenant_cells.pop(conn_id, None)
+
+    def _get_tenant_cell(
+        self, conn_id: int
+    ) -> tuple[Any, list[str], int, int, frozenset[str], frozenset[str]] | None:
+        with self._view_lock:
+            return self._tenant_cells.get(conn_id)
+
+    def _set_tenant_cell(
+        self,
+        conn_id: int,
+        entry: tuple[Any, list[str], int, int, frozenset[str], frozenset[str]],
+        *,
+        expected_entry: tuple[Any, list[str], int, int, frozenset[str], frozenset[str]] | None = None,
+    ) -> None:
+        with self._lock:
+            if conn_id not in self._pooled_ids:
+                return
+            with self._view_lock:
+                if expected_entry is not None and self._tenant_cells.get(conn_id) is not expected_entry:
+                    return
+                self._tenant_cells[conn_id] = entry
+
     def _clear_view_state(self, conn_id: int) -> None:
         with self._view_lock:
             self._view_state.pop(conn_id, None)
+            self._tenant_cells.pop(conn_id, None)
 
     def _get_view_state(self, conn_id: int) -> tuple[str, bool, int, int] | None:
         with self._view_lock:
@@ -559,6 +740,34 @@ class _ConnectionPool:
                 pass
         self._journal_conns.clear()
 
+    def _bind_tenant_view_from_pool(
+        self,
+        conn: AnyConnection,
+        tenant_id: str,
+        cur_sv: tuple[int, int] | None,
+    ) -> tuple[int, int] | None:
+        prev_active = getattr(_POOL_BIND_LOCAL, "active", None)
+        prev_post_sv = getattr(_POOL_BIND_LOCAL, "post_sv", _UNSET_SV)
+        _POOL_BIND_LOCAL.active = (self, cur_sv)
+        _POOL_BIND_LOCAL.post_sv = _UNSET_SV
+        try:
+            _setup_tenant_view(conn, tenant_id, fail_closed=True, _from_pool=True)
+            post_sv = getattr(_POOL_BIND_LOCAL, "post_sv", _UNSET_SV)
+            if post_sv is _UNSET_SV:
+                return _get_schema_versions(conn)
+            return post_sv
+        finally:
+            if prev_active is None:
+                if hasattr(_POOL_BIND_LOCAL, "active"):
+                    delattr(_POOL_BIND_LOCAL, "active")
+            else:
+                _POOL_BIND_LOCAL.active = prev_active
+            if prev_post_sv is _UNSET_SV:
+                if hasattr(_POOL_BIND_LOCAL, "post_sv"):
+                    delattr(_POOL_BIND_LOCAL, "post_sv")
+            else:
+                _POOL_BIND_LOCAL.post_sv = prev_post_sv
+
     def clear(self, *, optimize: bool = True) -> None:
         """Close all pooled connections. Used by test fixtures.
 
@@ -587,6 +796,7 @@ class _ConnectionPool:
             self._ro_inodes.clear()
             with self._view_lock:
                 self._view_state.clear()
+                self._tenant_cells.clear()
         for conn in to_close:
             if optimize:
                 self._optimize_and_close(conn, "clear()")
@@ -923,6 +1133,8 @@ class _ConnectionPool:
                 self._evict_and_close_conn(key, bind_conn)
                 raise
         if not _is_journal_db_path(path):
+            if is_new_conn:
+                self._clear_view_state(id(bind_conn))
             cur_ig = get_include_global()
             cur_sv = _get_schema_versions(bind_conn)
             prev_state = None if is_new_conn else bind_view_state
@@ -932,12 +1144,9 @@ class _ConnectionPool:
                 or prev_state != (bind_tenant, cur_ig, cur_sv[0], cur_sv[1])
             ):
                 try:
-                    _setup_tenant_view(
-                        bind_conn, bind_tenant, fail_closed=True, _from_pool=True
+                    post_sv = self._bind_tenant_view_from_pool(
+                        bind_conn, bind_tenant, cur_sv
                     )
-                    # Re-read both schema versions AFTER DDL finishes because creating
-                    # temp views/triggers increments temp.schema_version.
-                    post_sv = _get_schema_versions(bind_conn)
                     if post_sv is not None:
                         self._set_view_state(
                             id(bind_conn), (bind_tenant, cur_ig, post_sv[0], post_sv[1])
@@ -1191,8 +1400,7 @@ class _ConnectionPool:
                 or reset_view_state != ("default", cur_ig, cur_sv[0], cur_sv[1])
             ):
                 try:
-                    _setup_tenant_view(conn, "default", fail_closed=True, _from_pool=True)
-                    post_sv = _get_schema_versions(conn)
+                    post_sv = self._bind_tenant_view_from_pool(conn, "default", cur_sv)
                     if post_sv is not None:
                         self._set_view_state(
                             conn_id, ("default", cur_ig, post_sv[0], post_sv[1])
@@ -1210,11 +1418,12 @@ class _ConnectionPool:
 
         with self._lock:
             if (
-                reset_key in self._pool
+                conn_id not in self._pooled_ids
+                or reset_key in self._pool
                 or len(self._pool) >= self._max_size
                 or not isinstance(conn, sqlite3.Connection)
             ):
-                # Slot already replaced or pool full: close cleanly.
+                # Slot already replaced, pool cleared/closed, or pool full: close cleanly.
                 self._conn_key.pop(conn_id, None)
                 self._pooled_ids.discard(conn_id)
                 self._migrated.discard((reset_key[0], conn_id))
@@ -1297,6 +1506,7 @@ class _ConnectionPool:
             self._ro_inodes.clear()
             with self._view_lock:
                 self._view_state.clear()
+                self._tenant_cells.clear()
         for conn in to_close:
             self._optimize_and_close(conn, "close_all")
         for rconn in ro_to_close:
