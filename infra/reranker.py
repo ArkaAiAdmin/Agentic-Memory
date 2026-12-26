@@ -37,7 +37,12 @@ from __future__ import annotations
 import logging
 import os
 
-__all__ = ["get_reranker", "reset_reranker_for_tests", "normalize_rerank_score"]
+__all__ = [
+    "get_reranker",
+    "reset_reranker_for_tests",
+    "normalize_rerank_score",
+    "unload_idle_reranker",
+]
 
 import multiprocessing as mp
 import threading
@@ -72,6 +77,19 @@ RERANKER_REVISION = PRIMARY_REVISION
 # on MPS unless the operator explicitly opts in via this env var.
 _MPS_RERANKER_OPT_IN_ENV = "MEMORY_RERANKER_MPS_ENABLED"
 _MPS_RERANKER_TRUTHY_VALUES = ("1", "true", "yes", "on")
+
+DEFAULT_QWEN3_MICRO_BATCH = 8
+DEFAULT_BGE_MICRO_BATCH = 16
+
+
+def _resolve_micro_batch(env_key: str, default: int) -> int:
+    raw = os.environ.get(env_key, "").strip()
+    if raw:
+        try:
+            return max(1, int(raw))
+        except ValueError:
+            logger.warning("Invalid %s=%r; using default %d", env_key, raw, default)
+    return max(1, default)
 
 
 def _mps_rerank_allowed() -> bool:
@@ -123,6 +141,16 @@ class Reranker:
         self._load_attempted = False
         self._load_attempts = 0
         self._load_error: Optional[str] = None
+        self._last_used_at: float = 0.0
+        self._in_flight: int = 0
+
+    def _start_sweeper_best_effort(self) -> None:
+        try:
+            from infra.embedding_search import _start_idle_model_sweeper_if_needed
+
+            _start_idle_model_sweeper_if_needed()
+        except Exception:
+            pass
 
     def is_loaded(self) -> bool:
         return self._model is not None
@@ -254,40 +282,55 @@ class Reranker:
                 return False
             # Try MPS first, then CPU. (MPS is what Jina SIGSEGV'd on;
             # both new backends have been smoke-tested clean on MPS.)
+            loaded = False
             if self._load_qwen3(device):
-                self._load_attempted = True
-                return True
-            if self._load_bge(device):
-                self._load_attempted = True
-                return True
+                loaded = True
+            elif self._load_bge(device):
+                loaded = True
             # If MPS load crashed both, try CPU as last resort.
-            if device == "mps":
+            elif device == "mps":
                 logger.info("Reranker: retrying on CPU after MPS failure")
                 if self._load_qwen3("cpu"):
-                    self._load_attempted = True
-                    return True
-                if self._load_bge("cpu"):
-                    self._load_attempted = True
-                    return True
+                    loaded = True
+                elif self._load_bge("cpu"):
+                    loaded = True
+            if loaded:
+                self._load_attempted = True
+                self._last_used_at = time.monotonic()
+                self._start_sweeper_best_effort()
+                return True
             self._load_error = "all reranker backends failed to load"
             # L2 fix: only permanently fail after exhausting retries
             if self._load_attempts >= max_attempts:
                 self._load_attempted = True
             return False
 
-    def _score_qwen3(self, query: str, docs: List[str]) -> Optional[List[float]]:
+    def _score_qwen3(
+        self,
+        query: str,
+        docs: List[str],
+        *,
+        model: Any = None,
+        tokenizer: Any = None,
+        device: Optional[str] = None,
+    ) -> Optional[List[float]]:
         """LLM-based yes/no scoring using Qwen3-Reranker prompt template.
 
-        Single forward pass per (query, doc) pair (no batch yet — keeps the
-        first implementation simple; can be batched later). Returns scores
-        in [0, 1] via softmax over the yes/no logits at the last input
-        position.
+        Returns scores in [0, 1] via softmax over the yes/no logits at the last
+        input position.
         """
         try:
             import torch
 
-            assert self._model is not None and self._tokenizer is not None
-            tok = self._tokenizer
+            if model is None or tokenizer is None:
+                with self._load_lock:
+                    model = model if model is not None else self._model
+                    tokenizer = tokenizer if tokenizer is not None else self._tokenizer
+                    device = device if device is not None else (self._device or "cpu")
+            elif device is None:
+                device = "cpu"
+            assert model is not None and tokenizer is not None
+            tok = tokenizer
             # Qwen3-Reranker uses this exact prompt format from the model card.
             prefix = (
                 "<|im_start|>system\n"
@@ -306,58 +349,87 @@ class Reranker:
                 )
                 return None
             scores: List[float] = []
-            device = self._device or "cpu"
             if not docs:
                 return scores
-            # Batch the forward pass: tokenize all (query, doc) pairs
-            # together, then compute the yes/no logits in one shot.
-            texts = [f"{prefix}{doc}{suffix}" for doc in docs]
-            enc = tok(
-                texts,
-                padding=True,
-                truncation=True,
-                max_length=2048,
-                return_tensors="pt",
+            batch_size = _resolve_micro_batch(
+                "MEMORY_RERANKER_QWEN3_BATCH", DEFAULT_QWEN3_MICRO_BATCH
             )
-            enc = {k: v.to(device) for k, v in enc.items()}
-            with torch.no_grad():
-                logits = self._model(**enc).logits
-            last = logits[:, -1, :]
-            p_yes = last[:, yes_id]
-            p_no = last[:, no_id]
-            exp_yes = torch.exp(p_yes)
-            exp_no = torch.exp(p_no)
-            denom = exp_yes + exp_no
-            batched = (exp_yes / denom).cpu().tolist()
-            return [float(s) for s in batched]
+            for start in range(0, len(docs), batch_size):
+                chunk = docs[start : start + batch_size]
+                texts = [f"{prefix}{doc}{suffix}" for doc in chunk]
+                enc = tok(
+                    texts,
+                    padding=True,
+                    truncation=True,
+                    max_length=2048,
+                    return_tensors="pt",
+                )
+                enc = {k: v.to(device) for k, v in enc.items()}
+                with torch.no_grad():
+                    logits = model(**enc).logits
+                last = logits[:, -1, :]
+                p_yes = last[:, yes_id]
+                p_no = last[:, no_id]
+                exp_yes = torch.exp(p_yes)
+                exp_no = torch.exp(p_no)
+                denom = exp_yes + exp_no
+                batched = (exp_yes / denom).cpu().tolist()
+                if isinstance(batched, (int, float)):
+                    batched = [batched]
+                scores.extend(float(s) for s in batched)
+                self._last_used_at = time.monotonic()
+            return scores
         except Exception as e:
             logger.warning("Reranker.score(qwen3) failed: %s", e)
             return None
 
-    def _score_bge(self, query: str, docs: List[str]) -> Optional[List[float]]:
+    def _score_bge(
+        self,
+        query: str,
+        docs: List[str],
+        *,
+        model: Any = None,
+        tokenizer: Any = None,
+        device: Optional[str] = None,
+    ) -> Optional[List[float]]:
         """Plain cross-encoder scoring using BGE-m3. Returns sigmoid(logits)."""
         try:
             import torch
 
-            assert self._model is not None and self._tokenizer is not None
-            pairs = [[query, d] for d in docs]
-            device = self._device or "cpu"
-            enc = self._tokenizer(
-                pairs,
-                padding=True,
-                truncation=True,
-                max_length=512,
-                return_tensors="pt",
-            ).to(device)
-            with torch.no_grad():
-                logits = self._model(**enc).logits
-            # BGE-m3 has num_labels=1 with the relevance score as the single logit.
-            raw = (
-                logits.squeeze(-1).float().cpu().tolist()
-                if hasattr(logits, "squeeze")
-                else [float(x) for x in logits]
+            if model is None or tokenizer is None:
+                with self._load_lock:
+                    model = model if model is not None else self._model
+                    tokenizer = tokenizer if tokenizer is not None else self._tokenizer
+                    device = device if device is not None else (self._device or "cpu")
+            elif device is None:
+                device = "cpu"
+            assert model is not None and tokenizer is not None
+            batch_size = _resolve_micro_batch(
+                "MEMORY_RERANKER_BGE_BATCH", DEFAULT_BGE_MICRO_BATCH
             )
-            return [float(x) for x in raw]
+            scores: List[float] = []
+            for start in range(0, len(docs), batch_size):
+                pairs = [[query, d] for d in docs[start : start + batch_size]]
+                enc = tokenizer(
+                    pairs,
+                    padding=True,
+                    truncation=True,
+                    max_length=512,
+                    return_tensors="pt",
+                ).to(device)
+                with torch.no_grad():
+                    logits = model(**enc).logits
+                # BGE-m3 has num_labels=1 with the relevance score as the single logit.
+                raw = (
+                    logits.squeeze(-1).float().cpu().tolist()
+                    if hasattr(logits, "squeeze")
+                    else [float(x) for x in logits]
+                )
+                if isinstance(raw, (int, float)):
+                    raw = [raw]
+                scores.extend(float(x) for x in raw)
+                self._last_used_at = time.monotonic()
+            return scores
         except Exception as e:
             logger.warning("Reranker.score(bge) failed: %s", e)
             return None
@@ -397,26 +469,111 @@ class Reranker:
         if not self.is_loaded():
             if not self.load():
                 return None
-        if timeout is None or timeout <= 0:
-            # In-process: fast path, no kill switch.
-            if self._backend == "qwen3":
-                return self._score_qwen3(query, docs)
-            if self._backend == "bge":
-                return self._score_bge(query, docs)
-            return None
-        # C7 fix: skip subprocess on CPU/CUDA where MPS-style hangs don't occur.
-        # Only use the child-process kill path on MPS (the only platform where
-        # torch forward passes can hang in a native kernel).
-        device = self._device or self._resolve_device()
-        if device != "mps":
-            if self._backend == "qwen3":
-                return self._score_qwen3(query, docs)
-            if self._backend == "bge":
-                return self._score_bge(query, docs)
-            return None
-        # Hung-kernel insurance: use persistent worker pool to avoid
-        # per-call model reload (~1-2s on cached models).
-        return _mps_pool.score(self, query, docs, timeout)
+        with self._load_lock:
+            if self._model is None or self._tokenizer is None:
+                return None
+            model = self._model
+            tokenizer = self._tokenizer
+            backend = self._backend
+            device = self._device
+            self._in_flight += 1
+            self._last_used_at = time.monotonic()
+        try:
+            if timeout is None or timeout <= 0:
+                # In-process: fast path, no kill switch.
+                if backend == "qwen3":
+                    return self._score_qwen3(
+                        query, docs, model=model, tokenizer=tokenizer, device=device or "cpu"
+                    )
+                if backend == "bge":
+                    return self._score_bge(
+                        query, docs, model=model, tokenizer=tokenizer, device=device or "cpu"
+                    )
+                return None
+            # C7 fix: skip subprocess on CPU/CUDA where MPS-style hangs don't occur.
+            # Only use the child-process kill path on MPS (the only platform where
+            # torch forward passes can hang in a native kernel).
+            eff_device = device or self._resolve_device()
+            if eff_device != "mps":
+                if backend == "qwen3":
+                    return self._score_qwen3(
+                        query, docs, model=model, tokenizer=tokenizer, device=eff_device
+                    )
+                if backend == "bge":
+                    return self._score_bge(
+                        query, docs, model=model, tokenizer=tokenizer, device=eff_device
+                    )
+                return None
+            # Hung-kernel insurance: use persistent worker pool to avoid
+            # per-call model reload (~1-2s on cached models).
+            return _mps_pool.score(self, query, docs, timeout)
+        finally:
+            with self._load_lock:
+                self._in_flight = max(0, self._in_flight - 1)
+                self._last_used_at = time.monotonic()
+
+    def _unload_locked(self) -> tuple[bool, bool]:
+        if self._model is None and self._tokenizer is None:
+            return False, False
+        was_mps = self._device == "mps"
+        self._model = None
+        self._tokenizer = None
+        self._backend = ""
+        self._device = ""
+        self._load_attempted = False
+        self._load_attempts = 0
+        self._last_used_at = 0.0
+        return True, was_mps
+
+    def _finalize_unload(self, was_mps: bool) -> None:
+        if was_mps:
+            try:
+                _mps_pool.shutdown()
+            except Exception:
+                pass
+        try:
+            from infra.embedding_search import _release_accelerator_memory
+
+            _release_accelerator_memory()
+        except Exception:
+            pass
+        logger.info("Reranker model unloaded")
+
+    def unload(self) -> bool:
+        """Release the loaded reranker model/tokenizer and free accelerator memory."""
+        with self._load_lock:
+            unloaded, was_mps = self._unload_locked()
+        if not unloaded:
+            return False
+        self._finalize_unload(was_mps)
+        return True
+
+    def unload_if_idle(
+        self,
+        idle_seconds: float | None = None,
+        now: float | None = None,
+    ) -> bool:
+        """Unload the reranker when idle for at least ``idle_seconds``."""
+        if idle_seconds is None:
+            try:
+                from infra.embedding_search import _resolve_idle_unload_seconds
+
+                idle_seconds = _resolve_idle_unload_seconds()
+            except Exception:
+                idle_seconds = 600.0
+        if idle_seconds <= 0:
+            return False
+        current = time.monotonic() if now is None else now
+        with self._load_lock:
+            if self._in_flight > 0 or self._model is None or self._last_used_at <= 0.0:
+                return False
+            if (current - self._last_used_at) < idle_seconds:
+                return False
+            unloaded, was_mps = self._unload_locked()
+        if not unloaded:
+            return False
+        self._finalize_unload(was_mps)
+        return True
 
     def warmup(self) -> bool:
         """Run a dummy inference to ensure the model is hot. Returns success."""
@@ -440,6 +597,18 @@ def get_reranker() -> Reranker:
         if _reranker_instance is None:
             _reranker_instance = Reranker()
     return _reranker_instance
+
+
+def unload_idle_reranker(
+    idle_seconds: float | None = None,
+    now: float | None = None,
+) -> bool:
+    """Unload the module-level reranker singleton if it has exceeded idle TTL."""
+    with _reranker_pointer_lock:
+        inst = _reranker_instance
+    if inst is None:
+        return False
+    return inst.unload_if_idle(idle_seconds=idle_seconds, now=now)
 
 
 def reset_reranker_for_tests() -> None:

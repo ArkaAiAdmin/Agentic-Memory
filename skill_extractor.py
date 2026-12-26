@@ -32,11 +32,13 @@ import logging
 logger = logging.getLogger(__name__)
 
 import json
+import os
 import re
 import sqlite3
+import threading
 import time
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -58,6 +60,8 @@ __all__ = [
     "list_skills",
     "is_skill_worthy",
     "verify_skill_contract",
+    "reset_onnx_sessions",
+    "unload_idle_onnx_sessions",
 ]
 
 # ---------------------------------------------------------------------------
@@ -320,6 +324,116 @@ _ONNX_SKILL_VOCAB: dict[str, int] = {
 }
 
 
+from collections import OrderedDict as _OrderedDict
+
+_ONNX_SESSIONS_MAX = max(1, int(os.environ.get("MEMORY_ONNX_CACHE_MAX", "8") or "8"))
+_ONNX_SESSIONS: _OrderedDict[tuple[str, int, int, int, int], Any] = _OrderedDict()
+_ONNX_SESSION_LAST_USED: dict[tuple[str, int, int, int, int], float] = {}
+_ONNX_SESSION_LOCK = threading.Lock()
+_ONNX_LAST_USED_AT: float = 0.0
+
+
+def _resolve_onnx_intra_threads() -> int:
+    """Resolve bounded intra-op thread count honoring Wave 1 OMP/ORT env clamps."""
+    for env_key in ("MEMORY_ONNX_THREADS", "OMP_NUM_THREADS"):
+        raw = os.environ.get(env_key, "").strip()
+        if raw:
+            try:
+                return max(1, int(raw))
+            except ValueError:
+                logger.debug("Invalid %s=%r; falling back to default", env_key, raw)
+    return min(4, max(1, (os.cpu_count() or 4) // 3))
+
+
+def _get_onnx_session(onnx_path: Path, onnxruntime_mod: Any) -> Any:
+    """Return a cached thread-safe ORT InferenceSession keyed by path, threads, mtime, and size."""
+    global _ONNX_LAST_USED_AT
+    resolved_path = str(onnx_path.resolve())
+    st = onnx_path.stat()
+    intra_threads = _resolve_onnx_intra_threads()
+    inter_threads = 1
+    cache_key = (resolved_path, intra_threads, inter_threads, st.st_mtime_ns, st.st_size)
+    with _ONNX_SESSION_LOCK:
+        sess = _ONNX_SESSIONS.get(cache_key)
+        if sess is not None:
+            now_ts = time.monotonic()
+            _ONNX_SESSIONS.move_to_end(cache_key)
+            _ONNX_SESSION_LAST_USED[cache_key] = now_ts
+            _ONNX_LAST_USED_AT = now_ts
+            return sess
+        opts = onnxruntime_mod.SessionOptions()
+        opts.log_severity_level = 3
+        opts.intra_op_num_threads = intra_threads
+        opts.inter_op_num_threads = inter_threads
+        exec_mode = getattr(onnxruntime_mod, "ExecutionMode", None)
+        if exec_mode is not None and hasattr(exec_mode, "ORT_SEQUENTIAL"):
+            opts.execution_mode = exec_mode.ORT_SEQUENTIAL
+        opts.enable_mem_pattern = True
+        opts.enable_cpu_mem_arena = False
+        sess = onnxruntime_mod.InferenceSession(resolved_path, sess_options=opts)
+        now_ts = time.monotonic()
+        # Evict least-recently-used sessions if at capacity
+        while len(_ONNX_SESSIONS) >= _ONNX_SESSIONS_MAX:
+            old_key, _ = _ONNX_SESSIONS.popitem(last=False)
+            _ONNX_SESSION_LAST_USED.pop(old_key, None)
+        _ONNX_SESSIONS[cache_key] = sess
+        _ONNX_SESSION_LAST_USED[cache_key] = now_ts
+        _ONNX_LAST_USED_AT = now_ts
+    try:
+        from infra.embedding_search import _start_idle_model_sweeper_if_needed
+
+        _start_idle_model_sweeper_if_needed()
+    except Exception:
+        pass
+    return sess
+
+
+def reset_onnx_sessions() -> int:
+    """Drop all cached ONNX InferenceSession instances. Returns evicted count."""
+    global _ONNX_LAST_USED_AT
+    with _ONNX_SESSION_LOCK:
+        evicted = len(_ONNX_SESSIONS)
+        _ONNX_SESSIONS.clear()
+        _ONNX_SESSION_LAST_USED.clear()
+        _ONNX_LAST_USED_AT = 0.0
+        return evicted
+
+
+def unload_idle_onnx_sessions(
+    idle_seconds: float | None = None,
+    now: float | None = None,
+) -> int:
+    """Evict cached ONNX sessions individually idle for at least ``idle_seconds``."""
+    global _ONNX_LAST_USED_AT
+    if idle_seconds is None:
+        try:
+            from infra.embedding_search import _resolve_idle_unload_seconds
+
+            idle_seconds = _resolve_idle_unload_seconds()
+        except Exception:
+            idle_seconds = 600.0
+    if idle_seconds <= 0:
+        return 0
+    current = time.monotonic() if now is None else now
+    with _ONNX_SESSION_LOCK:
+        if not _ONNX_SESSIONS:
+            return 0
+        stale_keys = [
+            k
+            for k in list(_ONNX_SESSIONS.keys())
+            if (ts := _ONNX_SESSION_LAST_USED.get(k, 0.0)) > 0.0
+            and (current - ts) >= idle_seconds
+        ]
+        for k in stale_keys:
+            _ONNX_SESSIONS.pop(k, None)
+            _ONNX_SESSION_LAST_USED.pop(k, None)
+        if _ONNX_SESSION_LAST_USED:
+            _ONNX_LAST_USED_AT = max(_ONNX_SESSION_LAST_USED.values())
+        else:
+            _ONNX_LAST_USED_AT = 0.0
+        return len(stale_keys)
+
+
 def _is_skill_worthy_onnx(content: str) -> Optional[bool]:
     """1-Layer ONNX Classifier fallback check.
 
@@ -346,9 +460,7 @@ def _is_skill_worthy_onnx(content: str) -> Optional[bool]:
         else:
             input_ids = input_ids[:max_len]
 
-        opts = onnxruntime.SessionOptions()
-        opts.log_severity_level = 3
-        sess = onnxruntime.InferenceSession(str(onnx_path), sess_options=opts)
+        sess = _get_onnx_session(onnx_path, onnxruntime)
         inputs = numpy.array([input_ids], dtype=numpy.int64)
         output = sess.run(None, {"input_ids": inputs})[0]
         score = float(output[0][0])

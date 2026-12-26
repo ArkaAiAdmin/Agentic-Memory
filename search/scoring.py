@@ -765,10 +765,13 @@ def compute_channel_weights(db_path: Path) -> Optional[dict]:
 
 
 def clear_scoring_caches() -> None:
-    """Clear CTR weights cache."""
-    global _CTR_WEIGHTS_CACHE
+    """Clear CTR weights cache and cached exploration mode."""
+    global _CTR_WEIGHTS_CACHE, _EXPLORATION_MODE, _EXPLORATION_MODE_RESOLVED
     with _CTR_WEIGHTS_CACHE_LOCK:
         _CTR_WEIGHTS_CACHE = None
+    with _exploration_lock:
+        _EXPLORATION_MODE = None
+        _EXPLORATION_MODE_RESOLVED = False
 
 
 

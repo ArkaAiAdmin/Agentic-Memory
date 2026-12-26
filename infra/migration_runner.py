@@ -295,15 +295,15 @@ def _bypass_schema_stable():
 
 
 # In-memory cache of on-disk migration SHA256 hashes keyed by
-# (resolved_path_str, mtime_ns, size). Never skips comparing against the DB's
-# stored schema_version.checksums, so tampering is always detected.
-_FILE_HASH_CACHE: dict[tuple[str, int, int], str] = {}
+# (resolved_path_str, st_ino, mtime_ns, ctime_ns, size). Never skips comparing
+# against the DB's stored schema_version.checksums, so tampering is always detected.
+_FILE_HASH_CACHE: dict[tuple[str, int, int, int, int], str] = {}
 
 
 def _hash_migration_file(path: Path) -> str:
-    """Return SHA256 hex digest of a migration file, cached by (path, mtime_ns, size)."""
+    """Return SHA256 hex digest of a migration file, cached by (path, ino, mtime_ns, ctime_ns, size)."""
     st = path.stat()
-    cache_key = (str(path.resolve()), st.st_mtime_ns, st.st_size)
+    cache_key = (str(path.resolve()), st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size)
     cached = _FILE_HASH_CACHE.get(cache_key)
     if cached is not None:
         return cached

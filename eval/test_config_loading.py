@@ -534,6 +534,8 @@ class TestTomlIntegration:
 
         setattr(_config_mod, "_TOML_PATH", toml_path)
         setattr(_config_mod, "_instance", None)
+        _orig_saga_mod = None
+        _orig_saga_dict = None
 
         try:
             # Force config reload
@@ -598,6 +600,8 @@ class TestTomlIntegration:
 
             import infra.saga
 
+            _orig_saga_mod = infra.saga
+            _orig_saga_dict = dict(infra.saga.__dict__)
             importlib.reload(infra.saga)
             assert infra.saga.SAGA_ENABLED is True
 
@@ -620,6 +624,9 @@ class TestTomlIntegration:
             assert infra.reranker.RERANKER_ENABLED is True
 
         finally:
+            if _orig_saga_mod is not None and _orig_saga_dict is not None:
+                _orig_saga_mod.__dict__.clear()
+                _orig_saga_mod.__dict__.update(_orig_saga_dict)
             setattr(_config_mod, "_TOML_PATH", original_toml)
             setattr(_config_mod, "_instance", None)
             os.environ.update(saved_env)

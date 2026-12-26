@@ -14,11 +14,88 @@ from __future__ import annotations
 import logging
 
 import json
+import os
 import re
 import sqlite3
+import threading
 
 from pathlib import Path
 logger = logging.getLogger(__name__)
+
+# Memoized clean migration-check cache keyed by resolved DB path.
+# Value: (st_dev, st_ino, schema_version, stored_checksums, mig_dir, max_mtime_ns, mig_fingerprint, audit_log_ready)
+# Any change to DB inode/device, schema_version, stored checksums JSON, or any
+# migration file's name/ino/mtime_ns/ctime_ns/size invalidates the entry and forces
+# a full OWASP A08-002 integrity check (fail-closed).
+_CLEAN_MIGRATION_CACHE_LOCK = threading.Lock()
+_CLEAN_MIGRATION_CACHE_MAX = 256
+_CLEAN_MIGRATION_CACHE: dict[
+    str,
+    tuple[int, int, int, str, str, int, tuple[tuple[str, int, int, int, int], ...], bool],
+] = {}
+
+
+def clear_migration_check_cache() -> None:
+    """Clear the memoized clean migration-check cache (used by tests and recovery)."""
+    with _CLEAN_MIGRATION_CACHE_LOCK:
+        _CLEAN_MIGRATION_CACHE.clear()
+
+
+def _invalidate_migration_check_cache(resolved_db_path: str | None) -> None:
+    if not resolved_db_path:
+        return
+    with _CLEAN_MIGRATION_CACHE_LOCK:
+        _CLEAN_MIGRATION_CACHE.pop(resolved_db_path, None)
+
+
+def _compute_migration_dir_state() -> (
+    tuple[str, int, tuple[tuple[str, int, int, int, int], ...]] | None
+):
+    """Return ``(resolved_dir, max_mtime_ns, fingerprint)`` for active .sql migrations.
+
+    Includes ``st_ino``, ``st_mtime_ns``, ``st_ctime_ns``, and ``st_size`` for every
+    numbered (non-``.down.sql``) migration file so edits, same-tick atomic
+    replacements, additions, deletions, and mtime backdating all invalidate the
+    memoized check. Returns ``None`` on any OS error (caller must fail closed).
+    """
+    from infra import migration_runner as _mr
+
+    try:
+        mig_dir = Path(_mr.MIGRATIONS_DIR).resolve()
+        if not mig_dir.is_dir():
+            return None
+        entries: list[tuple[str, int, int, int, int]] = []
+        max_mtime_ns = 0
+        with os.scandir(mig_dir) as it:
+            for entry in it:
+                name = entry.name
+                if not name.endswith(".sql") or name.endswith(".down.sql"):
+                    continue
+                st = entry.stat()
+                if st.st_mtime_ns > max_mtime_ns:
+                    max_mtime_ns = st.st_mtime_ns
+                entries.append((name, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size))
+        entries.sort()
+        return (str(mig_dir), max_mtime_ns, tuple(entries))
+    except OSError:
+        return None
+
+
+def _resolve_migration_cache_db_key(
+    conn: AnyConnection,
+) -> tuple[str, int, int] | None:
+    """Return ``(resolved_path, st_dev, st_ino)`` for file-backed DBs, else ``None``."""
+    from infra.migration_runner import _get_db_path_from_conn, _is_file_db_path
+
+    db_path = _get_db_path_from_conn(conn)
+    if not _is_file_db_path(db_path):
+        return None
+    try:
+        resolved = Path(db_path).resolve()  # type: ignore[arg-type]
+        st = os.stat(resolved)
+        return (str(resolved), st.st_dev, st.st_ino)
+    except OSError:
+        return None
 
 # Module-level set tracking which connection ids have had their schema
 # initialised. Used by ``run_schema_setup`` as a fast-path gate; cannot
@@ -930,17 +1007,107 @@ def run_schema_setup(conn: AnyConnection) -> None:
             _run_sql_migrations(conn)  # type: ignore[arg-type]
 
     # Fast-path: skip migrations if already at current schema version, while
-    # ALWAYS verifying stored migration checksums (OWASP A08-002).
-    # Scope OperationalError strictly to missing schema_version table.
+    # ALWAYS preserving OWASP A08-002 checksum integrity verification.
+    # Memoize clean checks keyed by (resolved_path, dev, inode, version,
+    # stored_checksums, mig_dir, max_mtime_ns, mig_fingerprint).
+    # Scope OperationalError strictly to missing schema_version table/column.
+    row = None
+    stored_checksums: str | None = None
+    has_checksums_col = False
     try:
-        row = conn.execute("SELECT version FROM schema_version WHERE id=1").fetchone()
+        _r = conn.execute(
+            "SELECT version, checksums FROM schema_version WHERE id=1"
+        ).fetchone()
+        if _r is not None:
+            row = _r
+            stored_checksums = _r[1]
+            has_checksums_col = True
     except sqlite3.OperationalError:
-        row = None
+        try:
+            row = conn.execute("SELECT version FROM schema_version WHERE id=1").fetchone()
+        except sqlite3.OperationalError:
+            row = None
+
+    db_cache_key = _resolve_migration_cache_db_key(conn)
+    resolved_db_key = db_cache_key[0] if db_cache_key is not None else None
+
     if row is not None and row[0] >= SCHEMA_VERSION:
-        _enforce_checksum_integrity(conn)
-        if not _is_query_only(conn) and not _audit_log_ready(conn):
+        mig_state = _compute_migration_dir_state()
+        cacheable = (
+            db_cache_key is not None
+            and mig_state is not None
+            and has_checksums_col
+            and isinstance(stored_checksums, str)
+            and stored_checksums not in ("", "{}")
+        )
+        if cacheable:
+            assert db_cache_key is not None and mig_state is not None and stored_checksums is not None
+            _resolved_path, _dev, _ino = db_cache_key
+            _mig_dir, _max_mtime_ns, _mig_fp = mig_state
+            with _CLEAN_MIGRATION_CACHE_LOCK:
+                cached = _CLEAN_MIGRATION_CACHE.get(_resolved_path)
+            if (
+                cached is not None
+                and cached[0] == _dev
+                and cached[1] == _ino
+                and cached[2] == row[0]
+                and cached[3] == stored_checksums
+                and cached[4] == _mig_dir
+                and cached[5] == _max_mtime_ns
+                and cached[6] == _mig_fp
+            ):
+                if _is_query_only(conn) or cached[7]:
+                    return
+                if not _audit_log_ready(conn):
+                    _migrate_memory_audit_log(conn)
+                audit_ready = _audit_log_ready(conn)
+                with _CLEAN_MIGRATION_CACHE_LOCK:
+                    _CLEAN_MIGRATION_CACHE[_resolved_path] = (
+                        _dev,
+                        _ino,
+                        row[0],
+                        stored_checksums,
+                        _mig_dir,
+                        _max_mtime_ns,
+                        _mig_fp,
+                        audit_ready,
+                    )
+                return
+
+        try:
+            _enforce_checksum_integrity(conn)
+        except BaseException:
+            _invalidate_migration_check_cache(resolved_db_key)
+            raise
+
+        audit_ready = _audit_log_ready(conn)
+        if not _is_query_only(conn) and not audit_ready:
             _migrate_memory_audit_log(conn)
+            audit_ready = _audit_log_ready(conn)
+
+        if cacheable:
+            assert db_cache_key is not None and mig_state is not None and stored_checksums is not None
+            _resolved_path, _dev, _ino = db_cache_key
+            _mig_dir, _max_mtime_ns, _mig_fp = mig_state
+            with _CLEAN_MIGRATION_CACHE_LOCK:
+                if (
+                    len(_CLEAN_MIGRATION_CACHE) >= _CLEAN_MIGRATION_CACHE_MAX
+                    and _resolved_path not in _CLEAN_MIGRATION_CACHE
+                ):
+                    _CLEAN_MIGRATION_CACHE.clear()
+                _CLEAN_MIGRATION_CACHE[_resolved_path] = (
+                    _dev,
+                    _ino,
+                    row[0],
+                    stored_checksums,
+                    _mig_dir,
+                    _max_mtime_ns,
+                    _mig_fp,
+                    audit_ready,
+                )
         return
+
+    _invalidate_migration_check_cache(resolved_db_key)
 
     # H5: existing DB behind current schema.  Skip Python CREATE TABLE
     # IF NOT EXISTS (which may use stale column lists) and run only SQL

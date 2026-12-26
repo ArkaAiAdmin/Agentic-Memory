@@ -24,15 +24,21 @@ from __future__ import annotations
 import logging
 import os
 import sqlite3
+import sys
 import threading
+import weakref
 
 logger = logging.getLogger(__name__)
 from collections import OrderedDict
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Iterator, Optional, Union, cast
+from typing import Any, Iterator, Optional, Union
 
-from infra.db_write_queue import ProxyConnection
+from infra.db_write_queue import (
+    ProxyConnection,
+    _NON_TXN_START_KEYWORDS,
+    _leading_sql_keyword,
+)
 
 
 AnyConnection = Union[sqlite3.Connection, ProxyConnection]
@@ -164,11 +170,76 @@ __all__ = [
     "wal_checkpoint_idle",
     "count_rows",
     "AnyConnection",
+    "resolve_process_role",
+    "resolve_pool_size",
+    "configure_pool_for_role",
 ]
 
+# Role-sized SQLite pool defaults: (max_pool_size, pragma_cache_size_kib_negative).
+# Explicit MEMORY_DB_POOL_SIZE / MEMORY_SQLITE_CACHE_SIZE env vars always take
+# precedence over role defaults.
+_ROLE_POOL_DEFAULTS: dict[str, tuple[int, int]] = {
+    "mcp": (6, -4096),
+    "stdio": (6, -4096),
+    "auto_save": (6, -4096),
+    "autosave": (6, -4096),
+    "http": (24, -16384),
+    "api": (24, -16384),
+    "kernel_api_server": (24, -16384),
+    "default": (24, -16384),
+}
 
-def _resolve_cache_size() -> int:
-    """Return SQLite PRAGMA cache_size (negative = KiB). Default -16384 (16 MiB)."""
+
+def resolve_process_role(role: str | None = None) -> str:
+    """Resolve the active process role for SQLite pool sizing.
+
+    Precedence: explicit *role* argument -> ``MEMORY_PROCESS_ROLE`` env var ->
+    lightweight ``sys.argv`` inspection for known stdio/HTTP entrypoints ->
+    ``"default"`` (HTTP/24/-16384).
+    """
+    candidate = (role if role is not None else os.environ.get("MEMORY_PROCESS_ROLE", "")).strip().lower()
+    if candidate in _ROLE_POOL_DEFAULTS:
+        return candidate
+    if candidate:
+        logger.warning("db: unknown MEMORY_PROCESS_ROLE=%r; using 'default'", candidate)
+    if sys.argv:
+        script_name = Path(sys.argv[0]).name.lower()
+        subcmd = sys.argv[1].strip().lower() if len(sys.argv) > 1 else ""
+        if script_name == "auto_save.py":
+            return "auto_save"
+        if script_name in ("memory_mcp.py", "mcp_server.py"):
+            return "mcp"
+        if script_name == "cli.py" and subcmd in ("server", "mcp"):
+            return "mcp"
+        if script_name == "cli.py" and subcmd == "api":
+            return "http"
+        if script_name == "kernel_api_server.py":
+            return "http"
+    return "default"
+
+
+def resolve_pool_size(role: str | None = None) -> int:
+    """Return SQLite pool max_size. Explicit MEMORY_DB_POOL_SIZE always wins."""
+    raw = os.environ.get("MEMORY_DB_POOL_SIZE", "").strip()
+    if raw:
+        try:
+            parsed = int(raw)
+            if parsed > 0:
+                return parsed
+        except ValueError:
+            pass
+        default_size = _ROLE_POOL_DEFAULTS[resolve_process_role(role)][0]
+        logger.warning("db: invalid MEMORY_DB_POOL_SIZE=%r; using %d", raw, default_size)
+        return default_size
+    return _ROLE_POOL_DEFAULTS[resolve_process_role(role)][0]
+
+
+def _resolve_cache_size(role: str | None = None) -> int:
+    """Return SQLite PRAGMA cache_size (negative = KiB).
+
+    Explicit ``MEMORY_SQLITE_CACHE_SIZE`` always wins over role defaults
+    (``-4096`` for stdio MCP/auto_save, ``-16384`` for HTTP/default).
+    """
     raw = os.environ.get("MEMORY_SQLITE_CACHE_SIZE", "").strip()
     if raw:
         try:
@@ -176,8 +247,25 @@ def _resolve_cache_size() -> int:
             if parsed != 0:
                 return parsed
         except ValueError:
-            logger.warning("db: invalid MEMORY_SQLITE_CACHE_SIZE=%r; using -16384", raw)
-    return -16384
+            pass
+        default_cache = _ROLE_POOL_DEFAULTS[resolve_process_role(role)][1]
+        logger.warning("db: invalid MEMORY_SQLITE_CACHE_SIZE=%r; using %d", raw, default_cache)
+        return default_cache
+    return _ROLE_POOL_DEFAULTS[resolve_process_role(role)][1]
+
+
+def configure_pool_for_role(role: str) -> tuple[int, int]:
+    """Apply role-sized defaults to the singleton ``connection_pool``.
+
+    Does not override explicit ``MEMORY_DB_POOL_SIZE`` / ``MEMORY_SQLITE_CACHE_SIZE``
+    env vars. Returns the effective ``(pool_size, cache_size)`` tuple.
+    """
+    resolved_role = resolve_process_role(role)
+    os.environ["MEMORY_PROCESS_ROLE"] = resolved_role
+    pool_size = resolve_pool_size(resolved_role)
+    cache_size = _resolve_cache_size(resolved_role)
+    connection_pool.configure_for_role(resolved_role)
+    return (pool_size, cache_size)
 
 
 def _has_memories_table(conn: Any) -> bool:
@@ -202,7 +290,7 @@ class _ConnectionPool:
 
     def __init__(self, max_size: int | None = None) -> None:
         if max_size is None:
-            max_size = int(os.environ.get("MEMORY_DB_POOL_SIZE", "24"))
+            max_size = resolve_pool_size()
         self._lock = threading.Lock()
         self._pool: OrderedDict[tuple[str, int, str], sqlite3.Connection] = OrderedDict()
         self._conn_key: dict[int, tuple[str, int, str]] = {}
@@ -513,25 +601,38 @@ class _ConnectionPool:
                     raise
 
         if path_lock:
-            with path_lock:
-                # Re-check after acquiring: another thread may have
-                # already completed migrations for this path.
-                # The pool's _migrated set is sufficient.
-                if migrated_key in self._migrated:
-                    return
-                try:
-                    _run_schema_with_retry()
+            from contextlib import nullcontext
+            from infra.migration_runner import _is_file_db_path
 
-                    # Perform one-shot startup checkpoint if needed
-                    if db_path and Path(db_path).name != "journal.db":
-                        _maybe_checkpoint_on_startup(Path(db_path))
-                    self._migrated.add(migrated_key)
-                except (TimeoutError, RuntimeError, sqlite3.Error):
-                    raise
-                except Exception as exc:
-                    logger.warning(
-                        "_ensure_full_schema failed: %s", exc
-                    )  # best-effort; callers can retry via open_db()
+            if _is_file_db_path(db_path):
+                from infra.db_path_flock import db_path_flock
+
+                flock_ctx: Any = db_path_flock(Path(db_path))
+            else:
+                flock_ctx = nullcontext()
+            # Strict global lock order: db_path_flock FIRST, then per-path
+            # _migration_locks[db_path] (prevents AB-BA deadlock between
+            # open_db(write=True) and direct connection_pool.get() callers).
+            with flock_ctx:
+                with path_lock:
+                    # Re-check after acquiring: another thread may have
+                    # already completed migrations for this path.
+                    # The pool's _migrated set is sufficient.
+                    if migrated_key in self._migrated:
+                        return
+                    try:
+                        _run_schema_with_retry()
+
+                        # Perform one-shot startup checkpoint if needed
+                        if db_path and Path(db_path).name != "journal.db":
+                            _maybe_checkpoint_on_startup(Path(db_path))
+                        self._migrated.add(migrated_key)
+                    except (TimeoutError, RuntimeError, sqlite3.Error):
+                        raise
+                    except Exception as exc:
+                        logger.warning(
+                            "_ensure_full_schema failed: %s", exc
+                        )  # best-effort; callers can retry via open_db()
         else:
             # No path lock (e.g. :memory: DB) — proceed without serialisation.
             if migrated_key in self._migrated:
@@ -1078,6 +1179,70 @@ class _ConnectionPool:
                 pass
         self._close_journal_conns()
 
+    def configure_for_role(self, role: str | None = None) -> int:
+        """Update pool ``_max_size`` for *role* unless overridden by env.
+
+        Evicts excess already-idle connections and refreshes ``PRAGMA cache_size``
+        on remaining idle handles so memory savings take effect immediately.
+        """
+        new_max = resolve_pool_size(role)
+        new_cache = _resolve_cache_size(role)
+        evicted: list[AnyConnection] = []
+        ro_evicted: list[sqlite3.Connection] = []
+        with self._lock:
+            self._max_size = new_max
+            # Evict excess idle writable connections (oldest first)
+            while len(self._pool) > new_max:
+                idle_key = next(
+                    (k for k in self._pool if self._depth.get(k, 0) <= 0),
+                    None,
+                )
+                if idle_key is None:
+                    break
+                conn = self._pool.pop(idle_key)
+                conn_id = id(conn)
+                self._depth.pop(idle_key, None)
+                self._inodes.pop(idle_key, None)
+                self._tenant_stack.pop(idle_key, None)
+                self._conn_key.pop(conn_id, None)
+                self._pooled_ids.discard(conn_id)
+                self._migrated.discard((idle_key[0], conn_id))
+                evicted.append(conn)
+            # Evict excess idle read-only connections (oldest first)
+            while len(self._ro_pool) > new_max:
+                ro_idle_key = next(
+                    (k for k in self._ro_pool if self._ro_depth.get(k, 0) <= 0),
+                    None,
+                )
+                if ro_idle_key is None:
+                    break
+                rconn = self._ro_pool.pop(ro_idle_key)
+                self._ro_conn_key.pop(id(rconn), None)
+                self._ro_depth.pop(ro_idle_key, None)
+                self._ro_inodes.pop(ro_idle_key, None)
+                ro_evicted.append(rconn)
+            # Refresh PRAGMA cache_size on remaining idle handles
+            for k, conn in self._pool.items():
+                if self._depth.get(k, 0) <= 0:
+                    try:
+                        conn.execute(f"PRAGMA cache_size={int(new_cache)}")
+                    except sqlite3.Error:
+                        pass
+            for k, rconn in self._ro_pool.items():
+                if self._ro_depth.get(k, 0) <= 0:
+                    try:
+                        rconn.execute(f"PRAGMA cache_size={int(new_cache)}")
+                    except sqlite3.Error:
+                        pass
+        for conn in evicted:
+            self._optimize_and_close(conn, "configure_for_role shrink")
+        for rconn in ro_evicted:
+            try:
+                rconn.close()
+            except Exception:
+                pass
+        return new_max
+
     def get_state(self) -> dict:
         """Return a snapshot of pool state for monitoring."""
         with self._lock:
@@ -1353,6 +1518,389 @@ def safe_close_db(conn: AnyConnection, *, should_commit: bool = True) -> None:
         pass
 
 
+class _WeakRLock:
+    """Weak-referenceable wrapper around ``threading.RLock``."""
+
+    __slots__ = ("_lock", "__weakref__")
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+
+    def __enter__(self) -> "_WeakRLock":
+        self._lock.acquire()
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        self._lock.release()
+
+
+# Per-DB-path re-entrant writer checkout lock to serialize pooled write
+# sessions in-process without exhausting small role-sized pools (e.g.
+# pool_size=6 for stdio MCP/auto_save). Always acquired AFTER db_path_flock
+# so lock order matches callers that already hold db_path_flock.
+# Stored in a WeakValueDictionary so ephemeral/tmp_path DB keys are reclaimed
+# automatically once no thread holds a checkout reference.
+_writer_rlocks: weakref.WeakValueDictionary[str, _WeakRLock] = (
+    weakref.WeakValueDictionary()
+)
+_writer_rlocks_lock = threading.Lock()
+
+
+def _get_writer_rlock(path: Path) -> _WeakRLock:
+    key = str(path.resolve()) if str(path) != ":memory:" else ":memory:"
+    with _writer_rlocks_lock:
+        lock = _writer_rlocks.get(key)
+        if lock is None:
+            lock = _WeakRLock()
+            _writer_rlocks[key] = lock
+        return lock
+
+
+class _NoOpCursor:
+    """Minimal cursor returned for redundant BEGIN inside an active writer txn."""
+
+    __slots__ = ("description", "lastrowid", "rowcount")
+
+    def __init__(self) -> None:
+        self.description: Optional[tuple] = None
+        self.lastrowid: Optional[int] = None
+        self.rowcount: int = -1
+
+    def fetchone(self) -> None:
+        return None
+
+    def fetchall(self) -> list:
+        return []
+
+    def close(self) -> None:
+        pass
+
+    def __iter__(self) -> Iterator[Any]:
+        return iter(())
+
+
+class _PooledWriterCursor:
+    """Cursor shim routing execute/executemany through ``_PooledWriterConnection``."""
+
+    def __init__(self, writer: "_PooledWriterConnection") -> None:
+        self._writer = writer
+        self._inner: Any = None
+        self.description: Optional[tuple] = None
+        self.lastrowid: Optional[int] = None
+        self.rowcount: int = -1
+
+    def execute(self, sql: str, params: Any = ()) -> "_PooledWriterCursor":
+        cur = self._writer.execute(sql, params)
+        self._inner = cur
+        self.description = cur.description
+        self.lastrowid = cur.lastrowid
+        self.rowcount = cur.rowcount
+        return self
+
+    def executemany(self, sql: str, params_seq: Any) -> "_PooledWriterCursor":
+        cur = self._writer.executemany(sql, params_seq)
+        self._inner = cur
+        self.description = cur.description
+        self.lastrowid = cur.lastrowid
+        self.rowcount = cur.rowcount
+        return self
+
+    def fetchone(self) -> Any:
+        return self._inner.fetchone() if self._inner is not None else None
+
+    def fetchall(self) -> list:
+        return self._inner.fetchall() if self._inner is not None else []
+
+    def close(self) -> None:
+        if self._inner is not None:
+            self._inner.close()
+
+    def __iter__(self) -> Iterator[Any]:
+        return iter(self._inner) if self._inner is not None else iter(())
+
+
+class _PooledWriterConnection:
+    """Context-scoped wrapper over a pooled SQLite writer connection.
+
+    Preserves ``open_db(write=True)`` transaction, rollback (including DDL via
+    ``BEGIN IMMEDIATE``), and per-DB-path flock invariants while reusing the
+    pooled connection with zero duplicate ``run_schema_setup()`` calls and
+    zero cross-thread write-queue hop overhead.
+    """
+
+    def __init__(
+        self,
+        conn: sqlite3.Connection,
+        db_path: Path | None,
+        *,
+        outer_flock_held: bool = False,
+    ) -> None:
+        self._conn = conn
+        self._db_path = db_path
+        self._outer_flock_held = outer_flock_held
+        self._lock = threading.RLock()
+        self._closed = False
+        self._txn_flock_held = False
+        self._txn_flock_token: str | None = None
+        self._txn_flock_owner: int | None = None
+
+    @property
+    def row_factory(self) -> Any:
+        return self._conn.row_factory
+
+    @row_factory.setter
+    def row_factory(self, value: Any) -> None:
+        self._conn.row_factory = value
+
+    @property
+    def in_transaction(self) -> bool:
+        return bool(self._conn.in_transaction)
+
+    @property
+    def isolation_level(self) -> Any:
+        return self._conn.isolation_level
+
+    @isolation_level.setter
+    def isolation_level(self, value: Any) -> None:
+        self._conn.isolation_level = value
+
+    @property
+    def total_changes(self) -> int:
+        return int(self._conn.total_changes)
+
+    def cursor(self) -> _PooledWriterCursor:
+        return _PooledWriterCursor(self)
+
+    def _check_closed(self) -> None:
+        if self._closed:
+            raise sqlite3.ProgrammingError("Cannot operate on a closed connection.")
+
+    def _acquire_txn_flock(self) -> None:
+        if self._db_path is None or self._outer_flock_held or self._txn_flock_held:
+            return
+        from infra.db_path_flock import acquire_db_path_flock
+
+        owner_tid = threading.get_ident()
+        self._txn_flock_token = acquire_db_path_flock(
+            self._db_path,
+            owner_tid=owner_tid,
+            delegate_tid=owner_tid,
+        )
+        self._txn_flock_owner = owner_tid
+        self._txn_flock_held = True
+
+    def _release_txn_flock(self) -> None:
+        if not self._txn_flock_held:
+            return
+        from infra.db_path_flock import release_db_path_flock
+
+        tok = self._txn_flock_token
+        owner = self._txn_flock_owner
+        self._txn_flock_held = False
+        self._txn_flock_token = None
+        self._txn_flock_owner = None
+        if self._db_path is not None:
+            release_db_path_flock(self._db_path, token=tok, owner_tid=owner)
+
+    def _begin_immediate_with_retry(self) -> None:
+        import time as _time
+
+        for _retry in range(5):
+            try:
+                self._conn.execute("BEGIN IMMEDIATE")
+                return
+            except sqlite3.OperationalError as _oe:
+                if "locked" in str(_oe).lower() and _retry < 4:
+                    _time.sleep(0.05 * (2 ** _retry))
+                    continue
+                self._release_txn_flock()
+                raise
+            except BaseException:
+                self._release_txn_flock()
+                raise
+
+    def execute(self, sql: str, params: Any = ()) -> Any:
+        with self._lock:
+            self._check_closed()
+            lead_kw = _leading_sql_keyword(sql)
+            if lead_kw == "BEGIN":
+                if self._conn.in_transaction:
+                    return _NoOpCursor()
+                self._acquire_txn_flock()
+                try:
+                    return self._conn.execute(sql, params)
+                except BaseException:
+                    if not self._conn.in_transaction:
+                        self._release_txn_flock()
+                    raise
+            if lead_kw == "PRAGMA":
+                if self._outer_flock_held or self._txn_flock_held or self._db_path is None:
+                    return self._conn.execute(sql, params)
+                from infra.db_path_flock import db_path_flock
+
+                with db_path_flock(self._db_path):
+                    return self._conn.execute(sql, params)
+            if lead_kw in _NON_TXN_START_KEYWORDS:
+                try:
+                    return self._conn.execute(sql, params)
+                finally:
+                    if not self._conn.in_transaction:
+                        self._release_txn_flock()
+            if not self._conn.in_transaction:
+                self._acquire_txn_flock()
+                self._begin_immediate_with_retry()
+            try:
+                return self._conn.execute(sql, params)
+            except BaseException:
+                if not self._conn.in_transaction:
+                    self._release_txn_flock()
+                raise
+
+    def executemany(self, sql: str, params_seq: Any) -> Any:
+        with self._lock:
+            self._check_closed()
+            lead_kw = _leading_sql_keyword(sql)
+            if not self._conn.in_transaction and lead_kw != "BEGIN":
+                self._acquire_txn_flock()
+                self._begin_immediate_with_retry()
+            try:
+                return self._conn.executemany(sql, params_seq)
+            except BaseException:
+                if not self._conn.in_transaction:
+                    self._release_txn_flock()
+                raise
+
+    def executescript(self, sql_script: str) -> "_PooledWriterConnection":
+        with self._lock:
+            self._check_closed()
+            self._acquire_txn_flock()
+            try:
+                self._conn.executescript(sql_script)
+                return self
+            finally:
+                if not self._conn.in_transaction:
+                    self._release_txn_flock()
+
+    def create_function(
+        self,
+        name: str,
+        num_params: int,
+        func: Any,
+        *,
+        deterministic: bool = False,
+    ) -> None:
+        with self._lock:
+            self._check_closed()
+            self._conn.create_function(
+                name,
+                num_params,
+                func,
+                deterministic=deterministic,
+            )
+
+    def commit(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            try:
+                if self._conn.in_transaction:
+                    self._conn.commit()
+            finally:
+                if not self._conn.in_transaction:
+                    self._release_txn_flock()
+
+    def rollback(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            try:
+                if self._conn.in_transaction:
+                    self._conn.rollback()
+            finally:
+                if not self._conn.in_transaction:
+                    self._release_txn_flock()
+
+    def close(self) -> None:
+        """Mark wrapper closed and release any held txn lock without closing the pooled conn."""
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            try:
+                if self._conn.in_transaction:
+                    try:
+                        self._conn.commit()
+                    except Exception:
+                        try:
+                            self._conn.rollback()
+                        except Exception:
+                            pass
+            finally:
+                self._release_txn_flock()
+
+    def __enter__(self) -> "_PooledWriterConnection":
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        if exc_type is not None:
+            self.rollback()
+        else:
+            self.commit()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._conn, name)
+
+
+def _apply_writer_pragmas(conn: sqlite3.Connection, timeout: float, path_label: str) -> None:
+    """Apply canonical write-path SQLite PRAGMAs to a newly opened connection."""
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute(f"PRAGMA busy_timeout={int(timeout * 1000)}")
+    conn.execute("PRAGMA foreign_keys=ON")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    conn.execute("PRAGMA wal_autocheckpoint=500")
+    conn.execute(f"PRAGMA cache_size={_resolve_cache_size()}")
+    conn.execute("PRAGMA analysis_limit=400")
+    conn.execute("PRAGMA temp_store=MEMORY")
+    mmap_bytes = _resolve_mmap_size()
+    if mmap_bytes > 0:
+        try:
+            conn.execute(f"PRAGMA mmap_size={int(mmap_bytes)}")
+        except sqlite3.OperationalError as e:
+            logger.debug("mmap_size=%d not applied for %s: %s", mmap_bytes, path_label, e)
+
+
+def _maybe_run_saga_recovery(conn: AnyConnection, path: Path) -> None:
+    """Run saga crash recovery once per process (per DB path)."""
+    if path.name == "journal.db" or str(path) == ":memory:":
+        return
+    recovery_key = str(path.resolve())
+    with _saga_recovery_lock:
+        run_recovery = recovery_key not in _saga_recovery_paths
+        if run_recovery:
+            _saga_recovery_paths.add(recovery_key)
+    if not run_recovery:
+        return
+    was_in_txn = bool(getattr(conn, "in_transaction", False))
+    try:
+        from infra.saga import recover_incomplete_sagas
+
+        n = recover_incomplete_sagas(conn)
+        if n:
+            logger.info("saga recovery: recovered %d incomplete sagas", n)
+    except Exception:
+        if not was_in_txn and getattr(conn, "in_transaction", False):
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+    else:
+        if not was_in_txn and getattr(conn, "in_transaction", False):
+            try:
+                conn.commit()
+            except Exception:
+                pass
+
+
 @contextmanager
 def open_db(
     path: Path,
@@ -1364,15 +1912,19 @@ def open_db(
 ) -> Iterator[AnyConnection]:
     """Open a sqlite3 connection as a context manager with sane defaults.
 
-    ...
+    Write path reuses a pooled ``sqlite3.Connection`` (wrapped in
+    ``_PooledWriterConnection``) so ``run_schema_setup()`` runs once per
+    connection/DB generation instead of redundantly on every write open, while
+    preserving WAL, ``synchronous=NORMAL``, ``temp_store=MEMORY``,
+    ``foreign_keys=ON``, ``busy_timeout``, ``BEGIN IMMEDIATE`` rollback
+    atomicity (including DDL), and per-DB-path flock lock ordering.
     """
-    from infra.db_migrations import run_schema_setup
     from contextlib import nullcontext
-
-
+    from infra.db_migrations import run_schema_setup
 
     path = Path(_validate_db_path(path))
-    if write and str(path) != ":memory:":
+    is_memory = str(path) == ":memory:"
+    if write and not is_memory:
         try:
             if not path.exists():
                 path.touch(mode=0o600)
@@ -1382,56 +1934,170 @@ def open_db(
             logger.debug("Could not set permissions on %s", path)
         except Exception as exc:
             logger.warning("Unexpected error on %s: %s", path, exc)
+
     if write:
-        from infra.db_write_queue import sqlite_write_queue
-
-        conn = cast(AnyConnection, sqlite_write_queue.start_session(path))
-        exc_info = None
-        try:
-            if row_factory is not None:
-                conn.row_factory = row_factory
-            if path.name == "journal.db":
-                from infra.write_journal import _ensure_journal_schema_on_conn
-
-                _ensure_journal_schema_on_conn(conn)
-            else:
-                run_schema_setup(conn)
-            # Run saga crash recovery once per process (per DB path).
-            # gated: see _saga_recovery_paths docstring above.
-            recovery_key = str(path.resolve()) if str(path) != ":memory:" else ":memory:"
-            with _saga_recovery_lock:
-                run_recovery = recovery_key not in _saga_recovery_paths
-                if run_recovery:
-                    _saga_recovery_paths.add(recovery_key)
-            if run_recovery and path.name != "journal.db":
+        if is_memory:
+            raw_conn = sqlite3.connect(":memory:", timeout=timeout, check_same_thread=False)
+            try:
+                raw_conn.execute(f"PRAGMA busy_timeout={int(timeout * 1000)}")
+                raw_conn.execute("PRAGMA foreign_keys=ON")
+                raw_conn.execute("PRAGMA temp_store=MEMORY")
+                if row_factory is not None:
+                    raw_conn.row_factory = row_factory
+                run_schema_setup(raw_conn)
+                if not _is_journal_db_path(path):
+                    _setup_tenant_view(raw_conn, tenant_id or "default")
+                writer = _PooledWriterConnection(raw_conn, None)
+                yield writer  # type: ignore[misc]
+            except BaseException:
                 try:
-                    from infra.saga import recover_incomplete_sagas
-                    n = recover_incomplete_sagas(conn)
-                    if n:
-                        logger.info("saga recovery: recovered %d incomplete sagas", n)
+                    if raw_conn.in_transaction:
+                        raw_conn.rollback()
                 except Exception:
-                    pass  # non-fatal: saga_log table may not exist yet
-            if not _is_journal_db_path(path):
-                t_id = tenant_id or "default"
-                _setup_tenant_view(conn, t_id)
-            yield conn
-        except BaseException as exc:
-            exc_info = exc
-            try:
-                conn.rollback()
-            except Exception:
-                pass
-            raise
-        else:
-            try:
-                conn.commit()
-            except Exception:
-                pass
-        finally:
-            try:
-                conn.close()
-            except Exception:
-                pass
+                    pass
+                raise
+            else:
+                try:
+                    if raw_conn.in_transaction:
+                        raw_conn.commit()
+                except Exception:
+                    pass
+            finally:
+                try:
+                    raw_conn.close()
+                except Exception:
+                    pass
+            return
+
+        if not pooled:
+            from infra.db_path_flock import db_path_flock
+
+            with db_path_flock(path):
+                raw_conn = sqlite3.connect(str(path), timeout=timeout, check_same_thread=False)
+                writer: Optional[_PooledWriterConnection] = None
+                try:
+                    _apply_writer_pragmas(raw_conn, timeout, str(path))
+                    if row_factory is not None:
+                        raw_conn.row_factory = row_factory
+                    if path.name == "journal.db":
+                        from infra.write_journal import _ensure_journal_schema_on_conn
+
+                        _ensure_journal_schema_on_conn(raw_conn)
+                    else:
+                        run_schema_setup(raw_conn)
+                    _maybe_run_saga_recovery(raw_conn, path)
+                    if not _is_journal_db_path(path):
+                        _setup_tenant_view(raw_conn, tenant_id or "default")
+                    writer = _PooledWriterConnection(raw_conn, path, outer_flock_held=True)
+                    yield writer  # type: ignore[misc]
+                except BaseException:
+                    if writer is not None:
+                        try:
+                            writer.rollback()
+                        except Exception:
+                            pass
+                    raise
+                else:
+                    if writer is not None:
+                        try:
+                            writer.commit()
+                        except Exception:
+                            pass
+                finally:
+                    if writer is not None:
+                        writer._release_txn_flock()
+                        writer._closed = True
+                    try:
+                        if raw_conn.in_transaction:
+                            raw_conn.rollback()
+                    except Exception:
+                        pass
+                    try:
+                        raw_conn.close()
+                    except Exception:
+                        pass
+            return
+
+        # Fast path: pooled writer connection.
+        # Strict lock order: db_path_flock FIRST, then per-path writer RLock
+        # (prevents AB-BA deadlock with callers already holding db_path_flock
+        # and prevents PoolExhaustedError under small role-sized pools).
+        from infra.db_path_flock import db_path_flock
+
+        writer_rlock = _get_writer_rlock(path)
+        with db_path_flock(path):
+            with writer_rlock:
+                raw_conn = connection_pool.get(str(path), timeout=timeout, tenant_id=tenant_id)
+                original_row_factory = raw_conn.row_factory
+                original_isolation_level = raw_conn.isolation_level
+                depth_at_entry = connection_pool.get_depth(raw_conn)
+                writer = _PooledWriterConnection(raw_conn, path, outer_flock_held=True)
+                sp_name: str | None = None
+                was_in_txn = False
+                try:
+                    raw_conn.execute(f"PRAGMA busy_timeout={int(timeout * 1000)}")
+                    if row_factory is not None:
+                        raw_conn.row_factory = row_factory
+                    # P1-1: Run schema setup & OWASP A08-002 integrity checks on
+                    # reused pooled connections too. Clean DBs hit
+                    # _CLEAN_MIGRATION_CACHE in microseconds; tampered or changed
+                    # migrations fail closed before any write executes.
+                    if depth_at_entry <= 1 and path.name != "journal.db":
+                        run_schema_setup(raw_conn)
+                    _maybe_run_saga_recovery(raw_conn, path)
+                    was_in_txn = bool(raw_conn.in_transaction)
+                    if depth_at_entry > 1 and was_in_txn:
+                        sp_name = f"_open_db_sp_{depth_at_entry}_{id(writer) & 0xFFFFFFFF:x}"
+                        raw_conn.execute(f"SAVEPOINT {sp_name}")
+                    yield writer  # type: ignore[misc]
+                except BaseException:
+                    if sp_name is not None:
+                        if raw_conn.in_transaction:
+                            try:
+                                raw_conn.execute(f"ROLLBACK TO SAVEPOINT {sp_name}")
+                                raw_conn.execute(f"RELEASE SAVEPOINT {sp_name}")
+                            except sqlite3.OperationalError:
+                                pass
+                            except Exception:
+                                pass
+                    else:
+                        try:
+                            writer.rollback()
+                        except Exception:
+                            pass
+                    raise
+                else:
+                    if sp_name is not None:
+                        if raw_conn.in_transaction:
+                            try:
+                                raw_conn.execute(f"RELEASE SAVEPOINT {sp_name}")
+                            except sqlite3.OperationalError:
+                                pass
+                            except Exception:
+                                pass
+                    else:
+                        try:
+                            writer.commit()
+                        except Exception:
+                            pass
+                finally:
+                    writer._release_txn_flock()
+                    writer._closed = True
+                    if sp_name is None:
+                        try:
+                            if raw_conn.in_transaction:
+                                raw_conn.rollback()
+                        except Exception:
+                            pass
+                    try:
+                        raw_conn.row_factory = original_row_factory
+                    except Exception:
+                        pass
+                    try:
+                        raw_conn.isolation_level = original_isolation_level
+                    except Exception:
+                        pass
+                    connection_pool.put(raw_conn)
         return
 
     # Write path returns above; only read-only reaches here.
