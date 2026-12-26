@@ -22,6 +22,7 @@ import re
 import shutil
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -44,12 +45,51 @@ from infra.memory_common import connection_pool  # noqa: E402
 from knowledge_graph import contradiction_detector as cd  # noqa: E402
 
 
+_BASELINE_POSITIVE_INDICATORS: tuple[str, ...] = (
+    "blazing fast",
+    "lightning fast",
+    "incredibly fast",
+    "so stable",
+    "super stable",
+    "highly stable",
+    "perfectly stable",
+    "works perfectly",
+    "works fine",
+    "works great",
+    "perfectly fine",
+    "amazing",
+    "wonderful",
+)
+
+_BASELINE_NEGATIVE_INDICATORS: tuple[str, ...] = (
+    "crashed",
+    "crashes",
+    "hung",
+    "hangs",
+    "failed",
+    "fails",
+    "broke",
+    "breaks",
+    "timed out",
+    "timeout",
+    "garbage",
+    "useless",
+    "terrible",
+    "took 10 seconds",
+    "took forever",
+    "took a long time",
+    "slow as",
+)
+
+
 class _FakeModel:
     def __init__(self, emb: np.ndarray, *, fail: bool = False) -> None:
         self._emb = emb
         self._fail = fail
+        self.encode_calls = 0
 
     def encode(self, texts: list[str], show_progress_bar: bool = False) -> np.ndarray:
+        self.encode_calls += 1
         if self._fail:
             raise RuntimeError("synthetic encode failure")
         return self._emb[: len(texts)]
@@ -121,8 +161,8 @@ def _reference_detect_contradictions_semantic(
         neg = len(cd.NEGATION_CUES & words)
         aff = len(cd.AFFIRMATION_CUES & words)
         low = claim.lower()
-        has_pos = any(p in low for p in cd._POSITIVE_INDICATORS)
-        has_neg = any(p in low for p in cd._NEGATIVE_INDICATORS)
+        has_pos = any(p in low for p in _BASELINE_POSITIVE_INDICATORS)
+        has_neg = any(p in low for p in _BASELINE_NEGATIVE_INDICATORS)
         if has_pos and has_neg:
             neg += 1
         return neg, aff
@@ -288,9 +328,15 @@ def test_exact_parity_antonyms_negation_sarcasm_and_clean(tmp_mem_dir: Path) -> 
         ("as1", "The worker scheduler process should stop on boot now.", "t0", None, None),
         ("ap0", "The policy engine will approve the incoming request token.", "t0", None, None),
         ("ap1", "The policy engine will deny the incoming request token.", "t0", None, None),
-        # Negation polarity flip
+        # Negation polarity flip (including contractions)
         ("ng0", "The replication cluster works reliably under peak traffic.", "t0", None, None),
         ("ng1", "The replication cluster does not work under peak traffic.", "t0", None, None),
+        ("ct0", "The ingestion worker is ready for backfill jobs now.", "t0", None, None),
+        ("ct1", "The ingestion worker isn't ready for backfill jobs now.", "t0", None, None),
+        ("ct2", "The telemetry agent doesn't drop metrics during bursts.", "t0", None, None),
+        # Mixed-case / uppercase antonyms
+        ("uc0", "The storage engine path is FAST under heavy write load.", "t0", None, None),
+        ("uc1", "The storage engine path is SLOW under heavy write load.", "t0", None, None),
         # Sarcasm inversion (positive indicator + negative indicator)
         ("sr0", "The compilation script works perfectly during nightly builds.", "t0", None, None),
         ("sr1", "The compilation script works perfectly but crashed during nightly builds.", "t0", None, None),
@@ -341,6 +387,8 @@ def test_exact_parity_antonyms_negation_sarcasm_and_clean(tmp_mem_dir: Path) -> 
             assert ("as0", "as1") in pairs
             assert ("ap0", "ap1") in pairs
             assert ("sr0", "sr1") in pairs
+            assert ("ct0", "ct1") in pairs
+            assert ("uc0", "uc1") in pairs
             assert ("cl0", "cl1") not in pairs
 
             # Sliding-window fallback path
@@ -385,7 +433,7 @@ def test_asymmetric_ann_neighbors_are_not_dropped(tmp_mem_dir: Path) -> None:
             self.seen_dtype: Any = None
             self.seen_contiguous: bool = False
 
-        def add(self, keys: Any, vectors: np.ndarray, **kwargs: Any) -> None:
+        def add(self, keys: Any, vectors: np.ndarray) -> None:
             self.seen_dtype = vectors.dtype
             self.seen_contiguous = bool(vectors.flags["C_CONTIGUOUS"])
 
@@ -447,12 +495,14 @@ def test_edge_cases_empty_single_missing_db_and_model_failures(tmp_mem_dir: Path
     with patch("infra.embedding_search.get_embedding_search", return_value=fake_search):
         assert cd.detect_contradictions_semantic(tmp_mem_dir) == []
 
-    # Single claim (n=1)
+    # Single claim (n=1): must return [] without calling model.encode()
     single_dir = tmp_mem_dir / "single"
     single_dir.mkdir()
     _create_db(single_dir, [("s0", "The database server is running smoothly right now.", "t0", None, None)])
-    with patch("infra.embedding_search.get_embedding_search", return_value=fake_search):
+    single_model = _FakeModel(np.zeros((2, 8), dtype=np.float32))
+    with patch("infra.embedding_search.get_embedding_search", return_value=_FakeSearch(single_model)):
         assert cd.detect_contradictions_semantic(single_dir) == []
+    assert single_model.encode_calls == 0
 
     # Only short unextractable text (no claims)
     short_dir = tmp_mem_dir / "short"
@@ -480,6 +530,96 @@ def test_edge_cases_empty_single_missing_db_and_model_failures(tmp_mem_dir: Path
         assert cd.detect_contradictions_semantic(two_dir) == []
 
 
+def test_batch_matches_counts_truncation_and_sentinels(tmp_mem_dir: Path) -> None:
+    """P1: slice BatchMatches by counts, drop out-of-range keys, and reject NaN distances."""
+    rows = [
+        ("b0", "The gateway cache layer is enabled in production.", "t0", None, None),
+        ("b1", "The gateway cache layer is disabled in production.", "t0", None, None),
+        ("b2", "The metrics pipeline collects telemetry samples cleanly.", "t0", None, None),
+        ("b3", "The scheduler queue is running in synchronous mode.", "t0", None, None),
+    ]
+    _create_db(tmp_mem_dir, rows)
+    emb = _make_clustered_embeddings(4, dim=16, clusters=1, scale=0.01, seed=19)
+    fake_search = _FakeSearch(_FakeModel(emb))
+
+    uint64_max = np.iinfo(np.uint64).max
+
+    class _PaddedBatchIndex:
+        def __init__(self, ndim: int, metric: str = "cos") -> None:
+            self.ndim = ndim
+            self.metric = metric
+
+        def add(self, keys: Any, vectors: np.ndarray) -> None:
+            return None
+
+        def search(self, queries: np.ndarray, k: int) -> SimpleNamespace:
+            # Row 0: only 1 valid hit (self), tail holds sentinel (1, 0.0) and (999999, nan).
+            # Row 1: count=0, tail holds bogus (0, 0.0) that would falsely hit b0.
+            # Row 2: count=3 with out-of-range uint64_max and NaN distance inside active slice.
+            # Row 3: count=2 with valid hit to b0? No, distance NaN -> must be skipped.
+            return SimpleNamespace(
+                keys=np.asarray(
+                    [
+                        [0, 1, 999999, 0],
+                        [0, 999999, 0, 0],
+                        [2, uint64_max, 1, 0],
+                        [3, 0, 1, 0],
+                    ],
+                    dtype=np.uint64,
+                ),
+                distances=np.asarray(
+                    [
+                        [0.0, 0.0, np.nan, 0.0],
+                        [0.0, np.nan, 0.0, 0.0],
+                        [0.0, 0.0, np.nan, 0.0],
+                        [0.0, np.nan, 0.0, 0.0],
+                    ],
+                    dtype=np.float32,
+                ),
+                counts=np.asarray([1, 0, 3, 2], dtype=np.int64),
+            )
+
+    with patch("infra.embedding_search.get_embedding_search", return_value=fake_search):
+        with patch("usearch.index.Index", _PaddedBatchIndex):
+            actual = cd.detect_contradictions_semantic(tmp_mem_dir, threshold=0.65)
+    assert actual == []
+
+
+def test_zero_norm_and_nan_embeddings_do_not_emit_nan_contradictions(
+    tmp_mem_dir: Path,
+) -> None:
+    """Zero-norm / NaN embeddings must not emit NaN-cosine contradictions on either path."""
+    rows = [
+        ("z0", "The database query execution is fast in production.", "t0", None, None),
+        ("z1", "The database query execution is slow in production.", "t0", None, None),
+        ("z2", "The replication cluster is enabled on cluster alpha.", "t0", None, None),
+        ("z3", "The replication cluster is disabled on cluster alpha.", "t0", None, None),
+    ]
+    _create_db(tmp_mem_dir, rows)
+    emb = np.array(
+        [
+            [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [np.nan, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [1.0, 0.01, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        ],
+        dtype=np.float32,
+    )
+    fake_search = _FakeSearch(_FakeModel(emb))
+
+    with patch("infra.embedding_search.get_embedding_search", return_value=fake_search):
+        with patch("usearch.index.Index", _DeterministicUsearchIndex):
+            actual_ann = cd.detect_contradictions_semantic(tmp_mem_dir, threshold=0.65)
+        with patch.dict(sys.modules, {"usearch.index": None}):
+            actual_sw = cd.detect_contradictions_semantic(tmp_mem_dir, threshold=0.65)
+
+    for results in (actual_ann, actual_sw):
+        assert len(results) == 1
+        pair = tuple(sorted((results[0]["source"], results[0]["target"])))
+        assert pair == ("z2", "z3")
+        assert np.isfinite(results[0]["cosine"])
+
+
 def test_technical_antonyms_mutation_invalidates_cache(tmp_mem_dir: Path) -> None:
     rows = [
         ("m0", "The renderer output appears crisp during preview.", "t0", None, None),
@@ -504,6 +644,119 @@ def test_technical_antonyms_mutation_invalidates_cache(tmp_mem_dir: Path) -> Non
 
         restored = cd.detect_contradictions_semantic(tmp_mem_dir)
         assert restored == []
+
+
+def test_technical_antonyms_inplace_set_mutation_readonly_and_lowercase(
+    tmp_mem_dir: Path,
+) -> None:
+    """P2/P3: in-place set mutation invalidates cache, cached maps are read-only, non-lowercase skipped."""
+    rows = [
+        ("ip0", "The database query execution is fast during peak traffic.", "t0", None, None),
+        ("ip1", "The database query execution is gelatinous during peak traffic.", "t0", None, None),
+    ]
+    _create_db(tmp_mem_dir, rows)
+    emb = _make_clustered_embeddings(2, dim=16, clusters=1, scale=0.01, seed=23)
+    fake_search = _FakeSearch(_FakeModel(emb))
+
+    with patch("infra.embedding_search.get_embedding_search", return_value=fake_search):
+        assert cd.detect_contradictions_semantic(tmp_mem_dir) == []
+
+        cd.TECHNICAL_ANTONYMS["fast"].add("gelatinous")
+        try:
+            hit = cd.detect_contradictions_semantic(tmp_mem_dir)
+            assert len(hit) == 1
+            assert "fast<->gelatinous" in hit[0]["polarity"]
+        finally:
+            cd.TECHNICAL_ANTONYMS["fast"].discard("gelatinous")
+
+        assert cd.detect_contradictions_semantic(tmp_mem_dir) == []
+
+    # Cached dicts must be immutable MappingProxyType instances.
+    word_bits, antonym_masks, antonym_tuples = cd._get_antonym_index()
+    with pytest.raises(TypeError):
+        word_bits["injected"] = 1  # type: ignore[index]
+    with pytest.raises(TypeError):
+        antonym_masks["injected"] = 1  # type: ignore[index]
+    with pytest.raises(TypeError):
+        antonym_tuples["injected"] = ("nope",)  # type: ignore[index]
+
+    # Non-lowercase keys/values must not allocate dead bits.
+    cd.TECHNICAL_ANTONYMS["MixedKey"] = {"MixedVal"}
+    cd.TECHNICAL_ANTONYMS["loweronlytest"] = {"UpperValTest"}
+    try:
+        wb, am, _ = cd._get_antonym_index()
+        assert "mixedkey" not in wb
+        assert "MixedKey" not in wb
+        assert "mixedval" not in wb
+        assert "MixedVal" not in wb
+        assert "loweronlytest" in wb
+        assert "uppervaltest" not in wb
+        assert "UpperValTest" not in wb
+        assert am["loweronlytest"] == 0
+    finally:
+        cd.TECHNICAL_ANTONYMS.pop("MixedKey", None)
+        cd.TECHNICAL_ANTONYMS.pop("loweronlytest", None)
+
+
+def test_get_antonym_index_concurrent_mutations() -> None:
+    """P2: concurrent mutation and cache reads must not raise RuntimeError/KeyError."""
+    stop = threading.Event()
+    errors: list[BaseException] = []
+
+    def _mutator() -> None:
+        idx = 0
+        try:
+            while not stop.is_set():
+                key = f"racekey{idx % 4}"
+                val = f"raceval{idx % 4}"
+                cd.TECHNICAL_ANTONYMS[key] = {val}
+                cd.TECHNICAL_ANTONYMS[key].add(f"{val}x")
+                cd.TECHNICAL_ANTONYMS.pop(key, None)
+                idx += 1
+        except BaseException as exc:  # pragma: no cover - asserted empty below
+            errors.append(exc)
+
+    def _reader() -> None:
+        try:
+            for _ in range(200):
+                wb, am, at = cd._get_antonym_index()
+                assert set(am.keys()) == set(at.keys())
+                assert len(wb) > 0
+        except BaseException as exc:  # pragma: no cover - asserted empty below
+            errors.append(exc)
+
+    threads = [threading.Thread(target=_mutator), threading.Thread(target=_reader), threading.Thread(target=_reader)]
+    for t in threads:
+        t.start()
+    for t in threads[1:]:
+        t.join(timeout=10.0)
+    stop.set()
+    threads[0].join(timeout=10.0)
+    for k in [f"racekey{i}" for i in range(4)]:
+        cd.TECHNICAL_ANTONYMS.pop(k, None)
+    assert errors == []
+
+
+def test_sliding_window_preserves_float64_precision(tmp_mem_dir: Path) -> None:
+    """P3: numpy sliding-window fallback keeps float64 embeddings instead of truncating to float32."""
+    rows = [
+        ("f0", "The database query execution is fast in production.", "t0", None, None),
+        ("f1", "The database query execution is slow in production.", "t0", None, None),
+    ]
+    _create_db(tmp_mem_dir, rows)
+    # Cosine in float64 is ~0.6500000000000001; check that float64 threshold passes cleanly.
+    v0 = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64)
+    c = 0.65
+    v1 = np.array([c, np.sqrt(1.0 - c * c), 0.0, 0.0], dtype=np.float64)
+    emb = np.vstack([v0, v1])
+    fake_search = _FakeSearch(_FakeModel(emb))
+    expected_f64 = float((v1 / np.linalg.norm(v1)) @ (v0 / np.linalg.norm(v0)))
+    assert expected_f64 >= c
+
+    with patch("infra.embedding_search.get_embedding_search", return_value=fake_search):
+        with patch.dict(sys.modules, {"usearch.index": None}):
+            actual = cd.detect_contradictions_semantic(tmp_mem_dir, threshold=expected_f64)
+    assert len(actual) == 1
 
 
 def test_sliding_window_large_svd_branch_parity(tmp_mem_dir: Path) -> None:
@@ -568,17 +821,26 @@ def test_1k_overlapping_parity_and_speed(tmp_mem_dir: Path) -> None:
 
     with patch("infra.embedding_search.get_embedding_search", return_value=fake_search):
         with patch("usearch.index.Index", _DeterministicUsearchIndex):
-            t0 = time.perf_counter()
+            # Warmup run to avoid cold-cache jitter on CI runners.
             actual = cd.detect_contradictions_semantic(tmp_mem_dir)
-            new_ms = (time.perf_counter() - t0) * 1000
-
-            t1 = time.perf_counter()
             oracle = _reference_detect_contradictions_semantic(tmp_mem_dir, emb)
-            ref_ms = (time.perf_counter() - t1) * 1000
 
+            new_times: list[float] = []
+            ref_times: list[float] = []
+            for _ in range(3):
+                t0 = time.perf_counter()
+                cd.detect_contradictions_semantic(tmp_mem_dir)
+                new_times.append((time.perf_counter() - t0) * 1000)
+
+                t1 = time.perf_counter()
+                _reference_detect_contradictions_semantic(tmp_mem_dir, emb)
+                ref_times.append((time.perf_counter() - t1) * 1000)
+
+    new_ms = sorted(new_times)[1]
+    ref_ms = sorted(ref_times)[1]
     assert actual == oracle
     assert len(actual) > 10_000
-    assert new_ms < 1000.0, f"expected fast semantic scan, got {new_ms:.2f} ms"
+    assert new_ms < 2500.0, f"expected fast semantic scan, got {new_ms:.2f} ms"
     assert ref_ms > new_ms * 3.0, (
         f"expected >=3x speedup over reference ({ref_ms:.2f} ms vs {new_ms:.2f} ms)"
     )

@@ -31,10 +31,12 @@ import sys
 import re
 import os
 import logging
+import threading
 from bisect import bisect_right
 from collections import OrderedDict
 from collections.abc import Sequence
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Callable
 
 get_config: Callable[[], Any] | None = None
@@ -984,52 +986,61 @@ _NEGATIVE_INDICATORS: tuple[str, ...] = (
 
 _AntonymEntry = tuple[str, tuple[str, ...], int]
 _AntonymIndex = tuple[
-    dict[str, int],
-    dict[str, int],
-    dict[str, tuple[str, ...]],
+    MappingProxyType[str, int],
+    MappingProxyType[str, int],
+    MappingProxyType[str, tuple[str, ...]],
 ]
+_ANTONYM_INDEX_LOCK = threading.Lock()
 _ANTONYM_INDEX_CACHE: (
     tuple[tuple[tuple[str, frozenset[str]], ...], _AntonymIndex] | None
 ) = None
 
 
 def _get_antonym_index() -> _AntonymIndex:
-    """Return cached bitmask index for TECHNICAL_ANTONYMS, rebuilding if mutated."""
+    """Return cached read-only bitmask index for TECHNICAL_ANTONYMS, rebuilding if mutated."""
     global _ANTONYM_INDEX_CACHE
-    snapshot = tuple(
-        (key, frozenset(values)) for key, values in TECHNICAL_ANTONYMS.items()
-    )
-    cached = _ANTONYM_INDEX_CACHE
-    if cached is not None and cached[0] == snapshot:
-        return cached[1]
+    with _ANTONYM_INDEX_LOCK:
+        # Capture TECHNICAL_ANTONYMS once under the lock to prevent TOCTOU drift.
+        raw_items = tuple(
+            (key, tuple(values)) for key, values in TECHNICAL_ANTONYMS.items()
+        )
+        snapshot = tuple((key, frozenset(values)) for key, values in raw_items)
+        cached = _ANTONYM_INDEX_CACHE
+        if cached is not None and cached[0] == snapshot:
+            return cached[1]
 
-    word_bits: dict[str, int] = {}
-    for key, values in snapshot:
-        key_lower = key.lower()
-        if key_lower not in word_bits:
-            word_bits[key_lower] = 1 << len(word_bits)
-        for val in values:
-            val_lower = val.lower()
-            if val_lower not in word_bits:
-                word_bits[val_lower] = 1 << len(word_bits)
+        word_bits: dict[str, int] = {}
+        for key, values in raw_items:
+            if key != key.lower():
+                continue
+            if key not in word_bits:
+                word_bits[key] = 1 << len(word_bits)
+            for val in values:
+                if val != val.lower():
+                    continue
+                if val not in word_bits:
+                    word_bits[val] = 1 << len(word_bits)
 
-    antonym_masks: dict[str, int] = {}
-    antonym_tuples: dict[str, tuple[str, ...]] = {}
-    for key in TECHNICAL_ANTONYMS:
-        if key != key.lower():
-            continue
-        ant_tuple = tuple(TECHNICAL_ANTONYMS[key])
-        mask = 0
-        for val in ant_tuple:
-            bit = word_bits.get(val, 0)
-            if bit:
-                mask |= bit
-        antonym_masks[key] = mask
-        antonym_tuples[key] = ant_tuple
+        antonym_masks: dict[str, int] = {}
+        antonym_tuples: dict[str, tuple[str, ...]] = {}
+        for key, ant_tuple in raw_items:
+            if key != key.lower():
+                continue
+            mask = 0
+            for val in ant_tuple:
+                bit = word_bits.get(val, 0)
+                if bit:
+                    mask |= bit
+            antonym_masks[key] = mask
+            antonym_tuples[key] = ant_tuple
 
-    index: _AntonymIndex = (word_bits, antonym_masks, antonym_tuples)
-    _ANTONYM_INDEX_CACHE = (snapshot, index)
-    return index
+        index: _AntonymIndex = (
+            MappingProxyType(word_bits),
+            MappingProxyType(antonym_masks),
+            MappingProxyType(antonym_tuples),
+        )
+        _ANTONYM_INDEX_CACHE = (snapshot, index)
+        return index
 
 
 def _build_antonym_evidence(
@@ -1349,18 +1360,20 @@ def detect_contradictions_semantic(memory_dir, threshold=SEMANTIC_THRESHOLD, ten
         claim_texts = claim_texts[:_MAX_CLAIMS_SEMANTIC]
         note_claims = note_claims[:_MAX_CLAIMS_SEMANTIC]
 
+    n = len(claim_texts)
+    if n <= 1:
+        return []
+
     try:
         embeddings = model.encode(claim_texts, show_progress_bar=False)
     except Exception as e:
         logger.error("Embedding failed: %s", e)
         return []
-    embeddings = np.ascontiguousarray(embeddings, dtype=np.float32)
+    # Preserve raw precision for the numpy fallback; usearch expects contiguous float32.
+    embeddings_raw = np.asarray(embeddings)
+    embeddings_f32 = np.ascontiguousarray(embeddings_raw, dtype=np.float32)
 
-    contradictions = []
-    n = len(claim_texts)
-    if n <= 1:
-        return []
-    seen_pairs: set[tuple[Any, Any]] = set()
+    contradictions: list[dict[str, Any]] = []
 
     # Precompute claim metadata, polarity, and antonym bitmasks once (O(N)).
     word_bits, antonym_masks, antonym_tuples = _get_antonym_index()
@@ -1418,27 +1431,47 @@ def detect_contradictions_semantic(memory_dir, threshold=SEMANTIC_THRESHOLD, ten
     try:
         from usearch.index import Index
 
-        dim = embeddings.shape[1]
+        dim = embeddings_f32.shape[1]
         index = Index(ndim=dim, metric="cos")
-        index.add(np.arange(n), embeddings, copy=False)
+        index.add(np.arange(n), embeddings_f32)
 
         k_neighbors = min(50, n)
-        batch_res = index.search(embeddings, k_neighbors)
+        batch_res = index.search(embeddings_f32, k_neighbors)
         all_keys = batch_res.keys.tolist()
         all_dists = batch_res.distances.tolist()
+        raw_counts = getattr(batch_res, "counts", None)
+        all_counts: list[int] | None
+        if raw_counts is None:
+            all_counts = None
+        elif hasattr(raw_counts, "tolist"):
+            all_counts = raw_counts.tolist()
+        else:
+            all_counts = list(raw_counts)
 
+        # Build results in local containers so a mid-loop error never leaks partial state.
+        usearch_contradictions: list[dict[str, Any]] = []
+        seen_pairs: set[tuple[Any, Any]] = set()
         for i in range(n):
+            row_keys = all_keys[i]
+            row_dists = all_dists[i]
+            if all_counts is not None:
+                row_count = int(all_counts[i])
+                if row_count <= 0:
+                    continue
+                if row_count < len(row_keys):
+                    row_keys = row_keys[:row_count]
+                    row_dists = row_dists[:row_count]
             nid_a = claim_nids[i]
             ev_a = claim_evidences[i]
             has_neg_a = claim_has_neg[i]
             pol_a = claim_pol_a[i]
             w_mask_a = claim_word_masks[i]
             a_mask_a = claim_ant_masks[i]
-            for j, dist in zip(all_keys[i], all_dists[i]):
-                if i == j:
+            for j, dist in zip(row_keys, row_dists):
+                if i == j or j < 0 or j >= n:
                     continue
                 sim = 1.0 - dist
-                if sim < threshold:
+                if not (sim >= threshold):
                     continue
 
                 nid_b = claim_nids[j]
@@ -1474,7 +1507,7 @@ def detect_contradictions_semantic(memory_dir, threshold=SEMANTIC_THRESHOLD, ten
                         antonym_str = ", ".join(
                             f"{e[0]}<->{e[1]}" for e in antonym_evidence
                         )
-                    contradictions.append(
+                    usearch_contradictions.append(
                         {
                             "source": nid_a,
                             "target": nid_b,
@@ -1487,7 +1520,7 @@ def detect_contradictions_semantic(memory_dir, threshold=SEMANTIC_THRESHOLD, ten
                         }
                     )
                 else:
-                    contradictions.append(
+                    usearch_contradictions.append(
                         {
                             "source": nid_a,
                             "target": nid_b,
@@ -1499,17 +1532,19 @@ def detect_contradictions_semantic(memory_dir, threshold=SEMANTIC_THRESHOLD, ten
                             "polarity": f"{pol_a} | {claim_pol_b[j]}",
                         }
                     )
+        contradictions = usearch_contradictions
         usearch_success = True
     except Exception as e:
         logger.warning("usearch ANN index failed or not available, falling back to numpy sliding window: %s", e)
 
     if not usearch_success:
+        seen_pairs = set()
         # Sliding window for large corpora
         if n > SLIDING_WINDOW_SIZE:
-            mat = embeddings - embeddings.mean(axis=0)
+            mat = embeddings_raw - embeddings_raw.mean(axis=0)
             _, _, Vt = np.linalg.svd(mat, full_matrices=False)
             pc1_dir = Vt[0]
-            sort_key = embeddings @ pc1_dir
+            sort_key = embeddings_raw @ pc1_dir
         else:
             sort_key = np.arange(n, dtype=np.float64)
         sorted_idx = np.argsort(sort_key).tolist()
@@ -1517,9 +1552,9 @@ def detect_contradictions_semantic(memory_dir, threshold=SEMANTIC_THRESHOLD, ten
 
         # B16 fix: vectorize pairwise cosine sim.  Normalize rows once,
         # then within each sliding window compute the full matrix product.
-        norms = np.linalg.norm(embeddings, axis=1, keepdims=True)
+        norms = np.linalg.norm(embeddings_raw, axis=1, keepdims=True)
         norms[norms == 0] = 1.0
-        normed = embeddings / norms
+        normed = embeddings_raw / norms
 
         for i_pos in range(n):
             end = min(i_pos + window, n)
@@ -1536,7 +1571,7 @@ def detect_contradictions_semantic(memory_dir, threshold=SEMANTIC_THRESHOLD, ten
             w_mask_a = claim_word_masks[i]
             a_mask_a = claim_ant_masks[i]
             for j, sim in zip(js, sims):
-                if sim < threshold:
+                if not (sim >= threshold):
                     continue
                 nid_b = claim_nids[j]
                 if nid_a == nid_b:
