@@ -171,17 +171,23 @@ def test_memory_mcp_imports_only_stdlib_before_env_clamps() -> None:
 def test_run_full_suite_worker_shard_and_env_helpers(monkeypatch: pytest.MonkeyPatch) -> None:
     from eval import run_full_suite as rfs
 
-    with patch.object(rfs, "_detect_perf_cores", return_value=5):
-        assert rfs._resolve_default_workers({}) == 5
+    with patch("os.cpu_count", return_value=15):
+        assert rfs._resolve_default_workers({}) == 7
         assert rfs._resolve_default_workers({"T3CODE_THREAD_ID": "abc"}) == 4
         assert rfs._resolve_default_workers({"T3_ACP_MCP_ENDPOINT": "unix://x"}) == 4
         assert rfs._resolve_default_workers({"ANTIGRAVITY_APP_DATA_DIR": "/tmp"}) == 4
         assert rfs._resolve_default_workers({"T3_AGENT": "1"}) == 4
 
-    with patch.object(rfs, "_detect_perf_cores", return_value=10):
-        assert rfs._resolve_default_workers({}) == 6
+    with patch("os.cpu_count", return_value=10):
+        assert rfs._resolve_default_workers({}) == 5
 
-    with patch.object(rfs, "_detect_perf_cores", return_value=2):
+    with patch("os.cpu_count", return_value=20):
+        assert rfs._resolve_default_workers({}) == 8
+
+    with patch("os.cpu_count", return_value=2):
+        assert rfs._resolve_default_workers({}) == 4
+
+    with patch("os.cpu_count", return_value=None):
         assert rfs._resolve_default_workers({}) == 4
 
     assert rfs._resolve_num_shards(0, 5, True) == 0

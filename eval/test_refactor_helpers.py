@@ -8,8 +8,21 @@ that the helpers do what their names claim.
 import os
 import sqlite3
 import tempfile
+import time
 import unittest
 from pathlib import Path
+
+
+def _wait_until(predicate, *, timeout_s: float, interval_s: float = 0.02) -> bool:
+    """Poll *predicate* every *interval_s* until truthy or *timeout_s* expires."""
+    deadline = time.monotonic() + timeout_s
+    while True:
+        if predicate():
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(interval_s, remaining))
 
 
 class TestFactExtractionHelpers(unittest.TestCase):
@@ -817,14 +830,15 @@ class TestAutoSaveAsyncBatch(unittest.TestCase):
                 try:
                     pid = int(pid_path.read_text().strip())
                     os.kill(pid, 15)  # SIGTERM
-                    import time as _t
 
-                    for _ in range(20):
+                    def _pid_exited() -> bool:
                         try:
                             os.kill(pid, 0)
+                            return False
                         except OSError:
-                            break
-                        _t.sleep(0.05)
+                            return True
+
+                    _wait_until(_pid_exited, timeout_s=2.0, interval_s=0.02)
                 except Exception:
                     pass
         except Exception:
@@ -1006,7 +1020,6 @@ class TestAutoSaveAsyncBatch(unittest.TestCase):
         """Spawn the real daemon, wait, kill it, verify it exits cleanly."""
         import subprocess
         import sys
-        import time
 
         # Clean up any stale daemon lock from a prior run — without this,
         # a surviving flock from a previous subprocess causes the new daemon
@@ -1047,20 +1060,21 @@ class TestAutoSaveAsyncBatch(unittest.TestCase):
             # Wait for the daemon to write its PID file.
             import background.auto_save as auto_save
 
-            deadline = time.time() + 15.0
-            ready = False
             pid_file = Path(temp_dir) / ".auto_save_daemon.pid"
-            while time.time() < deadline:
-                if pid_file.exists():
-                    try:
-                        pid = int(pid_file.read_text().strip())
-                        if pid > 0:
-                            os.kill(pid, 0)
-                            ready = True
-                            break
-                    except (OSError, ValueError):
-                        pass
-                time.sleep(0.01)
+
+            def _daemon_ready() -> bool:
+                if not pid_file.exists():
+                    return False
+                try:
+                    pid = int(pid_file.read_text().strip())
+                    if pid > 0:
+                        os.kill(pid, 0)
+                        return True
+                except (OSError, ValueError):
+                    pass
+                return False
+
+            ready = _wait_until(_daemon_ready, timeout_s=15.0, interval_s=0.02)
             child_poll = proc.poll()
             child_err = ""
             if child_poll is not None:

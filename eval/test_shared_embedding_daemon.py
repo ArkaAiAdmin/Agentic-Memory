@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import socket
+import sqlite3
 import stat
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+from collections.abc import Iterator
 from pathlib import Path
 
 import numpy as np
@@ -30,14 +33,67 @@ def _make_short_sock_dir() -> tempfile.TemporaryDirectory[str]:
     return tempfile.TemporaryDirectory(prefix="w16_", dir="/tmp")
 
 
-def _init_db(db_path: Path) -> None:
-    import sqlite3
+_TEMPLATE_DB_LOCK = threading.Lock()
+_TEMPLATE_DB_PATH: Path | None = None
+_TEMPLATE_DB_DIR: tempfile.TemporaryDirectory[str] | None = None
 
+
+def _build_template_db(tpl_path: Path) -> Path:
+    """Create a cleanly checkpointed rollback-journal template DB once."""
+    tpl_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(tpl_path))
+    try:
+        conn.execute("PRAGMA foreign_keys=ON")
+        run_schema_setup(conn)
+        conn.commit()
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        conn.execute("PRAGMA journal_mode=DELETE")
+        conn.commit()
+    finally:
+        conn.close()
+    for suffix in ("-wal", "-shm"):
+        Path(f"{tpl_path}{suffix}").unlink(missing_ok=True)
+    return tpl_path
+
+
+def _get_template_db() -> Path:
+    """Return the module-cached pre-migrated template SQLite DB path."""
+    global _TEMPLATE_DB_PATH, _TEMPLATE_DB_DIR
+    if _TEMPLATE_DB_PATH is not None and _TEMPLATE_DB_PATH.exists():
+        return _TEMPLATE_DB_PATH
+    with _TEMPLATE_DB_LOCK:
+        if _TEMPLATE_DB_PATH is not None and _TEMPLATE_DB_PATH.exists():
+            return _TEMPLATE_DB_PATH
+        if _TEMPLATE_DB_DIR is None:
+            _TEMPLATE_DB_DIR = tempfile.TemporaryDirectory(prefix="w16_tpl_")
+        tpl_path = Path(_TEMPLATE_DB_DIR.name) / "template.db"
+        _build_template_db(tpl_path)
+        _TEMPLATE_DB_PATH = tpl_path
+        return tpl_path
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _module_template_db(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Path]:
+    """Build a module-scoped pre-migrated template DB once and clean it up on exit."""
+    global _TEMPLATE_DB_PATH
+    tpl_dir = tmp_path_factory.mktemp("w16_tpl")
+    tpl_path = _build_template_db(tpl_dir / "template.db")
+    with _TEMPLATE_DB_LOCK:
+        prev = _TEMPLATE_DB_PATH
+        _TEMPLATE_DB_PATH = tpl_path
+    try:
+        yield tpl_path
+    finally:
+        with _TEMPLATE_DB_LOCK:
+            _TEMPLATE_DB_PATH = prev
+
+
+def _init_db(db_path: Path) -> None:
+    """Clone the pre-migrated template SQLite DB into *db_path* (cleanly, no WAL/SHM)."""
     db_path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(db_path))
-    conn.execute("PRAGMA foreign_keys=ON")
-    run_schema_setup(conn)
-    conn.close()
+    for suffix in ("-wal", "-shm"):
+        Path(f"{db_path}{suffix}").unlink(missing_ok=True)
+    shutil.copyfile(_get_template_db(), db_path)
 
 
 @pytest.fixture(autouse=True)
@@ -1252,4 +1308,53 @@ def test_nit_read_raw_body_error_reports_actual_max_bytes() -> None:
     handler.close_connection = False
     with pytest.raises(ValueError, match="2 MiB"):
         handler._read_raw_body(max_bytes=2 * 1024 * 1024)
+
+
+def test_p1_stop_cleans_up_unix_listener_when_tcp_shutdown_raises(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """TCP shutdown/close exceptions must still stop Unix listener, unlink sock, and unregister token."""
+    with _make_short_sock_dir() as d:
+        tmp = Path(d)
+        db_path = tmp / "memory.db"
+        sock_path = tmp / "err_cleanup.sock"
+        _init_db(db_path)
+
+        srv = _start_api_server(db_path, sock_path)
+        assert sock_path.exists()
+        assert edc.is_daemon_server_process() is True
+
+        monkeypatch.setattr(
+            srv, "shutdown", lambda: (_ for _ in ()).throw(OSError("tcp shutdown boom"))
+        )
+        monkeypatch.setattr(
+            srv, "server_close", lambda: (_ for _ in ()).throw(OSError("tcp close boom"))
+        )
+        srv.stop()
+
+        assert not sock_path.exists()
+        assert srv._unix_server is None
+        assert srv._unix_thread is None
+        assert getattr(srv, "_daemon_server_token", None) is None
+        assert edc.is_daemon_server_process() is False
+        assert srv._thread is None
+        assert srv._outbox_thread is None
+
+
+def test_p2_resolve_serve_poll_interval_env_gating(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Production defaults to 0.25s; pytest uses 0.02s; explicit env var overrides both."""
+    from infra.api_unix_daemon import resolve_serve_poll_interval
+
+    monkeypatch.delenv("MEMORY_API_POLL_INTERVAL", raising=False)
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    assert resolve_serve_poll_interval() == 0.25
+
+    monkeypatch.setenv("PYTEST_CURRENT_TEST", "eval/test_shared_embedding_daemon.py::x")
+    assert resolve_serve_poll_interval() == 0.02
+
+    monkeypatch.setenv("MEMORY_API_POLL_INTERVAL", "0.5")
+    assert resolve_serve_poll_interval() == 0.5
+
+    monkeypatch.setenv("MEMORY_API_POLL_INTERVAL", "invalid")
+    assert resolve_serve_poll_interval() == 0.02
 

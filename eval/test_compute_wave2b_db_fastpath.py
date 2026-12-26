@@ -27,6 +27,37 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 
+@pytest.fixture(scope="module")
+def template_db(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Build a single pre-migrated rollback-journal SQLite template per module."""
+    from infra import db_migrations as mig_mod
+
+    tpl_dir = tmp_path_factory.mktemp("w2b_tpl")
+    tpl_path = tpl_dir / "template.db"
+    conn = sqlite3.connect(str(tpl_path))
+    try:
+        conn.execute("PRAGMA foreign_keys=ON")
+        mig_mod.run_schema_setup(conn)
+        conn.commit()
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        conn.execute("PRAGMA journal_mode=DELETE")
+        conn.commit()
+    finally:
+        conn.close()
+    for suffix in ("-wal", "-shm"):
+        Path(f"{tpl_path}{suffix}").unlink(missing_ok=True)
+    return tpl_path
+
+
+def _clone_template_db(template_db: Path, target: Path) -> Path:
+    """Clone the cleanly closed module template DB into *target* via copyfile."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    for suffix in ("-wal", "-shm"):
+        Path(f"{target}{suffix}").unlink(missing_ok=True)
+    shutil.copyfile(template_db, target)
+    return target
+
+
 class TestWriteOpenFastPath:
     def test_no_duplicate_run_schema_setup_and_reuses_pooled_writer(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -93,11 +124,11 @@ class TestWriteOpenFastPath:
             assert ro.execute("SELECT COUNT(*) FROM memories").fetchone()[0] == 6
 
     def test_manual_close_and_row_factory_restore_and_redundant_begin(
-        self, tmp_path: Path
+        self, tmp_path: Path, template_db: Path
     ) -> None:
         from infra import db as db_mod
 
-        db_path = tmp_path / "semantics.db"
+        db_path = _clone_template_db(template_db, tmp_path / "semantics.db")
         with db_mod.open_db(db_path, write=True, row_factory=sqlite3.Row) as conn1:
             raw1 = conn1._conn
             conn1.execute("BEGIN IMMEDIATE")
@@ -115,10 +146,12 @@ class TestWriteOpenFastPath:
             assert type(row2) is tuple
             assert row2 == ("a", "1")
 
-    def test_ddl_and_dml_rollback_on_exception(self, tmp_path: Path) -> None:
+    def test_ddl_and_dml_rollback_on_exception(
+        self, tmp_path: Path, template_db: Path
+    ) -> None:
         from infra import db as db_mod
 
-        db_path = tmp_path / "rollback.db"
+        db_path = _clone_template_db(template_db, tmp_path / "rollback.db")
         with pytest.raises(RuntimeError, match="boom"):
             with db_mod.open_db(db_path, write=True) as conn:
                 conn.execute("CREATE TABLE rolled_back_t (id INTEGER PRIMARY KEY, val TEXT)")
@@ -130,7 +163,7 @@ class TestWriteOpenFastPath:
                 check.execute("SELECT * FROM rolled_back_t")
 
     def test_concurrent_writers_under_small_role_pool(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, template_db: Path
     ) -> None:
         from infra import db as db_mod
 
@@ -142,7 +175,7 @@ class TestWriteOpenFastPath:
             db_mod.configure_pool_for_role("mcp")
             assert db_mod.connection_pool._max_size == 6
 
-            db_path = tmp_path / "small_pool_writers.db"
+            db_path = _clone_template_db(template_db, tmp_path / "small_pool_writers.db")
             with db_mod.open_db(db_path, write=True) as conn:
                 conn.execute("CREATE TABLE cw (id INTEGER PRIMARY KEY, tid TEXT)")
 
@@ -174,11 +207,13 @@ class TestWriteOpenFastPath:
                 db_mod.configure_pool_for_role(orig_role)
             db_mod.connection_pool.clear(optimize=False)
 
-    def test_unpooled_memory_and_journal_write_paths(self, tmp_path: Path) -> None:
+    def test_unpooled_memory_and_journal_write_paths(
+        self, tmp_path: Path, template_db: Path
+    ) -> None:
         from infra import db as db_mod
 
         # Unpooled file DB
-        up_path = tmp_path / "unpooled.db"
+        up_path = _clone_template_db(template_db, tmp_path / "unpooled.db")
         with db_mod.open_db(up_path, write=True, pooled=False) as conn:
             assert conn.execute("PRAGMA synchronous").fetchone()[0] == 1
             assert conn.execute("PRAGMA temp_store").fetchone()[0] == 2
@@ -191,7 +226,7 @@ class TestWriteOpenFastPath:
         with db_mod.open_db(Path(":memory:"), write=True) as conn:
             assert conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0] == 0
 
-        # Journal DB write path
+        # Journal DB write path (fresh cold file so open_db initializes journal schema)
         j_path = tmp_path / "journal.db"
         with db_mod.open_db(j_path, write=True) as jconn:
             tables = {
@@ -200,7 +235,7 @@ class TestWriteOpenFastPath:
                     "SELECT name FROM sqlite_master WHERE type='table'"
                 ).fetchall()
             }
-            assert "pending_writes" in tables or "journal_entries" in tables or len(tables) > 0
+            assert "write_journal" in tables
 
 
 class TestMigrationMemoizationA08002:
@@ -247,17 +282,15 @@ class TestMigrationMemoizationA08002:
             finally:
                 conn.close()
 
-    def test_invalidates_on_inode_swap_and_version_change(self, tmp_path: Path) -> None:
+    def test_invalidates_on_inode_swap_and_version_change(
+        self, tmp_path: Path, template_db: Path
+    ) -> None:
         from infra import db_migrations as mig_mod
         from infra import migration_runner as mr
 
         mig_mod.clear_migration_check_cache()
-        db_path = tmp_path / "swap.db"
+        db_path = _clone_template_db(template_db, tmp_path / "swap.db")
         swap_src = tmp_path / "swap_src.db"
-
-        conn = sqlite3.connect(str(db_path))
-        mig_mod.run_schema_setup(conn)
-        conn.close()
 
         shutil.copy2(db_path, swap_src)
         enforce_calls = 0
@@ -293,12 +326,14 @@ class TestMigrationMemoizationA08002:
             finally:
                 conn.close()
 
-    def test_owasp_a08_002_checksum_row_tamper_fails_closed(self, tmp_path: Path) -> None:
+    def test_owasp_a08_002_checksum_row_tamper_fails_closed(
+        self, tmp_path: Path, template_db: Path
+    ) -> None:
         from infra import db_migrations as mig_mod
         from infra import migration_runner as mr
 
         mig_mod.clear_migration_check_cache()
-        db_path = tmp_path / "tamper_row.db"
+        db_path = _clone_template_db(template_db, tmp_path / "tamper_row.db")
         conn = sqlite3.connect(str(db_path))
         try:
             mig_mod.run_schema_setup(conn)
@@ -447,14 +482,14 @@ class TestRoleSizedPools:
 
 class TestWave2R1RemediationDb:
     def test_p1_1_reused_pooled_writer_detects_tampered_checksums(
-        self, tmp_path: Path
+        self, tmp_path: Path, template_db: Path
     ) -> None:
         from infra import db as db_mod
         from infra import db_migrations as mig_mod
 
         mig_mod.clear_migration_check_cache()
         db_mod.connection_pool.clear(optimize=False)
-        db_path = tmp_path / "tamper_pooled.db"
+        db_path = _clone_template_db(template_db, tmp_path / "tamper_pooled.db")
 
         with db_mod.open_db(db_path, write=True) as conn1:
             raw1 = conn1._conn
@@ -478,12 +513,12 @@ class TestWave2R1RemediationDb:
         db_mod.connection_pool.clear(optimize=False)
 
     def test_p1_2_no_lock_order_inversion_between_open_db_and_pool_get(
-        self, tmp_path: Path
+        self, tmp_path: Path, template_db: Path
     ) -> None:
         from infra import db as db_mod
 
         db_mod.connection_pool.clear(optimize=False)
-        db_path = tmp_path / "lock_order.db"
+        db_path = _clone_template_db(template_db, tmp_path / "lock_order.db")
         errors: list[BaseException] = []
 
         def _via_open_db() -> None:
@@ -516,12 +551,12 @@ class TestWave2R1RemediationDb:
         db_mod.connection_pool.clear(optimize=False)
 
     def test_p1_5_reentrant_open_db_and_saga_recovery_txn_semantics(
-        self, tmp_path: Path
+        self, tmp_path: Path, template_db: Path
     ) -> None:
         from infra import db as db_mod
 
         db_mod.connection_pool.clear(optimize=False)
-        db_path = tmp_path / "reentrant.db"
+        db_path = _clone_template_db(template_db, tmp_path / "reentrant.db")
 
         # 1. Outer idle pool.get() (depth=1, in_transaction=False) + inner open_db(write=True)
         # MUST commit inner write cleanly and leave in_transaction=False.
@@ -569,7 +604,7 @@ class TestWave2R1RemediationDb:
         db_mod.connection_pool.clear(optimize=False)
 
     def test_p2_3_isolation_level_restored_and_weak_writer_rlocks(
-        self, tmp_path: Path
+        self, tmp_path: Path, template_db: Path
     ) -> None:
         import gc
         import weakref
@@ -577,7 +612,7 @@ class TestWave2R1RemediationDb:
         from infra import db as db_mod
 
         assert isinstance(db_mod._writer_rlocks, weakref.WeakValueDictionary)
-        db_path = tmp_path / "iso.db"
+        db_path = _clone_template_db(template_db, tmp_path / "iso.db")
         with db_mod.open_db(db_path, write=True) as conn1:
             orig_iso = conn1.isolation_level
             conn1.isolation_level = None
