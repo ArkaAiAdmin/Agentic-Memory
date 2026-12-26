@@ -82,8 +82,81 @@ def set_include_global(enabled: bool) -> None:
     When enabled=True on the current thread, tenant_memories returns the
     active tenant's rows plus global ('default') rows.
     Must be reset to False after the query completes.
+
+    If this thread currently holds checked-out pooled connections whose
+    ``tenant_memories`` view mode differs from *enabled*, swap their view DDL
+    immediately so callers that toggle ``include_global`` after
+    ``connection_pool.get()`` (e.g. ``search/orchestrator.py``) never read a
+    stale view mode.
     """
-    _tenant_local.include_global = bool(enabled)
+    new_val = bool(enabled)
+    old_val = bool(getattr(_tenant_local, "include_global", False))
+    _tenant_local.include_global = new_val
+    if new_val == old_val:
+        return
+    active_map: dict[int, tuple[Any, Any, list[str]]] | None = getattr(
+        _tenant_local, "active_pool_conns", None
+    )
+    if not active_map:
+        return
+    for conn_id, (pool_ref, active_conn, _t_stack) in list(active_map.items()):
+        entry = pool_ref._get_tenant_cell(conn_id)
+        if entry is None or entry[0] is not active_conn:
+            continue
+        if entry[6] == new_val:
+            continue
+        if getattr(active_conn, "in_transaction", False):
+            continue
+        cur_tenant = entry[1][0]
+        try:
+            cur_sv = _get_schema_versions(active_conn)
+            post_sv = pool_ref._bind_tenant_view_from_pool(
+                active_conn, cur_tenant, cur_sv
+            )
+            if post_sv is not None:
+                pool_ref._set_view_state(
+                    conn_id, (cur_tenant, new_val, post_sv[0], post_sv[1])
+                )
+            else:
+                pool_ref._clear_view_state(conn_id)
+        except sqlite3.ProgrammingError as exc:
+            if "closed" in str(exc).lower():
+                active_map.pop(conn_id, None)
+            else:
+                raise
+
+
+def _register_thread_pool_conn(pool: Any, conn: AnyConnection, tenant_id: str) -> None:
+    """Track a checked-out pooled connection on the current thread."""
+    active_map: dict[int, tuple[Any, Any, list[str]]] | None = getattr(
+        _tenant_local, "active_pool_conns", None
+    )
+    if active_map is None:
+        active_map = {}
+        _tenant_local.active_pool_conns = active_map
+    conn_id = id(conn)
+    existing = active_map.get(conn_id)
+    if existing is not None and existing[1] is conn:
+        existing[2].append(tenant_id)
+    else:
+        active_map[conn_id] = (pool, conn, [tenant_id])
+
+
+def _unregister_thread_pool_conn(conn: AnyConnection, *, full: bool = False) -> None:
+    """Remove a returned pooled connection from thread-local tracking."""
+    active_map: dict[int, tuple[Any, Any, list[str]]] | None = getattr(
+        _tenant_local, "active_pool_conns", None
+    )
+    if not active_map:
+        return
+    conn_id = id(conn)
+    existing = active_map.get(conn_id)
+    if existing is None or existing[1] is not conn:
+        return
+    if full or len(existing[2]) <= 1:
+        active_map.pop(conn_id, None)
+    else:
+        existing[2].pop()
 
 
 def _validate_db_path(path: Any) -> str:
@@ -256,6 +329,7 @@ def _setup_tenant_view(
             _pool_ref.invalidate_view_state(conn)
 
     effective_tenant = str(tenant_id or "default")
+    cur_ig = get_include_global()
     should_fail_closed = (
         fail_closed
         if fail_closed is not None
@@ -269,49 +343,59 @@ def _setup_tenant_view(
     if fast_enabled and active_pool is not None:
         entry = active_pool._get_tenant_cell(conn_id)
         if entry is not None:
-            stored_conn, cell, saved_main_sv, saved_temp_sv, expected_triggers, expected_tables = entry
+            (
+                stored_conn,
+                cell,
+                saved_main_sv,
+                saved_temp_sv,
+                expected_triggers,
+                expected_tables,
+                saved_ig,
+            ) = entry
             if stored_conn is conn:
-                cur_sv = (
-                    _get_schema_versions(conn)
-                    if supplied_sv is _UNSET_SV
-                    else supplied_sv
-                )
-                if cur_sv is not None:
-                    if cur_sv == (saved_main_sv, saved_temp_sv):
-                        cell[0] = effective_tenant
-                        if bind_ctx is not None:
-                            _POOL_BIND_LOCAL.post_sv = cur_sv
-                        return cur_sv
-                    if (
-                        cur_sv[1] == saved_temp_sv
-                        and cur_sv[0] != saved_main_sv
-                        and _verify_tenant_view_objects(
-                            conn, expected_triggers, expected_tables
-                        )
-                    ):
-                        cell[0] = effective_tenant
-                        active_pool._set_tenant_cell(
-                            conn_id,
-                            (
-                                conn,
-                                cell,
-                                cur_sv[0],
-                                cur_sv[1],
-                                expected_triggers,
-                                expected_tables,
-                            ),
-                            expected_entry=entry,
-                        )
-                        if bind_ctx is not None:
-                            _POOL_BIND_LOCAL.post_sv = cur_sv
-                        return cur_sv
+                if cur_ig == saved_ig:
+                    cur_sv = (
+                        _get_schema_versions(conn)
+                        if supplied_sv is _UNSET_SV
+                        else supplied_sv
+                    )
+                    if cur_sv is not None:
+                        if cur_sv == (saved_main_sv, saved_temp_sv):
+                            cell[0] = effective_tenant
+                            if bind_ctx is not None:
+                                _POOL_BIND_LOCAL.post_sv = cur_sv
+                            return cur_sv
+                        if (
+                            cur_sv[1] == saved_temp_sv
+                            and cur_sv[0] != saved_main_sv
+                            and _verify_tenant_view_objects(
+                                conn, expected_triggers, expected_tables
+                            )
+                        ):
+                            cell[0] = effective_tenant
+                            active_pool._set_tenant_cell(
+                                conn_id,
+                                (
+                                    conn,
+                                    cell,
+                                    cur_sv[0],
+                                    cur_sv[1],
+                                    expected_triggers,
+                                    expected_tables,
+                                    saved_ig,
+                                ),
+                                expected_entry=entry,
+                            )
+                            if bind_ctx is not None:
+                                _POOL_BIND_LOCAL.post_sv = cur_sv
+                            return cur_sv
             else:
                 active_pool._clear_tenant_cell(conn_id)
     try:
         cell = [effective_tenant]
         # SQLITE_DETERMINISTIC lets SQLite evaluate each 0-arg UDF once per
         # statement execution (guarded by bytecode Once, reset on sqlite3_reset)
-        # instead of per row, and enables index seeks on the IN predicate.
+        # instead of per row, and enables index seeks on the equality/IN predicate.
         conn.create_function(
             "tenant_id", 0, lambda _c=cell: _c[0], deterministic=True
         )
@@ -325,11 +409,22 @@ def _setup_tenant_view(
             deterministic=True,
         )
         conn.execute("DROP VIEW IF EXISTS tenant_memories")
-        conn.execute(
-            "CREATE TEMP VIEW tenant_memories AS "
-            "SELECT * FROM memories "
-            "WHERE tenant_id IN (tenant_id(), tenant_id_global())"
-        )
+        # Equality predicate (include_global=False) lets SQLite stream ORDER BY
+        # updated_at DESC directly off idx_memories_tenant_updated with zero
+        # TEMP B-TREE. When include_global=True, keep IN (never UNION ALL inside
+        # the view, which measured 8.42 ms/q on 50k rows).
+        if cur_ig:
+            conn.execute(
+                "CREATE TEMP VIEW tenant_memories AS "
+                "SELECT * FROM memories "
+                "WHERE tenant_id IN (tenant_id(), tenant_id_global())"
+            )
+        else:
+            conn.execute(
+                "CREATE TEMP VIEW tenant_memories AS "
+                "SELECT * FROM memories "
+                "WHERE tenant_id = tenant_id()"
+            )
         # INSTEAD OF UPDATE trigger: redirect writes to the base table.
         conn.execute("DROP TRIGGER IF EXISTS _tenant_memories_update")
         conn.execute(_TENANT_MEMORIES_UPDATE_SQL)
@@ -373,6 +468,7 @@ def _setup_tenant_view(
                         post_sv[1],
                         frozenset(created_triggers),
                         frozenset(created_tables),
+                        cur_ig,
                     ),
                 )
             else:
@@ -547,11 +643,13 @@ class _ConnectionPool:
         self._view_lock = threading.Lock()
         self._view_state: dict[int, tuple[str, bool, int, int]] = {}
         # Pool-owned tenant UDF cells keyed by id(conn), storing
-        # (conn, [tenant_id], main_sv, temp_sv, expected_triggers, expected_tables).
+        # (conn, [tenant_id], main_sv, temp_sv, expected_triggers, expected_tables, include_global).
         # Storing the owning conn lets fast-switch verify `stored_conn is conn`
-        # so recycled Python object IDs can never alias another handle.
+        # so recycled Python object IDs can never alias another handle, and
+        # storing include_global keeps zero-DDL swaps when unchanged while
+        # cleanly rebuilding the view DDL when include_global flips.
         self._tenant_cells: dict[
-            int, tuple[Any, list[str], int, int, frozenset[str], frozenset[str]]
+            int, tuple[Any, list[str], int, int, frozenset[str], frozenset[str], bool]
         ] = {}
         # Intra-process serialization is handled by per-thread connection
         # keys in the pool; inter-process serialization uses flock files.
@@ -625,16 +723,16 @@ class _ConnectionPool:
 
     def _get_tenant_cell(
         self, conn_id: int
-    ) -> tuple[Any, list[str], int, int, frozenset[str], frozenset[str]] | None:
+    ) -> tuple[Any, list[str], int, int, frozenset[str], frozenset[str], bool] | None:
         with self._view_lock:
             return self._tenant_cells.get(conn_id)
 
     def _set_tenant_cell(
         self,
         conn_id: int,
-        entry: tuple[Any, list[str], int, int, frozenset[str], frozenset[str]],
+        entry: tuple[Any, list[str], int, int, frozenset[str], frozenset[str], bool],
         *,
-        expected_entry: tuple[Any, list[str], int, int, frozenset[str], frozenset[str]] | None = None,
+        expected_entry: tuple[Any, list[str], int, int, frozenset[str], frozenset[str], bool] | None = None,
     ) -> None:
         with self._lock:
             if conn_id not in self._pooled_ids:
@@ -1083,6 +1181,8 @@ class _ConnectionPool:
                         else:
                             # Same-tenant re-entrant checkout: keep existing view intact.
                             self._tenant_stack.setdefault(key, []).append(effective_tenant)
+                            if not _is_journal_db_path(path):
+                                _register_thread_pool_conn(self, conn, effective_tenant)
                             return conn
 
             if bind_conn is None:
@@ -1201,6 +1301,7 @@ class _ConnectionPool:
                 except Exception:
                     self._evict_and_close_conn(key, bind_conn)
                     raise
+            _register_thread_pool_conn(self, bind_conn, bind_tenant)
         return bind_conn
 
     def get_readonly(
@@ -1388,7 +1489,9 @@ class _ConnectionPool:
                     stack = self._tenant_stack.get(key)
                     if stack:
                         stack.pop()
+                    _unregister_thread_pool_conn(conn, full=False)
                     return
+                _unregister_thread_pool_conn(conn, full=True)
                 # Detach from pool while resetting tenant view outside self._lock
                 # so no other thread can observe a stale tenant binding.
                 self._pool.pop(key, None)
@@ -1401,6 +1504,7 @@ class _ConnectionPool:
             else:
                 key = None
             if conn_id not in self._pooled_ids:
+                _unregister_thread_pool_conn(conn, full=True)
                 try:
                     conn.close()
                 except Exception as close_exc:
