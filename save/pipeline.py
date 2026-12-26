@@ -932,8 +932,15 @@ def _update_memory_index_incremental(
                          asserting_agent_id=asserting_agent_id, evidence_chain=evidence_chain,
                          fact_type=fact_type)
             _enrich_context(conn, note_id, content, category, tags)
-            _auto_semantic_backlinks(conn, note_id, content, db_path=str(db_path))
-        _auto_fts_backlinks(conn, note_id, content, tenant_id=tenant_id)
+            _auto_semantic_backlinks(
+                conn,
+                note_id,
+                content,
+                db_path=str(db_path),
+                include_fts=False,
+                tenant_id=tenant_id,
+            )
+            _auto_fts_backlinks(conn, note_id, content, tenant_id=tenant_id)
         _index_adaptive_retention(conn, note_id, db_path=str(db_path), tags=tags)
         if defer_expensive:
             _defer_indexing_background_tasks(db_path, note_id, content, source_file,
@@ -1177,6 +1184,7 @@ def _acquire_db_connection(
     start_time: float,
     *,
     direct: bool = False,
+    tenant_id: str | None = None,
 ) -> AnyConnection:
     """Acquire a write-serialized SQLite connection via the write queue.
 
@@ -1196,6 +1204,8 @@ def _acquire_db_connection(
         conn.execute("PRAGMA busy_timeout=30000")
         from infra.db_migrations import run_schema_setup
         run_schema_setup(conn)
+        from infra.db import _setup_tenant_view
+        _setup_tenant_view(conn, tenant_id or "default")
         return conn
     last_err: Exception | None = None
     for _attempt in range(2):
@@ -1880,7 +1890,12 @@ def _coordination_update_activity(
         return
     try:
         from coordination.hooks import update_project_activity
-        update_project_activity(file_path, activity=activity, project_id=tenant_id or "default")
+        update_project_activity(
+            file_path,
+            activity=activity,
+            project_id=tenant_id or "default",
+            db_path=db_path_obj,
+        )
     except Exception as exc:
         logger.debug("coordination: update_project_activity skipped: %s", exc)
 
@@ -1893,7 +1908,11 @@ def _coordination_clear_activity(
         return
     try:
         from coordination.hooks import clear_project_activity
-        clear_project_activity(file_path, project_id=tenant_id or "default")
+        clear_project_activity(
+            file_path,
+            project_id=tenant_id or "default",
+            db_path=db_path_obj,
+        )
     except Exception as exc:
         logger.debug("coordination: clear_project_activity skipped: %s", exc)
 

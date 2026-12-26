@@ -746,6 +746,30 @@ def mark_applied_and_hooks_completed(journal_path: Path, entry_id: int) -> None:
     conn.commit()
 
 
+def mark_applied_and_hooks_completed_batch(journal_path: Path, entry_ids: list[int]) -> int:
+    """Atomically mark multiple journal entries applied AND hooks-completed in one transaction.
+
+    Chunks at 500 IDs to stay well under SQLite's bind-parameter limit while
+    collapsing N per-row commits into a single commit.
+    """
+    if not entry_ids:
+        return 0
+    conn = _get_journal_conn(journal_path)
+    updated = 0
+    for start in range(0, len(entry_ids), 500):
+        chunk = entry_ids[start : start + 500]
+        placeholders = ",".join("?" for _ in chunk)
+        cur = conn.execute(
+            f"UPDATE write_journal "
+            f"SET status='applied', processed_at=datetime('now'), hooks_completed=1 "
+            f"WHERE id IN ({placeholders})",
+            chunk,
+        )
+        updated += max(0, cur.rowcount or 0)
+    conn.commit()
+    return updated
+
+
 def mark_failed(journal_path: Path, entry_id: int, error: str) -> None:
     """Mark a journal entry as failed with an error message.
 
@@ -1004,17 +1028,47 @@ def process_pending_journal_entries(
         journal_path, batch_size=50, worker_id=worker_id, n_workers=n_workers
     )
     processed = 0
-    for entry in entries:
-        try:
-            materialize_journal_entry(entry, target_base, journal_path)
-            processed += 1
-        except Exception as exc:
-            logger.exception(
-                "reconciler worker %d/%d: entry %s failed: %s",
-                worker_id,
-                n_workers,
-                entry.get("note_id", "?"),
-                exc,
-            )
+    applied_ids: list[int] = []
+    try:
+        for entry in entries:
+            try:
+                try:
+                    materialize_journal_entry(
+                        entry, target_base, journal_path, _defer_mark_applied=True
+                    )
+                    entry_id = entry.get("id")
+                    if entry_id is not None:
+                        applied_ids.append(int(entry_id))
+                except TypeError as _te:
+                    if "_defer_mark_applied" in str(_te):
+                        materialize_journal_entry(entry, target_base, journal_path)
+                    else:
+                        raise
+                processed += 1
+            except Exception as exc:
+                logger.exception(
+                    "reconciler worker %d/%d: entry %s failed: %s",
+                    worker_id,
+                    n_workers,
+                    entry.get("note_id", "?"),
+                    exc,
+                )
+    finally:
+        if applied_ids:
+            try:
+                mark_applied_and_hooks_completed_batch(journal_path, applied_ids)
+            except Exception as _batch_exc:
+                logger.error(
+                    "reconciler worker %d/%d: batch mark_applied failed for %d entries: %s",
+                    worker_id,
+                    n_workers,
+                    len(applied_ids),
+                    _batch_exc,
+                )
+                for _eid in applied_ids:
+                    try:
+                        mark_applied_and_hooks_completed(journal_path, _eid)
+                    except Exception:
+                        pass
     return processed
 

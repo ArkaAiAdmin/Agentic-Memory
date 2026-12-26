@@ -56,13 +56,20 @@ def _index_backlinks(db, note_id: str, content: str, tenant_id: str | None = Non
         ):
             continue
 
-        # Try to resolve the full note_id for the target
+        # Try to resolve the full note_id for the target.
+        # Check exact primary-key match first to avoid a full-table scan from
+        # leading-wildcard LIKE '%/slug' when the link already specifies category/slug.
         row = None
         try:
             row = db.execute(
-                "SELECT id FROM tenant_memories WHERE id = ? OR id LIKE ?",
-                (target_slug, f"%/{target_slug}"),
+                "SELECT id FROM tenant_memories WHERE id = ?",
+                (target_slug,),
             ).fetchone()
+            if row is None:
+                row = db.execute(
+                    "SELECT id FROM tenant_memories WHERE id LIKE ?",
+                    (f"%/{target_slug}",),
+                ).fetchone()
             target_id = row[0] if row else target_slug
         except Exception:
             logger.warning(

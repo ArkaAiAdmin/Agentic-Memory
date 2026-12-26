@@ -35,24 +35,27 @@ from pathlib import Path
 logger = logging.getLogger(__name__)
 
 
-def _make_conn() -> sqlite3.Connection | None:
+def _make_conn(db_path: Path | str | None = None) -> sqlite3.Connection | None:
     """Create a new database connection. Returns None if DB not available.
-    
-    Respects ``MEMORY_DB_PATH`` env var first, falls back to
+
+    Precedence: explicit ``db_path`` arg -> ``MEMORY_DB_PATH`` env var ->
     ``resolve_active_memory_dir() / memory.db``. This ensures the
     coordination hook connects to the correct DB regardless of which
     agent's hooks are running.
     """
     try:
-        env_path = os.environ.get("MEMORY_DB_PATH", "").strip()
-        if env_path:
-            db_path = Path(env_path)
+        if db_path is not None:
+            resolved = Path(db_path)
         else:
-            from infra.infrastructure import resolve_active_memory_dir
-            db_path = resolve_active_memory_dir() / "memory.db"
-        if not db_path.exists():
+            env_path = os.environ.get("MEMORY_DB_PATH", "").strip()
+            if env_path:
+                resolved = Path(env_path)
+            else:
+                from infra.infrastructure import resolve_active_memory_dir
+                resolved = resolve_active_memory_dir() / "memory.db"
+        if not resolved.exists():
             return None
-        conn = sqlite3.connect(str(db_path), timeout=30)
+        conn = sqlite3.connect(str(resolved), timeout=30)
         conn.execute("PRAGMA journal_mode=WAL")
         return conn
     except Exception as e:
@@ -599,6 +602,7 @@ def update_project_activity(
     activity: str = "writing",
     project_id: str = "default",
     conn: sqlite3.Connection | None = None,
+    db_path: Path | str | None = None,
 ) -> None:
     """Update project state to reflect agent activity during save.
 
@@ -606,7 +610,7 @@ def update_project_activity(
     """
     own_conn = conn is None
     if own_conn:
-        conn = _make_conn()
+        conn = _make_conn(db_path=db_path)
     if not conn:
         return
 
@@ -644,11 +648,12 @@ def clear_project_activity(
     agent_id: str | None = None,
     project_id: str = "default",
     conn: sqlite3.Connection | None = None,
+    db_path: Path | str | None = None,
 ) -> None:
     """Clear project state activity after save completes."""
     own_conn = conn is None
     if own_conn:
-        conn = _make_conn()
+        conn = _make_conn(db_path=db_path)
     if not conn:
         return
 
