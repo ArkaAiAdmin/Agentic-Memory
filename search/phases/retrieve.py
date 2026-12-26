@@ -85,15 +85,21 @@ def _exec_fts_with_and_fallback(
 
 _FTS_MODE_CACHE_MAX = 64
 _fts_mode_lock = threading.Lock()
-# Key: (resolved_db, st_ino, main_schema_version, temp_schema_version)
-# Val: (is_external_content_fts, has_tenant_view, is_standard_tenant_view)
-_fts_mode_cache: collections.OrderedDict[tuple[str, int, int, int], tuple[bool, bool, bool]] = (
-    collections.OrderedDict()
+# Key: (resolved_db, st_ino, main_schema_version) -> is_external_content_fts
+# IMPORTANT: Only main-DB FTS mode is cached process-globally. Connection-local
+# temp view state (tenant_memories) is NEVER shared across connections because
+# PRAGMA temp.schema_version starts at 0 independently on every connection.
+_fts_mode_cache: collections.OrderedDict[tuple[str, int, int], bool] = collections.OrderedDict()
+
+_STD_TENANT_VIEW_RE = re.compile(
+    r"^create\s+(?:temp(?:orary)?\s+)?view\s+(?:if\s+not\s+exists\s+)?tenant_memories\s+as\s+"
+    r"select\s+\*\s+from\s+memories\s+where\s+"
+    r"tenant_id\s*=\s*tenant_id\(\s*\)\s+or\s+\(\s*is_global\(\s*\)\s*=\s*1\s+and\s+tenant_id\s*=\s*'default'\s*\)$"
 )
 
 
 def clear_fts_mode_cache() -> None:
-    """Clear cached FTS external-content / tenant-view inspection results."""
+    """Clear cached main-DB FTS external-content inspection results."""
     with _fts_mode_lock:
         _fts_mode_cache.clear()
 
@@ -108,14 +114,9 @@ def _use_rowid_fts_join() -> bool:
     )
 
 
-def _inspect_fts_and_tenant_view(db: AnyConnection) -> tuple[bool, bool, bool]:
-    """Return ``(is_external_content_fts, has_tenant_view, is_standard_tenant_view)``.
-
-    Cached per ``(resolved_db, st_ino, main_schema_version, temp_schema_version)``
-    so schema migrations, DB replacements, and temp view swaps invalidate
-    immediately with zero stale decisions.
-    """
-    cache_key: tuple[str, int, int, int] | None = None
+def _is_ext_fts_cached(db: AnyConnection) -> bool:
+    """Return whether ``memories_fts`` is external-content, cached per main DB schema."""
+    cache_key: tuple[str, int, int] | None = None
     try:
         raw_path = getattr(db, "db_path", None) or getattr(db, "_db_path", None)
         if not raw_path:
@@ -125,9 +126,8 @@ def _inspect_fts_and_tenant_view(db: AnyConnection) -> tuple[bool, bool, bool]:
             resolved = os.path.realpath(str(raw_path))
             st_ino = os.stat(resolved).st_ino
             main_sv = db.execute("PRAGMA main.schema_version").fetchone()
-            temp_sv = db.execute("PRAGMA temp.schema_version").fetchone()
-            if main_sv is not None and temp_sv is not None:
-                cache_key = (resolved, int(st_ino), int(main_sv[0]), int(temp_sv[0]))
+            if main_sv is not None:
+                cache_key = (resolved, int(st_ino), int(main_sv[0]))
                 with _fts_mode_lock:
                     cached = _fts_mode_cache.get(cache_key)
                     if cached is not None:
@@ -143,6 +143,17 @@ def _inspect_fts_and_tenant_view(db: AnyConnection) -> tuple[bool, bool, bool]:
     except Exception:
         is_ext_fts = False
 
+    if cache_key is not None:
+        with _fts_mode_lock:
+            _fts_mode_cache[cache_key] = is_ext_fts
+            _fts_mode_cache.move_to_end(cache_key)
+            while len(_fts_mode_cache) > _FTS_MODE_CACHE_MAX:
+                _fts_mode_cache.popitem(last=False)
+    return is_ext_fts
+
+
+def _inspect_tenant_view(db: AnyConnection) -> tuple[bool, bool]:
+    """Inspect connection-local ``tenant_memories`` view without cross-connection caching."""
     has_view = False
     is_std_view = False
     view_sql: str | None = None
@@ -158,21 +169,16 @@ def _inspect_fts_and_tenant_view(db: AnyConnection) -> tuple[bool, bool, bool]:
         except Exception:
             continue
     if has_view and view_sql:
-        norm = " ".join(view_sql.lower().split())
-        is_std_view = (
-            "from memories" in norm
-            and "tenant_id = tenant_id()" in norm
-            and "is_global()" in norm
-        )
+        norm = " ".join(view_sql.lower().split()).rstrip(";").strip()
+        is_std_view = bool(_STD_TENANT_VIEW_RE.match(norm))
+    return has_view, is_std_view
 
-    result = (is_ext_fts, has_view, is_std_view)
-    if cache_key is not None:
-        with _fts_mode_lock:
-            _fts_mode_cache[cache_key] = result
-            _fts_mode_cache.move_to_end(cache_key)
-            while len(_fts_mode_cache) > _FTS_MODE_CACHE_MAX:
-                _fts_mode_cache.popitem(last=False)
-    return result
+
+def _inspect_fts_and_tenant_view(db: AnyConnection) -> tuple[bool, bool, bool]:
+    """Return ``(is_external_content_fts, has_tenant_view, is_standard_tenant_view)``."""
+    is_ext_fts = _is_ext_fts_cached(db)
+    has_view, is_std_view = _inspect_tenant_view(db)
+    return is_ext_fts, has_view, is_std_view
 
 
 def _can_bypass_tenant_view(
@@ -253,7 +259,8 @@ def _fts_search(
         else:
             _join_sql = "JOIN memories m ON m.id = fts.id"
     else:
-        _join_sql = "JOIN tenant_memories m ON m.id = fts.id"
+        _target_table = "tenant_memories" if _has_view else "memories"
+        _join_sql = f"JOIN {_target_table} m ON m.id = fts.id"
 
     _order = "m.observed_at DESC" if recency_order else "fts.rank"
     _rest_params = tag_filter_params + _tenant_params + _project_params + _prefilter_params

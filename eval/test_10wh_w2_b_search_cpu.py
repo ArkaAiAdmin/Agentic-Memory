@@ -491,6 +491,129 @@ def test_fts_external_content_uses_rowid_join(
         conn.close()
 
 
+def test_fts_two_connections_no_temp_view_cache_collision_and_viewless_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R2-P1-1, R2-P1-2, R2-P2-1 regressions:
+    - Two separate connections to the same DB file at equal temp.schema_version=1
+      must NEVER share temp view state via _fts_mode_cache.
+    - Viewless sqlite3 connections must work under both MEMORY_SEARCH_ROWID_JOIN=0 and =1.
+    - Custom views appending extra WHERE predicates must NOT be classified as standard.
+    """
+    db_path = tmp_path / "two_conn.db"
+    setup = sqlite3.connect(str(db_path))
+    setup.execute(
+        "CREATE TABLE memories ("
+        "id TEXT PRIMARY KEY, content TEXT, source_file TEXT, tags TEXT, "
+        "created_at TEXT, observed_at TEXT, deleted_at TEXT, fitness_score REAL, "
+        "importance INTEGER, pinned INTEGER, last_accessed TEXT, metadata TEXT, "
+        "access_count INTEGER, score REAL, tenant_id TEXT DEFAULT 'default')"
+    )
+    setup.execute(
+        "CREATE VIRTUAL TABLE memories_fts USING fts5("
+        "id, content, content='memories', content_rowid='rowid')"
+    )
+    for mid, content, tid, meta in [
+        ("m-def", "obsidian signal global", "default", '{"tier": "open"}'),
+        ("m-a-open", "obsidian signal alpha open", "tenant_a", '{"tier": "open"}'),
+        ("m-a-restr", "obsidian signal alpha restr", "tenant_a", '{"tier": "restricted"}'),
+    ]:
+        setup.execute(
+            "INSERT INTO memories (id, content, source_file, tags, created_at, observed_at, metadata, tenant_id) "
+            "VALUES (?, ?, 'a.md', '[]', '2026-01-01', '2026-01-01', ?, ?)",
+            (mid, content, meta, tid),
+        )
+    setup.execute("INSERT INTO memories_fts(memories_fts) VALUES('rebuild')")
+    setup.commit()
+    setup.close()
+
+    conn_std = sqlite3.connect(str(db_path))
+    conn_custom = sqlite3.connect(str(db_path))
+    conn_extra_pred = sqlite3.connect(str(db_path))
+    conn_viewless = sqlite3.connect(str(db_path))
+    try:
+        # Note: eval/conftest.py auto-installs a TEMP VIEW on sqlite3.connect;
+        # reset each connection explicitly so we test distinct view states cleanly.
+        _setup_tenant_view(conn_std, "tenant_a")
+        conn_custom.execute("DROP VIEW IF EXISTS tenant_memories")
+        conn_custom.create_function("tenant_id", 0, lambda: "tenant_a")
+        conn_custom.execute(
+            "CREATE TEMP VIEW tenant_memories AS SELECT * FROM memories WHERE tenant_id = tenant_id()"
+        )
+        # Extra predicate view: must NOT match standard view regex (R2-P2-1)
+        conn_extra_pred.execute("DROP VIEW IF EXISTS tenant_memories")
+        conn_extra_pred.create_function("tenant_id", 0, lambda: "tenant_a")
+        conn_extra_pred.create_function("is_global", 0, lambda: 1)
+        conn_extra_pred.execute(
+            "CREATE TEMP VIEW tenant_memories AS "
+            "SELECT * FROM memories WHERE (tenant_id = tenant_id() OR (is_global() = 1 AND tenant_id = 'default')) "
+            "AND json_extract(metadata, '$.tier') != 'restricted'"
+        )
+        # Genuinely viewless connection (drop conftest auto-view)
+        conn_viewless.execute("DROP VIEW IF EXISTS tenant_memories")
+        conn_viewless.execute("CREATE TEMP TABLE unrelated_tmp (x INT)")
+
+        # Align temp.schema_version across conn_std, conn_custom, and conn_viewless
+        # to prove no cross-connection temp state is shared even when temp_sv matches.
+        target_sv = max(
+            c.execute("PRAGMA temp.schema_version").fetchone()[0]
+            for c in (conn_std, conn_custom, conn_viewless)
+        )
+        for c in (conn_std, conn_custom, conn_viewless):
+            step = 0
+            while c.execute("PRAGMA temp.schema_version").fetchone()[0] < target_sv:
+                c.execute(f"CREATE TEMP TABLE _pad_sv_{step} (x INT)")
+                step += 1
+        assert conn_std.execute("PRAGMA temp.schema_version").fetchone()[0] == (
+            conn_custom.execute("PRAGMA temp.schema_version").fetchone()[0]
+        )
+        assert conn_std.execute("PRAGMA temp.schema_version").fetchone()[0] == (
+            conn_viewless.execute("PRAGMA temp.schema_version").fetchone()[0]
+        )
+        set_include_global(True)
+        retrieve.clear_fts_mode_cache()
+        monkeypatch.setenv("MEMORY_SEARCH_ROWID_JOIN", "1")
+
+        # Populate cache via standard view connection first
+        std_res = retrieve._fts_search(
+            conn_std, "obsidian", limit=10, has_fitness=True, tenant_id="tenant_a", include_global=True
+        )
+        assert {r[0] for r in std_res} == {"m-a-open", "m-a-restr", "m-def"}
+
+        # Custom cron view (no is_global) MUST NOT inherit conn_std's is_std_view=True
+        custom_res = retrieve._fts_search(
+            conn_custom, "obsidian", limit=10, has_fitness=True, tenant_id="tenant_a", include_global=True
+        )
+        assert {r[0] for r in custom_res} == {"m-a-open", "m-a-restr"}
+
+        # Extra-predicate view MUST NOT be classified as standard (R2-P2-1)
+        has_ep, is_std_ep = retrieve._inspect_tenant_view(conn_extra_pred)
+        assert has_ep is True
+        assert is_std_ep is False
+        ep_res = retrieve._fts_search(
+            conn_extra_pred, "obsidian", limit=10, has_fitness=True, tenant_id="tenant_a", include_global=True
+        )
+        assert {r[0] for r in ep_res} == {"m-a-open", "m-def"}
+
+        # Viewless connection MUST succeed under both =1 and =0 (R2-P1-2)
+        vl_on = retrieve._fts_search(
+            conn_viewless, "obsidian", limit=10, has_fitness=True, tenant_id="tenant_a", include_global=True
+        )
+        monkeypatch.setenv("MEMORY_SEARCH_ROWID_JOIN", "0")
+        vl_off = retrieve._fts_search(
+            conn_viewless, "obsidian", limit=10, has_fitness=True, tenant_id="tenant_a", include_global=True
+        )
+        assert {r[0] for r in vl_on} == {"m-a-open", "m-a-restr", "m-def"}
+        assert {r[0] for r in vl_off} == {"m-a-open", "m-a-restr", "m-def"}
+    finally:
+        set_include_global(False)
+        retrieve.clear_fts_mode_cache()
+        conn_std.close()
+        conn_custom.close()
+        conn_extra_pred.close()
+        conn_viewless.close()
+
+
 def test_enrichment_centrality_filter_immutable_cache_and_pool_skip(tmp_path: Path) -> None:
     from eval._fixtures import bootstrap_temp_db_clean
     from infra._lazy_imports import connection_pool

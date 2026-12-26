@@ -350,9 +350,10 @@ def _load_centrality_map_ro_with_max(
 ) -> tuple[Mapping[int, float], float]:
     """Return read-only ``(MappingProxyType{entity_id: betweenness}, max_betweenness)``.
 
-    Filters ``betweenness > 0`` in SQL to avoid loading thousands of zero-weight
-    entities, and fast-paths warm hits via on-disk stat+header signature before
-    checking out a pooled connection.
+    Queries ``betweenness IS NOT NULL`` so peripheral ``0.0`` entities remain
+    in ``_centrality_factor``'s denominator, and fast-paths warm hits via
+    on-disk stat+header signature before checking out a pooled connection when
+    the current thread holds no active pooled connection.
     """
     from infra._lazy_imports import connection_pool
     from infra.db import get_include_global
@@ -432,7 +433,7 @@ def _load_centrality_map_ro_with_max(
 
 
 def _load_centrality_map(db_path: Any, tenant_id: Optional[str] = None) -> dict[int, float]:
-    """Return mutable ``{entity_id: betweenness}`` for entities with positive centrality."""
+    """Return mutable ``{entity_id: betweenness}`` for entities with non-NULL betweenness."""
     ro_map, _max_val = _load_centrality_map_ro_with_max(db_path, tenant_id=tenant_id)
     return dict(ro_map)
 
