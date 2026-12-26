@@ -49,26 +49,67 @@ def _get_fast_sig_and_active(
     db_path: Any,
     pool: Any | None = None,
 ) -> tuple[tuple[str, tuple[int, int, int, bytes, int, int, bytes]] | None, bool]:
-    """Compute ``(disk_change_signature(db_path), thread_has_active_pool_conn)`` once."""
+    """Compute ``(disk_change_signature(db_path), thread_has_active_pool_conn)`` once.
+
+    Checks raw/abspath keys in ``pool._active_by_path_thread`` BEFORE calling
+    ``disk_change_signature`` so active-connection callers (like
+    ``search_memories``) skip the redundant filesystem stat+pread.
+    """
     from infra._lazy_imports import connection_pool
     from infra.db_cache_guard import disk_change_signature
 
     target_pool = connection_pool if pool is None else pool
+    if _thread_has_active_pool_conn(target_pool, db_path):
+        return None, True
     fast = disk_change_signature(db_path)
     if fast is None:
         return None, True
     resolved_db = fast[0]
-    has_active = _thread_has_active_pool_conn(target_pool, db_path, resolved_db)
-    return fast, has_active
+    raw = str(db_path)
+    if resolved_db != raw and resolved_db != os.path.abspath(raw):
+        if _thread_has_active_pool_conn(target_pool, db_path, resolved_db):
+            return None, True
+    return fast, False
+
+
+def _get_guard_sig(
+    db: Any,
+    db_path: Any,
+    shared_guard: dict[str, tuple[Any, tuple[str, tuple[int, int, int, bytes, int, int, bytes], int] | None]] | None,
+) -> tuple[str, tuple[int, int, int, bytes, int, int, bytes], int] | None:
+    """Return ``db_cache_guard_signature(db, db_path)``, reusing per-call snapshot."""
+    from infra.db_cache_guard import db_cache_guard_signature
+
+    key = str(db_path)
+    if shared_guard is not None and key in shared_guard:
+        saved_db, saved_sig = shared_guard[key]
+        if saved_db is db:
+            if saved_sig is None:
+                if (
+                    bool(getattr(db, "in_transaction", False))
+                    or getattr(db, "total_changes", None) is None
+                ):
+                    return None
+            elif (
+                not bool(getattr(db, "in_transaction", False))
+                and getattr(db, "total_changes", None) == saved_sig[2]
+            ):
+                return saved_sig
+    sig = db_cache_guard_signature(db, db_path)
+    if shared_guard is not None:
+        shared_guard[key] = (db, sig)
+    return sig
 
 
 def clear_enrichment_caches() -> None:
-    """Clear bounded TTL caches for concept and centrality maps."""
+    """Clear bounded TTL caches for concept, centrality, temporal priors, and Jaccard maps."""
     with _enrich_map_cache_lock:
         _enrich_map_cache.clear()
 
 
-def _thread_has_active_pool_conn(pool: Any, db_path: Any, resolved_db: str) -> bool:
+def _thread_has_active_pool_conn(
+    pool: Any, db_path: Any, resolved_db: str | None = None
+) -> bool:
     """Return True if the current thread holds an active pooled connection for *db_path*.
 
     Fails closed (returns True) if the pool lacks ``_active_by_path_thread``
@@ -80,7 +121,9 @@ def _thread_has_active_pool_conn(pool: Any, db_path: Any, resolved_db: str) -> b
         return True
     tid = threading.current_thread().ident or 0
     raw = str(db_path)
-    candidates = {resolved_db, os.path.abspath(raw), raw}
+    candidates = {raw, os.path.abspath(raw)}
+    if resolved_db:
+        candidates.add(resolved_db)
     lock = getattr(pool, "_lock", None)
     if lock is not None:
         with lock:
@@ -127,6 +170,10 @@ def _apply_post_rank_metadata(
     _fast_sig_computed = False
     _fast_sig: tuple[str, tuple[int, int, int, bytes, int, int, bytes]] | None = None
     _has_active_conn = True
+    _shared_guard: dict[
+        str,
+        tuple[Any, tuple[str, tuple[int, int, int, bytes, int, int, bytes], int] | None],
+    ] = {}
 
     def _ensure_fast_sig() -> tuple[
         tuple[str, tuple[int, int, int, bytes, int, int, bytes]] | None, bool
@@ -154,6 +201,7 @@ def _apply_post_rank_metadata(
                     _fast_sig=_shared_fast,
                     _has_active_conn=_shared_active,
                     _fast_sig_provided=_fast_sig_computed,
+                    _shared_guard=_shared_guard,
                 )
             else:
                 concept_map = _load_concept_map(db_path, tenant_id=tenant_id)
@@ -165,6 +213,7 @@ def _apply_post_rank_metadata(
                     _fast_sig=_shared_fast,
                     _has_active_conn=_shared_active,
                     _fast_sig_provided=_fast_sig_computed,
+                    _shared_guard=_shared_guard,
                 )
             else:
                 centrality_map = _load_centrality_map(db_path, tenant_id=tenant_id)
@@ -176,6 +225,7 @@ def _apply_post_rank_metadata(
                     _fast_sig=_shared_fast,
                     _has_active_conn=_shared_active,
                     _fast_sig_provided=_fast_sig_computed,
+                    _shared_guard=_shared_guard,
                 )
             else:
                 temporal_priors = _load_temporal_priors(db_path, tenant_id=tenant_id)
@@ -191,6 +241,7 @@ def _apply_post_rank_metadata(
                 db_path=db_path,
                 _fast_sig=_fast_sig if _fast_sig_computed else None,
                 _has_active_conn=_has_active_conn if _fast_sig_computed else None,
+                _shared_guard=_shared_guard,
             )
         else:
             jaccard_map = _load_jaccard_map(items, query)
@@ -204,14 +255,22 @@ def _apply_post_rank_metadata(
     _td_cfg = _resolve_temporal_decay_config()
     _decay_weight = 0.15
     _centrality_enabled = False
+    _cfg = None
     try:
         from infra._lazy_imports import get_config
 
         _cfg = get_config()
-        _decay_weight = float(_cfg.temporal_decay_weight)
-        _centrality_enabled = str(_cfg.graph_centrality_boost).lower() in ("1", "true", "yes")
     except Exception:
         pass
+    if _cfg is not None:
+        try:
+            _decay_weight = float(_cfg.temporal_decay_weight)
+        except Exception:
+            pass
+        try:
+            _centrality_enabled = str(_cfg.graph_centrality_boost).lower() in ("1", "true", "yes")
+        except Exception:
+            pass
     _now_ts = time.time() if as_of is None else as_of
     _q_word_tokens: Optional[set[str]] = None
     if query and jaccard_map:
@@ -331,6 +390,7 @@ def _load_concept_map_ro_with_sig(
     _fast_sig: tuple[str, tuple[int, int, int, bytes, int, int, bytes]] | None = None,
     _has_active_conn: bool = True,
     _fast_sig_provided: bool = False,
+    _shared_guard: dict[str, tuple[Any, tuple[str, tuple[int, int, int, bytes, int, int, bytes], int] | None]] | None = None,
 ) -> tuple[Mapping[str, frozenset[int]], str]:
     """Return read-only ``(MappingProxyType{concept_id: frozenset(entity_id)}, sig)``.
 
@@ -342,7 +402,6 @@ def _load_concept_map_ro_with_sig(
     from infra.db import get_include_global
     from infra.db_cache_guard import (
         db_cache_guard_signature,
-        disk_change_signature,
         resolve_effective_tenant,
     )
 
@@ -352,12 +411,7 @@ def _load_concept_map_ro_with_sig(
             fast = _fast_sig
             has_active = _has_active_conn
         else:
-            fast = disk_change_signature(db_path)
-            has_active = (
-                _thread_has_active_pool_conn(connection_pool, db_path, fast[0])
-                if fast is not None
-                else True
-            )
+            fast, has_active = _get_fast_sig_and_active(db_path, pool=connection_pool)
         if fast is not None and not has_active:
             resolved_db, disk_sig = fast
             fast_key = ("concepts", resolved_db, disk_sig[0], str(tenant_id).strip(), inc_global)
@@ -377,7 +431,7 @@ def _load_concept_map_ro_with_sig(
     cache_key = None
     try:
         eff_tenant = resolve_effective_tenant(db, tenant_id)
-        guard_before = db_cache_guard_signature(db, db_path)
+        guard_before = _get_guard_sig(db, db_path, _shared_guard)
         if guard_before is not None:
             resolved_db, disk_sig, _tc_before = guard_before
             cache_key = ("concepts", resolved_db, disk_sig[0], eff_tenant, inc_global)
@@ -444,6 +498,7 @@ def _load_centrality_map_ro_with_max(
     _fast_sig: tuple[str, tuple[int, int, int, bytes, int, int, bytes]] | None = None,
     _has_active_conn: bool = True,
     _fast_sig_provided: bool = False,
+    _shared_guard: dict[str, tuple[Any, tuple[str, tuple[int, int, int, bytes, int, int, bytes], int] | None]] | None = None,
 ) -> tuple[Mapping[int, float], float]:
     """Return read-only ``(MappingProxyType{entity_id: betweenness}, max_betweenness)``.
 
@@ -456,7 +511,6 @@ def _load_centrality_map_ro_with_max(
     from infra.db import get_include_global
     from infra.db_cache_guard import (
         db_cache_guard_signature,
-        disk_change_signature,
         resolve_effective_tenant,
     )
 
@@ -466,12 +520,7 @@ def _load_centrality_map_ro_with_max(
             fast = _fast_sig
             has_active = _has_active_conn
         else:
-            fast = disk_change_signature(db_path)
-            has_active = (
-                _thread_has_active_pool_conn(connection_pool, db_path, fast[0])
-                if fast is not None
-                else True
-            )
+            fast, has_active = _get_fast_sig_and_active(db_path, pool=connection_pool)
         if fast is not None and not has_active:
             resolved_db, disk_sig = fast
             fast_key = (
@@ -497,7 +546,7 @@ def _load_centrality_map_ro_with_max(
     cache_key = None
     try:
         eff_tenant = resolve_effective_tenant(db, tenant_id)
-        guard_before = db_cache_guard_signature(db, db_path)
+        guard_before = _get_guard_sig(db, db_path, _shared_guard)
         if guard_before is not None:
             resolved_db, disk_sig, _tc_before = guard_before
             cache_key = ("centrality", resolved_db, disk_sig[0], eff_tenant, inc_global)
@@ -576,6 +625,8 @@ def _store_jaccard_cache(
     fetched: dict[str, Any],
 ) -> None:
     """Merge *fetched* into *cache_key* if *disk_sig* still matches, bounded by cap."""
+    if not fetched or len(fetched) > _JACCARD_ENTRY_MAX:
+        return
     with _enrich_map_cache_lock:
         existing = _enrich_map_cache.get(cache_key)
         now_after = time.monotonic()
@@ -586,15 +637,37 @@ def _store_jaccard_cache(
         ):
             merged: dict[str, Any] = existing[2]
             if len(merged) + len(fetched) > _JACCARD_ENTRY_MAX:
-                merged = dict(fetched)
+                _enrich_map_cache[cache_key] = (now_after, disk_sig, dict(fetched), None)
             else:
                 merged.update(fetched)
-            _enrich_map_cache[cache_key] = (now_after, disk_sig, merged, None)
+                # Preserve existing[0] so older cached note IDs expire at _ENRICH_MAP_TTL_S.
+                _enrich_map_cache[cache_key] = (existing[0], disk_sig, merged, None)
         else:
             _enrich_map_cache[cache_key] = (now_after, disk_sig, dict(fetched), None)
         _enrich_map_cache.move_to_end(cache_key)
         while len(_enrich_map_cache) > _ENRICH_MAP_CACHE_MAX:
             _enrich_map_cache.popitem(last=False)
+
+
+def _fetch_jaccard_batch(
+    ids: list[str],
+    actual_db: str,
+    *,
+    conn: Any = None,
+) -> tuple[dict[str, Any], bool]:
+    """Fetch last-access queries, returning ``(data, cacheable)``.
+
+    Uses the internal status-aware helper when ``get_last_access_queries_batch``
+    is unpatched so transient pool/lock/DB errors are never negative-cached.
+    """
+    from adaptive_retention import get_last_access_queries_batch
+    import background.adaptive_retention as _ar_real
+
+    if get_last_access_queries_batch is _ar_real._ORIG_GET_LAST_ACCESS_QUERIES_BATCH:
+        return _ar_real._get_last_access_queries_batch_with_status(
+            ids, db_path=actual_db, conn=conn
+        )
+    return get_last_access_queries_batch(ids), True
 
 
 def _load_jaccard_map_cached(
@@ -604,6 +677,7 @@ def _load_jaccard_map_cached(
     db_path: Any = None,
     _fast_sig: tuple[str, tuple[int, int, int, bytes, int, int, bytes]] | None = None,
     _has_active_conn: bool | None = None,
+    _shared_guard: dict[str, tuple[Any, tuple[str, tuple[int, int, int, bytes, int, int, bytes], int] | None]] | None = None,
 ) -> dict:
     """Return ``{note_id: last_access_query}`` with disk-signature caching.
 
@@ -637,53 +711,69 @@ def _load_jaccard_map_cached(
         return get_last_access_queries_batch(unique_ids)
 
     same_db = db_path is not None and actual_db == str(db_path)
-    fast: tuple[str, tuple[int, int, int, bytes, int, int, bytes]] | None
-    if same_db and _fast_sig is not None:
-        fast = _fast_sig
-    else:
-        fast = disk_change_signature(actual_db)
-    if fast is None:
-        return get_last_access_queries_batch(unique_ids)
-
-    resolved_db, disk_sig = fast
     if same_db and _has_active_conn is not None:
         has_active = _has_active_conn
     else:
-        has_active = _thread_has_active_pool_conn(connection_pool, actual_db, resolved_db)
+        has_active = _thread_has_active_pool_conn(connection_pool, actual_db)
 
     inc_global = bool(get_include_global())
+    resolved_db = ""
+    disk_sig: tuple[int, int, int, bytes, int, int, bytes] | None = None
     if not has_active:
+        fast = (
+            _fast_sig
+            if (same_db and _fast_sig is not None)
+            else disk_change_signature(actual_db)
+        )
+        if fast is None:
+            fetched_fb, _ = _fetch_jaccard_batch(unique_ids, actual_db)
+            return fetched_fb
+        resolved_db, disk_sig = fast
+        raw_abs = os.path.abspath(actual_db)
+        if resolved_db != actual_db and resolved_db != raw_abs:
+            if _thread_has_active_pool_conn(connection_pool, actual_db, resolved_db):
+                has_active = True
+
+    if not has_active and disk_sig is not None:
         cache_key = ("jaccard", resolved_db, disk_sig[0], "default", inc_global)
         out, missing_ids = _lookup_jaccard_cache(cache_key, disk_sig, unique_ids)
         if not missing_ids:
             return out
-        fetched: dict[str, Any] = get_last_access_queries_batch(missing_ids)
+        fetched, cacheable = _fetch_jaccard_batch(missing_ids, actual_db)
         for nid in missing_ids:
             out[nid] = fetched.get(nid)
-        after = disk_change_signature(actual_db)
-        if after is not None and after[1] == disk_sig:
-            _store_jaccard_cache(cache_key, disk_sig, fetched)
+        if cacheable:
+            after = disk_change_signature(actual_db)
+            if after is not None and after[1] == disk_sig:
+                _store_jaccard_cache(cache_key, disk_sig, fetched)
         return out
 
     from infra.db_cache_guard import db_cache_guard_signature, resolve_effective_tenant
 
-    db = connection_pool.get(actual_db, timeout=5.0)
+    try:
+        db = connection_pool.get(actual_db, timeout=5.0)
+    except Exception as exc:
+        logger.warning("Jaccard enrichment degraded (pool checkout failed): %s", exc)
+        return {nid: None for nid in unique_ids}
+
     guard_before = None
     guard_after = None
     pool_cache_key = None
     out_p: dict[str, Any] = {}
     missing_p: list[str] = []
+    cacheable_p = False
     try:
         eff_tenant = resolve_effective_tenant(db, None)
-        guard_before = db_cache_guard_signature(db, actual_db)
+        guard_before = _get_guard_sig(db, actual_db, _shared_guard)
         if guard_before is None:
-            return get_last_access_queries_batch(unique_ids)
+            fetched_u, _ = _fetch_jaccard_batch(unique_ids, actual_db, conn=db)
+            return fetched_u
         p_resolved, p_disk_sig, _tc_before = guard_before
         pool_cache_key = ("jaccard", p_resolved, p_disk_sig[0], eff_tenant, inc_global)
         out_p, missing_p = _lookup_jaccard_cache(pool_cache_key, p_disk_sig, unique_ids)
         if not missing_p:
             return out_p
-        fetched_p: dict[str, Any] = get_last_access_queries_batch(missing_p)
+        fetched_p, cacheable_p = _fetch_jaccard_batch(missing_p, actual_db, conn=db)
         guard_after = db_cache_guard_signature(db, actual_db)
     finally:
         try:
@@ -694,7 +784,8 @@ def _load_jaccard_map_cached(
     for nid in missing_p:
         out_p[nid] = fetched_p.get(nid)
     if (
-        pool_cache_key is not None
+        cacheable_p
+        and pool_cache_key is not None
         and guard_before is not None
         and guard_after is not None
         and guard_after[1] == guard_before[1]
@@ -910,6 +1001,7 @@ def _load_temporal_priors_ro(
     _fast_sig: tuple[str, tuple[int, int, int, bytes, int, int, bytes]] | None = None,
     _has_active_conn: bool = True,
     _fast_sig_provided: bool = False,
+    _shared_guard: dict[str, tuple[Any, tuple[str, tuple[int, int, int, bytes, int, int, bytes], int] | None]] | None = None,
 ) -> Mapping[str, float]:
     """Return read-only ``{category: half_life_days}`` from memory_temporal_priors.
 
@@ -921,7 +1013,6 @@ def _load_temporal_priors_ro(
     from infra.db import get_include_global
     from infra.db_cache_guard import (
         db_cache_guard_signature,
-        disk_change_signature,
         resolve_effective_tenant,
     )
 
@@ -931,12 +1022,7 @@ def _load_temporal_priors_ro(
             fast = _fast_sig
             has_active = _has_active_conn
         else:
-            fast = disk_change_signature(db_path)
-            has_active = (
-                _thread_has_active_pool_conn(connection_pool, db_path, fast[0])
-                if fast is not None
-                else True
-            )
+            fast, has_active = _get_fast_sig_and_active(db_path, pool=connection_pool)
         if fast is not None and not has_active:
             resolved_db, disk_sig = fast
             fast_key = (
@@ -962,7 +1048,7 @@ def _load_temporal_priors_ro(
     cache_key = None
     try:
         eff_tenant = resolve_effective_tenant(db, tenant_id)
-        guard_before = db_cache_guard_signature(db, db_path)
+        guard_before = _get_guard_sig(db, db_path, _shared_guard)
         if guard_before is not None:
             resolved_db, disk_sig, _tc_before = guard_before
             cache_key = (

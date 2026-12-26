@@ -228,6 +228,38 @@ class TestFindForwardOrphanFilesScandir(unittest.TestCase):
         finally:
             os.chmod(locked, 0o755)
 
+    def test_forward_orphan_scan_respects_max_depth_2(self) -> None:
+        cat = self.root / "lessons"
+        (cat / "sub" / "deep1").mkdir(parents=True)
+        (cat / "sub" / "deep1" / "deep2.md").write_text("deep")
+        (self.root / ".git" / "objects" / "aa").mkdir(parents=True)
+        (self.root / ".git" / "objects" / "aa" / "bb").write_text("obj")
+        (self.root / "backups" / "2026").mkdir(parents=True)
+        (self.root / "backups" / "2026" / "snap.md").write_text("snap")
+        (cat / "orphan_note.md").write_text("orphan")
+        (cat / "dir_named.md").mkdir()
+
+        scanned_dirs: list[str] = []
+        orig_scandir = os.scandir
+
+        def _spy_scandir(path: os.PathLike[str] | str = "."):
+            scanned_dirs.append(os.fspath(path))
+            return orig_scandir(path)
+
+        with open_db(self.db_path) as db:
+            with mock.patch("memory_integrity.os.scandir", _spy_scandir):
+                orphans = find_forward_orphan_files(db, self.root)
+
+        ids = {o["note_id"] for o in orphans}
+        self.assertIn("lessons/orphan_note", ids)
+        self.assertIn("lessons/dir_named", ids)
+        self.assertNotIn("lessons/sub/deep1/deep2", ids)
+        self.assertNotIn("backups/2026/snap", ids)
+        self.assertFalse(
+            any(d.endswith(("lessons/sub", ".git/objects", "backups/2026", "dir_named.md")) for d in scanned_dirs),
+            f"unexpected deep scandir calls: {scanned_dirs}",
+        )
+
 
 class TestEnrichmentCachePolish(unittest.TestCase):
     def setUp(self) -> None:
@@ -535,18 +567,245 @@ class TestEnrichmentCachePolish(unittest.TestCase):
             self.items, "alpha", self.db_path, tenant_id="default"
         )
         enrichment.clear_enrichment_caches()
-        called = {"batch": 0}
+        called = {"batch": 0, "priors_sql": 0}
         orig_batch = adaptive_retention.get_last_access_queries_batch
+        orig_get = connection_pool.get
 
-        def _spy(ids: list[str], db_path: str | None = None) -> dict:
+        def _spy_batch(ids: list[str], db_path: str | None = None) -> dict:
             called["batch"] += 1
             return orig_batch(ids, db_path=db_path)
 
-        with mock.patch.object(adaptive_retention, "get_last_access_queries_batch", _spy):
+        class _ConnSpy:
+            def __init__(self, real: sqlite3.Connection) -> None:
+                self._real = real
+
+            def execute(self, sql: str, *args: object, **kwargs: object):
+                if "memory_temporal_priors" in sql:
+                    called["priors_sql"] += 1
+                return self._real.execute(sql, *args, **kwargs)
+
+            def __getattr__(self, name: str):
+                return getattr(self._real, name)
+
+        def _spy_get(*args: object, **kwargs: object):
+            return _ConnSpy(orig_get(*args, **kwargs))
+
+        # Patch put only to unwrap _ConnSpy before returning to pool.
+        orig_put = connection_pool.put
+
+        def _spy_put(conn: object, *args: object, **kwargs: object) -> None:
+            real = conn._real if isinstance(conn, _ConnSpy) else conn
+            return orig_put(real, *args, **kwargs)
+
+        with (
+            mock.patch.object(adaptive_retention, "get_last_access_queries_batch", _spy_batch),
+            mock.patch.object(connection_pool, "get", _spy_get),
+            mock.patch.object(connection_pool, "put", _spy_put),
+        ):
             enrichment._apply_post_rank_metadata(
                 self.items, "alpha", self.db_path, tenant_id="default"
             )
         self.assertEqual(called["batch"], 1)
+        self.assertGreaterEqual(called["priors_sql"], 1)
+
+    def test_jaccard_pool_checkout_failure_preserves_sibling_maps(self) -> None:
+        as_of = 1798300000.0
+        # Prime sibling maps (concept/centrality/priors), then simulate pool
+        # exhaustion exclusively on the active-conn Jaccard checkout.
+        baseline = enrichment._apply_post_rank_metadata(
+            self.items, "alpha query", self.db_path, as_of=as_of, tenant_id="default"
+        )
+        enrichment.clear_enrichment_caches()
+
+        # Pre-populate concept/centrality/priors so only Jaccard needs checkout.
+        enrichment._load_concept_map_ro_with_sig(self.db_path, tenant_id="default")
+        enrichment._load_centrality_map_ro_with_max(self.db_path, tenant_id="default")
+        enrichment._load_temporal_priors_ro(self.db_path, tenant_id="default")
+
+        conn = connection_pool.get(str(self.db_path), tenant_id="default")
+        orig_get = connection_pool.get
+        try:
+            def _fail_jaccard_get(path: str, *args: object, **kwargs: object):
+                # Active-conn Jaccard checkout calls get(actual_db, timeout=5.0) without tenant_id.
+                if "tenant_id" not in kwargs:
+                    raise RuntimeError("pool exhausted")
+                return orig_get(path, *args, **kwargs)
+
+            with mock.patch.object(connection_pool, "get", side_effect=_fail_jaccard_get):
+                degraded = enrichment._apply_post_rank_metadata(
+                    self.items, "alpha query", self.db_path, as_of=as_of, tenant_id="default"
+                )
+        finally:
+            connection_pool.put(conn)
+
+        # Sibling maps must NOT be wiped; only jaccard degrades to neutral 1.0.
+        self.assertEqual(degraded[0]["concept_boost"], baseline[0]["concept_boost"])
+        self.assertEqual(degraded[0]["centrality_boost"], baseline[0]["centrality_boost"])
+        self.assertEqual(degraded[0]["temporal_decay"], baseline[0]["temporal_decay"])
+        self.assertEqual(degraded[0]["jaccard_surprise"], 1.0)
+        self.assertLess(baseline[0]["jaccard_surprise"], 1.0)
+
+        # Failure must NOT have been negative-cached.
+        recovered = enrichment._apply_post_rank_metadata(
+            self.items, "alpha query", self.db_path, as_of=as_of, tenant_id="default"
+        )
+        self.assertEqual(recovered[0]["jaccard_surprise"], baseline[0]["jaccard_surprise"])
+
+    def test_jaccard_transient_errors_not_negative_cached(self) -> None:
+        import background.adaptive_retention as ar_real
+
+        as_of = 1798300000.0
+        # 1) Pool checkout failure on fast (no-active-conn) path.
+        with mock.patch.object(
+            ar_real.connection_pool, "get", side_effect=RuntimeError("PoolExhaustedError")
+        ):
+            failed_pool = enrichment._apply_post_rank_metadata(
+                self.items, "alpha query", self.db_path, as_of=as_of, tenant_id="default"
+            )
+        self.assertEqual(failed_pool[0]["jaccard_surprise"], 1.0)
+
+        # Next healthy call must fetch the real audit row instead of cached None.
+        recovered_pool = enrichment._apply_post_rank_metadata(
+            self.items, "alpha query", self.db_path, as_of=as_of, tenant_id="default"
+        )
+        self.assertLess(recovered_pool[0]["jaccard_surprise"], 1.0)
+
+        # 2) OperationalError("database is locked") on both fast & active-conn paths.
+        enrichment.clear_enrichment_caches()
+
+        class _LockedConn:
+            in_transaction = False
+            total_changes = 0
+
+            def execute(self, sql: str, *args: object, **kwargs: object):
+                if "memory_audit_log" in sql:
+                    raise sqlite3.OperationalError("database is locked")
+                return sqlite3.connect(":memory:").execute("SELECT 1")
+
+        # Fast path helper status check
+        res_locked, cacheable_locked = ar_real._get_last_access_queries_batch_with_status(
+            ["n1"], db_path=str(self.db_path), conn=_LockedConn()
+        )
+        self.assertEqual(res_locked, {"n1": None})
+        self.assertFalse(cacheable_locked)
+
+        # Active-conn path with locked execute must not poison cache.
+        orig_get = connection_pool.get
+        orig_put = connection_pool.put
+
+        class _LockOnAuditSpy:
+            def __init__(self, real: sqlite3.Connection) -> None:
+                self._real = real
+
+            def execute(self, sql: str, *args: object, **kwargs: object):
+                if "memory_audit_log" in sql:
+                    raise sqlite3.OperationalError("database is locked")
+                return self._real.execute(sql, *args, **kwargs)
+
+            def __getattr__(self, name: str):
+                return getattr(self._real, name)
+
+        conn = orig_get(str(self.db_path), tenant_id="default")
+        try:
+            with (
+                mock.patch.object(
+                    connection_pool,
+                    "get",
+                    side_effect=lambda *a, **k: _LockOnAuditSpy(orig_get(*a, **k)),
+                ),
+                mock.patch.object(
+                    connection_pool,
+                    "put",
+                    side_effect=lambda c, *a, **k: orig_put(
+                        c._real if isinstance(c, _LockOnAuditSpy) else c, *a, **k
+                    ),
+                ),
+            ):
+                locked_out = enrichment._apply_post_rank_metadata(
+                    self.items, "alpha query", self.db_path, as_of=as_of, tenant_id="default"
+                )
+        finally:
+            orig_put(conn)
+        self.assertEqual(locked_out[0]["jaccard_surprise"], 1.0)
+
+        recovered_lock = enrichment._apply_post_rank_metadata(
+            self.items, "alpha query", self.db_path, as_of=as_of, tenant_id="default"
+        )
+        self.assertLess(recovered_lock[0]["jaccard_surprise"], 1.0)
+
+        # 3) Genuine missing table remains cacheable.
+        class _MissingTableConn:
+            def execute(self, sql: str, *args: object, **kwargs: object):
+                raise sqlite3.OperationalError("no such table: memory_audit_log")
+
+        res_missing, cacheable_missing = ar_real._get_last_access_queries_batch_with_status(
+            ["n1"], db_path=str(self.db_path), conn=_MissingTableConn()
+        )
+        self.assertEqual(res_missing, {"n1": None})
+        self.assertTrue(cacheable_missing)
+
+    def test_store_jaccard_cache_enforces_entry_cap_and_preserves_ttl(self) -> None:
+        key = ("jaccard", str(self.db_path), 1, "default", True)
+        sig = (1, 1, 1, b"", 0, 0, b"")
+
+        # Batch exceeding _JACCARD_ENTRY_MAX must not be cached uncapped.
+        oversized = {f"id_{i}": f"q_{i}" for i in range(enrichment._JACCARD_ENTRY_MAX + 5)}
+        enrichment._store_jaccard_cache(key, sig, oversized)
+        self.assertNotIn(key, enrichment._enrich_map_cache)
+
+        # Seed initial entry at t0, then partially merge at t0 + 10s; timestamp must stay t0.
+        enrichment._store_jaccard_cache(key, sig, {"old_1": "q1"})
+        t0 = enrichment._enrich_map_cache[key][0]
+        with mock.patch.object(enrichment.time, "monotonic", return_value=t0 + 10.0):
+            enrichment._store_jaccard_cache(key, sig, {"new_1": "q2"})
+        entry = enrichment._enrich_map_cache[key]
+        self.assertEqual(entry[0], t0)
+        self.assertEqual(entry[2], {"old_1": "q1", "new_1": "q2"})
+
+        # Overflowing merge replaces with fresh dict bounded <= _JACCARD_ENTRY_MAX.
+        big_batch = {f"b_{i}": "q" for i in range(enrichment._JACCARD_ENTRY_MAX)}
+        t_replace = t0 + 20.0
+        with mock.patch.object(enrichment.time, "monotonic", return_value=t_replace):
+            enrichment._store_jaccard_cache(key, sig, big_batch)
+        replaced = enrichment._enrich_map_cache[key]
+        self.assertEqual(replaced[0], t_replace)
+        self.assertEqual(len(replaced[2]), enrichment._JACCARD_ENTRY_MAX)
+
+    def test_config_errors_isolated_between_decay_and_centrality(self) -> None:
+        class _PartialBadCfg:
+            temporal_decay_weight = "not-a-float"
+            graph_centrality_boost = "true"
+
+        with mock.patch.object(li, "get_config", return_value=_PartialBadCfg()):
+            out = enrichment._apply_post_rank_metadata(
+                self.items, "alpha query", self.db_path, as_of=1798300000.0, tenant_id="default"
+            )
+        # Centrality must still be enabled even though temporal_decay_weight failed.
+        self.assertGreater(out[0]["centrality_boost"], 1.0)
+        self.assertEqual(out[2]["centrality_boost"], 1.0)
+
+    def test_active_pooled_conn_runs_single_disk_sig_across_all_loaders(self) -> None:
+        # Prime caches first.
+        enrichment._apply_post_rank_metadata(
+            self.items, "alpha beta gamma", self.db_path, tenant_id="default"
+        )
+        conn = connection_pool.get(str(self.db_path), tenant_id="default")
+        try:
+            with mock.patch(
+                "infra.db_cache_guard.disk_change_signature",
+                wraps=disk_change_signature,
+            ) as mock_sig:
+                fast, has_active = enrichment._get_fast_sig_and_active(self.db_path)
+                self.assertIsNone(fast)
+                self.assertTrue(has_active)
+                self.assertEqual(mock_sig.call_count, 0)
+
+                enrichment._apply_post_rank_metadata(
+                    self.items, "alpha beta gamma", self.db_path, tenant_id="default"
+                )
+            self.assertEqual(mock_sig.call_count, 1)
+        finally:
+            connection_pool.put(conn)
 
 
 if __name__ == "__main__":

@@ -1154,7 +1154,10 @@ from memory_integrity_repair import (
 
 
 def _scan_existing_rel_paths(
-    memory_root: Path, *, include_broken_symlinks: bool = False
+    memory_root: Path,
+    *,
+    include_broken_symlinks: bool = False,
+    max_depth: int | None = None,
 ) -> tuple[bool, set[str]]:
     """Collect existing relative POSIX paths under ``memory_root`` via ``os.scandir``.
 
@@ -1168,6 +1171,10 @@ def _scan_existing_rel_paths(
       so ``find_orphan_files`` treats them as missing; when True, broken symlinks
       are included to match ``Path.rglob("*.md")`` parity for
       ``find_forward_orphan_files``.
+    - ``max_depth`` bounds directory descent (``None`` for unlimited). Depth 1
+      collects direct children of ``memory_root``; depth 2 also descends into
+      immediate subdirectories (matching ``category/*.md``) without walking
+      deeper trees like ``.git/`` or ``backups/``.
       Callers of ``find_orphan_files`` treat ``existing`` strictly as a positive
       fast-path and verify any miss with ``Path.exists()`` to preserve full OS
       semantics (case/Unicode normalization, symlinked directories,
@@ -1177,10 +1184,13 @@ def _scan_existing_rel_paths(
     root_str = os.fspath(memory_root)
     if not os.access(root_str, os.X_OK):
         return False, set()
-    stack: list[tuple[str, str]] = [(root_str, "")]
+    if max_depth is not None and max_depth <= 0:
+        return True, existing
+    stack: list[tuple[str, str, int]] = [(root_str, "", 0)]
 
     while stack:
-        cur_dir, prefix = stack.pop()
+        cur_dir, prefix, depth = stack.pop()
+        can_descend = max_depth is None or depth + 1 < max_depth
         try:
             with os.scandir(cur_dir) as it:
                 for entry in it:
@@ -1194,12 +1204,14 @@ def _scan_existing_rel_paths(
                             existing.add(rel)
                         continue
                     existing.add(rel)
+                    if not can_descend:
+                        continue
                     try:
                         is_dir = entry.is_dir(follow_symlinks=False)
                     except OSError:
                         continue
                     if is_dir and os.access(entry.path, os.X_OK):
-                        stack.append((entry.path, f"{rel}/"))
+                        stack.append((entry.path, f"{rel}/", depth + 1))
         except OSError:
             if not prefix:
                 return False, set()
@@ -1329,7 +1341,7 @@ def find_forward_orphan_files(
     live_ids = {r[0] for r in rows}
 
     scan_ok, existing = _scan_existing_rel_paths(
-        memory_root, include_broken_symlinks=True
+        memory_root, include_broken_symlinks=True, max_depth=2
     )
     if scan_ok:
         for rel in existing:
@@ -1340,8 +1352,8 @@ def find_forward_orphan_files(
             if slash == -1 or rel.find("/", slash + 1) != -1:
                 continue
             name = rel[slash + 1 :]
-            # Skip the human index and conflict/lock sidecar files.
-            if name == "MEMORY.md" or ".conflict" in name or name.endswith(".lock"):
+            # Skip the human index and conflict sidecar files.
+            if name == "MEMORY.md" or ".conflict" in name:
                 continue
             stem = name if name == ".md" else name[:-3]
             note_id = f"{rel[:slash]}/{stem}"
