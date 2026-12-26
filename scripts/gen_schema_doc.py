@@ -170,7 +170,7 @@ def _parse_file(sql: str) -> dict[str, Any]:
     statements = re.split(r";\s*(?:--[^\n]*\n)*", sql)
 
     for stmt in statements:
-        stmt = stmt.strip()
+        stmt = re.sub(r"^(?:\s*--[^\n]*(?:\n|$))+", "", stmt).strip()
         if not stmt:
             continue
         # CREATE TABLE

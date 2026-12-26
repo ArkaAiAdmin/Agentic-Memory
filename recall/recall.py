@@ -128,7 +128,7 @@ def recall_context(
             )
 
         if include_user_profile:
-            profile = _fetch_user_profile()
+            profile = _fetch_user_profile(db_path=str(db_path_resolved))
             if profile:
                 sections["profile"] = profile
 
@@ -355,31 +355,36 @@ def session_recap(
 def _fetch_pinned(conn: AnyConnection, limit: int) -> list[dict]:
     """Fetch pinned notes."""
     from agent_context import get_agent
+    from infra.tenant_query import resolve_tenant_id
+
     ctx = get_agent()
     namespace = ctx.namespace
+    tenant_id = resolve_tenant_id(conn)
     if namespace != "default":
         rows = conn.execute(
             """SELECT id, content, source_file, tags, created_at,
                       fitness_score, importance, pinned
                FROM memories
-               WHERE pinned = 1
+               WHERE tenant_id = ?
+                 AND pinned = 1
                  AND deleted_at IS NULL
                  AND (id LIKE ? OR id NOT LIKE 'agents/%')
                ORDER BY importance DESC, fitness_score DESC
                LIMIT ?""",
-            (f"agents/{namespace}/%", limit),
+            (tenant_id, f"agents/{namespace}/%", limit),
         ).fetchall()
     else:
         rows = conn.execute(
             """SELECT id, content, source_file, tags, created_at,
                       fitness_score, importance, pinned
                FROM memories
-               WHERE pinned = 1
+               WHERE tenant_id = ?
+                 AND pinned = 1
                  AND deleted_at IS NULL
                  AND id NOT LIKE 'agents/%'
                ORDER BY importance DESC, fitness_score DESC
                LIMIT ?""",
-            (limit,),
+            (tenant_id, limit),
         ).fetchall()
     return [_row_to_dict(r) for r in rows]
 
@@ -425,31 +430,41 @@ def _fetch_recent_digests(
 def _fetch_high_importance(conn: AnyConnection, limit: int) -> list[dict]:
     """Fetch high-importance memories (importance >= 4)."""
     from agent_context import get_agent
+    from infra.tenant_query import resolve_tenant_id
+
     ctx = get_agent()
     namespace = ctx.namespace
+    tenant_id = resolve_tenant_id(conn)
+    imp_clause = (
+        "importance >= 4 AND importance >= ?"
+        if HIGH_IMPORTANCE_THRESHOLD >= 4
+        else "importance >= ?"
+    )
     if namespace != "default":
         rows = conn.execute(
-            """SELECT id, content, source_file, tags, created_at,
-                      fitness_score, importance, pinned
-               FROM memories
-               WHERE importance >= ?
-                 AND deleted_at IS NULL
-                 AND (id LIKE ? OR id NOT LIKE 'agents/%')
-               ORDER BY importance DESC, fitness_score DESC
-               LIMIT ?""",
-            (HIGH_IMPORTANCE_THRESHOLD, f"agents/{namespace}/%", limit),
+            f"""SELECT id, content, source_file, tags, created_at,
+                       fitness_score, importance, pinned
+                FROM memories
+                WHERE tenant_id = ?
+                  AND {imp_clause}
+                  AND deleted_at IS NULL
+                  AND (id LIKE ? OR id NOT LIKE 'agents/%')
+                ORDER BY importance DESC, fitness_score DESC
+                LIMIT ?""",
+            (tenant_id, HIGH_IMPORTANCE_THRESHOLD, f"agents/{namespace}/%", limit),
         ).fetchall()
     else:
         rows = conn.execute(
-            """SELECT id, content, source_file, tags, created_at,
-                      fitness_score, importance, pinned
-               FROM memories
-               WHERE importance >= ?
-                 AND deleted_at IS NULL
-                 AND id NOT LIKE 'agents/%'
-               ORDER BY importance DESC, fitness_score DESC
-               LIMIT ?""",
-            (HIGH_IMPORTANCE_THRESHOLD, limit),
+            f"""SELECT id, content, source_file, tags, created_at,
+                       fitness_score, importance, pinned
+                FROM memories
+                WHERE tenant_id = ?
+                  AND {imp_clause}
+                  AND deleted_at IS NULL
+                  AND id NOT LIKE 'agents/%'
+                ORDER BY importance DESC, fitness_score DESC
+                LIMIT ?""",
+            (tenant_id, HIGH_IMPORTANCE_THRESHOLD, limit),
         ).fetchall()
     return [_row_to_dict(r) for r in rows]
 
@@ -541,47 +556,16 @@ def _fetch_relevant(
 
 
 def _fetch_user_profile(db_path: str | None = None) -> Optional[dict]:
-    """Fetch user preference profile if enabled (read-only view for briefing).
-
-    Callers in this module only read profile fields (e.g. ``format_briefing``),
-    so warm cache hits return the cached dict directly without ``copy.deepcopy``.
+    """Fetch user preference profile if enabled.
 
     Args:
-        db_path: Optional db path string, passed through for consistency.
+        db_path: Optional db path string, passed through to ``get_user_profile``.
     """
     try:
-        import time as _time
         import user_profile as up
 
         if not up.PROFILE_ENABLED:
             return None
-
-        # Zero-deepcopy fast path: peek user_profile's TTL cache under its lock
-        # when the profile feature flag is enabled. Callers in recall only read
-        # profile fields, so defensive deep-copying is unnecessary here.
-        try:
-            from infra._lazy_imports import get_config, get_memory_paths
-
-            if not get_config().user_profile:
-                return None
-
-            if db_path is not None:
-                db = db_path
-            else:
-                _, local_mem, _ = get_memory_paths()
-                db = str(local_mem / "memory.db")
-            eff_tenant = up._resolve_profile_tenant(None)
-            now_mono = _time.monotonic()
-            with up._profile_cache_lock:
-                cache_key = up._profile_cache_key(db, up._ACCESS_WINDOW_DAYS, eff_tenant)
-                cached = up._profile_cache.get(cache_key)
-                if cached is not None and (now_mono - cached[0]) < up._PROFILE_CACHE_TTL_SEC:
-                    up._profile_cache.move_to_end(cache_key)
-                    profile = cached[1]
-                    return profile if (profile and profile.get("enabled", False)) else None
-        except Exception:
-            pass
-
         profile = up.get_user_profile(db_path=db_path)
         if profile and profile.get("enabled", False):
             return profile

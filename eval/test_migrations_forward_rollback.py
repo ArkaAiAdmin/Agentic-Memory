@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """L82: Migration forward/rollback tests.
 
-Verifies that each migration (000-086):
+Verifies that each migration (000-087):
   1. Applies cleanly on a fresh DB (and legacy pre-000 / altered v81 DBs)
   2. Creates expected tables and columns matching Rust v5 schema parity
   3. Preserves seeded rows across migration and rollback (Rule 19)

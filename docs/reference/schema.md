@@ -1076,6 +1076,9 @@ P1-17 fix — add an index on memory_embeddings.memory_id.
 011_idx_memories_observed_at.sql
 
 
+**Index:** `idx_memories_observed_at`
+
+
 ---
 
 ### Migration 12: `012_kg_extraction_stats.sql`
@@ -3785,6 +3788,9 @@ redirect kg_entity_crdt/kg_edge_crdt writes to *_append tables
 recreate indexes destroyed by table-recreation migrations
 
 
+**Index:** `idx_backlinks_source_id`
+
+
 **Index:** `idx_memories_active`
 
 
@@ -3832,6 +3838,9 @@ Add columns that were previously only added by Python
 ### Migration 77: `077_saga_log_indexes.sql`
 
 Index saga_log for crash-recovery scan.
+
+
+**Index:** `idx_saga_log_saga_step`
 
 
 **Index:** `idx_saga_log_status`
@@ -4424,6 +4433,9 @@ Add perf covering/partial indexes, normalize invalid_at, and scope kg_entities_f
 ### Migration 87: `087_w2_covering_partial_indexes.sql`
 
 Add Wave-2 covering/partial indexes and scope kg_facts_fts_au
+
+
+**Index:** `idx_memories_high_imp_active`
 
 
 **Index:** `idx_memories_pinned_active`

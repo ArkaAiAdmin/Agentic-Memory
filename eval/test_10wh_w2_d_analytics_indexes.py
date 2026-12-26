@@ -318,25 +318,27 @@ def test_explain_query_plans_no_scan_or_temp_btree(tmp_path: Path) -> None:
         )
         conn.commit()
 
+        # Trace the EXACT SQL executed by production recall helpers instead of synthetic SQL.
+        captured: list[tuple[str, str, tuple]] = []
+
+        class _TracingConn:
+            def __init__(self, inner: sqlite3.Connection) -> None:
+                self._inner = inner
+
+            def execute(self, sql: str, params: tuple = ()):
+                if "FROM memories" in sql:
+                    captured.append(("memory_query", sql, tuple(params)))
+                return self._inner.execute(sql, params)
+
+        tracing = _TracingConn(conn)
+        hi_rows = rc._fetch_high_importance(tracing, 5)
+        pin_rows = rc._fetch_pinned(tracing, 5)
+        assert hi_rows and pin_rows
+        assert len(captured) == 2
+
         queries = [
-            (
-                "idx_memories_high_imp_active",
-                "SELECT id, content, source_file, tags, created_at, fitness_score, importance, pinned "
-                "FROM memories "
-                "WHERE tenant_id = 'default' AND importance >= 4 AND deleted_at IS NULL "
-                "AND id NOT LIKE 'agents/%' "
-                "ORDER BY importance DESC, fitness_score DESC LIMIT 5",
-                (),
-            ),
-            (
-                "idx_memories_pinned_active",
-                "SELECT id, content, source_file, tags, created_at, fitness_score, importance, pinned "
-                "FROM memories "
-                "WHERE tenant_id = 'default' AND pinned = 1 AND deleted_at IS NULL "
-                "AND id NOT LIKE 'agents/%' "
-                "ORDER BY importance DESC, fitness_score DESC LIMIT 5",
-                (),
-            ),
+            ("idx_memories_high_imp_active", captured[0][1], captured[0][2]),
+            ("idx_memories_pinned_active", captured[1][1], captured[1][2]),
             (
                 "idx_belief_assertions_memory_tenant",
                 "SELECT id FROM belief_assertions WHERE memory_id = ? AND tenant_id = ?",
@@ -354,7 +356,7 @@ def test_explain_query_plans_no_scan_or_temp_btree(tmp_path: Path) -> None:
         conn.close()
 
 
-def test_kg_facts_non_fts_update_trigger_faster_than_v86(tmp_path: Path) -> None:
+def test_kg_facts_non_fts_update_trigger_skips_fts_writes(tmp_path: Path) -> None:
     conn = _new_migrated_conn(tmp_path / "trig_bench.db")
     try:
         conn.executemany(
@@ -364,23 +366,23 @@ def test_kg_facts_non_fts_update_trigger_faster_than_v86(tmp_path: Path) -> None
         )
         conn.commit()
 
-        # v87 scoped trigger
-        t0 = time.perf_counter()
+        # v87 scoped trigger: updating non-FTS column touches only the 500 kg_facts rows.
+        before_scoped = conn.total_changes
         for i in range(1, 501):
             conn.execute("UPDATE kg_facts SET confidence = 0.75 WHERE id = ?", (i,))
         conn.commit()
-        scoped_ms = (time.perf_counter() - t0) * 1000
+        scoped_changes = conn.total_changes - before_scoped
+        assert scoped_changes == 500, f"Expected exactly 500 row changes on v87, got {scoped_changes}"
 
-        # v86 unscoped trigger
+        # v86 unscoped trigger: updating non-FTS column also fires FTS5 delete+reinsert writes.
         migrate_down(conn, target_version=86)
-        t1 = time.perf_counter()
+        before_unscoped = conn.total_changes
         for i in range(1, 501):
             conn.execute("UPDATE kg_facts SET confidence = 0.85 WHERE id = ?", (i,))
         conn.commit()
-        unscoped_ms = (time.perf_counter() - t1) * 1000
-
-        assert scoped_ms < unscoped_ms, (
-            f"Expected scoped trigger ({scoped_ms:.2f}ms) faster than unscoped ({unscoped_ms:.2f}ms)"
+        unscoped_changes = conn.total_changes - before_unscoped
+        assert unscoped_changes > scoped_changes, (
+            f"Expected unscoped v86 changes ({unscoped_changes}) > scoped v87 ({scoped_changes})"
         )
     finally:
         conn.close()
@@ -435,14 +437,16 @@ def test_pagerank_exact_parity_edge_cases(tmp_path: Path) -> None:
         node_ids = [10, 25, 100, 101, 500, 999]
         edges: list[tuple[int, int, float | str | None, str | None]] = [
             (10, 25, 2.0, None),
+            (10, 25, 1.5, None),  # parallel multi-edge (different relation name)
             (10, 100, 1.0, ""),
             (25, 25, 1.5, None),  # self-loop
             (100, 10, "not-a-number", None),  # fallback weight 1.0
             (100, 101, 3.0, None),
+            (500, 101, 0.0, None),  # zero-weight edge (valid_mask false branch)
             (10, 99999, 1.0, None),  # stale deleted target
             (99998, 10, 1.0, None),  # stale deleted source
             (10, 500, 1.0, "2026-01-01"),  # invalidated edge
-            # 500 and 999 are dangling / disconnected
+            # 500 (out_degree == 0.0) and 999 are dangling / disconnected
         ]
         _seed_graph(conn_mix, node_ids, edges)
 
@@ -624,12 +628,36 @@ def test_recall_fetch_user_profile_zero_deepcopy_on_warm_cache(tmp_path: Path) -
         profiles = [rc._fetch_user_profile(db_path=str(db)) for _ in range(5)]
         assert dc_calls == 0
         assert all(p is not None and p["total_accesses"] == 40 for p in profiles)
-        # All warm calls share the cached read-only dict without deepcopying.
-        assert all(p is profiles[0] for p in profiles)
+
+        # Verify full mutation isolation: mutating returned dict/lists must not
+        # corrupt the cached profile for subsequent callers.
+        orig_cat_len = len(profiles[0]["top_categories"])
+        orig_tag_len = len(profiles[0]["top_tags"])
+        orig_note_len = len(profiles[0]["top_notes"])
+        profiles[0]["extra_key"] = "mutated"
+        profiles[0]["top_categories"].append(("poisoned", 999.0))
+        profiles[0]["top_tags"].clear()
+        profiles[0]["top_notes"].clear()
+
+        fresh = user_profile.get_user_profile(db_path=str(db))
+        assert "extra_key" not in fresh
+        assert len(fresh["top_categories"]) == orig_cat_len
+        assert len(fresh["top_tags"]) == orig_tag_len
+        assert len(fresh["top_notes"]) == orig_note_len
+        assert fresh is not profiles[0]
+        assert dc_calls == 0
 
         # Disabled flag still returns None cleanly.
         mock_cfg.return_value.user_profile = False
         assert rc._fetch_user_profile(db_path=str(db)) is None
+
+        # recall_context forwards explicit db_path to _fetch_user_profile.
+        mock_cfg.return_value.user_profile = True
+        with patch.object(rc, "_fetch_user_profile", wraps=rc._fetch_user_profile) as spy:
+            res = rc.recall_context(db_path=str(db), include_user_profile=True)
+            assert spy.call_count == 1
+            assert spy.call_args.kwargs.get("db_path") == str(db)
+            assert res["sections"]["profile"]["total_accesses"] == 40
 
 
 # ---------------------------------------------------------------------------

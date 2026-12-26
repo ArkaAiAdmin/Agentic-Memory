@@ -292,7 +292,7 @@ def handle_evidence_chain_staleness(
         "SELECT ba.id, ba.fact_id, ba.evidence_chain "
         "FROM belief_assertions ba "
         "WHERE ba.belief_status = 'active' "
-        "AND ba.evidence_chain IS NOT NULL "
+        "AND ba.evidence_chain IS NOT NULL AND ba.evidence_chain != '' AND ba.evidence_chain != '[]' "
         "AND ba.tenant_id = ? "
         "LIMIT ?",
         (tenant_id, batch_size),
