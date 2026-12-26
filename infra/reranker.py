@@ -77,6 +77,9 @@ RERANKER_REVISION = PRIMARY_REVISION
 # on MPS unless the operator explicitly opts in via this env var.
 _MPS_RERANKER_OPT_IN_ENV = "MEMORY_RERANKER_MPS_ENABLED"
 _MPS_RERANKER_TRUTHY_VALUES = ("1", "true", "yes", "on")
+# Memoize missing optional `transformers` package so repeated load attempts
+# don't log duplicate ModuleNotFoundError warnings for both backends.
+_TRANSFORMERS_MISSING: bool = False
 
 DEFAULT_QWEN3_MICRO_BATCH = 8
 DEFAULT_BGE_MICRO_BATCH = 16
@@ -181,6 +184,9 @@ class Reranker:
 
     def _load_qwen3(self, device: str) -> bool:
         """Load the Qwen3-Reranker-0.6B primary. Returns True on success."""
+        global _TRANSFORMERS_MISSING
+        if _TRANSFORMERS_MISSING:
+            return False
         try:
             from transformers import AutoModelForCausalLM, AutoTokenizer
 
@@ -201,6 +207,22 @@ class Reranker:
                 device,
             )
             return True
+        except ModuleNotFoundError as e:
+            if getattr(e, "name", "") == "transformers" or "transformers" in str(e):
+                _TRANSFORMERS_MISSING = True
+                self._load_error = "transformers package not installed"
+                self._load_attempted = True
+                logger.info("Reranker: transformers not installed; disabling deep reranker")
+            else:
+                logger.warning(
+                    "Reranker: primary %s load failed (%s: %s)",
+                    self.primary_id,
+                    type(e).__name__,
+                    e,
+                )
+            self._model = None
+            self._tokenizer = None
+            return False
         except Exception as e:
             logger.warning(
                 "Reranker: primary %s load failed (%s: %s)",
@@ -214,6 +236,9 @@ class Reranker:
 
     def _load_bge(self, device: str) -> bool:
         """Load the BAAI/bge-reranker-v2-m3 fallback. Returns True on success."""
+        global _TRANSFORMERS_MISSING
+        if _TRANSFORMERS_MISSING:
+            return False
         try:
             from transformers import AutoModelForSequenceClassification, AutoTokenizer
 
@@ -234,6 +259,22 @@ class Reranker:
                 device,
             )
             return True
+        except ModuleNotFoundError as e:
+            if getattr(e, "name", "") == "transformers" or "transformers" in str(e):
+                _TRANSFORMERS_MISSING = True
+                self._load_error = "transformers package not installed"
+                self._load_attempted = True
+                logger.info("Reranker: transformers not installed; disabling deep reranker")
+            else:
+                logger.warning(
+                    "Reranker: fallback %s load failed (%s: %s)",
+                    self.fallback_id,
+                    type(e).__name__,
+                    e,
+                )
+            self._model = None
+            self._tokenizer = None
+            return False
         except Exception as e:
             logger.warning(
                 "Reranker: fallback %s load failed (%s: %s)",
@@ -269,6 +310,10 @@ class Reranker:
             if not sys.modules[__name__].RERANKER_ENABLED:
                 self._load_error = "reranker disabled via MEMORY_RERANKER_DISABLED"
                 logger.info("Reranker: %s", self._load_error)
+                self._load_attempted = True
+                return False
+            if _TRANSFORMERS_MISSING:
+                self._load_error = "transformers package not installed"
                 self._load_attempted = True
                 return False
             device = self._resolve_device()
@@ -622,9 +667,10 @@ def unload_idle_reranker(
 
 def reset_reranker_for_tests() -> None:
     """Drop the singleton. Tests-only."""
-    global _reranker_instance
+    global _reranker_instance, _TRANSFORMERS_MISSING
     with _reranker_pointer_lock:
         _reranker_instance = None
+    _TRANSFORMERS_MISSING = False
 
 
 # ---------------------------------------------------------------------------

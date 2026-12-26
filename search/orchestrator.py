@@ -302,6 +302,7 @@ class ScoreContext:
     query_tokens: Optional[set] = None  # Pre-computed query tokens for tag matching
     last_accessed: Optional[str] = None
     forget_score: Optional[float] = None  # Neural retention score from memories.score
+    td_config: Optional[tuple[str, bool, float, float]] = None  # Hoisted temporal-decay config
 
 
 class MemoryResultRow(NamedTuple):
@@ -395,6 +396,11 @@ def _rerank_results(
     _pre_query_tokens = None  # Lazy-initialized in scoring loop
     # BM25 normalization: rescale raw FTS5 ranks to [0, 1] before sigmoid
     # so BM25 contributes meaningful discrimination regardless of IDF magnitude.
+    from search.scoring import _resolve_temporal_decay_config, _RERANK_TOKEN_RE
+    _td_cfg = _resolve_temporal_decay_config()
+    _pre_query_tokens = {
+        t.lower() for t in _RERANK_TOKEN_RE.findall(query) if len(t) >= 3
+    }
     _rank_normalized = _normalize_bm25_ranks(results)
     for r in _rank_normalized:
         (
@@ -412,12 +418,6 @@ def _rerank_results(
         metadata_json = r[10] if len(r) > 10 else None
         forget_score = r[12] if len(r) > 12 else None
         supersedes = r[13] if len(r) > 13 else None
-        # Pre-compute query tokens once for tag matching (Phase 8 optimization)
-        if _pre_query_tokens is None:
-            from search.scoring import _RERANK_TOKEN_RE
-            _pre_query_tokens = {
-                t.lower() for t in _RERANK_TOKEN_RE.findall(query) if len(t) >= 3
-            }
         final_score = _compute_final_score(
             ScoreContext(
                 rank=rank,
@@ -434,6 +434,7 @@ def _rerank_results(
                 query_tokens=_pre_query_tokens,
                 last_accessed=last_accessed,
                 forget_score=forget_score,
+                td_config=_td_cfg,
             )
         )
         # Session-cluster boost — applied to final_score after
@@ -500,7 +501,8 @@ def _rerank_results(
                 from search.answer_rerank import answer_rerank
                 from search.enrichment import compute_display_scores
 
-                _display_scores = compute_display_scores(out, query, db_path, as_of=as_of, tenant_id=tenant_id)
+                _ar_cap = max(limit * 5, 50)
+                _display_scores = compute_display_scores(out[:_ar_cap], query, db_path, as_of=as_of, tenant_id=tenant_id)
                 out = answer_rerank(
                     db,
                     query,
@@ -508,6 +510,7 @@ def _rerank_results(
                     db_path=db_path,
                     display_scores=_display_scores,
                     tenant_id=tenant_id,
+                    max_candidates=_ar_cap,
                 )
             except Exception as _ar_exc:
                 logger.debug("answer_rerank skipped: %s", _ar_exc)
@@ -1212,6 +1215,9 @@ def search_memories(
         _project_filter = project or None
         _retrieval_limit = max(limit * 5, 50) if _project_filter else limit
 
+        from search.query_parser import _build_and_fts_query
+        _and_fts_query = _build_and_fts_query(query)
+
         # Phase 5: Retrieval — FTS5 BM25 + KG facts
         # When search_parallel_enabled is on (default), run FTS and KG fact
         # lookup concurrently — they hit different tables and are independent.
@@ -1239,6 +1245,7 @@ def search_memories(
                         fact_type=fact_type,
                         tenant_id=effective_tenant,
                         include_global=include_global,
+                        and_fts_query=_and_fts_query,
                     )
                     _record_phase_latency("search.kg_facts", _t0_kg)
                 except Exception as _kg_exc:
@@ -1266,6 +1273,8 @@ def search_memories(
                 tenant_id=effective_tenant,
                 include_global=include_global,
                 project=_project_filter,
+                and_fts_query=_and_fts_query,
+                min_and_hits=_retrieval_limit,
             )
             _record_phase_latency("search.fts", _t0)
             hybrid = False
@@ -1288,6 +1297,8 @@ def search_memories(
                 tenant_id=effective_tenant,
                 include_global=include_global,
                 project=_project_filter,
+                and_fts_query=_and_fts_query,
+                min_and_hits=_retrieval_limit,
             )
             _record_phase_latency("search.fts", _t0)
             hybrid = False
@@ -1301,6 +1312,7 @@ def search_memories(
                     fact_type=fact_type,
                     tenant_id=effective_tenant,
                     include_global=include_global,
+                    and_fts_query=_and_fts_query,
                 )
                 _record_phase_latency("search.kg_facts", _t0_kg)
             hybrid = False
@@ -1324,6 +1336,7 @@ def search_memories(
                     fact_type=fact_type,
                     tenant_id=effective_tenant,
                     include_global=include_global,
+                    and_fts_query=_and_fts_query,
                 )
                 _record_phase_latency("search.kg_facts", _t0_kg)
             hybrid = False
@@ -1340,6 +1353,7 @@ def search_memories(
                     fact_type=fact_type,
                     tenant_id=effective_tenant,
                     include_global=include_global,
+                    and_fts_query=_and_fts_query,
                 )
                 _record_phase_latency("search.kg_facts", _t0_kg)
             hybrid = False
@@ -1372,6 +1386,8 @@ def search_memories(
                             tenant_id=effective_tenant,
                             include_global=include_global,
                             project=_project_filter,
+                            and_fts_query=_and_fts_query,
+                            min_and_hits=max(_retrieval_limit * 2, 20),
                         )
                     except Exception as _fts_exc:
                         _phase_inc("search.fts", _fts_exc)
@@ -1396,6 +1412,7 @@ def search_memories(
                             fact_type=fact_type,
                             tenant_id=effective_tenant,
                             include_global=include_global,
+                            and_fts_query=_and_fts_query,
                         )
                     except Exception as _kg_exc:
                         _phase_inc("search.kg_facts", _kg_exc)
@@ -1422,6 +1439,8 @@ def search_memories(
                     tenant_id=effective_tenant,
                     include_global=include_global,
                     project=_project_filter,
+                    and_fts_query=_and_fts_query,
+                    min_and_hits=max(_retrieval_limit * 2, 20),
                 )
                 _record_phase_latency("search.fts", _t0)
 
@@ -1435,6 +1454,7 @@ def search_memories(
                         fact_type=fact_type,
                         tenant_id=effective_tenant,
                         include_global=include_global,
+                        and_fts_query=_and_fts_query,
                     )
                     _record_phase_latency("search.kg_facts", _t0_kg)
 
@@ -1509,6 +1529,7 @@ def search_memories(
                 embedding_weight_override=_fusion_emb_override,
                 tenant_id=effective_tenant,
                 include_global=include_global,
+                and_fts_query=_and_fts_query,
                 **({"project": _project_filter} if _project_filter else {}),
             )
             _record_phase_latency("search.hybrid_fusion", _t0)
@@ -1572,13 +1593,16 @@ def search_memories(
         # KG boost, CE reranking) — these add noise on keyword-specific
         # queries and cost seconds per search. FTS5 rank is the final rank.
         if mode not in ("fact_lookup", "fts"):
-            results = _enhance_with_chunks(
-                db, results, fts_query, _retrieval_limit if _project_filter else limit, include_invalid, repo_filter, category=category or None,
-                merged_chunks=_merged_chunks,
-                tenant_id=effective_tenant,
-                include_global=include_global,
-                **({"project": _project_filter} if _project_filter else {}),
-            )
+            # Skip lexical chunk FTS in pure semantic mode.
+            if mode != "semantic":
+                results = _enhance_with_chunks(
+                    db, results, fts_query, _retrieval_limit if _project_filter else limit, include_invalid, repo_filter, category=category or None,
+                    merged_chunks=_merged_chunks,
+                    tenant_id=effective_tenant,
+                    include_global=include_global,
+                    and_fts_query=_and_fts_query,
+                    **({"project": _project_filter} if _project_filter else {}),
+                )
             # Phase 9.1: UI-state inventory lookup (flag-gated, default off).
             # Structured synthesis over materialized dropdown/option
             # observations — answers "what values/fields/options" questions by

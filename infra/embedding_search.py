@@ -84,6 +84,86 @@ def clear_vec_cache() -> None:
     """Clear the vector search cache. Useful for tests."""
     with _vec_cache_lock:
         _vec_cache.clear()
+    clear_unindexed_check_cache()
+
+
+_UNINDEXED_CHECK_CACHE_MAX = 64
+_unindexed_check_lock = _threading.Lock()
+_unindexed_check_cache: _OrderedDict[tuple, tuple[int, int, tuple, bool]] = _OrderedDict()
+
+
+def clear_unindexed_check_cache() -> None:
+    """Clear the cached unindexed-memories check state."""
+    with _unindexed_check_lock:
+        _unindexed_check_cache.clear()
+
+
+def _db_inode_for_conn(db: Any, db_path: str | Path | None = None) -> int | None:
+    target = str(db_path) if db_path else ""
+    if not target:
+        try:
+            row = db.execute("PRAGMA database_list").fetchone()
+            target = row[2] if row is not None and len(row) > 2 else ""
+        except Exception:
+            return None
+    if not target or target == ":memory:":
+        return None
+    try:
+        return os.stat(os.path.realpath(target)).st_ino
+    except OSError:
+        return None
+
+
+def _has_unindexed_memories(
+    db: Any,
+    meta: dict,
+    db_path: str | Path | None = None,
+) -> bool:
+    """Fast check for whether any active memory lacks a row in memory_vec_keys.
+
+    Caches a clean (False) result per connection keyed by (conn_id, db_inode)
+    and validated against (PRAGMA data_version, conn.total_changes, index meta)
+    so same-connection writes, cross-connection commits, index rebuilds, and DB
+    replacements all invalidate immediately while steady-state novel searches
+    skip the 60k ``NOT EXISTS`` scan.
+    """
+    db_inode = _db_inode_for_conn(db, db_path)
+    meta_sig = (meta.get("built_at"), meta.get("blob_len"), meta.get("n_vectors"))
+    dv: int | None = None
+    tc: int | None = None
+    if db_inode is not None:
+        try:
+            dv_row = db.execute("PRAGMA data_version").fetchone()
+            dv = int(dv_row[0]) if dv_row is not None else 0
+            tc = int(getattr(db, "total_changes", 0))
+        except Exception:
+            dv = None
+            tc = None
+    cache_key = (id(db), db_inode)
+    if dv is not None and tc is not None and db_inode is not None:
+        with _unindexed_check_lock:
+            entry = _unindexed_check_cache.get(cache_key)
+            if entry is not None and entry[0] == dv and entry[1] == tc and entry[2] == meta_sig:
+                _unindexed_check_cache.move_to_end(cache_key)
+                return entry[3]
+    try:
+        row = db.execute(
+            "SELECT 1 FROM memories m "
+            "WHERE m.deleted_at IS NULL "
+            "AND NOT EXISTS "
+            "  (SELECT 1 FROM memory_vec_keys k WHERE k.memory_id = m.id) "
+            "LIMIT 1"
+        ).fetchone()
+        has_unindexed = row is not None
+    except sqlite3.OperationalError:
+        return True
+    if dv is not None and tc is not None and db_inode is not None:
+        with _unindexed_check_lock:
+            _unindexed_check_cache[cache_key] = (dv, tc, meta_sig, has_unindexed)
+            _unindexed_check_cache.move_to_end(cache_key)
+            while len(_unindexed_check_cache) > _UNINDEXED_CHECK_CACHE_MAX:
+                _unindexed_check_cache.popitem(last=False)
+    return has_unindexed
 
 
 def reset_embedding_search() -> None:
@@ -1488,6 +1568,9 @@ class EmbeddingSearch:
         """
         with self._index_cache_lock:
             self._vec_index_cache.clear()
+            _ver_map = getattr(self, "_vec_index_ver", None)
+            if _ver_map is not None:
+                _ver_map.clear()
 
     def clear_chunk_index_cache(self) -> None:
         """Drop the in-process chunk usearch index cache."""
@@ -1531,6 +1614,40 @@ class EmbeddingSearch:
         BLOB length changes, we know a rebuild happened and we reload.
         """
         cache_key = str(db_path)
+        _vec_cache_obj = getattr(self, "_vec_index_cache", None)
+        if _vec_cache_obj is None:
+            return None, None
+        cached_fast = self._index_cache_get(_vec_cache_obj, cache_key)
+        db_inode = _db_inode_for_conn(db, db_path) if cached_fast is not None else None
+        conn_ver_key = (cache_key, id(db), db_inode)
+        dv: int | None = None
+        tc: int | None = None
+        if cached_fast is not None and db_inode is not None:
+            try:
+                dv_row = db.execute("PRAGMA data_version").fetchone()
+                dv = int(dv_row[0]) if dv_row is not None else 0
+                tc = int(getattr(db, "total_changes", 0))
+            except Exception:
+                dv = None
+                tc = None
+            if dv is not None and tc is not None:
+                with self._index_cache_lock:
+                    _ver_map = getattr(self, "_vec_index_ver", None)
+                    _stored_ver = _ver_map.get(conn_ver_key) if _ver_map is not None else None
+                if _stored_ver is not None and _stored_ver == (dv, tc):
+                    _stored_mid = cached_fast[1].get("model_id") or ""
+                    _cur_mid = (
+                        os.environ.get("MEMORY_EMBEDDING_MODEL_ID")
+                        or (
+                            (getattr(self.model, "model_id", None) or getattr(self.model, "model_name", None))
+                            if self.model is not None
+                            else None
+                        )
+                        or getattr(self, "_model_id", None)
+                        or ""
+                    )
+                    if not _cur_mid or not _stored_mid or _stored_mid == _cur_mid:
+                        return cached_fast
         try:
             row = db.execute(
                 "SELECT n_vectors, dim, metric, quantization, connectivity, "
@@ -1607,6 +1724,16 @@ class EmbeddingSearch:
             and cached[1].get("model_id") == stored_model_id
             and (not has_known_model_id or not stored_model_id or stored_model_id == current_model_id)
         ):
+            if dv is not None and tc is not None and db_inode is not None:
+                with self._index_cache_lock:
+                    _ver_map = getattr(self, "_vec_index_ver", None)
+                    if _ver_map is None:
+                        _ver_map = OrderedDict()
+                        self._vec_index_ver = _ver_map
+                    _ver_map[conn_ver_key] = (dv, tc)
+                    _ver_map.move_to_end(conn_ver_key)
+                    while len(_ver_map) > 64:
+                        _ver_map.popitem(last=False)
             return cached
 
         # Model_id drift: embeddings were built with a different model.
@@ -1653,6 +1780,27 @@ class EmbeddingSearch:
             return None, None
 
         self._index_cache_put(self._vec_index_cache, cache_key, (idx, meta), self._vec_index_cache_max)
+        if db_inode is None:
+            db_inode = _db_inode_for_conn(db, db_path)
+            conn_ver_key = (cache_key, id(db), db_inode)
+        if dv is None and db_inode is not None:
+            try:
+                dv_row = db.execute("PRAGMA data_version").fetchone()
+                dv = int(dv_row[0]) if dv_row is not None else 0
+                tc = int(getattr(db, "total_changes", 0))
+            except Exception:
+                dv = None
+                tc = None
+        if dv is not None and tc is not None and db_inode is not None:
+            with self._index_cache_lock:
+                _ver_map = getattr(self, "_vec_index_ver", None)
+                if _ver_map is None:
+                    _ver_map = OrderedDict()
+                    self._vec_index_ver = _ver_map
+                _ver_map[conn_ver_key] = (dv, tc)
+                _ver_map.move_to_end(conn_ver_key)
+                while len(_ver_map) > 64:
+                    _ver_map.popitem(last=False)
         return idx, meta
 
     def _search_via_index(
@@ -1667,6 +1815,7 @@ class EmbeddingSearch:
         source_file="",
         tenant_id=None,
         include_global: bool = False,
+        db_path: str | Path | None = None,
     ) -> str | list[dict] | None:
         """ANN top-K + FP32 rerank. Returns list[dict] like _search_full_scan,
         or None if the indexed path should fall back (any error inside).
@@ -1739,23 +1888,27 @@ class EmbeddingSearch:
         # Surface unindexed memories too. After a `memory_save` that
         # hasn't been followed by a rebuild, the new row exists in
         # `memories` but not in `memory_vec_keys` — without this merge
-        # step it would be invisible to search.
+        # step it would be invisible to search. Skip the full 60k
+        # NOT EXISTS scan when our (data_version, total_changes, meta)
+        # check confirms zero unindexed rows exist.
         effective_tenant = _resolve_tenant_id(db, tenant_id)
-        unindexed_clause, unindexed_tparams = _tenant_where_clause(
-            "m", effective_tenant, include_global
-        )
-        try:
-            unindexed = db.execute(
-                f"SELECT m.id FROM memories m "
-                f"WHERE m.deleted_at IS NULL{unindexed_clause} "
-                f"AND NOT EXISTS "
-                f"  (SELECT 1 FROM memory_vec_keys k WHERE k.memory_id = m.id) "
-                f"LIMIT ?",
-                (*unindexed_tparams, UNINDEXED_SAFETY_NET_LIMIT),
-            ).fetchall()
-        except sqlite3.OperationalError:
-            unindexed = []
-        unindexed_ids = [r[0] for r in unindexed]
+        unindexed_ids: list = []
+        if _has_unindexed_memories(db, meta, db_path=db_path):
+            unindexed_clause, unindexed_tparams = _tenant_where_clause(
+                "m", effective_tenant, include_global
+            )
+            try:
+                unindexed = db.execute(
+                    f"SELECT m.id FROM memories m "
+                    f"WHERE m.deleted_at IS NULL{unindexed_clause} "
+                    f"AND NOT EXISTS "
+                    f"  (SELECT 1 FROM memory_vec_keys k WHERE k.memory_id = m.id) "
+                    f"LIMIT ?",
+                    (*unindexed_tparams, UNINDEXED_SAFETY_NET_LIMIT),
+                ).fetchall()
+            except sqlite3.OperationalError:
+                unindexed = []
+            unindexed_ids = [r[0] for r in unindexed]
 
         # Combine: ANN candidates (in order) + unindexed (appended).
         candidate_mids: list = []
@@ -1773,36 +1926,39 @@ class EmbeddingSearch:
         if not candidate_mids:
             return []
 
-        # Fetch memory rows for the candidate set with explicit tenant filter
-        # (chunked <=900 params to stay below SQLite SQLITE_MAX_VARIABLE_NUMBER).
+        # Fetch only lightweight IDs (+ tenant_id) for tenant authorization;
+        # defer full content/source_file/tags until after scoring & top-k
+        # selection (or cache-miss re-encode).
         tenant_filter, fetch_tparams = _tenant_where_clause(
             "", effective_tenant, include_global
         )
         has_mem_tenant = _table_has_column(db, "memories", "tenant_id")
         has_emb_tenant = _table_has_column(db, "memory_embeddings", "tenant_id")
-        mem_select = (
-            "SELECT id, content, source_file, tags, tenant_id FROM memories "
+        mem_id_select = (
+            "SELECT id, tenant_id FROM memories "
             if has_mem_tenant
-            else "SELECT id, content, source_file, tags FROM memories "
+            else "SELECT id FROM memories "
         )
-        mem_by_id: dict = {}
+        mem_tenant_by_id: dict = {}
         try:
             for mid_chunk in _chunked(candidate_mids, _SQL_IN_CHUNK_SIZE):
                 placeholders = ",".join("?" for _ in mid_chunk)
                 for row in db.execute(
-                    f"{mem_select}"
+                    f"{mem_id_select}"
                     f"WHERE id IN ({placeholders}) AND deleted_at IS NULL{tenant_filter}",
                     (*mid_chunk, *fetch_tparams),
                 ).fetchall():
-                    mem_by_id[row[0]] = row
+                    mem_tenant_by_id[row[0]] = (
+                        row[1] if has_mem_tenant and len(row) > 1 and row[1] else effective_tenant
+                    )
         except sqlite3.OperationalError:
             return []
-        if not mem_by_id:
+        if not mem_tenant_by_id:
             return []
 
         # Fetch FP32 cache rows strictly for tenant-authorized candidates (chunked <=900).
         cached: dict = {}
-        allowed_mids = list(mem_by_id.keys())
+        allowed_mids = list(mem_tenant_by_id.keys())
         try:
             for emb_chunk in _chunked(allowed_mids, _SQL_IN_CHUNK_SIZE):
                 emb_placeholders = ",".join("?" for _ in emb_chunk)
@@ -1819,12 +1975,6 @@ class EmbeddingSearch:
 
         # Rerank: compute exact cosine for each candidate. Write back
         # any re-encodes we had to do (best-effort).
-        # Two-phase: (1) collect per-candidate (vec, row, mid, chash) so
-        # the cache-miss re-encodes can be batched in a single model
-        # call, and (2) one np.dot over the stacked (n, dim) matrix
-        # produces all similarities at once. This is the 8.6 perf gate
-        # path — the per-candidate dot in the naive version added
-        # ~3-5ms on 200 candidates.
         dim = meta["dim"]
         # Map key to usearch distance for fast fallback scoring
         mid_to_dist = {}
@@ -1833,13 +1983,12 @@ class EmbeddingSearch:
             if mid:
                 mid_to_dist[mid] = float(dist)
 
-        items: list = []  # (mid, row, vec, chash, was_cache_hit)
+        items: list = []  # (mid, vec, chash)
         to_save: list = []
-        text_to_encode: list = []
-        text_to_indices: list = []
+        miss_mids: list = []
+        miss_indices: list = []
         for mid in candidate_mids:
-            row = mem_by_id.get(mid)
-            if row is None:
+            if mid not in mem_tenant_by_id:
                 continue
             entry = cached.get(mid)
             vec = None
@@ -1850,51 +1999,66 @@ class EmbeddingSearch:
                         vec = v
                 except Exception:
                     vec = None
-            chash = None
-            if vec is None:
-                # Lazy NFKC + SHA-256 only on ANN / embedding-cache misses.
-                if len(text_to_encode) < 10:
-                    text = _cache_text(row[1])
-                    chash = _content_hash(text)
-                    text_to_encode.append(text)
-                    text_to_indices.append(len(items))
-            items.append((mid, row, vec, chash))
+            if vec is None and len(miss_mids) < 10:
+                miss_mids.append(mid)
+                miss_indices.append(len(items))
+            items.append((mid, vec, None))
 
-        if text_to_encode:
-            fresh = None
-            if self._should_use_embedding_daemon():
-                fresh = self._encode_via_daemon(text_to_encode)
-            if fresh is None and self._ensure_model():
-                try:
-                    fresh = self.model.encode(text_to_encode)
-                except Exception as e:
-                    fresh = None
-                    logger.warning("batch re-encode failed: %s", e)
-            if fresh is not None:
-                for k, index_in_items in enumerate(text_to_indices):
-                    mid, row, _old_vec, chash = items[index_in_items]
-                    items[index_in_items] = (mid, row, fresh[k], chash)
-                    row_tenant = (row[4] if has_mem_tenant and len(row) > 4 and row[4] else effective_tenant)
-                    to_save.append((mid, chash, fresh[k], dim, row_tenant))
+        if miss_mids:
+            miss_content: dict = {}
+            try:
+                placeholders = ",".join("?" for _ in miss_mids)
+                for m_id, m_content in db.execute(
+                    f"SELECT id, content FROM memories WHERE id IN ({placeholders})",
+                    miss_mids,
+                ).fetchall():
+                    miss_content[m_id] = m_content
+            except sqlite3.OperationalError:
+                pass
+            text_to_encode: list = []
+            text_to_indices: list = []
+            for m_id, idx_in_items in zip(miss_mids, miss_indices):
+                raw_content = miss_content.get(m_id)
+                if raw_content is None:
+                    continue
+                text = _cache_text(raw_content)
+                chash = _content_hash(text)
+                items[idx_in_items] = (m_id, None, chash)
+                text_to_encode.append(text)
+                text_to_indices.append(idx_in_items)
+            if text_to_encode:
+                fresh = None
+                if self._should_use_embedding_daemon():
+                    fresh = self._encode_via_daemon(text_to_encode)
+                if fresh is None and self._ensure_model():
+                    try:
+                        fresh = self.model.encode(text_to_encode)
+                    except Exception as e:
+                        fresh = None
+                        logger.warning("batch re-encode failed: %s", e)
+                if fresh is not None:
+                    for k, index_in_items in enumerate(text_to_indices):
+                        mid, _old_vec, chash = items[index_in_items]
+                        items[index_in_items] = (mid, fresh[k], chash)
+                        row_tenant = mem_tenant_by_id.get(mid, effective_tenant)
+                        to_save.append((mid, chash, fresh[k], dim, row_tenant))
 
         # Check if all items have vectors for exact matmul
-        valid = [
-            (mid, row, vec, chash) for mid, row, vec, chash in items if vec is not None
-        ]
+        valid = [(mid, vec) for mid, vec, _c in items if vec is not None]
         if len(valid) == len(items) and len(valid) > 0:
-            vec_matrix = self.np.stack([v for _mid, _row, v, _c in valid])
+            vec_matrix = self.np.stack([v for _mid, v in valid])
             sims = vec_matrix @ query_vec  # (n,) — one matmul
-            scored = list(zip(sims.tolist(), [row for _mid, row, _v, _c in valid]))
+            scored = list(zip(sims.tolist(), [mid for mid, _v in valid]))
         else:
             # Score directly using usearch cosine distances
             scored = []
-            for mid, row, vec, _chash in items:
+            for mid, vec, _chash in items:
                 if vec is not None:
                     sim = float(self.np.dot(vec, query_vec))
                 else:
                     dist = mid_to_dist.get(mid, 1.0)
                     sim = 1.0 - dist
-                scored.append((sim, row))
+                scored.append((sim, mid))
 
         _allow_writeback = self._can_write_embeddings(db)
         if to_save and _allow_writeback:
@@ -1929,15 +2093,35 @@ class EmbeddingSearch:
                     logger.warning("failed to write embeddings back: %s", e)
 
         scored.sort(key=lambda x: x[0], reverse=True)
+        top_scored = scored[:limit]
+        if not top_scored:
+            return []
+        top_mids = [mid for _sim, mid in top_scored]
+        meta_by_id: dict = {}
+        try:
+            for mid_chunk in _chunked(top_mids, _SQL_IN_CHUNK_SIZE):
+                placeholders = ",".join("?" for _ in mid_chunk)
+                for mid, src, tags_json, preview in db.execute(
+                    f"SELECT id, source_file, tags, substr(content, 1, 200) "
+                    f"FROM memories WHERE id IN ({placeholders}) AND deleted_at IS NULL{tenant_filter}",
+                    (*mid_chunk, *fetch_tparams),
+                ).fetchall():
+                    meta_by_id[mid] = (src, tags_json, preview)
+        except sqlite3.OperationalError:
+            return []
         results = []
-        for sim, row in scored[:limit]:
+        for sim, mid in top_scored:
+            m_row = meta_by_id.get(mid)
+            if m_row is None:
+                continue
+            src, tags_json, preview = m_row
             results.append(
                 {
-                    "id": row[0],
-                    "source": row[2],
-                    "tags": json.loads(row[3]) if row[3] else [],
+                    "id": mid,
+                    "source": src,
+                    "tags": json.loads(tags_json) if tags_json else [],
                     "score": sim,
-                    "preview": row[1][:200] if row[1] else "",
+                    "preview": preview if preview else "",
                 }
             )
         return results
@@ -2406,6 +2590,7 @@ class EmbeddingSearch:
                         source_file=source_file,
                         tenant_id=effective_tenant,
                         include_global=include_global,
+                        db_path=db_path,
                     )
                     if indexed_result is not None:
                         self._arc_track_hits(indexed_result, db_path)
@@ -2695,6 +2880,13 @@ class EmbeddingSearch:
         tenant_id: str | None = None,
         include_global: bool = False,
     ) -> list[dict]:
+        # Short-circuit empty memory_chunk_embeddings before model load or
+        # the 3-table 120k join.
+        try:
+            if db.execute("SELECT 1 FROM memory_chunk_embeddings LIMIT 1").fetchone() is None:
+                return []
+        except sqlite3.OperationalError:
+            return []
         if not self._should_use_embedding_daemon() and not self._ensure_model():
             return []
         np_mod = self._ensure_np()
