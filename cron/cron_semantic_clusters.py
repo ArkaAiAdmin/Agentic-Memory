@@ -91,8 +91,12 @@ def _cluster_embeddings(
     if n == 0 or n < min_samples:
         return {}
 
+    # Use float64 dot products when eps < 1e-5 so float32 rounding (e.g.
+    # [1, 1, 1] -> 0.99999994) never drops identical/collinear pairs at eps==0.0.
+    use_f64 = eps < 1e-5
+    calc_dtype = np.float64 if use_f64 else np.float32
     vectors = np.stack([np.frombuffer(b, dtype=np.float32) for b in blobs]).astype(
-        np.float32, copy=False
+        calc_dtype, copy=False
     )
     norms = np.linalg.norm(vectors, axis=1, keepdims=True)
     zero_mask = (norms[:, 0] == 0.0)
@@ -101,22 +105,30 @@ def _cluster_embeddings(
     unit_vecs_t = np.ascontiguousarray(unit_vecs.T)
 
     # cosine_distance = 1 - cosine_sim <= eps  <==>  cosine_sim >= 1 - eps
-    threshold = np.float32(1.0 - eps)
+    # Small 1e-12 slack in float64 absorbs unit-norm rounding (~1e-15).
+    threshold = calc_dtype(1.0 - eps - (1e-12 if use_f64 else 0.0))
+    elem_bytes = 8 if use_f64 else 4
     # Keep temporary similarity matrix <= 32 MB
     target_bytes = 32 * 1024 * 1024
-    chunk_size = max(32, min(512, target_bytes // max(n * 4, 1)))
+    chunk_size = max(32, min(512, target_bytes // max(n * elem_bytes, 1)))
+    has_zero = bool(zero_mask.any())
 
     # Pass 1: identify core points (at least min_samples neighbors incl. self)
     is_core = np.zeros(n, dtype=bool)
     for start in range(0, n, chunk_size):
         end = min(start + chunk_size, n)
         sims = unit_vecs[start:end] @ unit_vecs_t
+        # Zero-norm vectors have distance 1.0 from everything else, 0.0 from self.
+        # Mask before count_nonzero so eps >= 1.0 never inflates non-zero counts.
+        if has_zero:
+            sims[:, zero_mask] = -2.0
+        # Force exact self-similarity to 1.0 so rounding never drops self.
+        sims[np.arange(end - start), np.arange(start, end)] = 1.0
         counts = np.count_nonzero(sims >= threshold, axis=1)
-        # Zero-norm vectors have distance 1.0 from everything else, 0.0 from self
-        for offset in range(end - start):
-            idx = start + offset
-            if zero_mask[idx]:
-                counts[offset] = 1
+        if has_zero:
+            for offset in range(end - start):
+                if zero_mask[start + offset]:
+                    counts[offset] = 1
         is_core[start:end] = counts >= min_samples
 
     core_indices = np.flatnonzero(is_core)

@@ -129,6 +129,21 @@ def _check_debounce_inproc(conn, task_type: str, debounce_seconds: int) -> tuple
     return False, ""
 
 
+_UNHANDLED_INPROC_ENV_KEYS: frozenset[str] = frozenset({
+    "MEMORY_CRON_TENANT_ID",
+    "MEMORY_TENANT_ID",
+    "MEMORY_WRITE_QUEUE_SESSION_TIMEOUT",
+    "MEMORY_WRITE_QUEUE_RESP_TIMEOUT_S",
+    "MEMORY_WRITE_QUEUE_IDLE_S",
+})
+
+
+def _resolve_repo_path(raw: str) -> Path:
+    """Resolve a path string against REPO_ROOT when relative."""
+    p = Path(raw)
+    return p if p.is_absolute() else (REPO_ROOT / p)
+
+
 def _run_enqueue_in_process(
     name: str,
     args: list[str],
@@ -137,17 +152,24 @@ def _run_enqueue_in_process(
     """Fast in-process enqueue path avoiding Python subprocess spawn overhead.
 
     Returns a job result dict when handled in-process, or ``None`` to fall back
-    to the subprocess path (e.g. disabled via env flag or unrecognized CLI args).
+    to the subprocess path (e.g. disabled via env flag, unhandled env keys, or
+    unrecognized CLI args).
     """
     if os.environ.get("MEMORY_CRON_IN_PROCESS_ENQUEUE", "1") == "0":
         return None
     if env_extra.get("MEMORY_CRON_IN_PROCESS_ENQUEUE") == "0":
         return None
+    if any(k in env_extra for k in _UNHANDLED_INPROC_ENV_KEYS):
+        return None
 
     import argparse
     import sqlite3 as _sqlite3
 
-    parser = argparse.ArgumentParser(add_help=False, exit_on_error=False)
+    class _SilentParser(argparse.ArgumentParser):
+        def error(self, message: str):  # type: ignore[override]
+            raise ValueError(message)
+
+    parser = _SilentParser(add_help=False)
     parser.add_argument("--task-type", required=True)
     parser.add_argument("--payload", default="{}")
     parser.add_argument("--db-path", default=None)
@@ -155,42 +177,78 @@ def _run_enqueue_in_process(
     parser.add_argument("--max-queue-size", type=int, default=500)
     parser.add_argument("--debounce-seconds", type=int, default=0)
     try:
-        parsed = parser.parse_args(args)
-    except (argparse.ArgumentError, SystemExit):
+        parsed, unknown = parser.parse_known_args(args)
+    except (argparse.ArgumentError, SystemExit, ValueError):
+        return None
+    if unknown:
         return None
 
-    payload_str = parsed.payload
-    if payload_str.startswith("@"):
-        payload_path = Path(payload_str[1:])
-        if not payload_path.exists():
-            return {"status": "failed", "returncode": 1, "error": f"payload file not found: {payload_path}"}
-        payload_str = payload_path.read_text()
-
-    try:
-        payload = json.loads(payload_str) if payload_str.strip() else {}
-    except json.JSONDecodeError as exc:
-        return {"status": "failed", "returncode": 1, "error": f"invalid JSON payload: {exc}"}
+    t0 = time.perf_counter()
 
     from infra.infrastructure import resolve_active_memory_dir
 
     db_env = env_extra.get("MEMORY_DB_PATH") or os.environ.get("MEMORY_DB_PATH")
     db_path = (
-        Path(parsed.db_path)
+        _resolve_repo_path(parsed.db_path)
         if parsed.db_path
-        else (Path(db_env) if db_env else resolve_active_memory_dir() / "memory.db")
+        else (_resolve_repo_path(db_env) if db_env else resolve_active_memory_dir() / "memory.db")
     )
+
+    def _record_early_failure(err: str) -> dict:
+        duration_ms = int((time.perf_counter() - t0) * 1000)
+        if db_path.exists():
+            try:
+                from cron.cron_runs import record_start, record_complete
+
+                early_row_id = record_start(name, db_path=db_path)
+                record_complete(
+                    early_row_id,
+                    status="failed",
+                    duration_ms=duration_ms,
+                    error=err,
+                    db_path=db_path,
+                )
+            except Exception:
+                pass
+        return {
+            "status": "failed",
+            "returncode": 1,
+            "duration_ms": duration_ms,
+            "error": err,
+        }
+
+    payload_str = parsed.payload
+    if payload_str.startswith("@"):
+        payload_path = _resolve_repo_path(payload_str[1:])
+        if not payload_path.exists():
+            return _record_early_failure(f"payload file not found: {payload_path}")
+        try:
+            payload_str = payload_path.read_text()
+        except OSError as exc:
+            return _record_early_failure(f"failed to read payload file {payload_path}: {exc}")
+
+    try:
+        payload = json.loads(payload_str) if payload_str.strip() else {}
+    except json.JSONDecodeError as exc:
+        return _record_early_failure(f"invalid JSON payload: {exc}")
+
     if not db_path.exists():
-        return {"status": "failed", "returncode": 1, "error": f"database not found at {db_path}"}
+        duration_ms = int((time.perf_counter() - t0) * 1000)
+        return {
+            "status": "failed",
+            "returncode": 1,
+            "duration_ms": duration_ms,
+            "error": f"database not found at {db_path}",
+        }
 
     try:
         from cron.cron_runs import record_start, record_complete
 
-        row_id = record_start(name)
+        row_id = record_start(name, db_path=db_path)
     except Exception:
         record_complete = None  # type: ignore[assignment]
         row_id = 0
 
-    t0 = time.perf_counter()
     try:
         from background.background_queue import enqueue_task, init_task_queue
         from infra.db_write_queue import sqlite_write_queue
@@ -202,13 +260,13 @@ def _run_enqueue_in_process(
             try:
                 conn = sqlite_write_queue.start_session(db_path)
                 try:
+                    init_task_queue(conn)
                     debounced, reason = _check_debounce_inproc(
                         conn, parsed.task_type, parsed.debounce_seconds
                     )
                     if debounced:
                         output = f"skipped: debounce ({reason})"
                         break
-                    init_task_queue(conn)
                     task_id = enqueue_task(
                         conn,
                         parsed.task_type,
@@ -236,7 +294,14 @@ def _run_enqueue_in_process(
         duration_ms = int((time.perf_counter() - t0) * 1000)
         if record_complete is not None:
             try:
-                record_complete(row_id, status="completed", duration_ms=duration_ms, error=None, output=output)
+                record_complete(
+                    row_id,
+                    status="completed",
+                    duration_ms=duration_ms,
+                    error=None,
+                    output=output,
+                    db_path=db_path,
+                )
             except Exception:
                 pass
         return {
@@ -250,10 +315,21 @@ def _run_enqueue_in_process(
         err = str(exc)
         if record_complete is not None:
             try:
-                record_complete(row_id, status="failed", duration_ms=duration_ms, error=err)
+                record_complete(
+                    row_id,
+                    status="failed",
+                    duration_ms=duration_ms,
+                    error=err,
+                    db_path=db_path,
+                )
             except Exception:
                 pass
-        return {"status": "failed", "error": err, "duration_ms": duration_ms}
+        return {
+            "status": "failed",
+            "returncode": 1,
+            "error": err,
+            "duration_ms": duration_ms,
+        }
 
 
 def _run_job(name: str, job: dict, dry_run: bool = False) -> dict:

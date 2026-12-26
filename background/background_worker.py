@@ -635,8 +635,8 @@ _ALLOWED_SCRIPT_FLAGS: dict[str, frozenset[str]] = {
     "cron/cron_embedding_recompute.py": _DEFAULT_ALLOWED_SCRIPT_FLAGS | {"--once"},
     "cron/cron_kg_backfill.py": _DEFAULT_ALLOWED_SCRIPT_FLAGS | {"--incremental"},
     "cron/cron_tier_migration.py": _DEFAULT_ALLOWED_SCRIPT_FLAGS | {"--once"},
-    "cron/cron_check_config_drift.py": _DEFAULT_ALLOWED_SCRIPT_FLAGS | {"--severity-floor", "--alert-stdout", "--enforce-scope", "--reload-policy", "--apply-tier-patches"},
-    "cron/cron_policy_hash_status.py": _DEFAULT_ALLOWED_SCRIPT_FLAGS | {"--alert-stdout", "--force-refresh"},
+    "cron/cron_check_config_drift.py": _DEFAULT_ALLOWED_SCRIPT_FLAGS | {"--severity-floor", "--alert-stdout", "--reload-policy", "--apply-tier-patches"},
+    "cron/cron_policy_hash_status.py": _DEFAULT_ALLOWED_SCRIPT_FLAGS | {"--alert-stdout"},
 }
 _FLAGS_WITH_VALUE: frozenset[str] = frozenset({"--limit", "--date", "--days", "--since", "--max-age-days", "--severity-floor"})
 _MAX_SCRIPT_ARGS = 64

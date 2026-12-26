@@ -100,6 +100,8 @@ def find_shortest_path(
     # 2. Iterative batched frontier BFS with shared visited/parent map.
     # Avoids unbounded recursive CTE expansion and string instr(visited) scans
     # while hitting idx_kg_edges_current (tenant_id, source_id) WHERE invalid_at IS NULL.
+    # Partial-index invariant: matches kg_search.py by filtering e.invalid_at IS NULL
+    # (legacy invalid_at = '' rows are excluded here, unlike traverse_graph / analytics).
     parent: Dict[int, tuple[int, str]] = {}
     visited: set[int] = {source_id}
     frontier: List[int] = [source_id]
@@ -216,10 +218,17 @@ def find_neighbors(
     # Iterative batched BFS with SQL split by direction so SQLite hits
     # idx_kg_edges_current (tenant_id, source_id) for 'out' and
     # idx_kg_edges_target (target_id) for 'in' instead of scanning all edges.
-    # Track prior_visited (depths < current) separately from visited so edges
-    # between two nodes at the same frontier depth are included at depth+1,
-    # matching the original per-path CTE semantics.
-    prior_visited: set[int] = set()
+    # Partial-index invariant: filters e.invalid_at IS NULL to match kg_search.py
+    # and hit idx_kg_edges_current (legacy invalid_at = '' rows are excluded here,
+    # unlike traverse_graph, graph_analytics, and graph_communities).
+    #
+    # Ancestor-dominator tracking (`dom[u]` = nodes present on every shortest path
+    # from start_id to u) replaces a blanket `prior_visited` filter:
+    # - Exact per-path CTE parity holds for max_depth <= 3, including same-depth
+    #   cross-edges and cross-branch edges (e.g. s->a, s->b, b->c, c->a).
+    # - For max_depth >= 4, this remains a layered BFS: each node is expanded
+    #   only at its shortest BFS layer (detour re-expansions are not traversed).
+    dom: Dict[int, set[int]] = {start_id: set()}
     visited: set[int] = {start_id}
     seen_edges: set[int] = set()
     frontier: List[int] = [start_id]
@@ -230,6 +239,7 @@ def find_neighbors(
     for depth in range(1, max_depth + 1):
         if not frontier:
             break
+        expand_next = depth < max_depth
         next_frontier: set[int] = set()
         for chunk in _chunked(frontier):
             placeholders = ",".join("?" for _ in chunk)
@@ -246,12 +256,18 @@ def find_neighbors(
                     [resolved_tenant, *chunk, resolved_tenant],
                 ).fetchall()
                 for edge_id, src_id, tgt_id, rel, weight in out_rows:
-                    if tgt_id in prior_visited or tgt_id == src_id or edge_id in seen_edges:
+                    src_dom = dom[src_id]
+                    if tgt_id in src_dom or tgt_id == src_id or edge_id in seen_edges:
                         continue
                     seen_edges.add(edge_id)
                     rows.append((edge_id, src_id, tgt_id, rel, weight, depth))
-                    if tgt_id not in visited:
+                    if expand_next and tgt_id not in visited:
                         next_frontier.add(tgt_id)
+                        cand_dom = src_dom | {src_id}
+                        if tgt_id in dom:
+                            dom[tgt_id] &= cand_dom
+                        else:
+                            dom[tgt_id] = cand_dom
             if do_in:
                 in_rows = conn.execute(
                     f"""
@@ -265,13 +281,18 @@ def find_neighbors(
                     [resolved_tenant, *chunk, resolved_tenant],
                 ).fetchall()
                 for edge_id, src_id, tgt_id, rel, weight in in_rows:
-                    if src_id in prior_visited or src_id == tgt_id or edge_id in seen_edges:
+                    tgt_dom = dom[tgt_id]
+                    if src_id in tgt_dom or src_id == tgt_id or edge_id in seen_edges:
                         continue
                     seen_edges.add(edge_id)
                     rows.append((edge_id, src_id, tgt_id, rel, weight, depth))
-                    if src_id not in visited:
+                    if expand_next and src_id not in visited:
                         next_frontier.add(src_id)
-        prior_visited.update(frontier)
+                        cand_dom = tgt_dom | {tgt_id}
+                        if src_id in dom:
+                            dom[src_id] &= cand_dom
+                        else:
+                            dom[src_id] = cand_dom
         visited.update(next_frontier)
         frontier = list(next_frontier)
 

@@ -34,7 +34,7 @@ def compute_pagerank(
         Dict of {entity_id: pagerank_score}.
     """
     # 1. Fetch all entity IDs
-    nodes = [r[0] for r in conn.execute("SELECT id FROM kg_entities").fetchall()]
+    nodes = [r[0] for r in conn.execute("SELECT id FROM kg_entities ORDER BY id").fetchall()]
     N = len(nodes)
     if N == 0:
         return {}
@@ -141,7 +141,8 @@ def compute_betweenness(
     Args:
         conn: Open database connection.
         normalized: If True, normalize scores by (N-1)*(N-2) for undirected
-            graphs so the maximum possible score is 1.0.
+            graphs so the maximum possible score is 1.0 (sampled estimates are
+            clamped to 1.0).
         max_pivots: Maximum number of BFS pivot sources when ``N > pivot_threshold``.
             ``None`` disables sampling and runs exact Brandes.
         pivot_threshold: Node count above which k-pivot sampling activates.
@@ -150,7 +151,7 @@ def compute_betweenness(
     Returns:
         Dict of {entity_id: betweenness_score}.
     """
-    nodes = [r[0] for r in conn.execute("SELECT id FROM kg_entities").fetchall()]
+    nodes = [r[0] for r in conn.execute("SELECT id FROM kg_entities ORDER BY id").fetchall()]
     N = len(nodes)
     if N == 0:
         return {}
@@ -227,7 +228,8 @@ def compute_betweenness(
     if normalized and N > 2:
         divisor = float(max((N - 1) * (N - 2), 1))
         for i in range(N):
-            betweenness[i] /= divisor
+            score = betweenness[i] / divisor
+            betweenness[i] = min(score, 1.0) if use_sampling else score
 
     return {nodes[i]: betweenness[i] for i in range(N)}
 

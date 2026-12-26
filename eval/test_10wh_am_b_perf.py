@@ -330,3 +330,221 @@ def test_promote_drafts_has_kg_or_backlinks_uses_parent_id() -> None:
     assert _has_kg_or_backlinks(conn, "note-1") is True
     assert _has_kg_or_backlinks(conn, "note-missing") is False
     conn.close()
+
+
+def test_find_neighbors_depth3_cross_branch_and_back_edge_filtering() -> None:
+    conn = _make_kg_conn()
+    s = _add_entity(conn, "s")
+    a = _add_entity(conn, "a")
+    b = _add_entity(conn, "b")
+    c = _add_entity(conn, "c")
+    _add_edge(conn, s, a, "r_sa")
+    _add_edge(conn, s, b, "r_sb")
+    _add_edge(conn, b, c, "r_bc")
+    _add_edge(conn, c, a, "r_ca")  # cross-branch edge: a is NOT on path s->b->c
+    _add_edge(conn, c, b, "r_cb")  # true ancestor back-edge: b IS on every path s->b->c
+    _add_edge(conn, c, s, "r_cs")  # start back-edge: s IS on every path
+    conn.commit()
+
+    res = find_neighbors(conn, "s", direction="out", max_depth=3)
+    triples = {(r["source"]["name"], r["target"]["name"], r["relation"]) for r in res}
+    assert ("c", "a", "r_ca") in triples
+    assert ("c", "b", "r_cb") not in triples
+    assert ("c", "s", "r_cs") not in triples
+
+    # Alternate path s->a->c means neither a nor b dominates c; both c->a and c->b are valid.
+    _add_edge(conn, a, c, "r_ac")
+    conn.commit()
+    res2 = find_neighbors(conn, "s", direction="out", max_depth=3)
+    triples2 = {(r["source"]["name"], r["target"]["name"], r["relation"]) for r in res2}
+    assert ("c", "a", "r_ca") in triples2
+    assert ("c", "b", "r_cb") in triples2
+    assert ("c", "s", "r_cs") not in triples2
+    conn.close()
+
+
+def test_betweenness_order_by_id_and_sampled_clamp() -> None:
+    # Star graph with N=501, center at id=1; sampling may exclude center and scale by N/k.
+    conn = _make_kg_conn()
+    center = _add_entity(conn, "center")
+    for i in range(500):
+        leaf = _add_entity(conn, f"leaf_{i}")
+        _add_edge(conn, center, leaf)
+    conn.commit()
+
+    # Check ORDER BY id is present by comparing against shuffled row insertion order
+    # (explicitly verify normalized sampled scores are clamped <= 1.0).
+    for seed in range(5):
+        bw = compute_betweenness(conn, normalized=True, max_pivots=200, pivot_threshold=500, seed=seed)
+        assert bw[center] <= 1.0
+        assert all(0.0 <= v <= 1.0 for v in bw.values())
+
+    # Insert same edges/nodes in reverse ID order and verify identical scores for same seed
+    # by testing ORDER BY id contract directly via a tracing wrapper.
+    seen_sql: list[str] = []
+
+    class _TracingConn:
+        def execute(self, sql, params=()):
+            seen_sql.append(sql)
+            return conn.execute(sql, params)
+
+    compute_betweenness(_TracingConn(), normalized=True, max_pivots=200, pivot_threshold=500, seed=42)
+    assert any("SELECT id FROM kg_entities ORDER BY id" in s for s in seen_sql)
+    conn.close()
+
+
+def test_semantic_clusters_zero_norm_eps_ge_1_and_identical_eps_0() -> None:
+    # Case 1: eps >= 1.0 with zero-norm vector must NOT promote an isolated non-zero vector.
+    vecs = [
+        np.array([1.0, 0.0, 0.0], dtype=np.float32),
+        np.array([0.0, 0.0, 0.0], dtype=np.float32),
+    ]
+    res = _cluster_embeddings(["nz", "z"], [v.tobytes() for v in vecs], eps=1.0, min_samples=2)
+    assert res == {}
+
+    # Case 2: eps == 0.0 with [1, 1, 1] float32 vectors (dot rounds < 1.0 in float32).
+    ones_a = np.array([1.0, 1.0, 1.0], dtype=np.float32)
+    ones_b = np.array([1.0, 1.0, 1.0], dtype=np.float32)
+    twos = np.array([2.0, 2.0, 2.0], dtype=np.float32)
+    ortho = np.array([1.0, -1.0, 0.0], dtype=np.float32)
+    mids = ["a", "b", "c", "d"]
+    blobs = [v.tobytes() for v in (ones_a, ones_b, twos, ortho)]
+    res_eq = _cluster_embeddings(mids, blobs, eps=0.0, min_samples=2)
+    assert res_eq["a"] == res_eq["b"] == res_eq["c"]
+    assert "d" not in res_eq
+
+    # Case 3: eps == 0.0, min_samples=1 keeps self as core even for unique vector.
+    res_self = _cluster_embeddings(["only"], [ones_a.tobytes()], eps=0.0, min_samples=1)
+    assert res_self == {"only": "c-0"}
+
+
+def test_scheduler_inproc_db_isolation_early_errors_debounce_env_and_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    target_db = tmp_path / "target.db"
+    other_db = tmp_path / "other.db"
+    for p in (target_db, other_db):
+        c = sqlite3.connect(str(p))
+        run_migrations(c)
+        c.commit()
+        c.close()
+
+    # 1. --db-path isolates cron_runs to target_db, NOT env MEMORY_DB_PATH (other_db).
+    with patch.dict(os.environ, {"MEMORY_DB_PATH": str(other_db), "MEMORY_CRON_IN_PROCESS_ENQUEUE": "1"}):
+        res = scheduler._run_enqueue_in_process(
+            "iso_job",
+            ["--task-type", "cron_health_check", "--db-path", str(target_db), "--debounce-seconds", "60"],
+            {},
+        )
+    assert res is not None and res["status"] == "completed" and res["returncode"] == 0
+    c_target = sqlite3.connect(str(target_db))
+    target_runs = c_target.execute("SELECT job_name, status, duration_ms FROM cron_runs").fetchall()
+    c_target.close()
+    assert len(target_runs) == 1
+    assert target_runs[0][0] == "iso_job"
+    assert target_runs[0][1] == "completed"
+    assert target_runs[0][2] is not None
+
+    c_other = sqlite3.connect(str(other_db))
+    has_runs_tbl = c_other.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='cron_runs'"
+    ).fetchone()
+    if has_runs_tbl:
+        assert c_other.execute("SELECT COUNT(*) FROM cron_runs").fetchone()[0] == 0
+    c_other.close()
+
+    # 2. Early validation failure (invalid JSON) is recorded in target_db cron_runs with duration_ms.
+    with patch.dict(os.environ, {"MEMORY_DB_PATH": str(target_db), "MEMORY_CRON_IN_PROCESS_ENQUEUE": "1"}):
+        bad = scheduler._run_enqueue_in_process(
+            "bad_json_job",
+            ["--task-type", "cron_health_check", "--payload", "{not-json"],
+            {},
+        )
+    assert bad is not None and bad["status"] == "failed" and bad["returncode"] == 1
+    assert isinstance(bad["duration_ms"], int)
+    c_target = sqlite3.connect(str(target_db))
+    bad_row = c_target.execute(
+        "SELECT status, duration_ms, error FROM cron_runs WHERE job_name = 'bad_json_job'"
+    ).fetchone()
+    c_target.close()
+    assert bad_row is not None and bad_row[0] == "failed" and bad_row[1] is not None
+    assert "invalid JSON payload" in bad_row[2]
+
+    # 3. Missing DB returns returncode=1 and duration_ms without creating file.
+    missing_db = tmp_path / "does_not_exist.db"
+    miss = scheduler._run_enqueue_in_process(
+        "missing_db_job",
+        ["--task-type", "cron_health_check", "--db-path", str(missing_db)],
+        {},
+    )
+    assert miss is not None and miss["status"] == "failed" and miss["returncode"] == 1
+    assert isinstance(miss["duration_ms"], int)
+    assert not missing_db.exists()
+
+    # 4. env_extra with unhandled tenant/timeout keys falls back (returns None).
+    for key in ("MEMORY_CRON_TENANT_ID", "MEMORY_TENANT_ID", "MEMORY_WRITE_QUEUE_SESSION_TIMEOUT"):
+        assert (
+            scheduler._run_enqueue_in_process(
+                "fallback_job",
+                ["--task-type", "cron_health_check", "--db-path", str(target_db)],
+                {key: "val"},
+            )
+            is None
+        )
+
+    # 5. Relative --db-path and --payload @path resolve against REPO_ROOT even from another cwd.
+    rel_dir = tmp_path / "rel_root"
+    rel_dir.mkdir()
+    rel_db = rel_dir / "rel.db"
+    c = sqlite3.connect(str(rel_db))
+    run_migrations(c)
+    c.commit()
+    c.close()
+    payload_file = rel_dir / "payload.json"
+    payload_file.write_text('{"from_file": true}')
+    other_cwd = tmp_path / "other_cwd"
+    other_cwd.mkdir()
+    monkeypatch.chdir(other_cwd)
+    with patch.object(scheduler, "REPO_ROOT", rel_dir):
+        rel_res = scheduler._run_enqueue_in_process(
+            "rel_job",
+            [
+                "--task-type", "cron_health_check",
+                "--db-path", "rel.db",
+                "--payload", "@payload.json",
+                "--max-queue-size", "0",
+            ],
+            {},
+        )
+    assert rel_res is not None and rel_res["status"] == "completed"
+    c = sqlite3.connect(str(rel_db))
+    prow = c.execute("SELECT payload FROM task_queue").fetchone()
+    c.close()
+    assert prow is not None and json.loads(prow[0]) == {"from_file": True}
+
+    # 6. Unknown CLI arg returns None silently (no stderr usage spew).
+    capsys.readouterr()
+    assert (
+        scheduler._run_enqueue_in_process(
+            "unknown_flag_job",
+            ["--task-type", "cron_health_check", "--bogus-flag"],
+            {},
+        )
+        is None
+    )
+    assert capsys.readouterr().err == ""
+
+    # 7. Exception path returns returncode=1 and records failure in target_db.
+    with patch("background.background_queue.enqueue_task", side_effect=RuntimeError("boom")):
+        exc_res = scheduler._run_enqueue_in_process(
+            "exc_job",
+            ["--task-type", "cron_health_check", "--db-path", str(target_db)],
+            {},
+        )
+    assert exc_res is not None and exc_res["status"] == "failed" and exc_res["returncode"] == 1
+    assert "boom" in exc_res["error"]
+
+
+def test_allowed_script_flags_trimmed_least_privilege() -> None:
+    assert "--enforce-scope" not in _ALLOWED_SCRIPT_FLAGS["cron/cron_check_config_drift.py"]
+    assert "--force-refresh" not in _ALLOWED_SCRIPT_FLAGS["cron/cron_policy_hash_status.py"]
