@@ -67,8 +67,9 @@ import json
 import logging
 import time
 from dataclasses import dataclass
-from typing import Any, Iterable, Optional
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, Iterable, Optional
+
+from .kg_schema import _UNSET, DbKey, _resolve_db_key, _SchemaInitGuard, _UnsetType
 
 if TYPE_CHECKING:
     from infra.db import AnyConnection
@@ -589,8 +590,9 @@ CREATE INDEX IF NOT EXISTS idx_kg_edge_crdt_append_applied ON kg_edge_crdt_appen
 """
 
 
-def _ensure_kg_crdt_tenant_columns(conn: AnyConnection) -> None:
+def _ensure_kg_crdt_tenant_columns(conn: AnyConnection) -> bool:
     """Verify CRDT columns exist and ensure the ``applied`` index (schema via migrations)."""
+    ok = True
     for table in ("kg_entity_crdt", "kg_edge_crdt"):
         try:
             cols = {
@@ -612,42 +614,234 @@ def _ensure_kg_crdt_tenant_columns(conn: AnyConnection) -> None:
                     f"CREATE INDEX IF NOT EXISTS idx_{table}_applied ON {table}(applied)"
                 )
         except Exception as e:  # pragma: no cover - defensive
+            ok = False
             logger.warning("_ensure_kg_crdt_tenant_columns: %s.%s: %s", table, e, type(conn).__name__)
+    return ok
 
 
-def ensure_kg_crdt_schema(conn: AnyConnection) -> None:
+_KG_CRDT_SCHEMA_STATEMENTS: tuple[str, ...] = (
+    """
+    CREATE TABLE IF NOT EXISTS kg_entity_crdt (
+        op_id          INTEGER PRIMARY KEY AUTOINCREMENT,
+        entity_id      INTEGER NOT NULL,
+        agent_id       TEXT NOT NULL,
+        op             TEXT NOT NULL CHECK (op IN ('add', 'remove')),
+        version_vector TEXT NOT NULL,
+        name           TEXT,
+        entity_type    TEXT,
+        description    TEXT,
+        fingerprint    TEXT,
+        timestamp      REAL NOT NULL,
+        applied        INTEGER DEFAULT 0,
+        tenant_id      TEXT DEFAULT 'default'
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_kg_entity_crdt_entity ON kg_entity_crdt(entity_id)",
+    "CREATE INDEX IF NOT EXISTS idx_kg_entity_crdt_agent ON kg_entity_crdt(agent_id)",
+    "CREATE INDEX IF NOT EXISTS idx_kg_entity_crdt_ts ON kg_entity_crdt(timestamp)",
+    "CREATE INDEX IF NOT EXISTS idx_kg_entity_crdt_tenant ON kg_entity_crdt(tenant_id)",
+    """
+    CREATE TABLE IF NOT EXISTS kg_edge_crdt (
+        op_id          INTEGER PRIMARY KEY AUTOINCREMENT,
+        edge_id        INTEGER NOT NULL,
+        source_id      INTEGER NOT NULL,
+        target_id      INTEGER NOT NULL,
+        relation       TEXT NOT NULL,
+        weight         REAL NOT NULL DEFAULT 1.0,
+        valid_at       TEXT,
+        agent_id       TEXT NOT NULL,
+        version_vector TEXT NOT NULL,
+        timestamp      REAL NOT NULL,
+        applied        INTEGER DEFAULT 0,
+        tenant_id      TEXT DEFAULT 'default'
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_kg_edge_crdt_edge ON kg_edge_crdt(edge_id)",
+    "CREATE INDEX IF NOT EXISTS idx_kg_edge_crdt_agent ON kg_edge_crdt(agent_id)",
+    "CREATE INDEX IF NOT EXISTS idx_kg_edge_crdt_ts ON kg_edge_crdt(timestamp)",
+    "CREATE INDEX IF NOT EXISTS idx_kg_edge_crdt_tenant ON kg_edge_crdt(tenant_id)",
+    """
+    CREATE TABLE IF NOT EXISTS kg_entity_crdt_append (
+        op_id          INTEGER PRIMARY KEY AUTOINCREMENT,
+        entity_id      INTEGER NOT NULL,
+        agent_id       TEXT NOT NULL,
+        op             TEXT NOT NULL CHECK (op IN ('add', 'remove')),
+        version_vector TEXT NOT NULL,
+        name           TEXT,
+        entity_type    TEXT,
+        description    TEXT,
+        fingerprint    TEXT,
+        timestamp      REAL NOT NULL,
+        applied        INTEGER DEFAULT 0,
+        tenant_id      TEXT DEFAULT 'default'
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_kg_entity_crdt_append_entity ON kg_entity_crdt_append(entity_id)",
+    "CREATE INDEX IF NOT EXISTS idx_kg_entity_crdt_append_agent ON kg_entity_crdt_append(agent_id)",
+    "CREATE INDEX IF NOT EXISTS idx_kg_entity_crdt_append_ts ON kg_entity_crdt_append(timestamp)",
+    "CREATE INDEX IF NOT EXISTS idx_kg_entity_crdt_append_applied ON kg_entity_crdt_append(applied)",
+    """
+    CREATE TABLE IF NOT EXISTS kg_edge_crdt_append (
+        op_id          INTEGER PRIMARY KEY AUTOINCREMENT,
+        edge_id        INTEGER NOT NULL,
+        source_id      INTEGER NOT NULL,
+        target_id      INTEGER NOT NULL,
+        relation       TEXT NOT NULL,
+        weight         REAL NOT NULL DEFAULT 1.0,
+        valid_at       TEXT,
+        agent_id       TEXT NOT NULL,
+        version_vector TEXT NOT NULL,
+        timestamp      REAL NOT NULL,
+        applied        INTEGER DEFAULT 0,
+        tenant_id      TEXT DEFAULT 'default'
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_kg_edge_crdt_append_edge ON kg_edge_crdt_append(edge_id)",
+    "CREATE INDEX IF NOT EXISTS idx_kg_edge_crdt_append_agent ON kg_edge_crdt_append(agent_id)",
+    "CREATE INDEX IF NOT EXISTS idx_kg_edge_crdt_append_ts ON kg_edge_crdt_append(timestamp)",
+    "CREATE INDEX IF NOT EXISTS idx_kg_edge_crdt_append_applied ON kg_edge_crdt_append(applied)",
+)
+
+_KG_ENTITY_REDIRECT_SCHEMA_STATEMENTS: tuple[str, ...] = (
+    """
+    CREATE TABLE IF NOT EXISTS kg_entity_redirect (
+        loser_id    INTEGER NOT NULL,
+        winner_id   INTEGER NOT NULL,
+        reason      TEXT    DEFAULT 'collision',
+        created_at  TEXT    DEFAULT (datetime('now')),
+        tenant_id   TEXT    DEFAULT '',
+        PRIMARY KEY (loser_id, winner_id)
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_kg_entity_redirect_winner
+        ON kg_entity_redirect(winner_id)
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_kg_entity_redirect_tenant
+        ON kg_entity_redirect(tenant_id)
+    """,
+)
+
+_KG_CRDT_SCHEMA_GUARD = _SchemaInitGuard(
+    (
+        "kg_entity_crdt",
+        "idx_kg_entity_crdt_entity",
+        "idx_kg_entity_crdt_agent",
+        "idx_kg_entity_crdt_ts",
+        "idx_kg_entity_crdt_tenant",
+        "kg_edge_crdt",
+        "idx_kg_edge_crdt_edge",
+        "idx_kg_edge_crdt_agent",
+        "idx_kg_edge_crdt_ts",
+        "idx_kg_edge_crdt_tenant",
+        "kg_entity_crdt_append",
+        "idx_kg_entity_crdt_append_entity",
+        "idx_kg_entity_crdt_append_agent",
+        "idx_kg_entity_crdt_append_ts",
+        "idx_kg_entity_crdt_append_applied",
+        "kg_edge_crdt_append",
+        "idx_kg_edge_crdt_append_edge",
+        "idx_kg_edge_crdt_append_agent",
+        "idx_kg_edge_crdt_append_ts",
+        "idx_kg_edge_crdt_append_applied",
+    )
+)
+
+_KG_ENTITY_REDIRECT_SCHEMA_GUARD = _SchemaInitGuard(
+    (
+        "kg_entity_redirect",
+        "idx_kg_entity_redirect_winner",
+        "idx_kg_entity_redirect_tenant",
+    )
+)
+
+
+def clear_kg_crdt_schema_cache() -> None:
+    """Clear the initialized-DB guard caches for KG CRDT and entity-redirect schemas."""
+    _KG_CRDT_SCHEMA_GUARD.clear()
+    _KG_ENTITY_REDIRECT_SCHEMA_GUARD.clear()
+
+
+def clear_kg_entity_redirect_schema_cache() -> None:
+    """Clear the initialized-DB guard cache for ``ensure_kg_entity_redirect_schema``."""
+    _KG_ENTITY_REDIRECT_SCHEMA_GUARD.clear()
+
+
+def _init_kg_crdt_schema_unlocked(
+    conn: AnyConnection,
+    *,
+    in_outer: bool = False,
+) -> bool:
+    for stmt in _KG_CRDT_SCHEMA_STATEMENTS:
+        conn.execute(stmt)
+    ok = _ensure_kg_crdt_tenant_columns(conn)
+    if not in_outer and bool(getattr(conn, "in_transaction", False)):
+        conn.commit()
+    return ok
+
+
+def _init_kg_entity_redirect_schema_unlocked(
+    conn: AnyConnection,
+    *,
+    in_outer: bool = False,
+) -> bool:
+    for stmt in _KG_ENTITY_REDIRECT_SCHEMA_STATEMENTS:
+        conn.execute(stmt)
+    if not in_outer and bool(getattr(conn, "in_transaction", False)):
+        conn.commit()
+    return True
+
+
+def ensure_kg_crdt_schema(
+    conn: AnyConnection,
+    *,
+    _db_key: DbKey | None | _UnsetType = _UNSET,
+) -> None:
     """Create the CRDT tables if they don't exist.
 
-    Idempotent — safe to call on every connection open.
+    Idempotent — guarded per ``(resolved_db_path, st_dev, st_ino, schema_version)``
+    and uses individual ``execute()`` calls without ``executescript()`` or
+    implicit outer commits so active transactions/sagas stay atomic.
     """
-    conn.executescript(_KG_CRDT_SCHEMA_SQL)
-    _ensure_kg_crdt_tenant_columns(conn)
-    ensure_kg_entity_redirect_schema(conn)
-    conn.commit()
+    in_outer = bool(getattr(conn, "in_transaction", False))
+    key: DbKey | None = (
+        _resolve_db_key(conn) if isinstance(_db_key, _UnsetType) else _db_key
+    )
+    _KG_CRDT_SCHEMA_GUARD.run(
+        conn,
+        lambda c: _init_kg_crdt_schema_unlocked(c, in_outer=in_outer),
+        db_key=key,
+        in_outer=in_outer,
+    )
+    ensure_kg_entity_redirect_schema(conn, _db_key=key, _in_outer=in_outer)
 
 
-def ensure_kg_entity_redirect_schema(conn: AnyConnection) -> None:
+def ensure_kg_entity_redirect_schema(
+    conn: AnyConnection,
+    *,
+    _db_key: DbKey | None | _UnsetType = _UNSET,
+    _in_outer: bool | None = None,
+) -> None:
     """Create the durable entity redirect map table if it doesn't exist.
 
     Sprint 2.4: persists loser_id -> winner_id mappings so that
     name/fingerprint collisions resolved during projection remain
-    resolvable across sessions.  Idempotent.
+    resolvable across sessions.  Idempotent and guarded per DB dev/inode/version.
     """
-    conn.executescript(
-        """
-        CREATE TABLE IF NOT EXISTS kg_entity_redirect (
-            loser_id    INTEGER NOT NULL,
-            winner_id   INTEGER NOT NULL,
-            reason      TEXT    DEFAULT 'collision',
-            created_at  TEXT    DEFAULT (datetime('now')),
-            tenant_id   TEXT    DEFAULT '',
-            PRIMARY KEY (loser_id, winner_id)
-        );
-        CREATE INDEX IF NOT EXISTS idx_kg_entity_redirect_winner
-            ON kg_entity_redirect(winner_id);
-        CREATE INDEX IF NOT EXISTS idx_kg_entity_redirect_tenant
-            ON kg_entity_redirect(tenant_id);
-        """
+    in_outer = (
+        bool(getattr(conn, "in_transaction", False))
+        if _in_outer is None
+        else _in_outer
+    )
+    key: DbKey | None = (
+        _resolve_db_key(conn) if isinstance(_db_key, _UnsetType) else _db_key
+    )
+    _KG_ENTITY_REDIRECT_SCHEMA_GUARD.run(
+        conn,
+        lambda c: _init_kg_entity_redirect_schema_unlocked(c, in_outer=in_outer),
+        db_key=key,
+        in_outer=in_outer,
     )
 
 
