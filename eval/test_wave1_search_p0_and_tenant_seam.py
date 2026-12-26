@@ -29,8 +29,6 @@ import sqlite3
 from pathlib import Path
 from unittest import mock
 
-import pytest
-
 from search.phases._db_utils import _fetch_rows_by_ids, _tenant_where_clause
 from search.phases.fusion import _hybrid_fusion, _search_chunks_enhanced
 from search.phases.kg_traversal import (

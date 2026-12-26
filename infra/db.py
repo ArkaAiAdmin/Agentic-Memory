@@ -1234,8 +1234,8 @@ class _ConnectionPool:
                         rconn.execute(f"PRAGMA cache_size={int(new_cache)}")
                     except sqlite3.Error:
                         pass
-        for conn in evicted:
-            self._optimize_and_close(conn, "configure_for_role shrink")
+        for evicted_conn in evicted:
+            self._optimize_and_close(evicted_conn, "configure_for_role shrink")
         for rconn in ro_evicted:
             try:
                 rconn.close()
@@ -1947,8 +1947,8 @@ def open_db(
                 run_schema_setup(raw_conn)
                 if not _is_journal_db_path(path):
                     _setup_tenant_view(raw_conn, tenant_id or "default")
-                writer = _PooledWriterConnection(raw_conn, None)
-                yield writer  # type: ignore[misc]
+                mem_writer = _PooledWriterConnection(raw_conn, None)
+                yield mem_writer  # type: ignore[misc]
             except BaseException:
                 try:
                     if raw_conn.in_transaction:
@@ -1974,7 +1974,7 @@ def open_db(
 
             with db_path_flock(path):
                 raw_conn = sqlite3.connect(str(path), timeout=timeout, check_same_thread=False)
-                writer: Optional[_PooledWriterConnection] = None
+                unpooled_writer: Optional[_PooledWriterConnection] = None
                 try:
                     _apply_writer_pragmas(raw_conn, timeout, str(path))
                     if row_factory is not None:
@@ -1988,25 +1988,25 @@ def open_db(
                     _maybe_run_saga_recovery(raw_conn, path)
                     if not _is_journal_db_path(path):
                         _setup_tenant_view(raw_conn, tenant_id or "default")
-                    writer = _PooledWriterConnection(raw_conn, path, outer_flock_held=True)
-                    yield writer  # type: ignore[misc]
+                    unpooled_writer = _PooledWriterConnection(raw_conn, path, outer_flock_held=True)
+                    yield unpooled_writer  # type: ignore[misc]
                 except BaseException:
-                    if writer is not None:
+                    if unpooled_writer is not None:
                         try:
-                            writer.rollback()
+                            unpooled_writer.rollback()
                         except Exception:
                             pass
                     raise
                 else:
-                    if writer is not None:
+                    if unpooled_writer is not None:
                         try:
-                            writer.commit()
+                            unpooled_writer.commit()
                         except Exception:
                             pass
                 finally:
-                    if writer is not None:
-                        writer._release_txn_flock()
-                        writer._closed = True
+                    if unpooled_writer is not None:
+                        unpooled_writer._release_txn_flock()
+                        unpooled_writer._closed = True
                     try:
                         if raw_conn.in_transaction:
                             raw_conn.rollback()

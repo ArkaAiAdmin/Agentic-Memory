@@ -431,6 +431,9 @@ exclude = [
     "\\.venv/.*",
 ]
 
+[tool.ruff]
+extend-exclude = ["eval/longmemeval_v2"]
+
 [tool.ruff.lint]
 select = ["E722", "F821", "F401", "F841", "B006"]
 

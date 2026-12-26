@@ -944,8 +944,8 @@ def _apply_weak_ce_rerank(
     if model is not None:
         try:
             pairs, counts = _build_content_chunk_pairs(query, docs)
-            raw = model.predict(
-                pairs, show_progress_bar=False, batch_size=_resolve_ce_micro_batch()
+            raw = _ce_chunk_predict(
+                model, pairs, show_progress_bar=False, batch_size=_resolve_ce_micro_batch()
             )
             maxes, _ = _max_over_chunk_scores(raw, counts)
             ce_scores = [float(x) for x in maxes]
@@ -1100,8 +1100,8 @@ def _apply_combined_ce_rerank(
         weak_contents = [(scored_results[i][1] or "") for i in range(weak_k)]
         weak_pairs, weak_counts = _build_content_chunk_pairs(query, weak_contents)
         try:
-            raw_w = model_w.predict(
-                weak_pairs, show_progress_bar=False, batch_size=_resolve_ce_micro_batch()
+            raw_w = _ce_chunk_predict(
+                model_w, weak_pairs, show_progress_bar=False, batch_size=_resolve_ce_micro_batch()
             )
             weak_maxes, _ = _max_over_chunk_scores(raw_w, weak_counts)
             ce_norm_w = [max(0.0, min(1.0, (max(-20.0, min(20.0, x)) + 20.0) / 40.0)) for x in weak_maxes]

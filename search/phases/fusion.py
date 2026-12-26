@@ -181,7 +181,7 @@ def _hybrid_fusion(
     keeps the return type a flat result list (as callers/tests expect).
     """
     try:
-        from infra._lazy_imports import get_config, get_embedding_search
+        from infra._lazy_imports import get_embedding_search
         from search.budget_aware import compute_adaptive_overfetch
 
         _es = get_embedding_search()

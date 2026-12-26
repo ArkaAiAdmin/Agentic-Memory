@@ -37,7 +37,7 @@ import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 
 DEFAULT_USEARCH_DTYPE = "f16"
 _SIDECAR_DIR_NAME = ".usearch_cache"

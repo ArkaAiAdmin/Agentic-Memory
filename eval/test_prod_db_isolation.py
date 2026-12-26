@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import sqlite3
 import sys
-import unittest
 from importlib import import_module
 from pathlib import Path
 from unittest import mock

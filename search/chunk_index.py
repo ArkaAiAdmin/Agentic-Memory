@@ -395,19 +395,19 @@ def _qw5_index_chunks_for(db, parent_id: str, content: str, tenant_id: str = "de
         db.execute("DELETE FROM memory_chunks WHERE parent_id = ?", (parent_id,))
 
     chunks = _qw5_chunk_content(content)
-    for idx, (s, e, text) in enumerate(chunks):
+    for idx, (s, end, text) in enumerate(chunks):
         if chunks_has_tenant:
             db.execute(
                 "INSERT INTO memory_chunks "
                 "(parent_id, chunk_idx, start_offset, end_offset, content, tenant_id) "
                 "VALUES (?,?,?,?,?,?)",
-                (parent_id, idx, s, e, text, eff_tenant),
+                (parent_id, idx, s, end, text, eff_tenant),
             )
         else:
             db.execute(
                 "INSERT INTO memory_chunks "
                 "(parent_id, chunk_idx, start_offset, end_offset, content) "
                 "VALUES (?,?,?,?,?)",
-                (parent_id, idx, s, e, text),
+                (parent_id, idx, s, end, text),
             )
     return len(chunks)

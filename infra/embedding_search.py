@@ -1169,6 +1169,7 @@ class EmbeddingSearch:
                 except TypeError:
                     vecs = model.encode(texts)
 
+                rows: list[tuple[Any, ...]]
                 if has_tenant_col:
                     row_tenants: dict[str, str] = {}
                     if not explicit_non_default:

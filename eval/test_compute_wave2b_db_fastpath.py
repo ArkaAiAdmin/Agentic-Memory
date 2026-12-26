@@ -642,3 +642,80 @@ class TestWave2R1RemediationDb:
         finally:
             db_mod.connection_pool.configure_for_role("default")
             db_mod.connection_pool.clear(optimize=False)
+
+    def test_cold_start_concurrent_pool_get_no_flock_deadlock(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Regression for cold-start get_lock_manager() race causing self-deadlock on db_path_flock."""
+        from infra import db as db_mod
+        from infra import lock_manager as lm_mod
+
+        db_path = tmp_path / "qualification_regression.db"
+        monkeypatch.setenv("MEMORY_DB_PATH", str(db_path))
+        monkeypatch.setenv("MEMORY_HOME", str(tmp_path))
+
+        setup = sqlite3.connect(db_path)
+        try:
+            with setup:
+                setup.execute("PRAGMA journal_mode=WAL")
+                setup.execute(
+                    "CREATE TABLE qualification_writes "
+                    "(worker INTEGER, item INTEGER, PRIMARY KEY(worker, item))"
+                )
+        finally:
+            setup.close()
+
+        # Verify concurrent cold-start singleton initialization returns one instance.
+        lm_mod.clear_lock_manager_cache()
+        start_lm = threading.Barrier(8, timeout=10)
+
+        def _fetch_lm(_idx: int) -> int:
+            start_lm.wait()
+            return id(lm_mod.get_lock_manager())
+
+        with ThreadPoolExecutor(max_workers=8) as ex:
+            lm_ids = list(ex.map(_fetch_lm, range(8)))
+        assert len(set(lm_ids)) == 1, f"Expected single LockManager instance, got {lm_ids}"
+
+        # Mirror kernel-pool-qualification.py against a fresh cold lock manager.
+        lm_mod.clear_lock_manager_cache()
+        pool = db_mod._ConnectionPool(max_size=16)
+        barrier = threading.Barrier(8, timeout=15)
+
+        def _worker(num: int) -> int:
+            first = pool.get(str(db_path), timeout=15)
+            first_id = id(first)
+            try:
+                assert first.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+                assert first.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+                barrier.wait()
+            finally:
+                pool.put(first)
+            second = pool.get(str(db_path), timeout=15)
+            try:
+                assert id(second) == first_id
+                for item in range(10):
+                    second.execute(
+                        "INSERT INTO qualification_writes VALUES (?, ?)", (num, item)
+                    )
+                second.commit()
+                return first_id
+            finally:
+                pool.put(second)
+
+        try:
+            with ThreadPoolExecutor(max_workers=8) as ex:
+                conn_ids = list(ex.map(_worker, range(8)))
+            assert len(set(conn_ids)) == 8
+            assert pool.get_state()["active"] == 0
+            check = sqlite3.connect(db_path)
+            try:
+                assert (
+                    check.execute("SELECT COUNT(*) FROM qualification_writes").fetchone()[0]
+                    == 80
+                )
+            finally:
+                check.close()
+        finally:
+            pool.close_all()
+            lm_mod.clear_lock_manager_cache()
