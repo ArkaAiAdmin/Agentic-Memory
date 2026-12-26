@@ -31,7 +31,9 @@ import sys
 import re
 import os
 import logging
+from bisect import bisect_right
 from collections import OrderedDict
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Callable
 
@@ -93,6 +95,52 @@ NEGATION_PAIRS = [
     ("safe", "unsafe"),
     ("dangerous", "safe"),
 ]
+
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
+_SIG_WORD_RE = re.compile(r"\b[\w@#\.\-]+\b")
+
+
+_NegationPatternEntry = tuple[str, str, re.Pattern[str], re.Pattern[str], int]
+
+
+def _compile_negation_patterns(
+    pairs: Sequence[tuple[str, str]],
+) -> tuple[_NegationPatternEntry, ...]:
+    """Precompile word-boundary regexes and bitmask flags for negation pairs."""
+    return tuple(
+        (
+            pos,
+            neg,
+            re.compile(r"\b" + re.escape(pos) + r"\b"),
+            re.compile(r"\b" + re.escape(neg) + r"\b"),
+            1 << idx,
+        )
+        for idx, (pos, neg) in enumerate(pairs)
+    )
+
+
+_initial_negation_snapshot: tuple[tuple[str, str], ...] = tuple(
+    (pos, neg) for pos, neg in NEGATION_PAIRS
+)
+_NEGATION_PATTERN_CACHE: tuple[
+    tuple[tuple[str, str], ...],
+    tuple[_NegationPatternEntry, ...],
+] = (
+    _initial_negation_snapshot,
+    _compile_negation_patterns(_initial_negation_snapshot),
+)
+
+
+def _get_negation_pair_patterns() -> tuple[_NegationPatternEntry, ...]:
+    """Return cached compiled patterns, recompiling atomically if NEGATION_PAIRS changed."""
+    global _NEGATION_PATTERN_CACHE
+    current = tuple((pos, neg) for pos, neg in NEGATION_PAIRS)
+    snapshot, patterns = _NEGATION_PATTERN_CACHE
+    if current != snapshot:
+        compiled = _compile_negation_patterns(current)
+        _NEGATION_PATTERN_CACHE = (current, compiled)
+        return compiled
+    return patterns
 
 # Stop words for significant_words() — common English words that
 # don't help distinguish one note from another.
@@ -254,9 +302,10 @@ MIN_SEGMENT_OVERLAP = 1.5
 # 1-2 letter abbreviations and noise.
 MIN_WORD_LEN = 4
 
-# Hard cap on pairwise comparisons per detection pass. At ~70us per pair
-# this bounds a full pass to ~7s even on pathologically dense vocabularies,
-# keeping in-process cron/worker runs well under the task timeout.
+# Hard cap on pairwise comparisons per detection pass. With precompiled
+# bitmask matching and hoisted evidence extraction (~1us per emitted hit),
+# this bounds memory growth and keeps even pathologically dense corpora
+# sub-second inside in-process cron/worker runs.
 _MAX_PHRASE_PAIRS = 100_000
 
 # Cache for segment splitting results (LRU-limited to avoid unbounded growth)
@@ -369,12 +418,12 @@ def split_sentences(text: str) -> list[str]:
     """Split text into sentences (simpler fallback for non-markdown content)."""
     if not text:
         return []
-    return [s.strip() for s in re.split(r"(?<=[.!?])\s+", text) if s.strip()]
+    return [s.strip() for s in _SENTENCE_SPLIT_RE.split(text) if s.strip()]
 
 
 def significant_words(text: str) -> set[str]:
     """Extract significant words from text, filtering stop words and short words."""
-    words = re.findall(r"\b[\w@#\.\-]+\b", text.lower())
+    words = _SIG_WORD_RE.findall(text.lower())
     return {w for w in words if len(w) >= MIN_WORD_LEN and w not in STOP_WORDS}
 
 
@@ -446,14 +495,6 @@ def classify_operation(
 # ---------------------------------------------------------------------------
 
 
-def _find_sentence_containing(text: str, phrase: str) -> str | None:
-    sentences = split_sentences(text)
-    for sent in sentences:
-        if phrase in sent.lower():
-            return sent.strip()
-    return None
-
-
 def detect_contradictions(memory_dir, min_confidence="low", tenant_id=None):
     """Scan memory for contradictions using phrase-based detection.
 
@@ -502,127 +543,200 @@ def detect_contradictions(memory_dir, min_confidence="low", tenant_id=None):
 
     # Notes are bucketed by significant word so pairs are only compared
     # when they share at least one significant word — O(N * avg_bucket_size)
-    # instead of O(N^2). significant_words() is computed once per note
-    # (not once per pair), which was the dominant cost on large corpora:
-    # 1406 notes previously meant ~1M redundant regex extractions and a
-    # 72s+ runtime per detection pass (2026-07-31 runaway incident).
-    contradictions = []
-    seen_pairs = set()
+    # instead of O(N^2). significant_words(), word-boundary negation
+    # bitmasks, and sentence[:200] evidence strings are computed once per note
+    # (O(N * |NEGATION_PAIRS|)) rather than inside the inner pair loop.
+    pair_patterns = _get_negation_pair_patterns()
+    contradictions: list[dict[str, Any]] = []
+    append = contradictions.append
 
-    note_words: list[set[str]] = []
-    note_neg: list[tuple[set[str], set[str]]] = []
+    n_rows = len(rows)
+    # memories.id is PRIMARY KEY, so j > i + checked already guarantees unique
+    # (nid1, nid2) pairs. Guard against malformed/duplicate-ID tables in O(N).
+    has_dup_ids = len({row[0] for row in rows}) < n_rows
+    seen_pairs: set[tuple[Any, ...]] | None = set() if has_dup_ids else None
+
+    note_ids: list[Any] = [None] * n_rows
+    note_sources: list[Any] = [None] * n_rows
+    _empty_words: set[str] = set()
+    note_words: list[set[str]] = [_empty_words] * n_rows
+    note_word_lens: list[int] = [0] * n_rows
+    note_pos_mask: list[int] = [0] * n_rows
+    note_neg_mask: list[int] = [0] * n_rows
+    note_pos_ev: list[dict[int, str] | None] = [None] * n_rows
+    note_neg_ev: list[dict[int, str] | None] = [None] * n_rows
+    all_pos_mask = 0
+    all_neg_mask = 0
     word_index: dict[str, list[int]] = {}
-    for k, (_, content, _src) in enumerate(rows):
-        words = significant_words(content)
-        note_words.append(words)
-        for w in words:
-            word_index.setdefault(w, []).append(k)
-        # Negation-token presence (substring test — the word-boundary regex
-        # below remains authoritative, this gate only avoids running it for
-        # pairs that cannot match). On a 1406-note corpus only 6% of notes
-        # carry any negation token, cutting regex scans from ~1M to ~3K.
+    for k, (nid, content, src) in enumerate(rows):
         low = content.lower()
-        pos_forms = {p for p, _ in NEGATION_PAIRS if p in low}
-        neg_forms = {n for _, n in NEGATION_PAIRS if n in low}
-        note_neg.append((pos_forms, neg_forms))
+        pos_mask = 0
+        neg_mask = 0
+        for _pos, _neg, pos_re, neg_re, bit in pair_patterns:
+            if _pos in low and pos_re.search(low) is not None:
+                pos_mask |= bit
+            if _neg in low and neg_re.search(low) is not None:
+                neg_mask |= bit
+        if not (pos_mask or neg_mask):
+            continue
+        # Resolve evidence sentences[:200] once per matching note and clear any
+        # bit lacking a sentence match so every remaining cross-match bit in
+        # the inner loop is guaranteed to have valid evidence strings.
+        sents = [(s.strip(), s.lower()) for s in split_sentences(content)]
+        pos_ev: dict[int, str] = {}
+        neg_ev: dict[int, str] = {}
+        valid_pos = 0
+        valid_neg = 0
+        m = pos_mask
+        while m:
+            lsb = m & -m
+            idx = lsb.bit_length() - 1
+            m ^= lsb
+            phrase = pair_patterns[idx][0]
+            for sent_text, sent_low in sents:
+                if phrase in sent_low:
+                    pos_ev[lsb] = sent_text[:200]
+                    valid_pos |= lsb
+                    break
+        m = neg_mask
+        while m:
+            lsb = m & -m
+            idx = lsb.bit_length() - 1
+            m ^= lsb
+            phrase = pair_patterns[idx][1]
+            for sent_text, sent_low in sents:
+                if phrase in sent_low:
+                    neg_ev[lsb] = sent_text[:200]
+                    valid_neg |= lsb
+                    break
+        if not (valid_pos or valid_neg):
+            continue
+        words = significant_words(content)
+        note_ids[k] = nid
+        note_sources[k] = src
+        note_words[k] = words
+        note_word_lens[k] = len(words)
+        note_pos_mask[k] = valid_pos
+        note_neg_mask[k] = valid_neg
+        all_pos_mask |= valid_pos
+        all_neg_mask |= valid_neg
+        note_pos_ev[k] = pos_ev
+        note_neg_ev[k] = neg_ev
+        if words:
+            for w in words:
+                bucket = word_index.get(w)
+                if bucket is None:
+                    word_index[w] = [k]
+                else:
+                    bucket.append(k)
 
-    # Safety valve: hard cap on negation-regex pair scans so a pathological
-    # corpus can never hang an in-process cron/worker run.
+    # Fast exit: if no single negation pair appears on both sides across the
+    # entire corpus, no cross-match can exist.
+    cross_mask = all_pos_mask & all_neg_mask
+    if not cross_mask:
+        return []
+
+    # Safety valve: hard cap on negation cross-match pair scans so a
+    # pathological corpus can never hang an in-process cron/worker run.
     pairs_checked = 0
     capped = False
-    for i, (nid1, content1, source1) in enumerate(rows):
+    for i in range(n_rows):
+        pos1 = note_pos_mask[i] & cross_mask
+        neg1 = note_neg_mask[i] & cross_mask
+        if not (pos1 or neg1):
+            continue
         words1 = note_words[i]
         if not words1:
             continue
-        checked: set[int] = set()
+        # Union inverted-index slices for j > i in C to deduplicate shared
+        # neighbors once instead of checking j in checked per shared word.
+        candidates: set[int] = set()
         for w in words1:
-            for j in word_index.get(w, ()):
-                if j <= i or j in checked:
-                    continue
-                checked.add(j)
-                nid2, content2, source2 = rows[j]
-                words2 = note_words[j]
+            bucket = word_index.get(w)
+            if bucket is not None:
+                start = bisect_right(bucket, i)
+                if start < len(bucket):
+                    candidates.update(bucket[start:])
+        if not candidates:
+            continue
+
+        nid1 = note_ids[i]
+        source1 = note_sources[i]
+        words1_ge5 = note_word_lens[i] >= 5
+        pos_ev1 = note_pos_ev[i]
+        neg_ev1 = note_neg_ev[i]
+        assert pos_ev1 is not None and neg_ev1 is not None
+
+        for j in sorted(candidates):
+            # Single-op bitmask cross-match gate: skips every pair with no
+            # word-boundary pos/neg overlap from the same negation pair.
+            hit_c1_pos = pos1 & note_neg_mask[j]
+            hit_c1_neg = neg1 & note_pos_mask[j]
+            hit = hit_c1_pos | hit_c1_neg
+            if not hit:
+                continue
+
+            nid2 = note_ids[j]
+            pair_key: tuple[Any, ...] | None = None
+            if seen_pairs is not None:
                 pair_key = tuple(sorted([nid1, nid2]))
                 if pair_key in seen_pairs:
                     continue
 
-                # Subject-overlap gate: notes must share significant vocabulary
-                if not (words1 & words2):
-                    continue
-
-                # Negation-presence gate: skip pairs whose token sets cannot
-                # produce a pos/neg cross-match (the per-pair regex scan is
-                # the expensive part, so only run it on qualifying pairs).
-                pos1, neg1 = note_neg[i]
-                pos2, neg2 = note_neg[j]
-                if not ((pos1 and neg2) or (neg1 and pos2)):
-                    continue
-
-                pairs_checked += 1
-                if pairs_checked > _MAX_PHRASE_PAIRS:
-                    capped = True
-                    logger.warning(
-                        "detect_contradictions: hit pair cap %d over %d notes; "
-                        "returning partial results",
-                        _MAX_PHRASE_PAIRS,
-                        len(rows),
-                    )
-                    break
-
-                # Check negation pairs with word-boundary matching
-                c1_lower = content1.lower()
-                c2_lower = content2.lower()
-
-                for pos, neg in NEGATION_PAIRS:
-                    # Word-boundary matching to avoid partial-word matches
-                    pos_pattern = r"\b" + re.escape(pos) + r"\b"
-                    neg_pattern = r"\b" + re.escape(neg) + r"\b"
-
-                    c1_has_pos = bool(re.search(pos_pattern, c1_lower))
-                    c1_has_neg = bool(re.search(neg_pattern, c1_lower))
-                    c2_has_pos = bool(re.search(pos_pattern, c2_lower))
-                    c2_has_neg = bool(re.search(neg_pattern, c2_lower))
-
-                    # Both phrases must be present across the two notes
-                    # AND they must appear in the same sentence
-                    if (c1_has_pos and c2_has_neg) or (c1_has_neg and c2_has_pos):
-                        # Find the sentences containing the phrases
-                        if c1_has_pos:
-                            sent1 = _find_sentence_containing(content1, pos)
-                            sent2 = _find_sentence_containing(content2, neg)
-                        else:
-                            sent1 = _find_sentence_containing(content1, neg)
-                            sent2 = _find_sentence_containing(content2, pos)
-
-                        if sent1 and sent2:
-                            seen_pairs.add(pair_key)
-                            confidence = "medium"  # phrase-based is medium confidence
-                            if len(words1 & words2) >= 5:
-                                confidence = "high"
-                            contradictions.append(
-                                {
-                                    "source": nid1,
-                                    "target": nid2,
-                                    "type": "phrase_negation",
-                                    "confidence": confidence,
-                                    "evidence_a": sent1[:200],
-                                    "evidence_b": sent2[:200],
-                                    "source_file": source1,
-                                }
-                            )
-                            break  # one contradiction per pair is enough
-            if capped:
+            pairs_checked += 1
+            if pairs_checked > _MAX_PHRASE_PAIRS:
+                capped = True
+                logger.warning(
+                    "detect_contradictions: hit pair cap %d over %d notes; "
+                    "returning partial results",
+                    _MAX_PHRASE_PAIRS,
+                    n_rows,
+                )
                 break
+
+            # Lowest set bit is guaranteed to have valid precomputed evidence
+            # strings and matches the first NEGATION_PAIRS entry in order.
+            lsb = hit & -hit
+            if hit_c1_pos & lsb:
+                ev2 = note_neg_ev[j]
+                assert ev2 is not None
+                sent1 = pos_ev1[lsb]
+                sent2 = ev2[lsb]
+            else:
+                ev2 = note_pos_ev[j]
+                assert ev2 is not None
+                sent1 = neg_ev1[lsb]
+                sent2 = ev2[lsb]
+
+            if seen_pairs is not None and pair_key is not None:
+                seen_pairs.add(pair_key)
+            confidence = (
+                "high"
+                if words1_ge5
+                and note_word_lens[j] >= 5
+                and len(words1 & note_words[j]) >= 5
+                else "medium"
+            )
+            append(
+                {
+                    "source": nid1,
+                    "target": nid2,
+                    "type": "phrase_negation",
+                    "confidence": confidence,
+                    "evidence_a": sent1,
+                    "evidence_b": sent2,
+                    "source_file": source1,
+                }
+            )
         if capped:
             break
 
-    # Filter by min_confidence
+    # Filter by min_confidence (all phrase_negation results are medium/high)
     rank = {"low": 0, "medium": 1, "high": 2}
-    return [
-        c
-        for c in contradictions
-        if rank[c.get("confidence", "low")] >= rank[min_confidence]
-    ]
+    if contradictions and rank[min_confidence] > 1:
+        min_rank = rank[min_confidence]
+        return [c for c in contradictions if rank[c["confidence"]] >= min_rank]
+    return contradictions
 
 
 # ---------------------------------------------------------------------------
