@@ -11,6 +11,7 @@ No external dependencies required.
 
 from __future__ import annotations
 
+from collections import deque
 import logging
 
 from infra.db import AnyConnection
@@ -62,11 +63,11 @@ def connected_components(
     for start in sorted(nodes):
         if start in visited:
             continue
-        queue = [start]
+        queue = deque([start])
         visited.add(start)
         members: list[int] = []
         while queue:
-            current = queue.pop(0)
+            current = queue.popleft()
             members.append(current)
             for neighbor in edges.get(current, ()):
                 if neighbor not in visited:
@@ -181,75 +182,68 @@ def _louvain_phase(
     community: dict[int, int],
     resolution: float,
 ) -> bool:
-    """Single Louvain greedy-optimization phase. Returns True if any node moved."""
+    """Single Louvain greedy-optimization phase using sparse adjacency lists and O(1) comm_tot.
+
+    Runs in O(V + E) per phase instead of O(V^2 * deg). Returns True if any node moved.
+    """
     m2 = max(total_weight * 2.0, 1e-9)
 
+    adj: dict[int, list[tuple[int, float]]] = {n: [] for n in nodes}
     degrees: dict[int, float] = {n: 0.0 for n in nodes}
     for (u, v), w in adjacency.items():
+        if w <= 0.0:
+            continue
         degrees[u] = degrees.get(u, 0.0) + w
         degrees[v] = degrees.get(v, 0.0) + w
+        if u != v:
+            adj.setdefault(u, []).append((v, w))
+            adj.setdefault(v, []).append((u, w))
 
+    # Maintain total incident weight (degree sum) per community in O(1) on move
+    comm_tot: dict[int, float] = {}
+    for n in nodes:
+        c = community[n]
+        comm_tot[c] = comm_tot.get(c, 0.0) + degrees[n]
+
+    inv_m2 = 1.0 / m2
+    res_inv_m2_sq = resolution * inv_m2 * inv_m2
     improved = False
-    order = list(nodes)
 
-    for node in order:
+    for node in nodes:
         node_comm = community[node]
-        node_degree = degrees.get(node, 0.0)
+        node_degree = degrees[node]
+        nbrs = adj.get(node)
+        if not nbrs:
+            continue
 
-        neighbors: dict[int, float] = {}
-        for nbr in nodes:
-            if nbr == node:
-                continue
-            key = (min(node, nbr), max(node, nbr))
-            w_edge = adjacency.get(key, 0.0)
-            if w_edge > 0:
-                neighbors[nbr] = neighbors.get(nbr, 0.0) + w_edge
-
+        # Aggregate edge weights from `node` to each neighboring community
         neighbor_communities: dict[int, float] = {}
-        for nbr, w_edge in neighbors.items():
+        for nbr, w_edge in nbrs:
             c = community[nbr]
-            if c != node_comm:
-                neighbor_communities[c] = neighbor_communities.get(c, 0.0) + w_edge
+            neighbor_communities[c] = neighbor_communities.get(c, 0.0) + w_edge
+
+        # Temporarily remove `node` from its current community
+        comm_tot[node_comm] -= node_degree
+        cur_in = neighbor_communities.get(node_comm, 0.0)
+        cur_delta_q = cur_in * inv_m2 - comm_tot[node_comm] * node_degree * res_inv_m2_sq
 
         best_comm = node_comm
         best_gain = 0.0
-
-        neighbor_comms = list(neighbor_communities.items())
-        if node_comm not in [c for c, _ in neighbor_comms]:
-            sigma_tot_here = sum(
-                neighbors.get(nbr, 0.0) for nbr in nodes if community.get(nbr) == node_comm
-            ) + node_degree
-            neighbor_comms.append((node_comm, sigma_tot_here
-                                   - sum(w for c, w in neighbor_comms)))
-
-        for comm_id, sigma_in in neighbor_comms:
-            sigma_tot = sum(
-                neighbors.get(nbr, 0.0)
-                for nbr in nodes
-                if community.get(nbr) == comm_id
-            )
-            if community.get(node) != comm_id:
-                sigma_tot += node_degree
-            delta_q = (sigma_in / m2) - (resolution * sigma_tot * node_degree) / (m2 * m2)
-            current_in = sum(
-                adjacency.get((min(node, nbr), max(node, nbr)), 0.0)
-                for nbr in nodes
-                if community.get(nbr) == node_comm
-            )
-            current_tot = sum(
-                neighbors.get(nbr, 0.0)
-                for nbr in nodes
-                if community.get(nbr) == node_comm
-            ) + node_degree
-            current_delta_q = (current_in / m2) - (resolution * current_tot * node_degree) / (m2 * m2)
-            gain = delta_q - current_delta_q
-            if gain > best_gain:
+        for comm_id, sigma_in in neighbor_communities.items():
+            if comm_id == node_comm:
+                continue
+            delta_q = sigma_in * inv_m2 - comm_tot.get(comm_id, 0.0) * node_degree * res_inv_m2_sq
+            gain = delta_q - cur_delta_q
+            if gain > best_gain or (gain == best_gain and gain > 1e-12 and comm_id < best_comm):
                 best_gain = gain
                 best_comm = comm_id
 
         if best_comm != node_comm and best_gain > 1e-12:
             community[node] = best_comm
+            comm_tot[best_comm] = comm_tot.get(best_comm, 0.0) + node_degree
             improved = True
+        else:
+            comm_tot[node_comm] += node_degree
 
     return improved
 
@@ -294,11 +288,11 @@ def write_community_ids(
 
     Returns number of rows updated.
     """
-    updated = 0
-    for entity_id, community_id in membership.items():
-        cur = conn.execute(
-            "UPDATE kg_entities SET community_id = ? WHERE id = ?",
-            (community_id, entity_id),
-        )
-        updated += cur.rowcount if cur.rowcount is not None else 0
-    return updated
+    if not membership:
+        return 0
+    rows = [(community_id, entity_id) for entity_id, community_id in membership.items()]
+    cur = conn.executemany(
+        "UPDATE kg_entities SET community_id = ? WHERE id = ?",
+        rows,
+    )
+    return cur.rowcount if cur.rowcount is not None and cur.rowcount >= 0 else len(rows)

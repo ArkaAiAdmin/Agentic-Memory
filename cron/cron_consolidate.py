@@ -117,20 +117,20 @@ def _rows(db):
 
 def _find_exact_dups(rows):
     """Group note ids by normalized body content SHA256. Returns list of (keep_id, [loser_ids])."""
-    seen = {}
-    groups = []
+    seen: dict[str, str] = {}
+    groups_by_keep: dict[str, list[str]] = {}
     for mid, content, tags, category, importance, updated in rows:
         h = compute_content_hash(content)
-        if h in seen:
-            # accumulate losers under the first-seen id
-            groups_for_h = next((g for g in groups if g[0] == seen[h]), None)
-            if groups_for_h is None:
-                groups_for_h = (seen[h], [])
-                groups.append(groups_for_h)
-            groups_for_h[1].append(mid)
+        keep = seen.get(h)
+        if keep is not None:
+            losers = groups_by_keep.get(keep)
+            if losers is None:
+                losers = []
+                groups_by_keep[keep] = losers
+            losers.append(mid)
         else:
             seen[h] = mid
-    return groups
+    return list(groups_by_keep.items())
 
 
 def _find_canonical_dups(rows, existing_loser_ids: set):

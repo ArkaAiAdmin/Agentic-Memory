@@ -116,7 +116,7 @@ def _has_kg_or_backlinks(conn: sqlite3.Connection, note_id: str) -> bool:
     fts = 0
     try:
         row = conn.execute(
-            "SELECT COUNT(*) FROM memory_chunks WHERE memory_id = ?", (note_id,)
+            "SELECT COUNT(*) FROM memory_chunks WHERE parent_id = ?", (note_id,)
         ).fetchone()
         fts = row[0] if row else 0
     except sqlite3.OperationalError:

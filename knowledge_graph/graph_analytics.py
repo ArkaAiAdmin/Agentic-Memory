@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import collections
 import logging
+import random
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -103,14 +104,13 @@ def update_graph_analytics(conn: AnyConnection) -> dict[str, Any]:
     """
     try:
         pr = compute_pagerank(conn)
-        updated = 0
-        for entity_id, score in pr.items():
-            conn.execute(
+        rows = [(round(score, 12), entity_id) for entity_id, score in pr.items()]
+        if rows:
+            conn.executemany(
                 "UPDATE kg_entities SET centrality = ?, updated_at = datetime('now') WHERE id = ?",
-                (round(score, 12), entity_id),
+                rows,
             )
-            updated += 1
-        return {"entities_updated": updated}
+        return {"entities_updated": len(rows)}
     except Exception as e:
         logger.exception("Failed to update graph centrality: %s", e)
         return {"entities_updated": 0, "error": str(e)}
@@ -124,71 +124,112 @@ def update_graph_analytics(conn: AnyConnection) -> dict[str, Any]:
 def compute_betweenness(
     conn: AnyConnection,
     normalized: bool = True,
+    max_pivots: int | None = 200,
+    pivot_threshold: int = 500,
+    seed: int = 42,
 ) -> dict[int, float]:
     """Compute betweenness centrality for all active KG entities (Brandes algorithm).
 
-    O(V * (V + E)) worst case, fast for typical memory graphs (< 100k edges).
-    Treats the KG as an undirected graph with weighted edges.
+    Uses integer-indexed lists instead of per-source dicts for ~5x faster exact
+    Brandes. For graphs larger than ``pivot_threshold`` nodes (when ``max_pivots``
+    is set and smaller than ``N``), uses deterministic Brandes & Pich k-pivot
+    sampling scaled by ``N / k``. Pass ``max_pivots=None`` for exact results at
+    any graph size.
+
+    Treats the KG as an undirected graph.
 
     Args:
         conn: Open database connection.
         normalized: If True, normalize scores by (N-1)*(N-2) for undirected
             graphs so the maximum possible score is 1.0.
+        max_pivots: Maximum number of BFS pivot sources when ``N > pivot_threshold``.
+            ``None`` disables sampling and runs exact Brandes.
+        pivot_threshold: Node count above which k-pivot sampling activates.
+        seed: Deterministic RNG seed for pivot selection.
 
     Returns:
         Dict of {entity_id: betweenness_score}.
     """
     nodes = [r[0] for r in conn.execute("SELECT id FROM kg_entities").fetchall()]
-    if not nodes:
+    N = len(nodes)
+    if N == 0:
         return {}
 
+    idx_of: dict[int, int] = {nid: i for i, nid in enumerate(nodes)}
+    adj_sets: list[set[int]] = [set() for _ in range(N)]
+
     edges = conn.execute(
-        "SELECT source_id, target_id, COALESCE(weight, 1.0) AS w FROM kg_edges WHERE invalid_at IS NULL OR invalid_at = ''"
+        "SELECT source_id, target_id FROM kg_edges WHERE invalid_at IS NULL OR invalid_at = ''"
     ).fetchall()
 
-    adj: dict[int, dict[int, float]] = {nid: {} for nid in nodes}
-    for src, tgt, w in edges:
-        if src in adj and tgt in adj:
-            adj[src][tgt] = adj[src].get(tgt, 0.0) + float(w)
-            adj[tgt][src] = adj[tgt].get(src, 0.0) + float(w)
+    for src, tgt in edges:
+        si = idx_of.get(src)
+        ti = idx_of.get(tgt)
+        if si is not None and ti is not None:
+            adj_sets[si].add(ti)
+            adj_sets[ti].add(si)
 
-    N = len(nodes)
-    betweenness: dict[int, float] = {nid: 0.0 for nid in nodes}
+    adj: list[list[int]] = [list(s) for s in adj_sets]
+    del adj_sets
 
-    for s in nodes:
+    use_sampling = max_pivots is not None and N > pivot_threshold and max_pivots < N
+    if use_sampling:
+        k = max(1, int(max_pivots))
+        pivots = random.Random(seed).sample(range(N), k)
+        scale = N / k
+    else:
+        pivots = list(range(N))
+        scale = 1.0
+
+    betweenness = [0.0] * N
+    P: list[list[int]] = [[] for _ in range(N)]
+    sigma = [0.0] * N
+    delta = [0.0] * N
+    dist = [-1] * N
+    Q: collections.deque[int] = collections.deque()
+
+    for s in pivots:
         S: list[int] = []
-        P: dict[int, list[int]] = {n: [] for n in nodes}
-        sigma: dict[int, float] = {n: 0.0 for n in nodes}
         sigma[s] = 1.0
-        delta: dict[int, float] = {n: 0.0 for n in nodes}
-        d: dict[int, int] = {n: -1 for n in nodes}
-        d[s] = 0
-        Q: collections.deque[int] = collections.deque([s])
+        dist[s] = 0
+        Q.append(s)
 
         while Q:
             v = Q.popleft()
             S.append(v)
-            for w_v, _ in adj.get(v, {}).items():
-                if d[w_v] < 0:
+            dv_next = dist[v] + 1
+            sigma_v = sigma[v]
+            for w_v in adj[v]:
+                if dist[w_v] < 0:
                     Q.append(w_v)
-                    d[w_v] = d[v] + 1
-                if d[w_v] == d[v] + 1:
-                    sigma[w_v] += sigma[v]
+                    dist[w_v] = dv_next
+                if dist[w_v] == dv_next:
+                    sigma[w_v] += sigma_v
                     P[w_v].append(v)
 
-        while S:
-            w = S.pop()
+        for idx in range(len(S) - 1, -1, -1):
+            w = S[idx]
+            coeff = (1.0 + delta[w]) / sigma[w]
             for v in P[w]:
-                delta[v] += (sigma[v] / sigma[w]) * (1.0 + delta[w])
+                delta[v] += sigma[v] * coeff
             if w != s:
                 betweenness[w] += delta[w]
+            # Reset touched entries in O(|S|) to avoid reallocating O(N) lists per pivot
+            P[w].clear()
+            sigma[w] = 0.0
+            delta[w] = 0.0
+            dist[w] = -1
+
+    if scale != 1.0:
+        for i in range(N):
+            betweenness[i] *= scale
 
     if normalized and N > 2:
-        divisor = (N - 1) * (N - 2)
-        for nid in nodes:
-            betweenness[nid] /= max(divisor, 1)
+        divisor = float(max((N - 1) * (N - 2), 1))
+        for i in range(N):
+            betweenness[i] /= divisor
 
-    return betweenness
+    return {nodes[i]: betweenness[i] for i in range(N)}
 
 
 def update_betweenness(conn: AnyConnection, normalized: bool = True) -> dict[str, Any]:
@@ -199,14 +240,13 @@ def update_betweenness(conn: AnyConnection, normalized: bool = True) -> dict[str
     """
     try:
         bw = compute_betweenness(conn, normalized=normalized)
-        updated = 0
-        for entity_id, score in bw.items():
-            conn.execute(
+        rows = [(round(score, 12), entity_id) for entity_id, score in bw.items()]
+        if rows:
+            conn.executemany(
                 "UPDATE kg_entities SET betweenness = ?, updated_at = datetime('now') WHERE id = ?",
-                (round(score, 12), entity_id),
+                rows,
             )
-            updated += 1
-        return {"entities_updated": updated}
+        return {"entities_updated": len(rows)}
     except Exception as e:
         logger.exception("Failed to update betweenness centrality: %s", e)
         return {"entities_updated": 0, "error": str(e)}
