@@ -244,7 +244,9 @@ def retract_dependent_beliefs(
     now = time.time()
     rows = conn.execute(
         "SELECT id, fact_id, evidence_chain FROM belief_assertions "
-        "WHERE belief_status = 'active' AND evidence_chain IS NOT NULL AND tenant_id = ?",
+        "WHERE belief_status = 'active' "
+        "AND evidence_chain IS NOT NULL AND evidence_chain != '' AND evidence_chain != '[]' "
+        "AND tenant_id = ?",
         (tenant_id,),
     ).fetchall()
     retracted = 0

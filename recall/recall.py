@@ -541,17 +541,48 @@ def _fetch_relevant(
 
 
 def _fetch_user_profile(db_path: str | None = None) -> Optional[dict]:
-    """Fetch user preference profile if enabled.
+    """Fetch user preference profile if enabled (read-only view for briefing).
+
+    Callers in this module only read profile fields (e.g. ``format_briefing``),
+    so warm cache hits return the cached dict directly without ``copy.deepcopy``.
 
     Args:
         db_path: Optional db path string, passed through for consistency.
     """
     try:
+        import time as _time
         import user_profile as up
 
         if not up.PROFILE_ENABLED:
             return None
-        profile = up.get_user_profile()
+
+        # Zero-deepcopy fast path: peek user_profile's TTL cache under its lock
+        # when the profile feature flag is enabled. Callers in recall only read
+        # profile fields, so defensive deep-copying is unnecessary here.
+        try:
+            from infra._lazy_imports import get_config, get_memory_paths
+
+            if not get_config().user_profile:
+                return None
+
+            if db_path is not None:
+                db = db_path
+            else:
+                _, local_mem, _ = get_memory_paths()
+                db = str(local_mem / "memory.db")
+            eff_tenant = up._resolve_profile_tenant(None)
+            now_mono = _time.monotonic()
+            with up._profile_cache_lock:
+                cache_key = up._profile_cache_key(db, up._ACCESS_WINDOW_DAYS, eff_tenant)
+                cached = up._profile_cache.get(cache_key)
+                if cached is not None and (now_mono - cached[0]) < up._PROFILE_CACHE_TTL_SEC:
+                    up._profile_cache.move_to_end(cache_key)
+                    profile = cached[1]
+                    return profile if (profile and profile.get("enabled", False)) else None
+        except Exception:
+            pass
+
+        profile = up.get_user_profile(db_path=db_path)
         if profile and profile.get("enabled", False):
             return profile
         return None

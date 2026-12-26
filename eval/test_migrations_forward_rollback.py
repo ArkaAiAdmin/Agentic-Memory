@@ -121,6 +121,7 @@ TABLES_BY_MIGRATION: dict[int, list[str]] = {
     84: [],  # repair backlinks recovery/FK/tenant_id, kg_entities, idx_memories_project
     85: ["kg_fact_extraction_state"],  # incremental KG backfill watermark table
     86: [],  # covering/partial/expression indexes + scoped FTS trigger
+    87: [],  # Wave-2 partial/covering indexes + scoped kg_facts FTS trigger
 }
 
 # Column checks: for migrations that add specific columns, verify a
@@ -274,9 +275,9 @@ class TestMigrationsForward:
     """Verify full forward migration state (migrated once per module)."""
 
     def test_run_all_migrations_forward(self, migrated_conn):
-        """All migrations 000-086 apply cleanly on a fresh DB."""
+        """All migrations 000-087 apply cleanly on a fresh DB."""
         version = _get_schema_version(migrated_conn)
-        assert SCHEMA_VERSION == 86
+        assert SCHEMA_VERSION == 87
         assert version == SCHEMA_VERSION, (
             f"Expected schema_version={SCHEMA_VERSION} after full forward, got {version}"
         )
@@ -530,6 +531,8 @@ class TestMigrationsRollback:
         )
         conn.commit()
 
+        migrate_down(conn, target_version=83)
+        assert _get_schema_version(conn) == 83
         v83_indexes = {
             r[0]
             for r in conn.execute("SELECT name FROM sqlite_master WHERE type='index'").fetchall()

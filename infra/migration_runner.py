@@ -275,7 +275,10 @@ def _migration_lock(conn: "AnyConnection | None" = None):
 # 2026-12-26: bumped to 86 — add 7 covering/partial/expression indexes,
 # normalize legacy kg_facts.invalid_at='' to NULL, and scope
 # kg_entities_fts_au trigger to OF id, name, entity_type (10WH PR AM-D).
-SCHEMA_VERSION = 86
+# 2026-12-27: bumped to 87 — add 3 Wave-2 partial/covering indexes and scope
+# kg_facts_fts_au trigger to OF id, subject, predicate, object, context
+# (10WH AM W2-D).
+SCHEMA_VERSION = 87
 
 # Schema is locked at the version above. Set to False when a new
 # migration is intentionally added, then back to True once the
