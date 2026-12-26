@@ -3,17 +3,21 @@
 Covers:
 1. Exact SM-2 parity between ``SpacedRepetition.record_success()`` and
    ``record_success_batch()`` (new, repeated, mixed, duplicate IDs, caps).
-2. Chunked SELECT (<=500) + single ``executemany`` + single ``COMMIT`` and
-   empty-input no-op behavior.
+2. Chunked SELECT (<=500) + single ``executemany`` + single ``COMMIT``,
+   empty-input no-op, bare ``str``/``bytes`` ``TypeError`` rejection, and
+   rollback-on-failure before ``close()``.
 3. Per-``(resolved_db_path, st_dev, st_ino)`` ``_ensure_table()`` guard,
-   cache-clear helper, unlink/recreate invalidation, failure non-poisoning,
-   and concurrent thread safety.
+   cache-clear helper, unlink/recreate invalidation (verified via DDL spy
+   and changed inode), failure non-poisoning + session close, and concurrent
+   thread safety.
 4. ``recall._fetch_relevant`` wiring: skips SR on empty items, batches 2+
-   items via ``record_success_batch``, uses ``record_success`` for 1 item.
+   items via ``record_success_batch``, uses ``record_success`` for 1 item,
+   and skips wasted ``_count_memories`` cache probes after SR writes.
 5. ``recall._count_memories`` cache: hit avoidance, same-connection write
-   and transaction bypass, cross-connection ``PRAGMA data_version``
-   invalidation, ``tenant_id`` / ``include_global`` isolation, and DB
-   replacement invalidation.
+   and transaction bypass, post-checkpoint WAL reuse invalidation via
+   ``<db>-shm`` header, torn-SHM bypass, multi-reader cache sharing without
+   ``PRAGMA data_version`` thrashing, ``tenant_id`` / ``include_global``
+   isolation, and DB replacement invalidation.
 """
 
 from __future__ import annotations
@@ -228,6 +232,100 @@ class TestRecordSuccessBatchParity:
 
         assert counts == {"execute": 1, "executemany": 1, "commit": 1}
 
+    def test_bare_str_and_bytes_raise_type_error(self, tmp_path: Path) -> None:
+        clear_review_schedule_cache()
+        db_path = tmp_path / "bad_type.db"
+        sr = SpacedRepetition(db_path, session_timeout=2.0)
+        try:
+            with (
+                patch.object(sr.db, "execute", wraps=sr.db.execute) as m_exec,
+                patch.object(sr.db, "executemany", wraps=sr.db.executemany) as m_em,
+                patch.object(sr.db, "commit", wraps=sr.db.commit) as m_commit,
+            ):
+                with pytest.raises(TypeError, match="bare str or bytes"):
+                    sr.record_success_batch("mem-123")
+                with pytest.raises(TypeError, match="bare str or bytes"):
+                    sr.record_success_batch(b"mem-123")  # type: ignore[arg-type]
+                assert m_exec.call_count == 0
+                assert m_em.call_count == 0
+                assert m_commit.call_count == 0
+        finally:
+            sr.close()
+
+        assert _fetch_all_schedule_rows(db_path) == []
+
+    def test_mid_batch_executemany_failure_rolls_back_before_close(
+        self, tmp_path: Path
+    ) -> None:
+        clear_review_schedule_cache()
+        db_path = tmp_path / "mid_em_fail.db"
+        sr = SpacedRepetition(db_path, session_timeout=2.0)
+        orig_em = sr.db.executemany
+
+        def partial_then_fail(sql, params):
+            # Insert a valid row into the active transaction before raising so
+            # we prove rollback (not just empty input) prevents commit-on-close.
+            rows = list(params)
+            orig_em(sql, rows[:1])
+            raise sqlite3.OperationalError("simulated mid-executemany failure")
+
+        try:
+            with (
+                patch.object(sr.db, "executemany", side_effect=partial_then_fail),
+                pytest.raises(
+                    sqlite3.OperationalError, match="simulated mid-executemany failure"
+                ),
+            ):
+                sr.record_success_batch(["m-1", "m-2", "m-3"])
+        finally:
+            sr.close()
+
+        assert _fetch_all_schedule_rows(db_path) == []
+
+    def test_batch_commit_failure_rolls_back_before_close(self, tmp_path: Path) -> None:
+        clear_review_schedule_cache()
+        db_path = tmp_path / "batch_commit_fail.db"
+        sr = SpacedRepetition(db_path, session_timeout=2.0)
+        try:
+            with (
+                patch.object(
+                    sr.db,
+                    "commit",
+                    side_effect=sqlite3.OperationalError("simulated commit failure"),
+                ),
+                pytest.raises(
+                    sqlite3.OperationalError, match="simulated commit failure"
+                ),
+            ):
+                sr.record_success_batch(["m-1", "m-2"])
+        finally:
+            sr.close()
+
+        assert _fetch_all_schedule_rows(db_path) == []
+
+    def test_record_success_commit_failure_rolls_back_before_close(
+        self, tmp_path: Path
+    ) -> None:
+        clear_review_schedule_cache()
+        db_path = tmp_path / "single_commit_fail.db"
+        sr = SpacedRepetition(db_path, session_timeout=2.0)
+        try:
+            with (
+                patch.object(
+                    sr.db,
+                    "commit",
+                    side_effect=sqlite3.OperationalError("simulated single commit fail"),
+                ),
+                pytest.raises(
+                    sqlite3.OperationalError, match="simulated single commit fail"
+                ),
+            ):
+                sr.record_success("m-solo")
+        finally:
+            sr.close()
+
+        assert _fetch_all_schedule_rows(db_path) == []
+
 
 class TestEnsureTableGuard:
     def test_guard_skips_repeat_ddl_and_clear_forces_reinit(self, tmp_path: Path) -> None:
@@ -257,23 +355,48 @@ class TestEnsureTableGuard:
     def test_unlink_and_recreate_invalidates_by_inode(self, tmp_path: Path) -> None:
         clear_review_schedule_cache()
         db_path = tmp_path / "recreate.db"
+        decoy_path = tmp_path / "recreate_old.db"
 
-        sr1 = SpacedRepetition(db_path, session_timeout=2.0)
-        sr1.record_success("k1")
-        sr1.close()
+        orig_exec = ProxyConnection.execute
+        ddl_calls = 0
 
-        db_path.unlink()
-        # Do NOT clear cache — st_ino change must trigger DDL recreation.
-        sr2 = SpacedRepetition(db_path, session_timeout=2.0)
-        try:
-            sr2.record_success("k2")
-        finally:
-            sr2.close()
+        def count_ddl(self, sql, *a, **kw):
+            nonlocal ddl_calls
+            if "CREATE TABLE IF NOT EXISTS review_schedule" in str(sql):
+                ddl_calls += 1
+            return orig_exec(self, sql, *a, **kw)
 
+        with patch.object(ProxyConnection, "execute", count_ddl):
+            sr1 = SpacedRepetition(db_path, session_timeout=2.0)
+            key1 = sr1._db_key
+            sr1.record_success("k1")
+            sr1.close()
+            assert ddl_calls == 1
+
+            # Rename old DB aside so Linux/APFS cannot reuse its inode for the new DB.
+            db_path.rename(decoy_path)
+            for suffix in ("-wal", "-shm"):
+                sidecar = Path(f"{db_path}{suffix}")
+                if sidecar.exists():
+                    sidecar.unlink()
+
+            # Do NOT clear cache — st_ino change must trigger DDL recreation.
+            sr2 = SpacedRepetition(db_path, session_timeout=2.0)
+            key2 = sr2._db_key
+            try:
+                sr2.record_success("k2")
+            finally:
+                sr2.close()
+            assert ddl_calls == 2
+
+        assert key1 is not None and key2 is not None
+        assert key2 != key1
         rows = _fetch_all_schedule_rows(db_path)
         assert [r[0] for r in rows] == ["k2"]
 
-    def test_failed_ddl_does_not_poison_cache(self, tmp_path: Path) -> None:
+    def test_failed_ddl_does_not_poison_cache_and_closes_session(
+        self, tmp_path: Path
+    ) -> None:
         clear_review_schedule_cache()
         db_path = tmp_path / "poison.db"
         sr = SpacedRepetition(db_path, session_timeout=2.0)
@@ -281,22 +404,44 @@ class TestEnsureTableGuard:
         clear_review_schedule_cache()
 
         orig_exec = ProxyConnection.execute
+        orig_close = ProxyConnection.close
         should_fail = True
+        close_calls = 0
+        retained_errors: list[BaseException] = []
 
         def flaky_exec(self, sql, *a, **kw):
             if should_fail and "CREATE TABLE IF NOT EXISTS review_schedule" in str(sql):
                 raise sqlite3.OperationalError("simulated ddl failure")
             return orig_exec(self, sql, *a, **kw)
 
-        with patch.object(ProxyConnection, "execute", flaky_exec):
-            with pytest.raises(sqlite3.OperationalError, match="simulated ddl failure"):
-                SpacedRepetition(db_path, session_timeout=2.0)
-            should_fail = False
-            sr_ok = SpacedRepetition(db_path, session_timeout=2.0)
-            sr_ok.close()
+        def spy_close(self):
+            nonlocal close_calls
+            close_calls += 1
+            return orig_close(self)
 
+        with (
+            patch.object(ProxyConnection, "execute", flaky_exec),
+            patch.object(ProxyConnection, "close", spy_close),
+        ):
+            try:
+                SpacedRepetition(db_path, session_timeout=2.0)
+                pytest.fail("Expected OperationalError from _ensure_table")
+            except sqlite3.OperationalError as exc:
+                # Retain exception/traceback to prove session cleanup does not rely on GC.
+                retained_errors.append(exc)
+
+            assert close_calls == 1
+            should_fail = False
+            sr_ok = SpacedRepetition(db_path, session_timeout=1.0)
+            try:
+                sr_ok.record_success("recovered")
+            finally:
+                sr_ok.close()
+
+        assert len(retained_errors) == 1
         key = sr_mod._resolve_db_key(db_path)
         assert key in sr_mod._ENSURED_TABLES
+        assert [r[0] for r in _fetch_all_schedule_rows(db_path)] == ["recovered"]
 
     def test_concurrent_init_thread_safety(self, tmp_path: Path) -> None:
         clear_review_schedule_cache()
@@ -357,6 +502,75 @@ class TestFetchRelevantBatchWiring:
             )
             mock_sr.record_success.assert_not_called()
             mock_sr.close.assert_called_once()
+
+    def test_fetch_relevant_uses_record_success_for_single_item(
+        self, tmp_path: Path
+    ) -> None:
+        db_path = tmp_path / "single_rel.db"
+        _create_memories_db(db_path)
+        fake_results = [
+            {"id": "only-1", "content": "sole match", "source_file": "notes/a.md"}
+        ]
+        mock_sr = MagicMock()
+        with (
+            patch(
+                "infra._lazy_imports.search_memories",
+                return_value={"results": fake_results},
+            ),
+            patch("spaced_repetition.SpacedRepetition", return_value=mock_sr),
+        ):
+            items = recall_mod._fetch_relevant(db_path, "sole", 5)
+            assert len(items) == 1
+            mock_sr.record_success.assert_called_once_with("only-1")
+            mock_sr.record_success_batch.assert_not_called()
+            mock_sr.close.assert_called_once()
+
+    def test_recall_context_with_sr_writes_skips_count_cache_probe(
+        self, tmp_path: Path
+    ) -> None:
+        clear_count_memories_cache()
+        db_path = tmp_path / "sr_skip_probe.db"
+        with open_db(db_path, pooled=False) as conn:
+            _insert_mem(conn, "r-1")
+            _insert_mem(conn, "r-2")
+            conn.commit()
+
+        fake_results = [
+            {"id": "r-1", "content": "body 1", "source_file": "notes/a.md"},
+            {"id": "r-2", "content": "body 2", "source_file": "notes/a.md"},
+        ]
+        with (
+            patch(
+                "infra._lazy_imports.search_memories",
+                return_value={"results": fake_results},
+            ),
+            patch(
+                "infra.db_cache_guard.db_cache_guard_signature",
+                side_effect=AssertionError("should bypass cache probe after SR write"),
+            ),
+        ):
+            res = recall_mod.recall_context(
+                query="body",
+                include_pinned=False,
+                include_recent_digests=False,
+                include_high_importance=False,
+                include_user_profile=False,
+                db_path=str(db_path),
+            )
+        assert res["total_memories"] == 2
+        assert len(res["sections"]["relevant"]) == 2
+
+        # Queryless recalls still populate and hit the cache.
+        res_q1 = recall_mod.recall_context(
+            query="",
+            include_pinned=False,
+            include_recent_digests=False,
+            include_high_importance=False,
+            include_user_profile=False,
+            db_path=str(db_path),
+        )
+        assert res_q1["total_memories"] == 2
+        assert len(recall_mod._COUNT_MEMORIES_CACHE) == 1
 
 
 class _CountingConnProxy:
@@ -445,6 +659,162 @@ class TestCountMemoriesCache:
         finally:
             reader.close()
             writer.close()
+
+    def test_multi_reader_connections_share_cache_without_thrashing(
+        self, tmp_path: Path
+    ) -> None:
+        clear_count_memories_cache()
+        db_path = tmp_path / "multi_reader.db"
+        _create_memories_db(db_path)
+
+        r1 = sqlite3.connect(str(db_path))
+        writer = sqlite3.connect(str(db_path))
+        try:
+            # Force divergent connection-local PRAGMA data_version values.
+            _insert_mem(writer, "seed-1")
+            writer.commit()
+            _ = r1.execute("PRAGMA data_version").fetchone()
+
+            _insert_mem(writer, "seed-2")
+            writer.commit()
+            r2 = sqlite3.connect(str(db_path))
+            try:
+                p1 = _CountingConnProxy(r1)
+                p2 = _CountingConnProxy(r2)
+                c1 = cast(AnyConnection, p1)
+                c2 = cast(AnyConnection, p2)
+
+                dv1 = r1.execute("PRAGMA data_version").fetchone()[0]
+                dv2 = r2.execute("PRAGMA data_version").fetchone()[0]
+                assert dv1 != dv2
+
+                assert _count_memories(c1, db_path=db_path) == 2
+                assert _count_memories(c2, db_path=db_path) == 2
+                assert _count_memories(c1, db_path=db_path) == 2
+                assert _count_memories(c2, db_path=db_path) == 2
+
+                assert p1.count_queries == 1
+                assert p2.count_queries == 0
+            finally:
+                r2.close()
+        finally:
+            r1.close()
+            writer.close()
+
+    def test_same_conn_invalidation_after_wal_checkpoint_passive(
+        self, tmp_path: Path
+    ) -> None:
+        import os
+
+        clear_count_memories_cache()
+        db_path = tmp_path / "wal_reuse.db"
+        _create_memories_db(db_path)
+
+        conn = sqlite3.connect(str(db_path))
+        proxy = _CountingConnProxy(conn)
+        proxy_conn = cast(AnyConnection, proxy)
+        try:
+            # Pre-allocate -wal with a few frames, then passively checkpoint so
+            # subsequent commits reuse -wal space with identical size & salt.
+            for i in range(5):
+                _insert_mem(conn, f"pre-{i}")
+                conn.commit()
+            conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+
+            wal_path = Path(f"{db_path}-wal")
+            assert wal_path.exists()
+            wal_size_before = wal_path.stat().st_size
+
+            # Freeze os.stat timestamps/sizes to simulate a same-tick filesystem.
+            real_stat = os.stat
+            frozen_stats = {
+                os.path.realpath(str(db_path)): real_stat(str(db_path)),
+                os.path.realpath(str(wal_path)): real_stat(str(wal_path)),
+            }
+
+            def fake_stat(path, *args, **kwargs):
+                key = os.path.realpath(str(path))
+                if key in frozen_stats:
+                    return frozen_stats[key]
+                return real_stat(path, *args, **kwargs)
+
+            with patch("infra.db_cache_guard.os.stat", side_effect=fake_stat):
+                assert _count_memories(proxy_conn, db_path=db_path) == 5
+                assert proxy.count_queries == 1
+
+                # Commit overwrites reused WAL frame with unchanged wal_size,
+                # unchanged wal_salt, frozen mtime, and unchanged data_version.
+                _insert_mem(conn, "reused-frame-1")
+                conn.commit()
+                assert wal_path.stat().st_size == wal_size_before
+
+                assert _count_memories(proxy_conn, db_path=db_path) == 6
+                assert proxy.count_queries == 2
+        finally:
+            conn.close()
+
+    def test_torn_shm_header_bypasses_cache(self, tmp_path: Path) -> None:
+        from infra.db_cache_guard import disk_change_signature
+
+        clear_count_memories_cache()
+        db_path = tmp_path / "torn_shm.db"
+        _create_memories_db(db_path)
+        conn = sqlite3.connect(str(db_path))
+        proxy = _CountingConnProxy(conn)
+        proxy_conn = cast(AnyConnection, proxy)
+        try:
+            _insert_mem(conn, "t-1")
+            conn.commit()
+            assert _count_memories(proxy_conn, db_path=db_path) == 1
+            assert proxy.count_queries == 1
+
+            # Simulate mismatched WAL-index header copies (torn mid-commit read).
+            torn_bytes = (b"\x01" * 48) + (b"\x02" * 48)
+            with patch("infra.db_cache_guard.os.pread", return_value=torn_bytes):
+                assert disk_change_signature(db_path) is None
+                assert _count_memories(proxy_conn, db_path=db_path) == 1
+                assert proxy.count_queries == 2
+        finally:
+            conn.close()
+
+    def test_db_replacement_invalidates_count_memories_cache(
+        self, tmp_path: Path
+    ) -> None:
+        clear_count_memories_cache()
+        db_path = tmp_path / "replace.db"
+        backup_path = tmp_path / "replace_old.db"
+        new_db_path = tmp_path / "replace_new.db"
+
+        _create_memories_db(db_path)
+        c1 = sqlite3.connect(str(db_path))
+        try:
+            _insert_mem(c1, "old-1")
+            c1.commit()
+            assert _count_memories(c1, db_path=db_path) == 1
+        finally:
+            c1.close()
+
+        _create_memories_db(new_db_path)
+        c_new = sqlite3.connect(str(new_db_path))
+        try:
+            _insert_mem(c_new, "new-1")
+            _insert_mem(c_new, "new-2")
+            _insert_mem(c_new, "new-3")
+            c_new.commit()
+        finally:
+            c_new.close()
+
+        # Move old DB aside so inode cannot be reused on replacement.
+        db_path.rename(backup_path)
+        for suffix in ("-wal", "-shm"):
+            Path(f"{db_path}{suffix}").unlink(missing_ok=True)
+        new_db_path.rename(db_path)
+
+        c2 = sqlite3.connect(str(db_path))
+        try:
+            assert _count_memories(c2, db_path=db_path) == 3
+        finally:
+            c2.close()
 
     def test_tenant_and_include_global_cache_key_isolation(self, tmp_path: Path) -> None:
         clear_count_memories_cache()
