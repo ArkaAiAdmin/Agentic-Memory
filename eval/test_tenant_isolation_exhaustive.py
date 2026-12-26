@@ -115,6 +115,19 @@ def _set_agent(agent_id: str, namespace: str = "") -> None:
     init_agent(agent_id, namespace=namespace or agent_id)
 
 
+def _grant_global_ops_admin(db_path: Path, principal_id: str) -> None:
+    """Grant global/platform ops:admin role on the temp test DB only."""
+    from infra.rbac import grant_role
+
+    with sqlite3.connect(str(db_path)) as conn:
+        row = conn.execute(
+            "SELECT id FROM roles WHERE name='ops:admin' AND tenant_id='default'"
+        ).fetchone()
+        assert row is not None, "Expected global ops:admin role to be seeded"
+        grant_role(conn, principal_id, row[0])
+        conn.commit()
+
+
 def _insert(
     db_path: Path, note_id: str, content: str,
     category: str = "lessons", tenant_id: str = "default", source_file: str = "",
@@ -373,6 +386,15 @@ class TestWriteIsolation:
     def test_global_keeps_default(self, db_path: Path):
         _set_agent("agent-a")
         try:
+            # Tenant-scoped non-admin agent cannot escalate into shared 'default' tenant.
+            denied = save_memory(content="Global", category="lessons",
+                                 title_slug="w-glob", db_path=str(db_path), is_global=True)
+            assert denied.startswith("Error [AUTHORIZATION_DENIED]")
+            with sqlite3.connect(str(db_path)) as conn:
+                assert conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0] == 0
+
+            # Global ops:admin agent writing with is_global=True keeps tenant_id='default'.
+            _grant_global_ops_admin(db_path, "agent-a")
             nid = save_memory(content="Global", category="lessons",
                               title_slug="w-glob", db_path=str(db_path), is_global=True)
             r = _row(db_path, nid)
@@ -597,6 +619,14 @@ class TestRESTApiIsolation:
         _set_agent("agent-a")
         try:
             c = MemoryClient(db_path=str(db_path))
+            # Tenant-scoped non-admin agent cannot escalate into shared 'default' tenant.
+            denied = c.save(content="Global", category="lessons", is_global=True)
+            assert denied.startswith("Error [AUTHORIZATION_DENIED]")
+            with sqlite3.connect(str(db_path)) as conn:
+                assert conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0] == 0
+
+            # Global ops:admin agent writing with is_global=True keeps tenant_id='default'.
+            _grant_global_ops_admin(db_path, "agent-a")
             nid = c.save(content="Global", category="lessons", is_global=True)
             r = _row(db_path, nid)
             assert r is not None

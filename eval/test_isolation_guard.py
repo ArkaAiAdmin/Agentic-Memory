@@ -77,7 +77,7 @@ def prod_entries():
     if not _PROD_DB.exists():
         pytest.skip(f"Production DB not found at {_PROD_DB}")
 
-    conn = sqlite3.connect(str(_PROD_DB))
+    conn = sqlite3.connect(f"{_PROD_DB.resolve().as_uri()}?mode=ro", uri=True)
     try:
         rows = conn.execute("SELECT id, content FROM memories").fetchall()
         ids = [r[0] for r in rows]

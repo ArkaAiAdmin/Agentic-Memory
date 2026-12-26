@@ -325,7 +325,8 @@ class TestLane1A2ApiSecurityP0(unittest.TestCase):
         mcp_src = (INSTALL_DIR / "memory_mcp.py").read_text(encoding="utf-8")
         main_idx = mcp_src.index('if __name__ == "__main__":')
         self.assertNotIn('setdefault("MEMORY_AUTH_MODE", "open")', mcp_src[:main_idx])
-        self.assertIn('setdefault("MEMORY_AUTH_MODE", "open")', mcp_src[main_idx:])
+        self.assertNotIn('setdefault("MEMORY_AUTH_MODE", "open")', mcp_src[main_idx:])
+        self.assertIn("_check_closed_auth_startup_diagnostic(", mcp_src[main_idx:])
 
     def test_sec001_spoofed_x_tenant_id_rejected_on_static_and_legacy_tokens(self) -> None:
         status, data = self._req(

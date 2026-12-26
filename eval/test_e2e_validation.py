@@ -183,7 +183,7 @@ def main(test_root=None):
     # MEMORY_DB_PATH which may be conftest's temp copy).
     global PROD_BASELINE_ROWS
     try:
-        _c = sqlite3.connect(str(PROD_DB_PATH))
+        _c = sqlite3.connect(f"{PROD_DB_PATH.resolve().as_uri()}?mode=ro", uri=True)
         PROD_BASELINE_ROWS = _c.execute("SELECT COUNT(*) FROM memories").fetchone()[0]
         _c.close()
     except Exception:
@@ -524,7 +524,7 @@ print(f"avg_search_ms={{(t1-t0)/20*1000:.1f}}")
             if not PROD_DB_PATH.exists():
                 val.record("F1 prod DB exists", "SKIP", f"prod not at {PROD_DB_PATH}")
             else:
-                c = sqlite3.connect(str(PROD_DB_PATH))
+                c = sqlite3.connect(f"{PROD_DB_PATH.resolve().as_uri()}?mode=ro", uri=True)
                 try:
                     n = c.execute("SELECT COUNT(*) FROM memories").fetchone()[0]
                     if n == PROD_BASELINE_ROWS:
