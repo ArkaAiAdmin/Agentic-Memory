@@ -11,11 +11,17 @@ Usage:
 
 from __future__ import annotations
 
+import argparse
 import re
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from scripts._repo_walk import get_pytest_test_count, iter_repo_files  # noqa: E402
+
 README = ROOT / "README.md"
 
 
@@ -32,38 +38,26 @@ def _count_tests() -> int:
     return count
 
 
-def _get_test_count_from_pytest() -> int | None:
-    """Run pytest --collect-only and parse the total test count."""
-    import subprocess
-    try:
-        result = subprocess.run(
-            [sys.executable, "-m", "pytest", "--collect-only", "-q", "--no-header", "eval/"],
-            capture_output=True, text=True, timeout=120,
-        )
-        if result.returncode != 0:
-            return None
-        for stream in (result.stdout, result.stderr):
-            m = re.search(r"(\d+)\s+tests?\s+collected", stream)
-            if m:
-                return int(m.group(1))
-    except Exception:
-        pass
-    return None
+def _get_test_count_from_pytest(no_cache: bool = False) -> int | None:
+    """Return collected pytest test count using the fail-closed SHA-256 cache."""
+    count, _err = get_pytest_test_count(ROOT, no_cache=no_cache)
+    return count
 
 
 def _count_loc(patterns: list[str], exclude_dirs: list[str] | None = None) -> int:
-    """Count lines of code matching file patterns."""
+    """Count lines of code matching file patterns using pruned traversal."""
     exclude = set(exclude_dirs or [])
+    seen: set[Path] = set()
     total = 0
     for pat in patterns:
-        for f in ROOT.rglob(pat):
-            if any(d in f.parts for d in exclude):
+        for f in iter_repo_files(ROOT, pattern=pat, extra_skip_dirs=exclude):
+            if f in seen:
                 continue
-            if "venv" in f.parts or "__pycache__" in f.parts:
-                continue
+            seen.add(f)
             try:
-                total += sum(1 for _ in f.open(errors="replace"))
-            except Exception:
+                with f.open(errors="replace") as fh:
+                    total += sum(1 for _ in fh)
+            except OSError:
                 pass
     return total
 
@@ -146,7 +140,21 @@ def _count_tables() -> int:
     return 0
 
 
-def main() -> int:
+def main(
+    argv: list[str] | None = None,
+    *,
+    test_count_override: int | None = None,
+    test_count_result: tuple[int | None, str] | None = None,
+) -> int:
+    parser = argparse.ArgumentParser(description="Regenerate README badges from live code.")
+    parser.add_argument(
+        "--no-cache",
+        action="store_true",
+        default=False,
+        help="Bypass the SHA-256 eval test-count cache.",
+    )
+    args = parser.parse_args(argv)
+
     if not README.exists():
         print(f"README not found at {README}")
         return 1
@@ -156,7 +164,18 @@ def main() -> int:
 
     schema = _get_schema_version()
     core_tools = _count_core_tools()
-    test_count = _get_test_count_from_pytest() or _count_tests()
+    if test_count_result is not None:
+        collected, _err = test_count_result
+        test_count = collected if collected is not None else _count_tests()
+    elif test_count_override is not None:
+        test_count = test_count_override
+    else:
+        collected = (
+            _get_test_count_from_pytest(no_cache=True)
+            if args.no_cache
+            else _get_test_count_from_pytest()
+        )
+        test_count = collected or _count_tests()
     cron_count = _count_cron_scripts()
     hook_count = _count_hooks()
     table_count = _count_tables()

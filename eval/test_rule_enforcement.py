@@ -22,6 +22,10 @@ from pathlib import Path
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from scripts._repo_walk import iter_repo_files  # noqa: E402
 
 # Directories skipped by whole-repo production AST scans.
 _NON_PROD_DIRS = {
@@ -190,10 +194,12 @@ def _parse_ast(src: str, filename: str = "<unknown>") -> ast.Module:
 
 
 def _iter_prod_py_files():
-    for py_file in sorted(REPO_ROOT.rglob("*.py")):
+    for py_file in iter_repo_files(
+        REPO_ROOT,
+        suffix=".py",
+        top_level_skip_dirs=_NON_PROD_DIRS,
+    ):
         rel = py_file.relative_to(REPO_ROOT)
-        if rel.parts[0] in _NON_PROD_DIRS:
-            continue
         yield py_file, rel.as_posix()
 
 
