@@ -180,10 +180,11 @@ def _auto_semantic_backlinks(
         from infra._lazy_imports import get_embedding_search
 
         es = get_embedding_search()
-        if es.model is None and not es._model_load_failed:
-            es.wait_for_model(timeout_s=5.0)
-        if es.model is None:
-            return
+        if not es._should_use_embedding_daemon():
+            if es.model is None and not es._model_load_failed:
+                es.wait_for_model(timeout_s=5.0)
+            if es.model is None:
+                return
 
         if db_path is None:
             db_path = db.execute("PRAGMA database_list").fetchone()[2]

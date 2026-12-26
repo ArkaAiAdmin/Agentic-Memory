@@ -131,7 +131,9 @@ from infra.api_kg_beliefs import KGBeliefsMixin as KGBeliefsMixin
 
 
 def _is_loopback(host: str) -> bool:
-    """Check if host resolves to loopback."""
+    """Check if host resolves to loopback (never resolves 'unix' sentinel)."""
+    if not host or host == "unix":
+        return False
     if host in ("localhost", "127.0.0.1", "::1"):
         return True
     try:
@@ -230,7 +232,10 @@ class APIRequestHandler(
                     self.close_connection = True
 
     def _client_ip(self) -> str:
-        """Return peer IP string, or 'unix' for AF_UNIX sockets (empty client_address)."""
+        """Return peer IP string, or 'unix' for AF_UNIX sockets (ignoring bound path)."""
+        from infra.api_unix_daemon import is_unix_connection
+        if is_unix_connection(self):
+            return "unix"
         addr = getattr(self, "client_address", None)
         if isinstance(addr, tuple) and addr:
             return str(addr[0])
@@ -426,6 +431,11 @@ class APIRequestHandler(
         if not self._require_auth():
             return
 
+        if path == "/api/v1/internal/embed":
+            from infra.api_unix_daemon import is_unix_connection
+            if is_unix_connection(self):
+                self._handle_internal_embed()
+                return
         # Authenticated routes — rate limit by principal ID (per-user).
         if self._rate_limited(key=getattr(self, "_principal_id", None)):
             self._error("Rate limit exceeded", 429)
@@ -1291,17 +1301,11 @@ class APIServer(WebSocketServerMixin, ThreadingHTTPServer):
         
         self._thread: Optional[threading.Thread] = None
         self._outbox_thread: Optional[threading.Thread] = None
-        self._unix_server: Any = None
-        self._unix_thread: Optional[threading.Thread] = None
-        self._bound_unix_socket: Optional[Path] = None
-        self._prev_daemon_flag: Optional[bool] = None
-        self._unix_atexit_cb: Optional[Any] = None
         self._stop_event = threading.Event()
-
-        from infra.api_unix_daemon import resolve_unix_socket_path
-
-        self.unix_socket_path: Optional[Path] = resolve_unix_socket_path(unix_socket_path)
-
+        self._bound_unix_socket: Optional[Path] = None
+        self._bound_unix_socket_id: Optional[tuple[int, int, int]] = None
+        from infra.api_unix_daemon import init_unix_listener_state
+        init_unix_listener_state(self, unix_socket_path)
         self.allow_reuse_address = True
         super().__init__((host, port), APIRequestHandler)
         # Update self.port with actual assigned port (in case port was 0 / ephemeral)
@@ -1310,9 +1314,9 @@ class APIServer(WebSocketServerMixin, ThreadingHTTPServer):
     def _cleanup_unix_socket(self) -> None:
         from infra.api_unix_daemon import cleanup_unix_socket_path
 
-        bound = self._bound_unix_socket
-        self._bound_unix_socket = None
-        cleanup_unix_socket_path(bound)
+        bound, expected_id = self._bound_unix_socket, self._bound_unix_socket_id
+        self._bound_unix_socket = self._bound_unix_socket_id = None
+        cleanup_unix_socket_path(bound, expected_id=expected_id)
 
     def get_write_epoch(self) -> int:
         with self._write_epoch_lock:

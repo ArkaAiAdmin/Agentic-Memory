@@ -16,11 +16,14 @@ import base64
 import http.client
 import json
 import logging
+import math
 import os
-import re
 import socket
+import stat
+import struct
 import threading
 import time
+import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -30,20 +33,26 @@ logger = logging.getLogger(__name__)
 EMBED_ENDPOINT = "/api/v1/internal/embed"
 HEALTH_ENDPOINT = "/health"
 DEFAULT_TIMEOUT_MS = 200
+DEFAULT_READ_TIMEOUT_MS = 2000
 DEFAULT_COOLDOWN_S = 5.0
 MAX_EMBED_TEXTS = 256
+MAX_EMBED_TOTAL_CHARS = 512_000
+_MAX_EMBED_DIM = 16384
+_MAX_HEALTH_RESPONSE_BYTES = 64 * 1024  # 64 KiB
+_MAX_EMBED_RESPONSE_BYTES = 8 * 1024 * 1024  # 8 MiB
 _MIN_TIMEOUT_S = 0.01
 _MAX_TIMEOUT_S = 30.0
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
-_TOML_SECTION_RE = re.compile(r"^\s*\[([^\]]+)\]\s*$")
-_TOML_TOKEN_RE = re.compile(r'^\s*token\s*=\s*"([^"]*)"\s*(?:#.*)?$')
 
 _daemon_flag_lock = threading.Lock()
 _is_daemon_server_process: bool = False
+_daemon_server_tokens: set[int] = set()
+_daemon_next_token: int = 1
 _local_guard = threading.local()
 
 _cb_lock = threading.Lock()
-_cb_open_until: dict[str, float] = {}
+# Maps sock_key -> (open_until_monotonic, auth_tripped)
+_cb_state: dict[str, tuple[float, bool]] = {}
 
 
 @dataclass(frozen=True)
@@ -55,6 +64,8 @@ class EmbeddingDaemonResult:
     dim: int
     model_revision: str
     dtype: str = "float32"
+    model_id: str = ""
+    is_mock: bool = False
 
 
 class _ProxyBypassContext:
@@ -79,10 +90,28 @@ def disable_proxy_for_current_thread() -> _ProxyBypassContext:
     return _ProxyBypassContext()
 
 
+def register_daemon_server() -> int:
+    """Register an active in-process daemon server and return its unique token."""
+    global _daemon_next_token
+    with _daemon_flag_lock:
+        tok = _daemon_next_token
+        _daemon_next_token += 1
+        _daemon_server_tokens.add(tok)
+        return tok
+
+
+def unregister_daemon_server(token: int | None) -> None:
+    """Unregister a previously registered in-process daemon server token."""
+    if token is None:
+        return
+    with _daemon_flag_lock:
+        _daemon_server_tokens.discard(token)
+
+
 def mark_daemon_server_process(active: bool = True) -> bool:
     """Mark (or unmark) this process as the embedding daemon server.
 
-    Returns the previous flag value so callers (e.g., tests or ``APIServer.stop``)
+    Returns the previous manual flag value so callers (e.g., ``cli.py`` or tests)
     can restore prior state cleanly.
     """
     global _is_daemon_server_process
@@ -97,7 +126,7 @@ def is_daemon_server_process() -> bool:
     if os.environ.get("MEMORY_EMBEDDING_DAEMON_SERVER", "").strip().lower() in _TRUTHY:
         return True
     with _daemon_flag_lock:
-        return _is_daemon_server_process
+        return _is_daemon_server_process or bool(_daemon_server_tokens)
 
 
 def is_shared_embedding_daemon_enabled() -> bool:
@@ -119,11 +148,11 @@ def resolve_socket_path(socket_path: str | Path | None = None) -> Path:
     env_sock = os.environ.get("MEMORY_KERNEL_SOCKET", "").strip()
     if env_sock:
         return Path(env_sock).expanduser()
-    return Path.home() / ".config" / "agentic-memory" / "kernel.sock"
+    return Path.home() / ".config" / "agentic-memory" / "memory" / "run" / "kernel.sock"
 
 
 def resolve_timeout_s(timeout_s: float | None = None) -> float:
-    """Resolve per-request timeout in seconds (default 200 ms)."""
+    """Resolve per-request connect timeout in seconds (default 200 ms)."""
     if timeout_s is not None:
         return max(_MIN_TIMEOUT_S, min(_MAX_TIMEOUT_S, float(timeout_s)))
     raw = os.environ.get("MEMORY_SHARED_EMBEDDING_TIMEOUT_MS", "").strip()
@@ -133,6 +162,20 @@ def resolve_timeout_s(timeout_s: float | None = None) -> float:
             ms = float(raw)
         except ValueError:
             ms = float(DEFAULT_TIMEOUT_MS)
+    return max(_MIN_TIMEOUT_S, min(_MAX_TIMEOUT_S, ms / 1000.0))
+
+
+def resolve_read_timeout_s(timeout_s: float | None = None) -> float:
+    """Resolve per-request read timeout in seconds (default 2000 ms)."""
+    if timeout_s is not None:
+        return max(_MIN_TIMEOUT_S, min(_MAX_TIMEOUT_S, float(timeout_s)))
+    raw = os.environ.get("MEMORY_SHARED_EMBEDDING_READ_TIMEOUT_MS", "").strip()
+    ms = float(DEFAULT_READ_TIMEOUT_MS)
+    if raw:
+        try:
+            ms = float(raw)
+        except ValueError:
+            ms = float(DEFAULT_READ_TIMEOUT_MS)
     return max(_MIN_TIMEOUT_S, min(_MAX_TIMEOUT_S, ms / 1000.0))
 
 
@@ -147,6 +190,26 @@ def resolve_cooldown_s() -> float:
     return DEFAULT_COOLDOWN_S
 
 
+def _validate_socket_path(path: Path) -> bool:
+    """Verify ``path`` is a real AF_UNIX socket owned by the current user (no symlinks)."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if not stat.S_ISSOCK(st.st_mode):
+        logger.debug("embedding daemon path %s is not a socket; refusing connect", path)
+        return False
+    if hasattr(os, "getuid") and st.st_uid != os.getuid():
+        logger.debug(
+            "embedding daemon socket %s owned by uid %d (expected %d); refusing connect",
+            path,
+            st.st_uid,
+            os.getuid(),
+        )
+        return False
+    return True
+
+
 def _read_token_file(path: Path) -> str:
     try:
         if path.is_file():
@@ -157,26 +220,19 @@ def _read_token_file(path: Path) -> str:
 
 
 def _read_toml_api_token(path: Path) -> str:
-    """Lightweight stdlib parse of ``[api] token = "..."`` in ``memory.toml``."""
+    """Parse ``[api] token`` from ``memory.toml`` using stdlib ``tomllib``."""
     try:
         if not path.is_file():
             return ""
         text = path.read_text(encoding="utf-8")
-    except OSError:
+        data = tomllib.loads(text)
+    except (OSError, tomllib.TOMLDecodeError, UnicodeDecodeError):
         return ""
-    in_api_section = False
-    for line in text.splitlines():
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#"):
-            continue
-        sec_match = _TOML_SECTION_RE.match(stripped)
-        if sec_match:
-            in_api_section = sec_match.group(1).strip().lower() == "api"
-            continue
-        if in_api_section:
-            tok_match = _TOML_TOKEN_RE.match(stripped)
-            if tok_match:
-                return tok_match.group(1).strip()
+    api_sec = data.get("api")
+    if isinstance(api_sec, dict):
+        tok = api_sec.get("token")
+        if isinstance(tok, str):
+            return tok.strip()
     return ""
 
 
@@ -221,43 +277,62 @@ def resolve_api_token(explicit_token: str | None = None) -> str:
 def _is_circuit_open(sock_key: str) -> bool:
     now = time.monotonic()
     with _cb_lock:
-        until = _cb_open_until.get(sock_key, 0.0)
+        entry = _cb_state.get(sock_key)
+        if entry is None:
+            return False
+        until, _auth_tripped = entry
         if until <= 0.0:
             return False
         if now >= until:
-            _cb_open_until.pop(sock_key, None)
+            _cb_state.pop(sock_key, None)
             return False
         return True
 
 
-def _trip_circuit(sock_key: str, cooldown_s: float | None = None) -> None:
+def _trip_circuit(
+    sock_key: str,
+    cooldown_s: float | None = None,
+    *,
+    auth_tripped: bool = False,
+) -> None:
     cd = resolve_cooldown_s() if cooldown_s is None else max(0.0, float(cooldown_s))
     if cd <= 0.0:
         return
     with _cb_lock:
-        _cb_open_until[sock_key] = time.monotonic() + cd
+        _cb_state[sock_key] = (time.monotonic() + cd, bool(auth_tripped))
 
 
-def _reset_circuit(sock_key: str) -> None:
+def _reset_circuit(sock_key: str, *, clear_auth: bool = True) -> None:
     with _cb_lock:
-        _cb_open_until.pop(sock_key, None)
+        entry = _cb_state.get(sock_key)
+        if entry is None:
+            return
+        if not clear_auth and entry[1]:
+            return
+        _cb_state.pop(sock_key, None)
 
 
 def reset_circuit_breaker(socket_path: str | Path | None = None) -> None:
     """Reset circuit-breaker state (for tests or manual recovery)."""
     with _cb_lock:
         if socket_path is None:
-            _cb_open_until.clear()
+            _cb_state.clear()
         else:
-            _cb_open_until.pop(str(resolve_socket_path(socket_path)), None)
+            _cb_state.pop(str(resolve_socket_path(socket_path)), None)
 
 
 class UnixHTTPConnection(http.client.HTTPConnection):
     """HTTP/1.1 client connection over an ``AF_UNIX`` stream socket."""
 
-    def __init__(self, socket_path: str | Path, timeout: float = 0.2) -> None:
+    def __init__(
+        self,
+        socket_path: str | Path,
+        timeout: float = 0.2,
+        read_timeout: float | None = None,
+    ) -> None:
         super().__init__("localhost", timeout=timeout)
         self.socket_path = str(socket_path)
+        self.read_timeout = timeout if read_timeout is None else read_timeout
 
     def connect(self) -> None:
         if not hasattr(socket, "AF_UNIX"):
@@ -266,8 +341,9 @@ class UnixHTTPConnection(http.client.HTTPConnection):
         try:
             sock.settimeout(self.timeout)
             sock.connect(self.socket_path)
+            sock.settimeout(self.read_timeout)
             self.sock = sock
-        except OSError:
+        except BaseException:
             try:
                 sock.close()
             except OSError:
@@ -294,19 +370,23 @@ def health_check(
     if not hasattr(socket, "AF_UNIX"):
         return False
     path = resolve_socket_path(socket_path)
-    if not path.exists():
+    if not _validate_socket_path(path):
         return False
     tok = resolve_api_token(token)
-    timeout = resolve_timeout_s(timeout_s)
+    connect_timeout = resolve_timeout_s(timeout_s)
+    read_timeout = resolve_read_timeout_s(timeout_s)
     conn: UnixHTTPConnection | None = None
     try:
-        conn = UnixHTTPConnection(path, timeout=timeout)
+        conn = UnixHTTPConnection(path, timeout=connect_timeout, read_timeout=read_timeout)
         conn.request("GET", HEALTH_ENDPOINT, headers=_build_auth_headers(tok))
         resp = conn.getresponse()
-        resp.read()
+        body = resp.read(_MAX_HEALTH_RESPONSE_BYTES + 1)
+        if len(body) > _MAX_HEALTH_RESPONSE_BYTES:
+            return False
         ok = resp.status == 200
         if ok:
-            _reset_circuit(str(path))
+            # Unauthenticated /health must never clear an auth-tripped circuit.
+            _reset_circuit(str(path), clear_auth=False)
         return ok
     except (OSError, http.client.HTTPException):
         return False
@@ -316,6 +396,19 @@ def health_check(
                 conn.close()
             except OSError:
                 pass
+
+
+def _all_little_endian_f32_finite(raw: bytes, count: int) -> bool:
+    """Return True iff all *count* little-endian float32 values in *raw* are finite."""
+    if len(raw) != count * 4:
+        return False
+    try:
+        for val in struct.unpack(f"<{count}f", raw):
+            if not math.isfinite(val):
+                return False
+    except struct.error:
+        return False
+    return True
 
 
 def embed_texts(
@@ -334,29 +427,38 @@ def embed_texts(
         return None
     if not all(isinstance(t, str) for t in texts):
         return None
+    if sum(len(t) for t in texts) > MAX_EMBED_TOTAL_CHARS:
+        return None
 
     path = resolve_socket_path(socket_path)
     sock_key = str(path)
     if _is_circuit_open(sock_key):
         return None
-    if not path.exists():
+    if not _validate_socket_path(path):
         _trip_circuit(sock_key)
         return None
 
     tok = resolve_api_token(token)
-    timeout = resolve_timeout_s(timeout_s)
+    connect_timeout = resolve_timeout_s(timeout_s)
+    read_timeout = resolve_read_timeout_s(timeout_s)
     payload = json.dumps({"texts": list(texts)}).encode("utf-8")
     headers = _build_auth_headers(tok, content_type="application/json")
     headers["Content-Length"] = str(len(payload))
 
     conn: UnixHTTPConnection | None = None
     try:
-        conn = UnixHTTPConnection(path, timeout=timeout)
+        conn = UnixHTTPConnection(path, timeout=connect_timeout, read_timeout=read_timeout)
         conn.request("POST", EMBED_ENDPOINT, body=payload, headers=headers)
         resp = conn.getresponse()
-        body = resp.read()
+        body = resp.read(_MAX_EMBED_RESPONSE_BYTES + 1)
+        if len(body) > _MAX_EMBED_RESPONSE_BYTES:
+            _trip_circuit(sock_key)
+            logger.debug("embedding daemon response exceeded %d bytes", _MAX_EMBED_RESPONSE_BYTES)
+            return None
         if resp.status != 200:
-            if resp.status in (401, 403) or resp.status >= 500:
+            if resp.status in (401, 403):
+                _trip_circuit(sock_key, auth_tripped=True)
+            elif resp.status >= 500:
                 _trip_circuit(sock_key)
             logger.debug(
                 "embedding daemon returned HTTP %d (fail-open fallback)", resp.status
@@ -370,6 +472,9 @@ def embed_texts(
         shape = parsed.get("shape")
         data_b64 = parsed.get("data_b64")
         model_rev = str(parsed.get("model_revision") or "")
+        model_id = str(parsed.get("model_id") or "")
+        raw_is_mock = parsed.get("is_mock", False)
+        is_mock = raw_is_mock if isinstance(raw_is_mock, bool) else False
         if dtype != "float32" or not isinstance(data_b64, str):
             _trip_circuit(sock_key)
             return None
@@ -381,20 +486,27 @@ def embed_texts(
             _trip_circuit(sock_key)
             return None
         rows, dim = shape[0], shape[1]
-        if rows != len(texts) or dim <= 0:
+        if rows != len(texts) or dim <= 0 or dim > _MAX_EMBED_DIM:
+            _trip_circuit(sock_key)
+            return None
+        expected_raw_len = rows * dim * 4
+        expected_b64_len = ((expected_raw_len + 2) // 3) * 4
+        if len(data_b64) != expected_b64_len:
             _trip_circuit(sock_key)
             return None
         raw = base64.b64decode(data_b64, validate=True)
-        if len(raw) != rows * dim * 4:
+        if not _all_little_endian_f32_finite(raw, rows * dim):
             _trip_circuit(sock_key)
             return None
-        _reset_circuit(sock_key)
+        _reset_circuit(sock_key, clear_auth=True)
         return EmbeddingDaemonResult(
             data=raw,
             rows=rows,
             dim=dim,
             model_revision=model_rev,
             dtype="float32",
+            model_id=model_id,
+            is_mock=is_mock,
         )
     except (OSError, http.client.HTTPException, json.JSONDecodeError, ValueError, KeyError) as exc:
         _trip_circuit(sock_key)

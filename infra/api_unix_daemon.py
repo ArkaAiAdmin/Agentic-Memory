@@ -22,17 +22,134 @@ from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from typing import Any, Optional
 
+try:
+    import fcntl as _fcntl
+except ImportError:  # pragma: no cover - non-Unix platforms
+    _fcntl = None  # type: ignore[assignment]
+
 logger = logging.getLogger(__name__)
 
 _INTERNAL_EMBED_MAX_BODY_BYTES = 2 * 1024 * 1024  # 2 MiB cap for internal embed requests
 _INTERNAL_EMBED_MAX_TEXTS = 256
 _INTERNAL_EMBED_MAX_TOTAL_CHARS = 512_000
 _UNIX_BIND_LOCK = threading.Lock()
+_SOCKET_ID_MAP_LOCK = threading.Lock()
+
+
+def is_unix_connection(handler: Any) -> bool:
+    """Return True iff *handler*'s underlying socket is an ``AF_UNIX`` stream."""
+    af_unix = getattr(socket, "AF_UNIX", None)
+    if af_unix is None:
+        return False
+    conn = getattr(handler, "connection", None)
+    if conn is None:
+        return False
+    return getattr(conn, "family", None) == af_unix
 
 
 def _unix_socket_max_len() -> int:
     """Return max AF_UNIX sun_path byte length (leaving 1 byte for NUL terminator)."""
     return 103 if sys.platform == "darwin" else 107
+
+
+def _ensure_private_parent_dir(parent_dir: Path) -> bool:
+    """Create and verify an owner-only ``0o700`` non-symlink parent directory."""
+    has_getuid = hasattr(os, "getuid")
+    try:
+        if parent_dir.is_symlink():
+            logger.warning(
+                "api_server: refusing to use symlinked socket parent dir %s", parent_dir
+            )
+            return False
+        parent_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        st = os.lstat(parent_dir)
+    except OSError as exc:
+        logger.warning("api_server: failed to create socket parent dir %s: %s", parent_dir, exc)
+        return False
+
+    if not stat.S_ISDIR(st.st_mode):
+        logger.warning(
+            "api_server: socket parent %s is not a real directory; skipping Unix listener",
+            parent_dir,
+        )
+        return False
+
+    if has_getuid and st.st_uid != os.getuid():
+        logger.warning(
+            "api_server: socket parent %s is owned by uid %d (expected %d); skipping Unix listener",
+            parent_dir,
+            st.st_uid,
+            os.getuid(),
+        )
+        return False
+
+    if has_getuid and (stat.S_IMODE(st.st_mode) & 0o077) != 0:
+        try:
+            os.chmod(parent_dir, 0o700)
+            st = os.lstat(parent_dir)
+        except OSError as exc:
+            logger.warning(
+                "api_server: failed to secure socket parent dir %s to 0o700: %s",
+                parent_dir,
+                exc,
+            )
+            return False
+        if (stat.S_IMODE(st.st_mode) & 0o077) != 0:
+            logger.warning(
+                "api_server: socket parent dir %s permissions %s remain group/world accessible",
+                parent_dir,
+                oct(stat.S_IMODE(st.st_mode)),
+            )
+            return False
+    return True
+
+
+def _open_bind_lockfile(sock_path: Path) -> Optional[int]:
+    """Open and exclusively flock ``<sock>.lock`` without following symlinks."""
+    if _fcntl is None:
+        return None
+    lock_path = sock_path.parent / f"{sock_path.name}.lock"
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(lock_path), flags, 0o600)
+    except OSError as exc:
+        logger.warning("api_server: failed to open socket lockfile %s: %s", lock_path, exc)
+        return None
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            logger.warning("api_server: socket lockfile %s is not a regular file", lock_path)
+            os.close(fd)
+            return None
+        if hasattr(os, "getuid") and fst.st_uid != os.getuid():
+            logger.warning(
+                "api_server: socket lockfile %s owned by wrong uid %d", lock_path, fst.st_uid
+            )
+            os.close(fd)
+            return None
+        _fcntl.flock(fd, _fcntl.LOCK_EX)
+        return fd
+    except OSError as exc:
+        logger.warning("api_server: failed to lock %s: %s", lock_path, exc)
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        return None
+
+
+def _close_bind_lockfile(fd: Optional[int]) -> None:
+    if fd is None:
+        return
+    try:
+        if _fcntl is not None:
+            _fcntl.flock(fd, _fcntl.LOCK_UN)
+    except OSError:
+        pass
+    try:
+        os.close(fd)
+    except OSError:
+        pass
 
 
 if hasattr(socket, "AF_UNIX") and hasattr(socketserver, "UnixStreamServer"):
@@ -50,6 +167,7 @@ if hasattr(socket, "AF_UNIX") and hasattr(socketserver, "UnixStreamServer"):
             parent: Any,
         ) -> None:
             self._parent = parent
+            self._bound_socket_id: Optional[tuple[int, int, int]] = None
             super().__init__(server_address, handler_cls)
 
         def finish_request(self, request: Any, client_address: Any) -> None:
@@ -57,6 +175,17 @@ if hasattr(socket, "AF_UNIX") and hasattr(socketserver, "UnixStreamServer"):
 
 else:
     _UnixAPIHTTPServer = None  # type: ignore[assignment,misc]
+
+
+def init_unix_listener_state(server: Any, unix_socket_path: str | Path | None) -> None:
+    """Initialize AF_UNIX listener attributes on APIServer without reading env."""
+    server._unix_server = None
+    server._unix_thread = None
+    server._bound_unix_socket = None
+    server._bound_unix_socket_id = None
+    server._daemon_server_token = None
+    server._unix_atexit_cb = None
+    server.unix_socket_path = resolve_unix_socket_path(unix_socket_path)
 
 
 def prepare_and_bind_unix_socket(
@@ -82,86 +211,98 @@ def prepare_and_bind_unix_socket(
         )
         return None, None
 
-    parent_dir = sock_path.parent
-    parent_existed = parent_dir.exists()
-    try:
-        parent_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-        if not parent_existed:
-            os.chmod(parent_dir, 0o700)
-    except OSError as exc:
-        logger.warning("api_server: failed to create socket parent dir %s: %s", parent_dir, exc)
+    if not _ensure_private_parent_dir(sock_path.parent):
         return None, None
 
-    try:
-        st = os.lstat(sock_path)
-    except FileNotFoundError:
-        st = None
-    except OSError as exc:
-        logger.warning("api_server: failed to inspect socket path %s: %s", sock_path, exc)
+    lock_fd = _open_bind_lockfile(sock_path)
+    if _fcntl is not None and lock_fd is None:
         return None, None
-
-    if st is not None:
-        if not stat.S_ISSOCK(st.st_mode):
-            logger.warning(
-                "api_server: refusing to unlink non-socket path %s; skipping Unix listener",
-                sock_path,
-            )
-            return None, None
-        probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        try:
-            probe.settimeout(0.2)
-            probe.connect(str(sock_path))
-        except OSError as exc:
-            if exc.errno in (errno.ECONNREFUSED, errno.ENOENT):
-                try:
-                    sock_path.unlink(missing_ok=True)
-                except OSError as u_exc:
-                    logger.warning(
-                        "api_server: failed to unlink stale socket %s: %s", sock_path, u_exc
-                    )
-                    return None, None
-            else:
-                logger.warning(
-                    "api_server: unable to probe existing socket %s (%s); skipping Unix listener",
-                    sock_path,
-                    exc,
-                )
-                return None, None
-        else:
-            logger.warning(
-                "api_server: Unix socket %s already has a live listener; skipping bind",
-                sock_path,
-            )
-            return None, None
-        finally:
-            try:
-                probe.close()
-            except OSError:
-                pass
 
     try:
         with _UNIX_BIND_LOCK:
-            old_umask = os.umask(0o177)
+            try:
+                st = os.lstat(sock_path)
+            except FileNotFoundError:
+                st = None
+            except OSError as exc:
+                logger.warning("api_server: failed to inspect socket path %s: %s", sock_path, exc)
+                return None, None
+
+            if st is not None:
+                if not stat.S_ISSOCK(st.st_mode):
+                    logger.warning(
+                        "api_server: refusing to unlink non-socket path %s; skipping Unix listener",
+                        sock_path,
+                    )
+                    return None, None
+                probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                try:
+                    probe.settimeout(0.2)
+                    probe.connect(str(sock_path))
+                except OSError as exc:
+                    if exc.errno in (errno.ECONNREFUSED, errno.ENOENT):
+                        try:
+                            sock_path.unlink(missing_ok=True)
+                        except OSError as u_exc:
+                            logger.warning(
+                                "api_server: failed to unlink stale socket %s: %s",
+                                sock_path,
+                                u_exc,
+                            )
+                            return None, None
+                    else:
+                        logger.warning(
+                            "api_server: unable to probe existing socket %s (%s); skipping Unix listener",
+                            sock_path,
+                            exc,
+                        )
+                        return None, None
+                else:
+                    logger.warning(
+                        "api_server: Unix socket %s already has a live listener; skipping bind",
+                        sock_path,
+                    )
+                    return None, None
+                finally:
+                    try:
+                        probe.close()
+                    except OSError:
+                        pass
+
             try:
                 unix_srv = _UnixAPIHTTPServer(str(sock_path), handler_cls, parent=parent)
-            finally:
-                os.umask(old_umask)
-        os.chmod(sock_path, 0o600)
-    except OSError as exc:
-        logger.warning("api_server: failed to bind Unix socket %s: %s", sock_path, exc)
-        return None, None
+                os.chmod(sock_path, 0o600)
+                bound_st = os.lstat(sock_path)
+                unix_srv._bound_socket_id = (bound_st.st_dev, bound_st.st_ino, bound_st.st_uid)
+            except OSError as exc:
+                logger.warning("api_server: failed to bind Unix socket %s: %s", sock_path, exc)
+                return None, None
+    finally:
+        _close_bind_lockfile(lock_fd)
 
     return unix_srv, sock_path
 
 
-def cleanup_unix_socket_path(bound: Optional[Path]) -> None:
-    """Unlink a socket path only if it exists and is actually a socket."""
+def cleanup_unix_socket_path(
+    bound: Optional[Path],
+    expected_id: Optional[tuple[int, int, int]] = None,
+) -> None:
+    """Unlink a socket path only if it is an owned socket matching ``expected_id``."""
     if bound is None:
         return
     try:
         st = os.lstat(bound)
-        if stat.S_ISSOCK(st.st_mode):
-            bound.unlink(missing_ok=True)
+        if not stat.S_ISSOCK(st.st_mode):
+            return
+        if hasattr(os, "getuid") and st.st_uid != os.getuid():
+            logger.debug("api_server: refusing to unlink socket %s owned by uid %d", bound, st.st_uid)
+            return
+        if expected_id is not None and (st.st_dev, st.st_ino, st.st_uid) != expected_id:
+            logger.debug(
+                "api_server: socket %s identity changed since bind; refusing to unlink", bound
+            )
+            return
+        bound.unlink(missing_ok=True)
     except FileNotFoundError:
         pass
     except OSError as exc:
@@ -169,10 +310,9 @@ def cleanup_unix_socket_path(bound: Optional[Path]) -> None:
 
 
 def resolve_unix_socket_path(unix_socket_path: str | Path | None) -> Optional[Path]:
-    """Resolve optional AF_UNIX socket path from arg or MEMORY_KERNEL_SOCKET env."""
+    """Resolve explicit AF_UNIX socket path (never implicitly reads env vars)."""
     if unix_socket_path is None:
-        env_sock = os.environ.get("MEMORY_KERNEL_SOCKET", "").strip()
-        return Path(env_sock).expanduser() if env_sock else None
+        return None
     raw_sock = str(unix_socket_path).strip()
     return Path(raw_sock).expanduser() if raw_sock else None
 
@@ -187,12 +327,13 @@ def start_unix_listener(server: Any, handler_cls: type[BaseHTTPRequestHandler]) 
         server.unix_socket_path, handler_cls, server
     )
     server._bound_unix_socket = bound_path
+    server._bound_unix_socket_id = getattr(unix_srv, "_bound_socket_id", None)
     if unix_srv is None:
         return
-    from infra.embedding_daemon_client import mark_daemon_server_process
+    from infra.embedding_daemon_client import register_daemon_server
 
     server._unix_server = unix_srv
-    server._prev_daemon_flag = mark_daemon_server_process(True)
+    server._daemon_server_token = register_daemon_server()
     server._unix_atexit_cb = server._cleanup_unix_socket
     atexit.register(server._unix_atexit_cb)
     server._unix_thread = threading.Thread(
@@ -205,7 +346,7 @@ def start_unix_listener(server: Any, handler_cls: type[BaseHTTPRequestHandler]) 
 
 
 def stop_unix_listener(server: Any) -> None:
-    """Shut down APIServer's AF_UNIX listener, unlink bound socket, restore flag."""
+    """Shut down APIServer's AF_UNIX listener, unlink owned socket, unregister token."""
     import atexit
 
     if server._unix_server is not None:
@@ -228,15 +369,19 @@ def stop_unix_listener(server: Any) -> None:
             pass
         server._unix_atexit_cb = None
     server._cleanup_unix_socket()
-    if server._prev_daemon_flag is not None:
-        from infra.embedding_daemon_client import mark_daemon_server_process
+    tok = getattr(server, "_daemon_server_token", None)
+    if tok is not None:
+        from infra.embedding_daemon_client import unregister_daemon_server
 
-        mark_daemon_server_process(server._prev_daemon_flag)
-        server._prev_daemon_flag = None
+        unregister_daemon_server(tok)
+        server._daemon_server_token = None
 
 
 def handle_internal_embed(handler: Any) -> None:
-    """Serve float32 embeddings locally to authenticated MCP daemon clients."""
+    """Serve float32 embeddings locally to authenticated AF_UNIX daemon clients."""
+    if not is_unix_connection(handler):
+        handler._error("Internal embed endpoint requires AF_UNIX connection", 403)
+        return
     try:
         raw_body = handler._read_raw_body(max_bytes=_INTERNAL_EMBED_MAX_BODY_BYTES)
     except ValueError as exc:
@@ -278,7 +423,7 @@ def handle_internal_embed(handler: Any) -> None:
 
     try:
         with disable_proxy_for_current_thread():
-            from infra.embedding_search import get_embedding_search
+            from infra.embedding_search import _is_mock_model, get_embedding_search
 
             es = get_embedding_search()
             vectors = es.encode(texts)
@@ -293,9 +438,14 @@ def handle_internal_embed(handler: Any) -> None:
             if arr.ndim != 2 or arr.shape[0] != len(texts) or arr.shape[1] <= 0:
                 handler._error("Unexpected embedding shape", 500)
                 return
+            if not np.isfinite(arr).all():
+                handler._error("Non-finite embedding values", 500)
+                return
             rows, dim = int(arr.shape[0]), int(arr.shape[1])
             data_b64 = base64.b64encode(arr.tobytes()).decode("ascii")
             model_rev = es._effective_model_revision()
+            model_id = es._effective_model_id()
+            is_mock = bool(_is_mock_model(es.model))
     except Exception as exc:
         logger.warning("_handle_internal_embed failed: %s", exc)
         handler._error("Embedding inference failed", 500)
@@ -308,6 +458,8 @@ def handle_internal_embed(handler: Any) -> None:
             "data_b64": data_b64,
             "dim": dim,
             "model_revision": model_rev,
+            "model_id": model_id,
+            "is_mock": is_mock,
         },
         allow_gzip=False,
     )

@@ -612,6 +612,11 @@ class EmbeddingSearch:
         now: float | None = None,
     ) -> bool:
         """Unload the embedding model when idle for at least ``idle_seconds``."""
+        if idle_seconds is None:
+            from infra.embedding_daemon_client import is_daemon_server_process
+
+            if is_daemon_server_process():
+                return False
         ttl = _resolve_idle_unload_seconds() if idle_seconds is None else float(idle_seconds)
         if ttl <= 0:
             return False
@@ -664,6 +669,64 @@ class EmbeddingSearch:
         """
         return (query, category, tuple(tags) if tags else (), source_file)
 
+    def _ensure_np(self) -> Any:
+        """Lazily import numpy without loading embedding model weights."""
+        np_mod = getattr(self, "np", None)
+        if np_mod is None:
+            import numpy as np
+
+            self.np = np
+            np_mod = np
+        return np_mod
+
+    def _is_mock_active(self) -> bool:
+        """Return True if the active local or proxied daemon model is synthetic/mock."""
+        if self.model is not None:
+            return _is_mock_model(self.model)
+        if bool(getattr(self, "_is_mock_model", False)):
+            return True
+        rev = str(getattr(self, "_model_revision", ""))
+        return rev == MOCK_MODEL_REVISION or rev.startswith("mock")
+
+    def _can_write_embeddings(self, db: Any) -> bool:
+        """Refuse writing mock embeddings (local or daemon-proxied) to non-temp DBs."""
+        if not self._is_mock_active():
+            return True
+        if os.environ.get("MEMORY_ALLOW_MOCK_EMBEDDING_WRITE") == "1":
+            return True
+        db_file = _db_file_path(db)
+        if db_file and _is_temp_or_memory_db(db_file):
+            return True
+        logger.warning(
+            "Refusing to write mock embeddings (%s) to non-temp DB %r "
+            "(set MEMORY_ALLOW_MOCK_EMBEDDING_WRITE=1 to override)",
+            self._effective_model_revision(),
+            db_file,
+        )
+        return False
+
+    def _effective_model_id(self) -> str:
+        """Return the active embedding model_id from env, model, daemon, config, or default."""
+        env_mid = os.environ.get("MEMORY_EMBEDDING_MODEL_ID")
+        if env_mid:
+            return str(env_mid)
+        if self.model is not None:
+            m_mid = getattr(self.model, "model_id", None) or getattr(self.model, "model_name", None)
+            if m_mid:
+                return str(m_mid)
+        cached_mid = getattr(self, "_model_id", None)
+        if cached_mid:
+            return str(cached_mid)
+        try:
+            from infra._lazy_imports import get_config
+
+            cfg_mid = getattr(get_config(), "embedding_model_id", None)
+            if cfg_mid:
+                return str(cfg_mid)
+        except Exception as cfg_exc:
+            logger.debug("_effective_model_id config lookup failed: %s", cfg_exc)
+        return MODEL_ID
+
     def _should_use_embedding_daemon(self) -> bool:
         """True when opt-in daemon proxy should handle encoding (never overrides loaded/mock model)."""
         if getattr(self, "model", None) is not None:
@@ -672,27 +735,67 @@ class EmbeddingSearch:
 
         return is_shared_embedding_daemon_enabled()
 
-    def _encode_via_daemon(self, texts: list[str]) -> Any:
-        """Fetch float32 embeddings from the local daemon, or return None to fail open."""
-        if not texts:
+    def _encode_via_daemon(self, texts: Any) -> Any:
+        """Fetch float32 embeddings from the local daemon (chunked), or None to fail open."""
+        text_list = [texts] if isinstance(texts, str) else list(texts)
+        if not text_list:
             return None
-        from infra.embedding_daemon_client import embed_texts
-
-        result = embed_texts(texts)
-        if result is None:
-            return None
-        if getattr(self, "np", None) is None:
-            import numpy as np
-
-            self.np = np
-        arr = (
-            self.np.frombuffer(result.data, dtype=self.np.float32)
-            .reshape(result.rows, result.dim)
-            .copy()
+        from infra.embedding_daemon_client import (
+            MAX_EMBED_TEXTS,
+            MAX_EMBED_TOTAL_CHARS,
+            embed_texts,
         )
-        if result.model_revision:
-            self._model_revision = result.model_revision
-        return arr
+
+        # Split into batches respecting both text-count and total-char server caps.
+        batches: list[list[str]] = []
+        cur_batch: list[str] = []
+        cur_chars = 0
+        for item in text_list:
+            if not isinstance(item, str) or len(item) > MAX_EMBED_TOTAL_CHARS:
+                return None
+            item_len = len(item)
+            if cur_batch and (
+                len(cur_batch) >= MAX_EMBED_TEXTS or cur_chars + item_len > MAX_EMBED_TOTAL_CHARS
+            ):
+                batches.append(cur_batch)
+                cur_batch = []
+                cur_chars = 0
+            cur_batch.append(item)
+            cur_chars += item_len
+        if cur_batch:
+            batches.append(cur_batch)
+
+        np_mod = self._ensure_np()
+        parts: list[Any] = []
+        expected_dim: int | None = None
+        last_result: Any = None
+        for batch in batches:
+            result = embed_texts(batch)
+            if result is None:
+                return None
+            if expected_dim is None:
+                expected_dim = result.dim
+            elif result.dim != expected_dim:
+                return None
+            arr = (
+                np_mod.frombuffer(result.data, dtype="<f4")
+                .reshape(result.rows, result.dim)
+                .astype(np_mod.float32, copy=True)
+            )
+            if not np_mod.isfinite(arr).all():
+                return None
+            parts.append(arr)
+            last_result = result
+
+        if last_result is not None:
+            if last_result.model_revision:
+                self._model_revision = last_result.model_revision
+            if getattr(last_result, "model_id", ""):
+                self._model_id = last_result.model_id
+            self._is_mock_model = bool(getattr(last_result, "is_mock", False))
+            self._last_daemon_dim = int(last_result.dim)
+
+        return parts[0] if len(parts) == 1 else np_mod.vstack(parts)
 
     def _embed_query(self, query: str, category: str = "", tags: Optional[list] = None, source_file: str = "") -> Any:
         """Get query embedding with optional LRU cache and daemon proxy fallback."""
@@ -956,22 +1059,30 @@ class EmbeddingSearch:
         return bool(self._model_loaded)
 
     def encode(self, texts) -> np.ndarray | None:
-        if texts and self._should_use_embedding_daemon():
-            daemon_vecs = self._encode_via_daemon(list(texts))
+        text_list = [texts] if isinstance(texts, str) else list(texts)
+        use_daemon = self._should_use_embedding_daemon()
+        if not text_list:
+            if use_daemon:
+                np_mod = self._ensure_np()
+                dim = int(getattr(self, "_last_daemon_dim", 0) or 0)
+                return np_mod.empty((0, dim), dtype=np_mod.float32)
+            if not self._ensure_model():
+                return None
+            # model2vec raises on empty input; return an empty (0, dim) array
+            # so callers (and tests) can rely on a stable shape contract.
+            return self.np.empty((0, self.model.dim), dtype=self.np.float32)
+        if use_daemon:
+            daemon_vecs = self._encode_via_daemon(text_list)
             if daemon_vecs is not None:
                 return daemon_vecs
         if not self._ensure_model():
             return None
-        if not texts:
-            # model2vec raises on empty input; return an empty (0, dim) array
-            # so callers (and tests) can rely on a stable shape contract.
-            return self.np.empty((0, self.model.dim), dtype=self.np.float32)
         if getattr(self, "is_transformer", False) and hasattr(
             self.model, "get_sentence_embedding_dimension"
         ):
-            vectors = self.model.encode(texts, normalize_embeddings=True)
+            vectors = self.model.encode(text_list, normalize_embeddings=True)
         else:
-            vectors = self.model.encode(texts)
+            vectors = self.model.encode(text_list)
         # L2-norm check: only validate in debug mode to avoid performance overhead
         import os as _os
 
@@ -1013,13 +1124,15 @@ class EmbeddingSearch:
         (category, tags, source_file) before embedding so the vector
         captures semantic context alongside raw text.
         """
-        if self.model is None or getattr(self, "np", None) is None:
-            if not self._model_loaded and not self._model_load_failed:
-                self._load_model()
-            if self.model is None:
+        use_daemon = self.model is None and self._should_use_embedding_daemon()
+        if not use_daemon:
+            if self.model is None or getattr(self, "np", None) is None:
+                if not self._model_loaded and not self._model_load_failed:
+                    self._load_model()
+                if self.model is None:
+                    return
+            if not _can_write_model_embeddings(db, self.model):
                 return
-        if not _can_write_model_embeddings(db, self.model):
-            return
         try:
             if tenant_id is None:
                 looked_up_tenant = None
@@ -1057,35 +1170,73 @@ class EmbeddingSearch:
 
             text = _embed_text_with_context(content, category, tags, source_file)
             chash = _content_hash(text)
-            model_rev = self._effective_model_revision()
-            model_dim = int(self.model.dim)
             has_tenant_col = _table_has_column(db, "memory_embeddings", "tenant_id")
-            # Require matching memory_id, content_hash, model_revision, dim,
-            # AND tenant_id (when column exists) so stale-dim blobs or stale
-            # tenant tags never satisfy a cache lookup.
-            if has_tenant_col:
-                existing = db.execute(
-                    "SELECT dim, embedding, tenant_id FROM memory_embeddings "
-                    "WHERE memory_id = ? AND content_hash = ? AND model_revision = ?",
-                    (memory_id, chash, model_rev),
-                ).fetchone()
+            if use_daemon:
+                encoded = self._encode_via_daemon([text])
+                if encoded is None:
+                    if not self._ensure_model():
+                        return
+                    if not _can_write_model_embeddings(db, self.model):
+                        return
+                    vec = self.np.asarray(self.model.encode([text])[0], dtype=self.np.float32)
+                else:
+                    if not self._can_write_embeddings(db):
+                        return
+                    vec = self._ensure_np().asarray(encoded[0], dtype=self.np.float32)
+                model_rev = self._effective_model_revision()
+                model_dim = int(vec.size)
+                # Skip rewrite when an identical row is already cached.
+                if has_tenant_col:
+                    existing = db.execute(
+                        "SELECT dim, embedding, tenant_id FROM memory_embeddings "
+                        "WHERE memory_id = ? AND content_hash = ? AND model_revision = ?",
+                        (memory_id, chash, model_rev),
+                    ).fetchone()
+                else:
+                    existing = db.execute(
+                        "SELECT dim, embedding FROM memory_embeddings "
+                        "WHERE memory_id = ? AND content_hash = ? AND model_revision = ?",
+                        (memory_id, chash, model_rev),
+                    ).fetchone()
+                if existing is not None:
+                    stored_dim, stored_blob = existing[0], existing[1]
+                    stored_tenant = existing[2] if has_tenant_col else effective_tenant
+                    if (
+                        stored_dim == model_dim
+                        and stored_blob is not None
+                        and len(stored_blob) == model_dim * 4
+                        and (not has_tenant_col or stored_tenant == effective_tenant)
+                    ):
+                        return
             else:
-                existing = db.execute(
-                    "SELECT dim, embedding FROM memory_embeddings "
-                    "WHERE memory_id = ? AND content_hash = ? AND model_revision = ?",
-                    (memory_id, chash, model_rev),
-                ).fetchone()
-            if existing is not None:
-                stored_dim, stored_blob = existing[0], existing[1]
-                stored_tenant = existing[2] if has_tenant_col else effective_tenant
-                if (
-                    stored_dim == model_dim
-                    and stored_blob is not None
-                    and len(stored_blob) == model_dim * 4
-                    and (not has_tenant_col or stored_tenant == effective_tenant)
-                ):
-                    return
-            vec = self.np.asarray(self.model.encode([text])[0], dtype=self.np.float32)
+                model_rev = self._effective_model_revision()
+                model_dim = int(self.model.dim)
+                # Require matching memory_id, content_hash, model_revision, dim,
+                # AND tenant_id (when column exists) so stale-dim blobs or stale
+                # tenant tags never satisfy a cache lookup.
+                if has_tenant_col:
+                    existing = db.execute(
+                        "SELECT dim, embedding, tenant_id FROM memory_embeddings "
+                        "WHERE memory_id = ? AND content_hash = ? AND model_revision = ?",
+                        (memory_id, chash, model_rev),
+                    ).fetchone()
+                else:
+                    existing = db.execute(
+                        "SELECT dim, embedding FROM memory_embeddings "
+                        "WHERE memory_id = ? AND content_hash = ? AND model_revision = ?",
+                        (memory_id, chash, model_rev),
+                    ).fetchone()
+                if existing is not None:
+                    stored_dim, stored_blob = existing[0], existing[1]
+                    stored_tenant = existing[2] if has_tenant_col else effective_tenant
+                    if (
+                        stored_dim == model_dim
+                        and stored_blob is not None
+                        and len(stored_blob) == model_dim * 4
+                        and (not has_tenant_col or stored_tenant == effective_tenant)
+                    ):
+                        return
+                vec = self.np.asarray(self.model.encode([text])[0], dtype=self.np.float32)
             now = time.time()
             if has_tenant_col:
                 db.execute(
@@ -1128,14 +1279,23 @@ class EmbeddingSearch:
         """
         if not items:
             return 0
-        if not self._ensure_model():
-            return 0
-        model, np_mod = self._acquire_model_snapshot()
-        if model is None or np_mod is None:
-            return 0
+        use_daemon = self.model is None and self._should_use_embedding_daemon()
+        model: Any = None
+        np_mod: Any = None
+        held_snapshot = False
+        if use_daemon:
+            np_mod = self._ensure_np()
+        else:
+            if not self._ensure_model():
+                return 0
+            model, np_mod = self._acquire_model_snapshot()
+            held_snapshot = True
+            if model is None or np_mod is None:
+                self._release_model_snapshot()
+                return 0
         sp_name: str | None = None
         try:
-            if not _can_write_model_embeddings(db, model):
+            if not use_daemon and not _can_write_model_embeddings(db, model):
                 return 0
             import sys
 
@@ -1199,14 +1359,41 @@ class EmbeddingSearch:
                         texts.append(_cache_text(content))
 
                 chashes = [_content_hash(t) for t in texts]
-                try:
-                    vecs = model.encode(
-                        texts,
-                        batch_size=min(batch_size, len(texts)),
-                        show_progress_bar=texts_all_count > 50,
-                    )
-                except TypeError:
-                    vecs = model.encode(texts)
+                if use_daemon:
+                    vecs = self._encode_via_daemon(texts)
+                    if vecs is None:
+                        if not self._ensure_model():
+                            break
+                        model, np_mod = self._acquire_model_snapshot()
+                        held_snapshot = True
+                        if model is None or np_mod is None or not _can_write_model_embeddings(db, model):
+                            break
+                        use_daemon = False
+                        try:
+                            vecs = model.encode(
+                                texts,
+                                batch_size=min(batch_size, len(texts)),
+                                show_progress_bar=texts_all_count > 50,
+                            )
+                        except TypeError:
+                            vecs = model.encode(texts)
+                    else:
+                        if not self._can_write_embeddings(db):
+                            if sp_name is not None:
+                                db.execute(f"ROLLBACK TO SAVEPOINT {sp_name}")
+                                db.execute(f"RELEASE SAVEPOINT {sp_name}")
+                                sp_name = None
+                            return 0
+                    model_rev = self._effective_model_revision()
+                else:
+                    try:
+                        vecs = model.encode(
+                            texts,
+                            batch_size=min(batch_size, len(texts)),
+                            show_progress_bar=texts_all_count > 50,
+                        )
+                    except TypeError:
+                        vecs = model.encode(texts)
 
                 rows: list[tuple[Any, ...]]
                 if has_tenant_col:
@@ -1276,7 +1463,8 @@ class EmbeddingSearch:
             logger.warning("index_embeddings_batch failed: %s", e)
             return 0
         finally:
-            self._release_model_snapshot()
+            if held_snapshot:
+                self._release_model_snapshot()
 
     # ------------------------------------------------------------------
     # Cache-aware search
@@ -1396,20 +1584,25 @@ class EmbeddingSearch:
         if not current_model_id:
             current_model_id = MODEL_ID
 
+        has_known_model_id = bool(
+            os.environ.get("MEMORY_EMBEDDING_MODEL_ID")
+            or self.model is not None
+            or getattr(self, "_model_id", None)
+        )
         cached = self._index_cache_get(self._vec_index_cache, cache_key)
         if (
             cached is not None
             and cached[1]["built_at"] == built_at
             and cached[1]["blob_len"] == blob_len
             and cached[1].get("model_id") == stored_model_id
-            and (self.model is None or not stored_model_id or stored_model_id == current_model_id)
+            and (not has_known_model_id or not stored_model_id or stored_model_id == current_model_id)
         ):
             return cached
 
         # Model_id drift: embeddings were built with a different model.
         # Invalidate the index so the caller falls back to full scan /
-        # rebuild.
-        if stored_model_id and self.model is not None and stored_model_id != current_model_id:
+        # rebuild (applies to daemon-propagated _model_id even when model is None).
+        if stored_model_id and has_known_model_id and stored_model_id != current_model_id:
             logger.warning(
                 "vec index model_id drift: stored=%r current=%r — index invalidated",
                 stored_model_id,
@@ -1497,6 +1690,17 @@ class EmbeddingSearch:
 
         query_vec = self._embed_query(query, category=category, tags=tags, source_file=source_file)
         if query_vec is None:
+            return None
+
+        # Catch model_id drift on the very first daemon-proxied query (before _load_vec_index knew it).
+        stored_model_id = meta.get("model_id") or ""
+        daemon_model_id = getattr(self, "_model_id", None) or ""
+        if stored_model_id and daemon_model_id and stored_model_id != daemon_model_id:
+            logger.warning(
+                "vec index model_id drift after daemon query: stored=%r current=%r — index invalidated",
+                stored_model_id,
+                daemon_model_id,
+            )
             return None
 
         try:
@@ -1682,14 +1886,7 @@ class EmbeddingSearch:
                     sim = 1.0 - dist
                 scored.append((sim, row))
 
-        _allow_writeback = _can_write_model_embeddings(db, self.model)
-        if _allow_writeback and self.model is None:
-            _rev = str(getattr(self, "_model_revision", ""))
-            if _rev == MOCK_MODEL_REVISION or _rev.startswith("mock"):
-                _allow_writeback = (
-                    os.environ.get("MEMORY_ALLOW_MOCK_EMBEDDING_WRITE") == "1"
-                    or bool(_db_file_path(db) and _is_temp_or_memory_db(_db_file_path(db) or ""))
-                )
+        _allow_writeback = self._can_write_embeddings(db)
         if to_save and _allow_writeback:
             try:
                 now = time.time()
@@ -1751,8 +1948,21 @@ class EmbeddingSearch:
         Used as the fallback whenever the index is absent, corrupt, or
         the indexed path returns None. Always enforces explicit tenant filtering.
         """
-        if not self._ensure_model():
-            return "Embedding model not loaded."
+        use_daemon = self.model is None and self._should_use_embedding_daemon()
+        query_vec: Any = None
+        if use_daemon:
+            np_mod = self._ensure_np()
+            query_vec = self._embed_query(
+                query, category=category, tags=tags, source_file=source_file
+            )
+            if query_vec is None:
+                return "Embedding model not loaded."
+            model_dim = int(query_vec.size)
+        else:
+            if not self._ensure_model():
+                return "Embedding model not loaded."
+            np_mod = self.np
+            model_dim = int(self.model.dim)
         # Get all memories (the candidate set) scoped to the resolved tenant.
         # Query base `memories` directly because _tenant_where_clause enforces
         # explicit parameterized tenant + include_global filtering without
@@ -1798,7 +2008,6 @@ class EmbeddingSearch:
         miss_meta: list[tuple[str, str, str]] = []
         miss_texts: list[str] = []
         model_rev = self._effective_model_revision()
-        model_dim = int(self.model.dim)
 
         for row in rows:
             mid = row[0]
@@ -1808,7 +2017,7 @@ class EmbeddingSearch:
             chash = _content_hash(text)
             entry = cached.get(mid)
             if entry is not None and entry[0] == chash and entry[2] == model_rev:
-                vec = self.np.frombuffer(entry[1], dtype=self.np.float32)
+                vec = np_mod.frombuffer(entry[1], dtype=np_mod.float32)
                 if vec.size == model_dim:
                     vectors.append(vec)
                     continue
@@ -1818,48 +2027,54 @@ class EmbeddingSearch:
             vectors.append(None)
 
         if miss_texts:
-            snap_model, _snap_np = self._acquire_model_snapshot()
-            if snap_model is None:
-                return "Embedding model not loaded."
-            try:
-                embed_chunk_size = _resolve_bulk_embed_chunk_size()
-                for start in range(0, len(miss_texts), embed_chunk_size):
-                    self._touch_last_used()
-                    sub_texts = miss_texts[start : start + embed_chunk_size]
-                    sub_positions = miss_positions[start : start + embed_chunk_size]
-                    sub_meta = miss_meta[start : start + embed_chunk_size]
-                    try:
-                        encoded_batch = snap_model.encode(
-                            sub_texts, batch_size=min(128, len(sub_texts))
-                        )
-                    except TypeError:
-                        encoded_batch = snap_model.encode(sub_texts)
-                    for pos, (mid, chash, row_tenant), vec in zip(sub_positions, sub_meta, encoded_batch):
-                        vectors[pos] = vec
-                        to_save.append((mid, chash, vec, model_dim, row_tenant))
-            finally:
-                self._release_model_snapshot()
+            encoded_via_daemon = None
+            if self.model is None and self._should_use_embedding_daemon():
+                encoded_via_daemon = self._encode_via_daemon(miss_texts)
+            if encoded_via_daemon is not None:
+                model_rev = self._effective_model_revision()
+                for pos, (mid, chash, row_tenant), vec in zip(
+                    miss_positions, miss_meta, encoded_via_daemon
+                ):
+                    vectors[pos] = vec
+                    to_save.append((mid, chash, vec, int(vec.size), row_tenant))
+            else:
+                if not self._ensure_model():
+                    return "Embedding model not loaded."
+                snap_model, _snap_np = self._acquire_model_snapshot()
+                if snap_model is None:
+                    return "Embedding model not loaded."
+                try:
+                    embed_chunk_size = _resolve_bulk_embed_chunk_size()
+                    for start in range(0, len(miss_texts), embed_chunk_size):
+                        self._touch_last_used()
+                        sub_texts = miss_texts[start : start + embed_chunk_size]
+                        sub_positions = miss_positions[start : start + embed_chunk_size]
+                        sub_meta = miss_meta[start : start + embed_chunk_size]
+                        try:
+                            encoded_batch = snap_model.encode(
+                                sub_texts, batch_size=min(128, len(sub_texts))
+                            )
+                        except TypeError:
+                            encoded_batch = snap_model.encode(sub_texts)
+                        for pos, (mid, chash, row_tenant), vec in zip(sub_positions, sub_meta, encoded_batch):
+                            vectors[pos] = vec
+                            to_save.append((mid, chash, vec, model_dim, row_tenant))
+                finally:
+                    self._release_model_snapshot()
 
         # Single matrix-multiply. We handle the n=1 case explicitly
         # because np.stack of one vector gives shape (1, dim), and the
         # search hot path must not choke on small DBs.
         content_vecs = (
-            self.np.stack(vectors)
+            np_mod.stack(vectors)
             if vectors
-            else self.np.empty((0, self.model.dim), dtype=self.np.float32)
+            else np_mod.empty((0, model_dim), dtype=np_mod.float32)
         )
 
         # Best-effort save-back. Wrapped in a single transaction so it's
         # fast; failures here are non-fatal because we already have the
         # in-memory vectors for this call.
-        _allow_writeback = _can_write_model_embeddings(db, self.model)
-        if _allow_writeback and self.model is None:
-            _rev = str(getattr(self, "_model_revision", ""))
-            if _rev == MOCK_MODEL_REVISION or _rev.startswith("mock"):
-                _allow_writeback = (
-                    os.environ.get("MEMORY_ALLOW_MOCK_EMBEDDING_WRITE") == "1"
-                    or bool(_db_file_path(db) and _is_temp_or_memory_db(_db_file_path(db) or ""))
-                )
+        _allow_writeback = self._can_write_embeddings(db)
         if to_save and _allow_writeback:
             try:
                 now = time.time()
@@ -1904,7 +2119,8 @@ class EmbeddingSearch:
 
         # Encode the query and guard the ndim so a 1-row DB doesn't
         # collapse similarities into a scalar.
-        query_vec = self._embed_query(query, category=category, tags=tags, source_file=source_file)
+        if query_vec is None:
+            query_vec = self._embed_query(query, category=category, tags=tags, source_file=source_file)
 
         if content_vecs.shape[0] == 0:
             return []
@@ -1946,6 +2162,7 @@ class EmbeddingSearch:
         """
         from infra._lazy_imports import connection_pool
 
+        self._ensure_np()
         own_db = False
         effective_tenant = _resolve_tenant_id(db, tenant_id)
         if db is None:
@@ -2071,6 +2288,7 @@ class EmbeddingSearch:
         include_global: bool = False,
     ) -> list[dict]:
         """Fallback: scan tenant-scoped memory_embeddings and compute cosine similarity."""
+        self._ensure_np()
         effective_tenant = _resolve_tenant_id(db, tenant_id)
         tenant_clause, tenant_params = _tenant_where_clause(
             "m", effective_tenant, include_global
@@ -2235,19 +2453,24 @@ class EmbeddingSearch:
     def index_chunk_embeddings_batch(self, db, chunks: list[dict]) -> int:
         if not chunks:
             return 0
-        if not self._ensure_model():
-            return 0
-        model, _np_mod = self._acquire_model_snapshot()
-        if model is None:
-            return 0
+        use_daemon = self.model is None and self._should_use_embedding_daemon()
+        model: Any = None
+        held_snapshot = False
+        if not use_daemon:
+            if not self._ensure_model():
+                return 0
+            model, _np_mod = self._acquire_model_snapshot()
+            held_snapshot = True
+            if model is None:
+                self._release_model_snapshot()
+                return 0
         sp_name: str | None = None
         try:
-            if not _can_write_model_embeddings(db, model):
+            if not use_daemon and not _can_write_model_embeddings(db, model):
                 return 0
             outer_chunk_size = _resolve_bulk_embed_chunk_size()
             now = time.time()
             model_rev = self._effective_model_revision()
-            model_dim = int(model.dim)
             total_written = 0
             sp_candidate = f"_chunk_emb_batch_{id(chunks) & 0xFFFFFFFF:x}"
             try:
@@ -2259,12 +2482,37 @@ class EmbeddingSearch:
                 self._touch_last_used()
                 texts = [_chunk_cache_text(c["content"]) for c in chunk_batch]
                 chashes = [_chunk_content_hash(t) for t in texts]
-                try:
-                    vecs = model.encode(
-                        texts, batch_size=min(128, len(texts))
-                    )
-                except TypeError:
-                    vecs = model.encode(texts)
+                if use_daemon:
+                    vecs = self._encode_via_daemon(texts)
+                    if vecs is None:
+                        if not self._ensure_model():
+                            break
+                        model, _np_mod = self._acquire_model_snapshot()
+                        held_snapshot = True
+                        if model is None or not _can_write_model_embeddings(db, model):
+                            break
+                        use_daemon = False
+                        try:
+                            vecs = model.encode(
+                                texts, batch_size=min(128, len(texts))
+                            )
+                        except TypeError:
+                            vecs = model.encode(texts)
+                    else:
+                        if not self._can_write_embeddings(db):
+                            if sp_name is not None:
+                                db.execute(f"ROLLBACK TO SAVEPOINT {sp_name}")
+                                db.execute(f"RELEASE SAVEPOINT {sp_name}")
+                                sp_name = None
+                            return 0
+                    model_rev = self._effective_model_revision()
+                else:
+                    try:
+                        vecs = model.encode(
+                            texts, batch_size=min(128, len(texts))
+                        )
+                    except TypeError:
+                        vecs = model.encode(texts)
                 rows = [
                     (
                         c.get("chunk_id"),
@@ -2272,7 +2520,7 @@ class EmbeddingSearch:
                         ch,
                         vec.tobytes(),
                         model_rev,
-                        model_dim,
+                        int(vec.size),
                         now,
                     )
                     for c, ch, vec in zip(chunk_batch, chashes, vecs)
@@ -2298,7 +2546,8 @@ class EmbeddingSearch:
             logger.warning("index_chunk_embeddings_batch failed: %s", e)
             return 0
         finally:
-            self._release_model_snapshot()
+            if held_snapshot:
+                self._release_model_snapshot()
 
     def _load_chunk_vec_index(self, db_path, db) -> tuple[Any, dict | None] | tuple[None, None]:
         cache_key = str(db_path)
@@ -2372,6 +2621,17 @@ class EmbeddingSearch:
         query_vec = self._embed_query(query, category=category, tags=tags, source_file=source_file)
         if query_vec is None:
             return None
+
+        # Catch model_id drift on the very first daemon-proxied query (before _load_vec_index knew it).
+        stored_model_id = meta.get("model_id") or ""
+        daemon_model_id = getattr(self, "_model_id", None) or ""
+        if stored_model_id and daemon_model_id and stored_model_id != daemon_model_id:
+            logger.warning(
+                "vec index model_id drift after daemon query: stored=%r current=%r — index invalidated",
+                stored_model_id,
+                daemon_model_id,
+            )
+            return None
         try:
             matches = idx.search(query_vec, ann_k, threads=1)
         except Exception as e:
@@ -2425,8 +2685,9 @@ class EmbeddingSearch:
         tenant_id: str | None = None,
         include_global: bool = False,
     ) -> list[dict]:
-        if not self._ensure_model():
+        if not self._should_use_embedding_daemon() and not self._ensure_model():
             return []
+        np_mod = self._ensure_np()
         effective_tenant = _resolve_tenant_id(db, tenant_id)
         tenant_clause, tenant_params = _tenant_where_clause(
             "m", effective_tenant, include_global
@@ -2447,14 +2708,14 @@ class EmbeddingSearch:
         query_vec = self._embed_query(query, category=category, tags=tags, source_file=source_file)
         if query_vec is None:
             return []
-        dim_val = int(self.model.dim)
+        dim_val = int(query_vec.size)
         mid_scores: dict = {}
         for chunk_id, parent_id, emb_blob in rows:
             try:
-                vec = self.np.frombuffer(emb_blob, dtype=self.np.float32)
+                vec = np_mod.frombuffer(emb_blob, dtype=np_mod.float32)
                 if vec.size != dim_val:
                     continue
-                score = float(self.np.dot(vec, query_vec))
+                score = float(np_mod.dot(vec, query_vec))
                 if parent_id not in mid_scores or score > mid_scores[parent_id]["score"]:
                     mid_scores[parent_id] = {"parent_id": parent_id, "score": score, "chunk_id": chunk_id}
             except Exception as _wp_exc:

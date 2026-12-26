@@ -49,14 +49,19 @@ def _reset_daemon_client_state(monkeypatch: pytest.MonkeyPatch) -> None:
     orig_np = es.np
     orig_loaded = es._model_loaded
     orig_rev = es._model_revision
+    orig_mid = getattr(es, "_model_id", None)
+    orig_is_mock = getattr(es, "_is_mock_model", None)
     monkeypatch.delenv("MEMORY_EMBEDDING_DAEMON_SERVER", raising=False)
     monkeypatch.delenv("MEMORY_SHARED_EMBEDDING_COOLDOWN_S", raising=False)
     monkeypatch.delenv("MEMORY_SHARED_EMBEDDING_TIMEOUT_MS", raising=False)
+    monkeypatch.delenv("MEMORY_SHARED_EMBEDDING_READ_TIMEOUT_MS", raising=False)
     yield
     es.model = orig_model
     es.np = orig_np
     es._model_loaded = orig_loaded
     es._model_revision = orig_rev
+    es._model_id = orig_mid
+    es._is_mock_model = orig_is_mock
     edc.reset_circuit_breaker()
     edc.mark_daemon_server_process(prev)
 
@@ -193,7 +198,7 @@ def test_unix_socket_permissions_health_and_embed_roundtrip(
             assert edc.is_shared_embedding_daemon_enabled() is False
 
             # Simulate separate client process inside same test: EmbeddingSearch must NOT load local model.
-            edc.mark_daemon_server_process(False)
+            monkeypatch.setattr(edc, "is_daemon_server_process", lambda: False)
             client_es = EmbeddingSearch()
             assert client_es.model is None
             qvec = client_es._embed_query("hello unix daemon")
@@ -323,7 +328,7 @@ def test_auth_enforced_and_fail_open_fallback(monkeypatch: pytest.MonkeyPatch) -
                 conn.close()
 
             # Client with wrong token fails open seamlessly to local model.
-            edc.mark_daemon_server_process(False)
+            monkeypatch.setattr(edc, "is_daemon_server_process", lambda: False)
             monkeypatch.setenv("MEMORY_SHARED_EMBEDDING_DAEMON", "1")
             monkeypatch.setenv("MEMORY_KERNEL_SOCKET", str(sock_path))
             monkeypatch.setenv("MEMORY_API_TOKEN", "wrong_token")
@@ -348,8 +353,11 @@ def test_timeout_and_circuit_breaker_recovery(monkeypatch: pytest.MonkeyPatch) -
         srv_sock.bind(str(sock_path))
         srv_sock.listen(4)
         srv_sock.settimeout(0.1)
+        accept_count = 0
+        accept_lock = threading.Lock()
 
         def _stall() -> None:
+            nonlocal accept_count
             while not stop_evt.is_set():
                 try:
                     conn, _ = srv_sock.accept()
@@ -357,6 +365,8 @@ def test_timeout_and_circuit_breaker_recovery(monkeypatch: pytest.MonkeyPatch) -
                     continue
                 except OSError:
                     break
+                with accept_lock:
+                    accept_count += 1
                 time.sleep(0.35)
                 try:
                     conn.close()
@@ -368,19 +378,25 @@ def test_timeout_and_circuit_breaker_recovery(monkeypatch: pytest.MonkeyPatch) -
         try:
             monkeypatch.setenv("MEMORY_SHARED_EMBEDDING_COOLDOWN_S", "0.4")
             monkeypatch.setenv("MEMORY_SHARED_EMBEDDING_TIMEOUT_MS", "80")
+            monkeypatch.setenv("MEMORY_SHARED_EMBEDDING_READ_TIMEOUT_MS", "80")
 
             t0 = time.monotonic()
             res1 = edc.embed_texts(["slow"], socket_path=sock_path, token=TEST_TOKEN)
             dt1 = time.monotonic() - t0
             assert res1 is None
             assert dt1 >= 0.05
+            with accept_lock:
+                accepts_after_first = accept_count
+            assert accepts_after_first == 1
 
-            # Second call hits open circuit breaker immediately without waiting 80ms.
+            # Second call hits open circuit breaker without touching the stall socket.
             t1 = time.monotonic()
             res2 = edc.embed_texts(["slow"], socket_path=sock_path, token=TEST_TOKEN)
             dt2 = time.monotonic() - t1
             assert res2 is None
-            assert dt2 < 0.03, f"Expected fast circuit-open return, took {dt2:.3f}s"
+            with accept_lock:
+                assert accept_count == accepts_after_first
+            assert dt2 < 0.1, f"Expected fast circuit-open return, took {dt2:.3f}s"
         finally:
             stop_evt.set()
             srv_sock.close()
@@ -397,7 +413,7 @@ def test_timeout_and_circuit_breaker_recovery(monkeypatch: pytest.MonkeyPatch) -
         daemon_es._model_loaded = True
         srv = _start_api_server(db_path, sock_path)
         try:
-            edc.mark_daemon_server_process(False)
+            monkeypatch.setattr(edc, "is_daemon_server_process", lambda: False)
             res3 = edc.embed_texts(["recovered"], socket_path=sock_path, token=TEST_TOKEN)
             assert res3 is not None
             assert res3.rows == 1 and res3.dim == 128
@@ -560,7 +576,7 @@ def test_search_via_index_without_loading_local_model(monkeypatch: pytest.Monkey
 
         srv = _start_api_server(db_path, sock_path)
         try:
-            edc.mark_daemon_server_process(False)
+            monkeypatch.setattr(edc, "is_daemon_server_process", lambda: False)
             monkeypatch.setenv("MEMORY_SHARED_EMBEDDING_DAEMON", "1")
             monkeypatch.setenv("MEMORY_KERNEL_SOCKET", str(sock_path))
             monkeypatch.setenv("MEMORY_API_TOKEN", TEST_TOKEN)
@@ -574,4 +590,666 @@ def test_search_via_index_without_loading_local_model(monkeypatch: pytest.Monkey
             assert client_es._model_revision == "mock-index-rev"
         finally:
             srv.stop()
+
+
+# ---------------------------------------------------------------------------
+# W16 R1 review regression tests (P0 / P1 / P2 / NIT)
+# ---------------------------------------------------------------------------
+
+
+def test_p0_af_unix_bound_client_path_cannot_spoof_loopback_auth(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Binding an AF_UNIX client socket to '127.0.0.1' must NEVER bypass Bearer auth."""
+    if not hasattr(socket, "AF_UNIX"):
+        pytest.skip("AF_UNIX unavailable on this platform")
+    from infra import api_server as api_srv_mod
+
+    # _is_loopback("unix") must short-circuit without calling socket.getaddrinfo.
+    def _fail_getaddrinfo(*_a, **_kw):
+        raise AssertionError("socket.getaddrinfo must not be called for 'unix' sentinel")
+
+    monkeypatch.setattr(socket, "getaddrinfo", _fail_getaddrinfo)
+    assert api_srv_mod._is_loopback("unix") is False
+    assert api_srv_mod._is_loopback("") is False
+    assert api_srv_mod._is_loopback("127.0.0.1") is True
+
+    with _make_short_sock_dir() as d:
+        tmp = Path(d)
+        db_path = tmp / "memory.db"
+        sock_path = tmp / "kernel.sock"
+        _init_db(db_path)
+
+        srv = _start_api_server(db_path, sock_path, insecure_loopback=True)
+        orig_cwd = os.getcwd()
+        try:
+            os.chdir(tmp)
+            for spoof_name in ("127.0.0.1", "localhost"):
+                # HTTP POST without token must return 401.
+                cli_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                try:
+                    cli_sock.settimeout(2.0)
+                    cli_sock.bind(spoof_name)
+                    cli_sock.connect(str(sock_path))
+                    body = json.dumps({"texts": ["hi"]}).encode("utf-8")
+                    req = (
+                        f"POST {edc.EMBED_ENDPOINT} HTTP/1.1\r\n"
+                        f"Host: localhost\r\n"
+                        f"Content-Type: application/json\r\n"
+                        f"Content-Length: {len(body)}\r\n"
+                        f"Connection: close\r\n\r\n"
+                    ).encode("ascii") + body
+                    cli_sock.sendall(req)
+                    raw = cli_sock.recv(4096)
+                    assert b"401" in raw.splitlines()[0], f"Spoofed {spoof_name!r} bypassed HTTP auth: {raw!r}"
+                finally:
+                    cli_sock.close()
+                    Path(spoof_name).unlink(missing_ok=True)
+
+                # WebSocket upgrade without token must return 401.
+                ws_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                try:
+                    ws_sock.settimeout(2.0)
+                    ws_sock.bind(spoof_name)
+                    ws_sock.connect(str(sock_path))
+                    ws_req = (
+                        "GET /ws HTTP/1.1\r\n"
+                        "Host: localhost\r\n"
+                        "Upgrade: websocket\r\n"
+                        "Connection: Upgrade\r\n"
+                        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                        "Sec-WebSocket-Version: 13\r\n\r\n"
+                    ).encode("ascii")
+                    ws_sock.sendall(ws_req)
+                    raw = ws_sock.recv(4096)
+                    assert b"401" in raw.splitlines()[0], f"Spoofed {spoof_name!r} bypassed WS auth: {raw!r}"
+                finally:
+                    ws_sock.close()
+                    Path(spoof_name).unlink(missing_ok=True)
+        finally:
+            os.chdir(orig_cwd)
+            srv.stop()
+
+
+def test_p1_internal_embed_rejects_tcp_with_403() -> None:
+    """TCP callers must receive 403 on POST /api/v1/internal/embed even with valid Bearer token."""
+    import http.client
+
+    with _make_short_sock_dir() as d:
+        tmp = Path(d)
+        db_path = tmp / "memory.db"
+        sock_path = tmp / "kernel.sock"
+        _init_db(db_path)
+
+        srv = _start_api_server(db_path, sock_path)
+        try:
+            body = json.dumps({"texts": ["remote attempt"]}).encode("utf-8")
+            # Unauthenticated TCP -> 401
+            conn = http.client.HTTPConnection("127.0.0.1", srv.port, timeout=2.0)
+            try:
+                conn.request(
+                    "POST",
+                    edc.EMBED_ENDPOINT,
+                    body=body,
+                    headers={"Content-Type": "application/json", "Content-Length": str(len(body))},
+                )
+                resp = conn.getresponse()
+                resp.read()
+                assert resp.status == 401
+            finally:
+                conn.close()
+
+            # Authenticated TCP -> 403
+            conn = http.client.HTTPConnection("127.0.0.1", srv.port, timeout=2.0)
+            try:
+                conn.request(
+                    "POST",
+                    edc.EMBED_ENDPOINT,
+                    body=body,
+                    headers={
+                        "Content-Type": "application/json",
+                        "Content-Length": str(len(body)),
+                        "Authorization": f"Bearer {TEST_TOKEN}",
+                    },
+                )
+                resp = conn.getresponse()
+                resp.read()
+                assert resp.status == 403
+            finally:
+                conn.close()
+        finally:
+            srv.stop()
+
+
+def test_p1_client_rejects_symlink_and_regular_file_before_sending_token() -> None:
+    """Client validates lstat(S_ISSOCK & uid) before connecting or transmitting Bearer token."""
+    if not hasattr(socket, "AF_UNIX"):
+        pytest.skip("AF_UNIX unavailable on this platform")
+    with _make_short_sock_dir() as d:
+        tmp = Path(d)
+        real_sock = tmp / "real.sock"
+        sym_sock = tmp / "sym.sock"
+        reg_file = tmp / "reg.sock"
+        reg_file.write_text("not a socket", encoding="utf-8")
+
+        received: list[bytes] = []
+        stop_evt = threading.Event()
+        srv_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv_sock.bind(str(real_sock))
+        srv_sock.listen(2)
+        srv_sock.settimeout(0.1)
+
+        def _capture() -> None:
+            while not stop_evt.is_set():
+                try:
+                    c, _ = srv_sock.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                received.append(c.recv(4096))
+                c.close()
+
+        t = threading.Thread(target=_capture, daemon=True)
+        t.start()
+        try:
+            sym_sock.symlink_to(real_sock)
+            assert edc.health_check(socket_path=sym_sock, token="secret_tok") is False
+            assert edc.embed_texts(["x"], socket_path=sym_sock, token="secret_tok") is None
+            assert edc.health_check(socket_path=reg_file, token="secret_tok") is False
+            assert edc.embed_texts(["x"], socket_path=reg_file, token="secret_tok") is None
+            assert received == [], f"Client transmitted data over symlink: {received!r}"
+        finally:
+            stop_evt.set()
+            srv_sock.close()
+            t.join(timeout=2.0)
+
+
+def test_p1_client_bounded_read_and_protocol_validation() -> None:
+    """Client rejects oversized responses, dim>16384, bad b64 length, and NaN/Inf vectors."""
+    import base64
+
+    if not hasattr(socket, "AF_UNIX"):
+        pytest.skip("AF_UNIX unavailable on this platform")
+
+    nan_b64 = base64.b64encode(np.array([[float("nan"), 1.0]], dtype="<f4").tobytes()).decode("ascii")
+    inf_b64 = base64.b64encode(np.array([[float("inf"), 1.0]], dtype="<f4").tobytes()).decode("ascii")
+    huge_dim_payload = json.dumps(
+        {"dtype": "float32", "shape": [1, 16385], "data_b64": "AAAA", "model_revision": "r"}
+    ).encode("utf-8")
+    bad_b64_payload = json.dumps(
+        {"dtype": "float32", "shape": [1, 2], "data_b64": "AAAA", "model_revision": "r"}
+    ).encode("utf-8")
+    nan_payload = json.dumps(
+        {"dtype": "float32", "shape": [1, 2], "data_b64": nan_b64, "model_revision": "r"}
+    ).encode("utf-8")
+    inf_payload = json.dumps(
+        {"dtype": "float32", "shape": [1, 2], "data_b64": inf_b64, "model_revision": "r"}
+    ).encode("utf-8")
+    oversized_body = b"x" * (8 * 1024 * 1024 + 128)
+
+    for label, resp_body in (
+        ("huge_dim", huge_dim_payload),
+        ("bad_b64", bad_b64_payload),
+        ("nan", nan_payload),
+        ("inf", inf_payload),
+        ("oversized", oversized_body),
+    ):
+        with _make_short_sock_dir() as d:
+            sock_path = Path(d) / "bad.sock"
+            srv_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            srv_sock.bind(str(sock_path))
+            srv_sock.listen(1)
+
+            def _serve(payload: bytes = resp_body) -> None:
+                c, _ = srv_sock.accept()
+                try:
+                    c.recv(4096)
+                    hdr = (
+                        f"HTTP/1.1 200 OK\r\n"
+                        f"Content-Type: application/json\r\n"
+                        f"Content-Length: {len(payload)}\r\n"
+                        f"Connection: close\r\n\r\n"
+                    ).encode("ascii")
+                    c.sendall(hdr + payload)
+                except OSError:
+                    pass
+                finally:
+                    c.close()
+
+            t = threading.Thread(target=_serve, daemon=True)
+            t.start()
+            try:
+                edc.reset_circuit_breaker(sock_path)
+                res = edc.embed_texts(["test"], socket_path=sock_path, token=TEST_TOKEN, timeout_s=2.0)
+                assert res is None, f"Expected None for malformed daemon response ({label})"
+            finally:
+                srv_sock.close()
+                t.join(timeout=2.0)
+
+    # Server also rejects NaN vectors with HTTP 500.
+    with _make_short_sock_dir() as d:
+        tmp = Path(d)
+        db_path = tmp / "memory.db"
+        sock_path = tmp / "nan_srv.sock"
+        _init_db(db_path)
+
+        class _NanMockModel(_MockEmbeddingModel):
+            def encode(self, texts):
+                arr = np.full((len(texts), self.dim), np.nan, dtype=np.float32)
+                return arr
+
+        daemon_es = get_embedding_search()
+        daemon_es.model = _NanMockModel(dim=8)
+        daemon_es.np = np
+        daemon_es._model_loaded = True
+        srv = _start_api_server(db_path, sock_path)
+        try:
+            conn = edc.UnixHTTPConnection(sock_path, timeout=2.0)
+            try:
+                body = json.dumps({"texts": ["nan check"]}).encode("utf-8")
+                conn.request(
+                    "POST",
+                    edc.EMBED_ENDPOINT,
+                    body=body,
+                    headers={
+                        "Content-Type": "application/json",
+                        "Content-Length": str(len(body)),
+                        "Authorization": f"Bearer {TEST_TOKEN}",
+                    },
+                )
+                resp = conn.getresponse()
+                resp.read()
+                assert resp.status == 500
+            finally:
+                conn.close()
+        finally:
+            srv.stop()
+
+
+def test_p1_socket_identity_cleanup_and_private_parent_dir() -> None:
+    """cleanup_unix_socket_path verifies (st_dev, st_ino) and parent dir is secured to 0o700."""
+    if not hasattr(socket, "AF_UNIX"):
+        pytest.skip("AF_UNIX unavailable on this platform")
+    from infra.api_unix_daemon import cleanup_unix_socket_path
+
+    with _make_short_sock_dir() as d:
+        tmp = Path(d)
+        parent = tmp / "run"
+        parent.mkdir(mode=0o755)
+        os.chmod(parent, 0o755)
+        sock_path = parent / "kernel.sock"
+        db_path = tmp / "memory.db"
+        _init_db(db_path)
+
+        srv = _start_api_server(db_path, sock_path)
+        try:
+            assert stat.S_IMODE(os.lstat(parent).st_mode) == 0o700
+            # Wrong inode must NOT unlink the live socket.
+            cleanup_unix_socket_path(sock_path, expected_id=(0, 0, os.getuid()))
+            assert sock_path.exists()
+        finally:
+            srv.stop()
+        assert not sock_path.exists()
+
+
+def test_p1_encode_single_str_empty_and_chunking_over_256(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """encode('hello') returns (1, dim), encode([]) avoids local model, encode(300 texts) chunks."""
+    if not hasattr(socket, "AF_UNIX"):
+        pytest.skip("AF_UNIX unavailable on this platform")
+    with _make_short_sock_dir() as d:
+        tmp = Path(d)
+        db_path = tmp / "memory.db"
+        sock_path = tmp / "chunk.sock"
+        _init_db(db_path)
+
+        daemon_es = get_embedding_search()
+        daemon_es.model = _MockEmbeddingModel(dim=32)
+        daemon_es.model.model_revision = "mock-chunk-rev"
+        daemon_es.np = np
+        daemon_es._model_loaded = True
+        daemon_es._model_revision = "mock-chunk-rev"
+
+        srv = _start_api_server(db_path, sock_path)
+        try:
+            monkeypatch.setattr(edc, "is_daemon_server_process", lambda: False)
+            monkeypatch.setenv("MEMORY_SHARED_EMBEDDING_DAEMON", "1")
+            monkeypatch.setenv("MEMORY_KERNEL_SOCKET", str(sock_path))
+            monkeypatch.setenv("MEMORY_API_TOKEN", TEST_TOKEN)
+
+            client_es = EmbeddingSearch()
+            # Empty input does not load local model.
+            empty = client_es.encode([])
+            assert empty is not None and empty.shape[0] == 0
+            assert client_es.model is None
+
+            # Single str is NOT split into characters.
+            single = client_es.encode("hello")
+            assert single is not None and single.shape == (1, 32)
+            assert client_es.model is None
+
+            # >256 texts chunked across daemon requests without loading local model.
+            many = [f"item {i}" for i in range(300)]
+            batch = client_es.encode(many)
+            assert batch is not None and batch.shape == (300, 32)
+            assert client_es.model is None
+        finally:
+            srv.stop()
+
+
+def test_p1_write_paths_full_scan_and_backlinks_proxy_without_local_model(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """index_embedding*, _search_full_scan*, and backlinks never load local model when proxying."""
+    if not hasattr(socket, "AF_UNIX"):
+        pytest.skip("AF_UNIX unavailable on this platform")
+    import sqlite3
+    from datetime import datetime, timezone
+
+    from save import backlinks as backlinks_mod
+
+    with _make_short_sock_dir() as d:
+        tmp = Path(d)
+        db_path = tmp / "memory.db"
+        sock_path = tmp / "write_proxy.sock"
+        _init_db(db_path)
+
+        daemon_es = get_embedding_search()
+        daemon_es.model = _MockEmbeddingModel(dim=32)
+        daemon_es.model.model_revision = "mock-write-rev"
+        daemon_es.np = np
+        daemon_es._model_loaded = True
+        daemon_es._model_revision = "mock-write-rev"
+
+        srv = _start_api_server(db_path, sock_path)
+        try:
+            monkeypatch.setattr(edc, "is_daemon_server_process", lambda: False)
+            monkeypatch.setenv("MEMORY_SHARED_EMBEDDING_DAEMON", "1")
+            monkeypatch.setenv("MEMORY_KERNEL_SOCKET", str(sock_path))
+            monkeypatch.setenv("MEMORY_API_TOKEN", TEST_TOKEN)
+
+            client_es = EmbeddingSearch()
+            now = datetime.now(timezone.utc).isoformat()
+            conn = sqlite3.connect(str(db_path))
+            conn.execute(
+                "INSERT INTO memories (id, content, source_file, tags, created_at, updated_at, observed_at, pinned) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, 0)",
+                ("lessons/w1", "proxy index embedding one", "memory/w1.md", "[]", now, now, now),
+            )
+            conn.execute(
+                "INSERT INTO memories (id, content, source_file, tags, created_at, updated_at, observed_at, pinned) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, 0)",
+                ("lessons/w2", "proxy index embedding two", "memory/w2.md", "[]", now, now, now),
+            )
+            cur = conn.execute(
+                "INSERT INTO memory_chunks (parent_id, chunk_idx, start_offset, end_offset, content, created_at) "
+                "VALUES (?, 0, 0, 17, ?, ?)",
+                ("lessons/w1", "chunk content one", now),
+            )
+            chk_id = cur.lastrowid
+            conn.commit()
+
+            client_es.index_embedding(conn, "lessons/w1", "proxy index embedding one")
+            assert client_es.model is None
+            written = client_es.index_embeddings_batch(conn, [("lessons/w2", "proxy index embedding two")])
+            assert written == 1 and client_es.model is None
+            c_written = client_es.index_chunk_embeddings_batch(
+                conn, [{"chunk_id": chk_id, "parent_id": "lessons/w1", "content": "chunk content one"}]
+            )
+            assert c_written == 1 and client_es.model is None
+
+            scan_res = client_es._search_full_scan(conn, "proxy index embedding one", limit=2)
+            assert isinstance(scan_res, list) and len(scan_res) >= 1
+            assert client_es.model is None
+
+            c_scan = client_es._search_chunks_full_scan(conn, "chunk content one", limit=2)
+            assert isinstance(c_scan, list) and len(c_scan) >= 1
+            assert client_es.model is None
+
+            # Contextual _embed_query parity with direct daemon encode.
+            from infra.embedding_search import _embed_text_with_context
+
+            ctx_vec = client_es._embed_query("alpha", category="lessons", tags=["perf"], source_file="a.md")
+            raw_ctx = _embed_text_with_context("alpha", category="lessons", tags=["perf"], source_file="a.md")
+            direct_vec = client_es.encode([raw_ctx])[0]
+            np.testing.assert_allclose(ctx_vec, direct_vec, atol=1e-6)
+            assert client_es.model is None
+
+            # save/backlinks._auto_semantic_backlinks skips wait_for_model() when proxying.
+            import infra._lazy_imports as lazy_imp
+
+            def _forbid_wait_for_model(*_a, **_kw):
+                raise AssertionError("wait_for_model must not be called when proxying via daemon")
+
+            monkeypatch.setattr(client_es, "wait_for_model", _forbid_wait_for_model)
+            orig_get_es = lazy_imp.get_embedding_search
+            monkeypatch.setattr(lazy_imp, "get_embedding_search", lambda: client_es)
+            try:
+                backlinks_mod._auto_semantic_backlinks(
+                    conn,
+                    "lessons/w1",
+                    "proxy index embedding one",
+                    top_k=3,
+                    db_path=str(db_path),
+                )
+            finally:
+                monkeypatch.setattr(lazy_imp, "get_embedding_search", orig_get_es)
+            assert client_es.model is None
+            conn.close()
+        finally:
+            srv.stop()
+
+
+def test_p1_api_server_ignores_env_socket_and_out_of_order_stop_refcount(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """APIServer(unix_socket_path=None) ignores env; out-of-order stop preserves daemon flag."""
+    if not hasattr(socket, "AF_UNIX"):
+        pytest.skip("AF_UNIX unavailable on this platform")
+    with _make_short_sock_dir() as d:
+        tmp = Path(d)
+        db_path = tmp / "memory.db"
+        env_sock = tmp / "env.sock"
+        sock1 = tmp / "s1.sock"
+        sock2 = tmp / "s2.sock"
+        _init_db(db_path)
+
+        monkeypatch.setenv("MEMORY_KERNEL_SOCKET", str(env_sock))
+        srv_no_sock = APIServer(
+            db_path=db_path,
+            agent_id="ami-env-test",
+            host="127.0.0.1",
+            port=0,
+            token=TEST_TOKEN,
+            auth_mode="token",
+        )
+        srv_no_sock.start()
+        try:
+            assert srv_no_sock.unix_socket_path is None
+            assert not env_sock.exists()
+        finally:
+            srv_no_sock.stop()
+
+        srv1 = _start_api_server(db_path, sock1)
+        srv2 = _start_api_server(db_path, sock2)
+        try:
+            assert edc.is_daemon_server_process() is True
+            srv1.stop()
+            assert edc.is_daemon_server_process() is True, "Out-of-order stop cleared active daemon flag!"
+        finally:
+            srv2.stop()
+        assert edc.is_daemon_server_process() is False
+
+
+def test_p2_model_id_drift_and_is_mock_propagation(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Daemon propagates model_id/is_mock; _search_via_index catches drift even with model is None."""
+    if not hasattr(socket, "AF_UNIX"):
+        pytest.skip("AF_UNIX unavailable on this platform")
+    import sqlite3
+    from datetime import datetime, timezone
+
+    import rebuild_vec_index
+
+    with _make_short_sock_dir() as d:
+        tmp = Path(d)
+        db_path = tmp / "memory.db"
+        sock_path = tmp / "drift.sock"
+        _init_db(db_path)
+
+        now = datetime.now(timezone.utc).isoformat()
+        conn = sqlite3.connect(str(db_path))
+        conn.execute(
+            "INSERT INTO memories (id, content, source_file, tags, created_at, updated_at, observed_at, pinned) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, 0)",
+            ("lessons/d1", "model drift detection test", "memory/d1.md", "[]", now, now, now),
+        )
+        conn.commit()
+        conn.close()
+
+        daemon_es = get_embedding_search()
+        daemon_es.model = _MockEmbeddingModel(dim=32)
+        daemon_es.model.model_id = "model-a"
+        daemon_es.model.model_revision = "rev-a"
+        daemon_es.np = np
+        daemon_es._model_loaded = True
+        daemon_es._model_revision = "rev-a"
+        rebuild_vec_index.rebuild_vec_index(db_path, force=True, allow_mock=True)
+
+        # Now daemon runs a DIFFERENT model_id with identical dim.
+        daemon_es.model.model_id = "model-b"
+        daemon_es.model.model_revision = "rev-b"
+
+        srv = _start_api_server(db_path, sock_path)
+        try:
+            monkeypatch.setattr(edc, "is_daemon_server_process", lambda: False)
+            monkeypatch.setenv("MEMORY_SHARED_EMBEDDING_DAEMON", "1")
+            monkeypatch.setenv("MEMORY_KERNEL_SOCKET", str(sock_path))
+            monkeypatch.setenv("MEMORY_API_TOKEN", TEST_TOKEN)
+
+            res = edc.embed_texts(["probe"], socket_path=sock_path, token=TEST_TOKEN)
+            assert res is not None
+            assert res.model_id == "model-b"
+            assert res.is_mock is True
+
+            # Set index model_id explicitly to "model-a" so drift triggers cleanly.
+            conn = sqlite3.connect(str(db_path))
+            conn.execute("UPDATE memory_vec_idx SET model_id = 'model-a' WHERE id = 1")
+            conn.commit()
+            client_es = EmbeddingSearch()
+            client_es.clear_vec_index_cache()
+            # First call via _load_vec_index loads index, then _search_via_index detects drift after daemon query.
+            idx, meta = client_es._load_vec_index(db_path, conn)
+            assert idx is not None and meta is not None
+            assert client_es._search_via_index(idx, meta, conn, "model drift detection test", 5) is None
+            assert client_es._model_id == "model-b"
+            assert client_es._is_mock_model is True
+            # Subsequent _load_vec_index rejects cached index immediately even with model is None.
+            assert client_es._load_vec_index(db_path, conn) == (None, None)
+
+            # Mock writeback guard uses explicit is_mock flag even when model_revision lacks 'mock' prefix.
+            import infra.embedding_search as es_mod
+
+            client_es._model_revision = "rev-b"
+            monkeypatch.delenv("MEMORY_ALLOW_MOCK_EMBEDDING_WRITE", raising=False)
+            monkeypatch.setattr(es_mod, "_db_file_path", lambda _db: "/opt/prod/memory.db")
+            assert client_es._can_write_embeddings(conn) is False
+            conn.close()
+        finally:
+            srv.stop()
+
+
+def test_p2_toml_single_quotes_and_auth_circuit_not_reset_by_health(
+    tmp_path: Path,
+) -> None:
+    """tomllib parses single-quoted TOML tokens; /health never clears an auth-tripped circuit."""
+    toml_path = tmp_path / "memory.toml"
+    toml_path.write_text("[api]\ntoken = 'single_quoted_tok'\n", encoding="utf-8")
+    assert edc._read_toml_api_token(toml_path) == "single_quoted_tok"
+
+    if not hasattr(socket, "AF_UNIX"):
+        pytest.skip("AF_UNIX unavailable on this platform")
+    with _make_short_sock_dir() as d:
+        tmp = Path(d)
+        db_path = tmp / "memory.db"
+        sock_path = tmp / "auth_cb.sock"
+        _init_db(db_path)
+
+        srv = _start_api_server(db_path, sock_path)
+        try:
+            assert edc.embed_texts(["hi"], socket_path=sock_path, token="bad_tok") is None
+            assert edc._is_circuit_open(str(sock_path)) is True
+            # Unauthenticated /health returns True, but must NOT clear auth-tripped circuit.
+            assert edc.health_check(socket_path=sock_path, token="bad_tok") is True
+            assert edc._is_circuit_open(str(sock_path)) is True
+        finally:
+            srv.stop()
+
+
+def test_p2_daemon_idle_eviction_skipped_and_unix_rate_limit_exempt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Daemon keeps weights loaded on automatic idle check; AF_UNIX internal embed bypasses REST 429."""
+    if not hasattr(socket, "AF_UNIX"):
+        pytest.skip("AF_UNIX unavailable on this platform")
+    es = EmbeddingSearch()
+    es.model = _MockEmbeddingModel(dim=8)
+    es.np = np
+    es._last_used_at = 1.0
+    edc.mark_daemon_server_process(True)
+    try:
+        assert es.unload_if_idle(idle_seconds=None, now=1e9) is False
+        assert es.model is not None
+        # Explicit idle_seconds still honored (for tests).
+        assert es.unload_if_idle(idle_seconds=1.0, now=1e9) is True
+        assert es.model is None
+    finally:
+        edc.mark_daemon_server_process(False)
+
+    with _make_short_sock_dir() as d:
+        tmp = Path(d)
+        db_path = tmp / "memory.db"
+        sock_path = tmp / "rl.sock"
+        _init_db(db_path)
+
+        daemon_es = get_embedding_search()
+        daemon_es.model = _MockEmbeddingModel(dim=8)
+        daemon_es.np = np
+        daemon_es._model_loaded = True
+        srv = _start_api_server(db_path, sock_path)
+        srv.rate_limit = 2
+        try:
+            monkeypatch.setattr(edc, "is_daemon_server_process", lambda: False)
+            for i in range(5):
+                res = edc.embed_texts([f"req-{i}"], socket_path=sock_path, token=TEST_TOKEN)
+                assert res is not None, f"AF_UNIX internal embed was rate-limited on call {i}"
+        finally:
+            srv.stop()
+
+
+def test_p2_default_socket_path_under_memory_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Default socket path uses memory/run/kernel.sock across Python, shell script, and plist."""
+    monkeypatch.delenv("MEMORY_KERNEL_SOCKET", raising=False)
+    resolved = edc.resolve_socket_path()
+    assert resolved.parts[-3:] == ("memory", "run", "kernel.sock")
+
+    sh_text = (REPO_ROOT / "scripts" / "kernel_api_server.sh").read_text(encoding="utf-8")
+    assert "$REPO_DIR/memory/run/kernel.sock" in sh_text
+
+    plist_text = (
+        REPO_ROOT / "scripts" / "launchd" / "com.agentic-memory.kernel-api.plist"
+    ).read_text(encoding="utf-8")
+    assert "/Users/arka/.config/agentic-memory/memory/run/kernel.sock" in plist_text
+
+
+def test_nit_read_raw_body_error_reports_actual_max_bytes() -> None:
+    """_read_raw_body formats the actual max_bytes limit instead of hardcoding 10 MiB."""
+    from infra.api_server import APIRequestHandler
+
+    handler = object.__new__(APIRequestHandler)
+    handler.headers = {"Content-Length": str(3 * 1024 * 1024)}
+    handler.close_connection = False
+    with pytest.raises(ValueError, match="2 MiB"):
+        handler._read_raw_body(max_bytes=2 * 1024 * 1024)
 

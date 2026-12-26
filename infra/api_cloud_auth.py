@@ -304,13 +304,23 @@ class AuthCloudMixin:
         self._principal = None
         self._principal_id = None
         self._tenant_id = None
-        if hasattr(self, "_client_ip"):
+        from infra.api_unix_daemon import is_unix_connection
+
+        is_unix = is_unix_connection(self)
+        if is_unix:
+            peer = "unix"
+        elif hasattr(self, "_client_ip"):
             peer = self._client_ip()
         elif isinstance(self.client_address, tuple) and self.client_address:
             peer = str(self.client_address[0])
         else:
             peer = "unix"
-        if getattr(self.server, "insecure_loopback", False) and _srv()._is_loopback(peer):
+        if (
+            not is_unix
+            and peer != "unix"
+            and getattr(self.server, "insecure_loopback", False)
+            and _srv()._is_loopback(peer)
+        ):
             self._principal_id = getattr(self.server, "agent_id", "") or os.environ.get("MEMORY_AGENT_ID", "ami")
             return self._bind_and_validate_tenant_header(
                 "default",

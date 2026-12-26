@@ -2247,7 +2247,13 @@ class MemoriesMixin:
             raise ValueError("invalid Content-Length")
         if length > max_bytes:
             self.close_connection = True
-            raise ValueError("request body exceeds 10 MiB limit")
+            if max_bytes % (1024 * 1024) == 0:
+                limit_label = f"{max_bytes // (1024 * 1024)} MiB"
+            elif max_bytes % 1024 == 0:
+                limit_label = f"{max_bytes // 1024} KiB"
+            else:
+                limit_label = f"{max_bytes} bytes"
+            raise ValueError(f"request body exceeds {limit_label} limit")
         if length == 0:
             self._body_consumed = True
             return b""
