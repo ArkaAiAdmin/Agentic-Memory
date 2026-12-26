@@ -35,24 +35,27 @@ from pathlib import Path
 logger = logging.getLogger(__name__)
 
 
-def _make_conn() -> sqlite3.Connection | None:
+def _make_conn(db_path: Path | str | None = None) -> sqlite3.Connection | None:
     """Create a new database connection. Returns None if DB not available.
-    
-    Respects ``MEMORY_DB_PATH`` env var first, falls back to
+
+    Precedence: explicit ``db_path`` arg -> ``MEMORY_DB_PATH`` env var ->
     ``resolve_active_memory_dir() / memory.db``. This ensures the
     coordination hook connects to the correct DB regardless of which
     agent's hooks are running.
     """
     try:
-        env_path = os.environ.get("MEMORY_DB_PATH", "").strip()
-        if env_path:
-            db_path = Path(env_path)
+        if db_path is not None:
+            resolved = Path(db_path)
         else:
-            from infra.infrastructure import resolve_active_memory_dir
-            db_path = resolve_active_memory_dir() / "memory.db"
-        if not db_path.exists():
+            env_path = os.environ.get("MEMORY_DB_PATH", "").strip()
+            if env_path:
+                resolved = Path(env_path)
+            else:
+                from infra.infrastructure import resolve_active_memory_dir
+                resolved = resolve_active_memory_dir() / "memory.db"
+        if not resolved.exists():
             return None
-        conn = sqlite3.connect(str(db_path), timeout=30)
+        conn = sqlite3.connect(str(resolved), timeout=30)
         conn.execute("PRAGMA journal_mode=WAL")
         return conn
     except Exception as e:
@@ -96,6 +99,7 @@ def acquire_save_lock(
     conn: sqlite3.Connection | None = None,
     block: bool = False,
     timeout: float = 30.0,
+    db_path: Path | str | None = None,
 ) -> dict:
     """Acquire a file lock before writing a memory. Returns dict with acquired/version.
 
@@ -105,6 +109,7 @@ def acquire_save_lock(
         conn: DB connection (None = create own).
         block: If True, poll with exponential backoff instead of returning False.
         timeout: Max seconds to wait when block=True (default 30).
+        db_path: Optional explicit DB path (overrides MEMORY_DB_PATH env).
 
     Returns:
         dict with keys:
@@ -120,7 +125,7 @@ def acquire_save_lock(
     """
     own_conn = conn is None
     if own_conn:
-        conn = _make_conn()
+        conn = _make_conn(db_path=db_path)
     if not conn:
         logger.warning("acquire_save_lock: DB unavailable, failing open")
         return {"acquired": True, "version": 0, "holder": agent_id or "default", "expires_at": 0.0}
@@ -174,14 +179,20 @@ def acquire_save_lock(
                 pass
 
 
-def verify_save_lock(file_path: str, expected_version: int, agent_id: str | None = None, conn: sqlite3.Connection | None = None) -> bool:
+def verify_save_lock(
+    file_path: str,
+    expected_version: int,
+    agent_id: str | None = None,
+    conn: sqlite3.Connection | None = None,
+    db_path: Path | str | None = None,
+) -> bool:
     """Verify lock fencing version hasn't changed. Returns False if lock was stolen.
 
     Call before the actual save write to ensure no other agent took over.
     """
     own_conn = conn is None
     if own_conn:
-        conn = _make_conn()
+        conn = _make_conn(db_path=db_path)
     if not conn:
         return True
 
@@ -198,14 +209,20 @@ def verify_save_lock(file_path: str, expected_version: int, agent_id: str | None
                 pass
 
 
-def renew_save_lock(file_path: str, agent_id: str | None = None, conn: sqlite3.Connection | None = None, ttl: int = 300) -> bool:
+def renew_save_lock(
+    file_path: str,
+    agent_id: str | None = None,
+    conn: sqlite3.Connection | None = None,
+    ttl: int = 300,
+    db_path: Path | str | None = None,
+) -> bool:
     """Renew a save lock's TTL. Returns True if renewed.
 
     Does NOT increment fencing version — this is a refresh, not a takeover.
     """
     own_conn = conn is None
     if own_conn:
-        conn = _make_conn()
+        conn = _make_conn(db_path=db_path)
     if not conn:
         return False
 
@@ -224,11 +241,16 @@ def renew_save_lock(file_path: str, agent_id: str | None = None, conn: sqlite3.C
                 pass
 
 
-def release_save_lock(file_path: str, agent_id: str | None = None, conn: sqlite3.Connection | None = None) -> None:
+def release_save_lock(
+    file_path: str,
+    agent_id: str | None = None,
+    conn: sqlite3.Connection | None = None,
+    db_path: Path | str | None = None,
+) -> None:
     """Release a file lock after writing a memory."""
     own_conn = conn is None
     if own_conn:
-        conn = _make_conn()
+        conn = _make_conn(db_path=db_path)
     if not conn:
         logger.warning("release_save_lock: DB unavailable for %s", file_path)
         return
@@ -599,6 +621,7 @@ def update_project_activity(
     activity: str = "writing",
     project_id: str = "default",
     conn: sqlite3.Connection | None = None,
+    db_path: Path | str | None = None,
 ) -> None:
     """Update project state to reflect agent activity during save.
 
@@ -606,7 +629,7 @@ def update_project_activity(
     """
     own_conn = conn is None
     if own_conn:
-        conn = _make_conn()
+        conn = _make_conn(db_path=db_path)
     if not conn:
         return
 
@@ -644,11 +667,12 @@ def clear_project_activity(
     agent_id: str | None = None,
     project_id: str = "default",
     conn: sqlite3.Connection | None = None,
+    db_path: Path | str | None = None,
 ) -> None:
     """Clear project state activity after save completes."""
     own_conn = conn is None
     if own_conn:
-        conn = _make_conn()
+        conn = _make_conn(db_path=db_path)
     if not conn:
         return
 

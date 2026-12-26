@@ -256,7 +256,10 @@ def save_memory_journal(
 
     _jcoord_file_path = str(file_path)
     _jcoord_tenant = effective_tenant or "default"
-    _p()._coordination_update_activity(_jcoord_file_path, "writing", _jcoord_tenant, None)
+    # Hard Rule 13: keep save_memory_journal lock-free against the main DB.
+    # Project activity updates are deferred to materialize_journal_entry
+    # where the reconciler already holds the main DB connection.
+    del _jcoord_file_path, _jcoord_tenant
 
     journal_path = db_path_obj.parent / "journal.db"
 
@@ -349,6 +352,8 @@ def materialize_journal_entry(
     entry: dict,
     target_base: Path,
     journal_path: Path | None = None,
+    *,
+    _defer_mark_applied: bool = False,
 ) -> str:
     """Apply a single journal entry through the saga write path.
 
@@ -386,7 +391,13 @@ def materialize_journal_entry(
     returned = False
     for _attempt in range(max(1, JOURNAL_MAX_RETRIES)):
         try:
-            _materialize_journal_once(entry, target_base, note_id, journal_path)
+            _materialize_journal_once(
+                entry,
+                target_base,
+                note_id,
+                journal_path,
+                _defer_mark_applied=_defer_mark_applied,
+            )
             returned = True
             logger.info("materialize_journal_entry: applied %s (attempt %d)", note_id, _attempt + 1)
             return str(note_id)
@@ -479,7 +490,12 @@ def _check_already_materialized(
 
 
 def _materialize_journal_once(
-    entry: dict, target_base: Path, note_id: str, journal_path: Path
+    entry: dict,
+    target_base: Path,
+    note_id: str,
+    journal_path: Path,
+    *,
+    _defer_mark_applied: bool = False,
 ) -> str:
     """Single materialization attempt for one journal entry (no retry).
 
@@ -605,12 +621,41 @@ def _materialize_journal_once(
         # direct=True: bypasses the write queue.  The direct SQLite
         # connection + WAL busy_timeout provides serialization.
         conn = _p()._acquire_db_connection(
-            db_path_obj, req.category, req.title_slug, time.time(),
+            db_path_obj,
+            req.category,
+            req.title_slug,
+            time.time(),
             direct=True,
+            tenant_id=req.tenant_id,
         )
     except Exception:
         raise
+    _jcoord_file_path = str(file_path)
+    _jcoord_tenant = req.tenant_id or "default"
+    _activity_updated = False
+    _activity_cleared = False
     try:
+        try:
+            from coordination.hooks import update_project_activity as _update_act
+            _update_act(
+                _jcoord_file_path,
+                activity="writing",
+                project_id=_jcoord_tenant,
+                conn=conn,
+                db_path=_db_path_parsed,
+            )
+            if getattr(conn, "in_transaction", False):
+                conn.commit()
+            _activity_updated = True
+        except Exception as _act_exc:
+            if getattr(conn, "in_transaction", False):
+                try:
+                    conn.rollback()
+                except Exception as _rb_exc:
+                    logger.warning(
+                        "rollback failed after activity update error: %s", _rb_exc
+                    )
+            logger.debug("materialize_journal_entry: activity update skipped: %s", _act_exc)
         note_id_out, conn = _p()._persist_via_saga(
             conn=conn, db_path_obj=_db_path_parsed,
             category=req.category, title_slug=req.title_slug,
@@ -622,7 +667,34 @@ def _materialize_journal_once(
             asserting_agent_id=req.asserting_agent_id, fact_type=req.fact_type,
             data_subject_sub=req.data_subject_sub,
         )
-        # W8 (2026-07-19): close the saga's write-queue session BEFORE
+        # Reuse the already-open direct connection for background task enqueue
+        # BEFORE closing it, eliminating the bimodal 50ms sqlite_write_queue /
+        # db_path_flock self-contention stall during journal drain.
+        _p()._enqueue_background_tasks(_db_path_parsed, note_id_out, conn=conn)
+        if _activity_updated:
+            try:
+                from coordination.hooks import clear_project_activity as _clear_act
+                _clear_act(
+                    _jcoord_file_path,
+                    project_id=_jcoord_tenant,
+                    conn=conn,
+                    db_path=_db_path_parsed,
+                )
+                if getattr(conn, "in_transaction", False):
+                    conn.commit()
+                _activity_cleared = True
+            except Exception as _act_exc:
+                if getattr(conn, "in_transaction", False):
+                    try:
+                        conn.rollback()
+                    except Exception as _rb_exc:
+                        logger.warning(
+                            "rollback failed after activity clear error: %s", _rb_exc
+                        )
+                logger.debug("materialize_journal_entry: activity clear skipped: %s", _act_exc)
+        if getattr(conn, "in_transaction", False):
+            conn.commit()
+        # W8 (2026-07-19): close the saga's direct connection BEFORE
         # running post-save hooks.
         try:
             conn.close()
@@ -636,29 +708,43 @@ def _materialize_journal_once(
             (req.safety_wiring and not req.defer_expensive),
             time.time(), conn=None,
         )
-        _p()._enqueue_background_tasks(_db_path_parsed, note_id_out, conn=None)
         if _p()._is_crdt_enabled():
             _p()._project_sql_to_crdt(_db_path_parsed, note_id, conn=None)
         logger.info("materialize_journal_entry: materialized %s", note_id_out)
-        try:
-            from infra.write_journal import mark_applied_and_hooks_completed as _mark_both
-            _mark_both(journal_path, entry["id"])
-            logger.info("materialize_journal_entry: mark_applied + hooks_completed %s (id=%d)", note_id_out, entry["id"])
-        except Exception as _ma_exc:
-            logger.error("materialize_journal_entry: mark_applied/hooks failed for %s: %s", note_id_out, _ma_exc)
-            raise
+        if not _defer_mark_applied:
+            try:
+                from infra.write_journal import mark_applied_and_hooks_completed as _mark_both
+                _mark_both(journal_path, entry["id"])
+                logger.info("materialize_journal_entry: mark_applied + hooks_completed %s (id=%d)", note_id_out, entry["id"])
+            except Exception as _ma_exc:
+                logger.error("materialize_journal_entry: mark_applied/hooks failed for %s: %s", note_id_out, _ma_exc)
+                raise
         return str(note_id_out)
     except Exception:
         _save_errored = True
         raise
     finally:
+        if conn is not None and not _saga_session_closed and _save_errored:
+            try:
+                conn.rollback()
+            except Exception as _rb_exc:
+                logger.warning("rollback failed in journal materialization: %s", _rb_exc)
+        if _activity_updated and not _activity_cleared:
+            try:
+                from coordination.hooks import clear_project_activity as _clear_act
+                _live_conn = conn if (conn is not None and not _saga_session_closed) else None
+                _clear_act(
+                    _jcoord_file_path,
+                    project_id=_jcoord_tenant,
+                    conn=_live_conn,
+                    db_path=_db_path_parsed,
+                )
+                if _live_conn is not None and getattr(_live_conn, "in_transaction", False):
+                    _live_conn.commit()
+            except Exception as _act_exc:
+                logger.debug("materialize_journal_entry: activity clear in finally skipped: %s", _act_exc)
         if conn is not None and not _saga_session_closed:
             try:
-                if _save_errored:
-                    try:
-                        conn.rollback()
-                    except Exception as _rb_exc:
-                        logger.warning("rollback failed in journal materialization: %s", _rb_exc)
                 conn.close()
             except Exception as _close_exc:
                 logger.warning("conn.close() failed in journal materialization: %s", _close_exc)

@@ -203,9 +203,15 @@ def handle_semantic_backlinks(
 
         memory_id = payload.get("memory_id", "")
         content = payload.get("content", "")
+        tenant_id = payload.get("tenant_id")
         if memory_id and content:
             _auto_semantic_backlinks(
-                conn, memory_id, content, db_path=str(db_path)
+                conn,
+                memory_id,
+                content,
+                db_path=str(db_path),
+                include_fts=True,
+                tenant_id=tenant_id,
             )
             return f"semantic backlinks created for {memory_id}"
         return "skipped: no memory_id or content"

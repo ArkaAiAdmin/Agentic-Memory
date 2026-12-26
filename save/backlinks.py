@@ -154,10 +154,22 @@ def _auto_fts_backlinks(
 
 
 def _auto_semantic_backlinks(
-    db, note_id: str, content: str, top_k: int = 5, db_path: str | None = None
+    db,
+    note_id: str,
+    content: str,
+    top_k: int = 5,
+    db_path: str | None = None,
+    *,
+    include_fts: bool = False,
+    tenant_id: str | None = None,
 ) -> None:
     """Create KG 'semantically_related' edges between this memory and its
     nearest neighbors in embedding space.
+
+    When ``include_fts=True`` (explicitly set by background worker tasks), also
+    runs deferred ``_auto_fts_backlinks`` before checking embeddings so
+    ``defer_expensive=True`` saves still receive tenant-scoped FTS backlinks
+    asynchronously without blocking the write transaction.
 
     Uses the usearch vector index (via ``EmbeddingSearch.search_by_vector``).
     Inserts bidirectional ``semantically_related`` edges into ``kg_edges``.
@@ -165,6 +177,39 @@ def _auto_semantic_backlinks(
     The similarity threshold (0.30) is deliberately low to cast a wide net;
     the ranking pipeline's RRF fusion will surface the truly relevant ones.
     """
+    if include_fts and content:
+        eff_tenant = (
+            str(tenant_id).strip()
+            if tenant_id is not None and str(tenant_id).strip()
+            else None
+        )
+        has_mem_tenant = False
+        lookup_failed = False
+        if eff_tenant is None:
+            try:
+                has_mem_tenant = _has_column(db, "memories", "tenant_id")
+                if has_mem_tenant:
+                    trow = db.execute(
+                        "SELECT tenant_id FROM memories WHERE id = ? AND deleted_at IS NULL",
+                        (note_id,),
+                    ).fetchone()
+                    if trow and trow[0]:
+                        eff_tenant = str(trow[0]).strip() or None
+            except sqlite3.Error as exc:
+                lookup_failed = True
+                logger.debug(
+                    "Auto-FTS-backlinks tenant lookup failed for %s (fail-closed): %s",
+                    note_id,
+                    exc,
+                )
+        if lookup_failed or (has_mem_tenant and eff_tenant is None):
+            logger.debug(
+                "Auto-FTS-backlinks skipped for %s: tenant_id unavailable (fail-closed)",
+                note_id,
+            )
+        else:
+            _auto_fts_backlinks(db, note_id, content, tenant_id=eff_tenant)
+
     try:
         row = db.execute(
             "SELECT embedding FROM memory_embeddings WHERE memory_id = ?", (note_id,)
