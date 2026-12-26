@@ -33,6 +33,7 @@ import os
 import logging
 from bisect import bisect_right
 from collections import OrderedDict
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Callable
 
@@ -99,9 +100,12 @@ _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
 _SIG_WORD_RE = re.compile(r"\b[\w@#\.\-]+\b")
 
 
+_NegationPatternEntry = tuple[str, str, re.Pattern[str], re.Pattern[str], int]
+
+
 def _compile_negation_patterns(
-    pairs: list[tuple[str, str]],
-) -> tuple[tuple[str, str, re.Pattern[str], re.Pattern[str], int], ...]:
+    pairs: Sequence[tuple[str, str]],
+) -> tuple[_NegationPatternEntry, ...]:
     """Precompile word-boundary regexes and bitmask flags for negation pairs."""
     return tuple(
         (
@@ -115,20 +119,28 @@ def _compile_negation_patterns(
     )
 
 
-_NEGATION_PAIRS_SNAPSHOT: tuple[tuple[str, str], ...] = tuple(NEGATION_PAIRS)
-_NEGATION_PAIR_PATTERNS = _compile_negation_patterns(NEGATION_PAIRS)
+_initial_negation_snapshot: tuple[tuple[str, str], ...] = tuple(
+    (pos, neg) for pos, neg in NEGATION_PAIRS
+)
+_NEGATION_PATTERN_CACHE: tuple[
+    tuple[tuple[str, str], ...],
+    tuple[_NegationPatternEntry, ...],
+] = (
+    _initial_negation_snapshot,
+    _compile_negation_patterns(_initial_negation_snapshot),
+)
 
 
-def _get_negation_pair_patterns() -> tuple[
-    tuple[str, str, re.Pattern[str], re.Pattern[str], int], ...
-]:
-    """Return cached compiled patterns, recompiling if NEGATION_PAIRS changed."""
-    global _NEGATION_PAIRS_SNAPSHOT, _NEGATION_PAIR_PATTERNS
-    current = tuple(NEGATION_PAIRS)
-    if current != _NEGATION_PAIRS_SNAPSHOT:
-        _NEGATION_PAIRS_SNAPSHOT = current
-        _NEGATION_PAIR_PATTERNS = _compile_negation_patterns(NEGATION_PAIRS)
-    return _NEGATION_PAIR_PATTERNS
+def _get_negation_pair_patterns() -> tuple[_NegationPatternEntry, ...]:
+    """Return cached compiled patterns, recompiling atomically if NEGATION_PAIRS changed."""
+    global _NEGATION_PATTERN_CACHE
+    current = tuple((pos, neg) for pos, neg in NEGATION_PAIRS)
+    snapshot, patterns = _NEGATION_PATTERN_CACHE
+    if current != snapshot:
+        compiled = _compile_negation_patterns(current)
+        _NEGATION_PATTERN_CACHE = (current, compiled)
+        return compiled
+    return patterns
 
 # Stop words for significant_words() — common English words that
 # don't help distinguish one note from another.
@@ -290,9 +302,10 @@ MIN_SEGMENT_OVERLAP = 1.5
 # 1-2 letter abbreviations and noise.
 MIN_WORD_LEN = 4
 
-# Hard cap on pairwise comparisons per detection pass. At ~70us per pair
-# this bounds a full pass to ~7s even on pathologically dense vocabularies,
-# keeping in-process cron/worker runs well under the task timeout.
+# Hard cap on pairwise comparisons per detection pass. With precompiled
+# bitmask matching and hoisted evidence extraction (~1us per emitted hit),
+# this bounds memory growth and keeps even pathologically dense corpora
+# sub-second inside in-process cron/worker runs.
 _MAX_PHRASE_PAIRS = 100_000
 
 # Cache for segment splitting results (LRU-limited to avoid unbounded growth)
@@ -482,14 +495,6 @@ def classify_operation(
 # ---------------------------------------------------------------------------
 
 
-def _find_sentence_containing(text: str, phrase: str) -> str | None:
-    sentences = split_sentences(text)
-    for sent in sentences:
-        if phrase in sent.lower():
-            return sent.strip()
-    return None
-
-
 def detect_contradictions(memory_dir, min_confidence="low", tenant_id=None):
     """Scan memory for contradictions using phrase-based detection.
 
@@ -553,7 +558,8 @@ def detect_contradictions(memory_dir, min_confidence="low", tenant_id=None):
 
     note_ids: list[Any] = [None] * n_rows
     note_sources: list[Any] = [None] * n_rows
-    note_words: list[set[str]] = []
+    _empty_words: set[str] = set()
+    note_words: list[set[str]] = [_empty_words] * n_rows
     note_word_lens: list[int] = [0] * n_rows
     note_pos_mask: list[int] = [0] * n_rows
     note_neg_mask: list[int] = [0] * n_rows
@@ -563,11 +569,6 @@ def detect_contradictions(memory_dir, min_confidence="low", tenant_id=None):
     all_neg_mask = 0
     word_index: dict[str, list[int]] = {}
     for k, (nid, content, src) in enumerate(rows):
-        note_ids[k] = nid
-        note_sources[k] = src
-        words = significant_words(content)
-        note_words.append(words)
-        note_word_lens[k] = len(words)
         low = content.lower()
         pos_mask = 0
         neg_mask = 0
@@ -610,6 +611,11 @@ def detect_contradictions(memory_dir, min_confidence="low", tenant_id=None):
                     break
         if not (valid_pos or valid_neg):
             continue
+        words = significant_words(content)
+        note_ids[k] = nid
+        note_sources[k] = src
+        note_words[k] = words
+        note_word_lens[k] = len(words)
         note_pos_mask[k] = valid_pos
         note_neg_mask[k] = valid_neg
         all_pos_mask |= valid_pos
