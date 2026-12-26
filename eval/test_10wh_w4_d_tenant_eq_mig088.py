@@ -11,12 +11,13 @@
      and zero full table SCAN for tenant_memories (include_global=False) and
      all 5 new indexed queries on 10k-row data.
    - Up + down + re-up idempotency with zero row loss.
-3. run_schema_setup fast-path guard:
-   - Verified file-backed DB hits _SCHEMA_SETUP_GUARD on steady-state calls.
-   - clear_schema_setup_guard() clears the guard.
-   - Delete & recreate DB at the same path invalidates guard and runs full setup.
-   - In-memory DBs are never cached in _SCHEMA_SETUP_GUARD.
-   - Tampering schema_version.checksums fails closed and evicts the guard.
+3. run_schema_setup fast-path cache:
+   - Verified file-backed DB hits _CLEAN_MIGRATION_CACHE on steady-state calls.
+   - clear_schema_setup_guard() clears _CLEAN_MIGRATION_CACHE and forces full
+     _enforce_checksum_integrity() re-verification.
+   - Delete & recreate DB at the same path invalidates cache and runs full setup.
+   - In-memory DBs are never cached in _CLEAN_MIGRATION_CACHE.
+   - Tampering schema_version.checksums fails closed and evicts the cache.
 """
 
 from __future__ import annotations
@@ -141,34 +142,58 @@ class TestTenantMemoriesEqualityFastPath:
             conn.execute("ANALYZE")
             conn.commit()
 
-            # include_global=False must use equality predicate and stream off index
+            # Raw (non-pooled) connection must keep IN view so live toggles work
             infra_db.set_include_global(False)
             infra_db._setup_tenant_view(conn, "tenant_3")
-            view_sql = conn.execute(
+            raw_view_sql = conn.execute(
                 "SELECT sql FROM sqlite_temp_master WHERE type='view' AND name='tenant_memories'"
             ).fetchone()[0]
-            assert "UNION ALL" not in view_sql.upper()
-            assert "tenant_id = tenant_id()" in view_sql
+            assert "UNION ALL" not in raw_view_sql.upper()
+            assert "IN (tenant_id(), tenant_id_global())" in raw_view_sql
 
-            for sql in (
-                "SELECT id FROM tenant_memories WHERE deleted_at IS NULL ORDER BY updated_at DESC LIMIT 20",
-                "SELECT id FROM tenant_memories WHERE deleted_at IS NULL ORDER BY created_at DESC LIMIT 20",
-                "SELECT id FROM tenant_memories WHERE deleted_at IS NULL ORDER BY access_count DESC LIMIT 20",
-                "SELECT id FROM tenant_memories WHERE deleted_at IS NULL ORDER BY fitness_score DESC LIMIT 20",
-            ):
-                eqp = _eqp_text(conn, sql)
-                assert "TEMP B-TREE" not in eqp, f"Unexpected TEMP B-TREE on {sql}: {eqp}"
-                assert "SCAN memories" not in eqp, f"Unexpected SCAN on {sql}: {eqp}"
-                assert "SEARCH memories USING INDEX" in eqp, f"Missing index seek on {sql}: {eqp}"
+            # Writable pooled connection with include_global=False must use
+            # equality predicate and stream off index with zero TEMP B-TREE.
+            pool = infra_db._ConnectionPool(max_size=1)
+            try:
+                infra_db.set_include_global(False)
+                pconn = pool.get(str(db_path), tenant_id="tenant_3")
+                try:
+                    view_sql = pconn.execute(
+                        "SELECT sql FROM sqlite_temp_master WHERE type='view' AND name='tenant_memories'"
+                    ).fetchone()[0]
+                    assert "UNION ALL" not in view_sql.upper()
+                    assert "tenant_id = tenant_id()" in view_sql
 
-            # include_global=True must use IN (never UNION ALL)
-            infra_db.set_include_global(True)
-            infra_db._setup_tenant_view(conn, "tenant_3")
-            view_sql_ig = conn.execute(
-                "SELECT sql FROM sqlite_temp_master WHERE type='view' AND name='tenant_memories'"
-            ).fetchone()[0]
-            assert "UNION ALL" not in view_sql_ig.upper()
-            assert "IN (tenant_id(), tenant_id_global())" in view_sql_ig
+                    for sql in (
+                        "SELECT id FROM tenant_memories WHERE deleted_at IS NULL ORDER BY updated_at DESC LIMIT 20",
+                        "SELECT id FROM tenant_memories WHERE deleted_at IS NULL ORDER BY created_at DESC LIMIT 20",
+                        "SELECT id FROM tenant_memories WHERE deleted_at IS NULL ORDER BY access_count DESC LIMIT 20",
+                        "SELECT id FROM tenant_memories WHERE deleted_at IS NULL ORDER BY fitness_score DESC LIMIT 20",
+                    ):
+                        eqp = _eqp_text(pconn, sql)
+                        assert "TEMP B-TREE" not in eqp, f"Unexpected TEMP B-TREE on {sql}: {eqp}"
+                        assert "SCAN memories" not in eqp, f"Unexpected SCAN on {sql}: {eqp}"
+                        assert (
+                            "SEARCH memories USING INDEX" in eqp
+                            or "SEARCH memories USING COVERING INDEX" in eqp
+                        ), f"Missing index seek on {sql}: {eqp}"
+                finally:
+                    pool.put(pconn)
+
+                # Pooled include_global=True must use IN (never UNION ALL)
+                infra_db.set_include_global(True)
+                pconn_ig = pool.get(str(db_path), tenant_id="tenant_3")
+                try:
+                    view_sql_ig = pconn_ig.execute(
+                        "SELECT sql FROM sqlite_temp_master WHERE type='view' AND name='tenant_memories'"
+                    ).fetchone()[0]
+                    assert "UNION ALL" not in view_sql_ig.upper()
+                    assert "IN (tenant_id(), tenant_id_global())" in view_sql_ig
+                finally:
+                    infra_db.set_include_global(False)
+                    pool.put(pconn_ig)
+            finally:
+                pool.close_all()
 
             # Migration 088 direct queries must all use covering/partial indexes
             direct_checks = {
@@ -319,6 +344,10 @@ class TestTenantMemoriesEqualityFastPath:
                 want = set(expected[t]) | (expected["default"] if ig else set())
                 got = {r[0] for r in conn.execute("SELECT id FROM tenant_memories").fetchall()}
                 assert got == want
+                # Live toggle without re-calling _setup_tenant_view must work on raw conn
+                infra_db.set_include_global(not ig)
+                want_flip = set(expected[t]) | (expected["default"] if not ig else set())
+                assert {r[0] for r in conn.execute("SELECT id FROM tenant_memories").fetchall()} == want_flip
             with pytest.raises(sqlite3.IntegrityError, match="tenant_id isolation violation"):
                 conn.execute(
                     "INSERT INTO memories (id, content, source_file, tenant_id) "
@@ -327,6 +356,141 @@ class TestTenantMemoriesEqualityFastPath:
         finally:
             infra_db.set_include_global(False)
             conn.close()
+
+    def test_r2_include_global_fast_switch_off_and_readonly_and_lifecycle(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Regression tests for R1 P1-1 & P1-2:
+        - MEMORY_POOL_FAST_TENANT_SWITCH=0 still swaps checked-out pooled conn.
+        - get_readonly() keeps IN view so live toggles work under query_only=ON.
+        - pool.clear()/close_all() evicts stale entries from active_pool_conns.
+        - in_transaction toggle swaps view + clears cached metadata so rollback
+          cannot leave stale view state, and same-value retry heals cleanly.
+        """
+        db_path = tmp_path / "r2_lifecycle.db"
+        _bootstrap_db(db_path)
+        expected = _seed_multi_tenant(db_path, per_tenant=3)
+
+        # 1) MEMORY_POOL_FAST_TENANT_SWITCH=0 still live-swaps checked-out conn
+        monkeypatch.setenv("MEMORY_POOL_FAST_TENANT_SWITCH", "0")
+        pool = infra_db._ConnectionPool(max_size=2)
+        try:
+            infra_db.set_include_global(False)
+            conn = pool.get(str(db_path), tenant_id="tenant_a")
+            try:
+                assert {r[0] for r in conn.execute("SELECT id FROM tenant_memories")} == expected["tenant_a"]
+                infra_db.set_include_global(True)
+                assert {r[0] for r in conn.execute("SELECT id FROM tenant_memories")} == (
+                    expected["tenant_a"] | expected["default"]
+                )
+                assert conn.execute("SELECT is_global()").fetchone()[0] == 1
+                infra_db.set_include_global(False)
+                assert {r[0] for r in conn.execute("SELECT id FROM tenant_memories")} == expected["tenant_a"]
+                assert conn.execute("SELECT is_global()").fetchone()[0] == 0
+            finally:
+                pool.put(conn)
+
+            # 2) get_readonly() keeps IN view and respects live set_include_global()
+            ro_conn = pool.get_readonly(str(db_path), tenant_id="tenant_a")
+            try:
+                ro_view = ro_conn.execute(
+                    "SELECT sql FROM sqlite_temp_master WHERE type='view' AND name='tenant_memories'"
+                ).fetchone()[0]
+                assert "IN (tenant_id(), tenant_id_global())" in ro_view
+                infra_db.set_include_global(False)
+                assert {r[0] for r in ro_conn.execute("SELECT id FROM tenant_memories")} == expected["tenant_a"]
+                infra_db.set_include_global(True)
+                assert {r[0] for r in ro_conn.execute("SELECT id FROM tenant_memories")} == (
+                    expected["tenant_a"] | expected["default"]
+                )
+            finally:
+                infra_db.set_include_global(False)
+                pool.put_readonly(ro_conn)
+        finally:
+            pool.close_all()
+
+        # 3) pool.clear() evicts stale active_pool_conns entry on next set_include_global()
+        monkeypatch.setenv("MEMORY_POOL_FAST_TENANT_SWITCH", "1")
+        pool2 = infra_db._ConnectionPool(max_size=1)
+        try:
+            infra_db.set_include_global(False)
+            c_leaked = pool2.get(str(db_path), tenant_id="tenant_a")
+            cid = id(c_leaked)
+            active_map = getattr(infra_db._tenant_local, "active_pool_conns", {})
+            assert cid in active_map
+            pool2.clear(optimize=False)
+            infra_db.set_include_global(True)
+            assert cid not in getattr(infra_db._tenant_local, "active_pool_conns", {})
+            infra_db.set_include_global(False)
+        finally:
+            pool2.close_all()
+
+        # 4) in_transaction toggle never diverges is_global() from view and
+        #    clears cached view metadata so rollback + same-value call heals.
+        pool3 = infra_db._ConnectionPool(max_size=1)
+        try:
+            infra_db.set_include_global(False)
+            c_txn = pool3.get(str(db_path), tenant_id="tenant_a")
+            try:
+                c_txn.execute(
+                    "INSERT INTO memories (id, content, source_file, tenant_id, created_at, updated_at, observed_at) "
+                    "VALUES ('txn/tmp', 'tmp', 'txn/tmp.md', 'tenant_a', '2025-02-01', '2025-02-01', '2025-02-01')"
+                )
+                assert c_txn.in_transaction
+                infra_db.set_include_global(True)
+                assert c_txn.execute("SELECT is_global()").fetchone()[0] == 1
+                got_txn = {r[0] for r in c_txn.execute("SELECT id FROM tenant_memories")}
+                assert got_txn == (expected["tenant_a"] | expected["default"] | {"txn/tmp"})
+                assert pool3._get_view_state(id(c_txn)) is None
+                # Rollback reverts both DML insert and temp view DDL
+                c_txn.rollback()
+                assert not c_txn.in_transaction
+                # Calling set_include_global(True) again (same value) must rebuild view
+                infra_db.set_include_global(True)
+                assert {r[0] for r in c_txn.execute("SELECT id FROM tenant_memories")} == (
+                    expected["tenant_a"] | expected["default"]
+                )
+                assert pool3._get_view_state(id(c_txn)) is not None
+            finally:
+                infra_db.set_include_global(False)
+                pool3.put(c_txn)
+        finally:
+            pool3.close_all()
+
+        # 5) Stale cross-thread entry in active_pool_conns is pruned without DDL
+        pool4 = infra_db._ConnectionPool(max_size=1)
+        try:
+            infra_db.set_include_global(False)
+            c_owner = pool4.get(str(db_path), tenant_id="tenant_a")
+            try:
+                import threading
+
+                errors: list[BaseException] = []
+
+                def _other_thread() -> None:
+                    try:
+                        # Inject stale reference as if Thread B held an outdated entry
+                        infra_db._tenant_local.active_pool_conns = {
+                            id(c_owner): (pool4, c_owner, ["tenant_b"])
+                        }
+                        infra_db.set_include_global(True)
+                        assert id(c_owner) not in infra_db._tenant_local.active_pool_conns
+                    except BaseException as exc:  # pragma: no cover
+                        errors.append(exc)
+                    finally:
+                        infra_db.set_include_global(False)
+
+                t = threading.Thread(target=_other_thread)
+                t.start()
+                t.join()
+                assert errors == []
+                # Owner connection must remain untouched in include_global=False mode
+                assert {r[0] for r in c_owner.execute("SELECT id FROM tenant_memories")} == expected["tenant_a"]
+            finally:
+                infra_db.set_include_global(False)
+                pool4.put(c_owner)
+        finally:
+            pool4.close_all()
 
 
 class TestMigration088AndSetupGuard:
@@ -355,13 +519,22 @@ class TestMigration088AndSetupGuard:
             up_sql = _MIG_088_UP.read_text(encoding="utf-8")
             down_sql = _MIG_088_DOWN.read_text(encoding="utf-8")
 
-            # Up idempotency
+            # Full migration_runner rollback 88 -> 87 and forward 87 -> 88
+            mr.migrate_down(conn, target_version=87)
+            assert conn.execute("SELECT MAX(version) FROM schema_version").fetchone()[0] == 87
+            assert _EXPECTED_088_INDEXES.isdisjoint(_indexes())
+            assert conn.execute("SELECT COUNT(*) FROM memories WHERE id='keep/1'").fetchone()[0] == 1
+
+            mr.run_migrations(conn)
+            assert conn.execute("SELECT MAX(version) FROM schema_version").fetchone()[0] == 88
+            assert _EXPECTED_088_INDEXES.issubset(_indexes())
+
+            # Raw SQL idempotency checks (IF NOT EXISTS / IF EXISTS)
             for stmt in mr._parse_sql_file(_MIG_088_UP):
                 conn.execute(stmt)
             assert _EXPECTED_088_INDEXES.issubset(_indexes())
             assert up_sql.count("CREATE INDEX IF NOT EXISTS") == 5
 
-            # Down rollback + idempotency + zero data loss
             for stmt in mr._parse_sql_file(_MIG_088_DOWN):
                 conn.execute(stmt)
             assert _EXPECTED_088_INDEXES.isdisjoint(_indexes())
@@ -371,7 +544,6 @@ class TestMigration088AndSetupGuard:
             assert conn.execute("SELECT COUNT(*) FROM memories WHERE id='keep/1'").fetchone()[0] == 1
             assert down_sql.count("DROP INDEX IF EXISTS") == 5
 
-            # Re-up restores all 5 indexes
             for stmt in mr._parse_sql_file(_MIG_088_UP):
                 conn.execute(stmt)
             assert _EXPECTED_088_INDEXES.issubset(_indexes())
@@ -379,43 +551,59 @@ class TestMigration088AndSetupGuard:
             conn.close()
 
     def test_run_schema_setup_guard_invalidation_and_memory_bypass(
-        self, tmp_path: Path
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         db_migrations.clear_migration_check_cache()
         db_path = tmp_path / "guard.db"
 
-        # In-memory DB must never enter _SCHEMA_SETUP_GUARD
+        # In-memory DB must never enter _CLEAN_MIGRATION_CACHE
         mem_conn = sqlite3.connect(":memory:")
         try:
             db_migrations.run_schema_setup(mem_conn)
             db_migrations.run_schema_setup(mem_conn)
-            assert db_migrations._SCHEMA_SETUP_GUARD == {}
+            assert db_migrations._CLEAN_MIGRATION_CACHE == {}
         finally:
             mem_conn.close()
 
-        # Fresh file DB -> second call populates guard -> third hits guard
+        # Spy on _enforce_checksum_integrity to prove cache hit skips it and
+        # clear_schema_setup_guard() forces full re-verification.
+        orig_enforce = mr._enforce_checksum_integrity
+        enforce_calls: list[int] = []
+
+        def _spy_enforce(c: sqlite3.Connection) -> None:
+            enforce_calls.append(1)
+            orig_enforce(c)
+
+        monkeypatch.setattr(mr, "_enforce_checksum_integrity", _spy_enforce)
+
+        # Fresh file DB -> second call populates cache -> third hits cache
         conn = sqlite3.connect(str(db_path))
         resolved = str(db_path.resolve())
         try:
             db_migrations.run_schema_setup(conn)
             conn.commit()
-            db_migrations.run_schema_setup(conn)
-            assert resolved in db_migrations._SCHEMA_SETUP_GUARD
-            guard_before = db_migrations._SCHEMA_SETUP_GUARD[resolved]
+            enforce_calls.clear()
 
-            # Guard hit succeeds without mutating entry
             db_migrations.run_schema_setup(conn)
-            assert db_migrations._SCHEMA_SETUP_GUARD[resolved] == guard_before
+            assert resolved in db_migrations._CLEAN_MIGRATION_CACHE
+            assert len(enforce_calls) == 1
+            cache_before = db_migrations._CLEAN_MIGRATION_CACHE[resolved]
 
-            # Explicit clear hook clears guard
+            # Cache hit skips _enforce_checksum_integrity and leaves entry intact
+            db_migrations.run_schema_setup(conn)
+            assert db_migrations._CLEAN_MIGRATION_CACHE[resolved] == cache_before
+            assert len(enforce_calls) == 1
+
+            # Explicit clear hook clears cache and forces full re-verification
             db_migrations.clear_schema_setup_guard()
-            assert resolved not in db_migrations._SCHEMA_SETUP_GUARD
+            assert resolved not in db_migrations._CLEAN_MIGRATION_CACHE
             db_migrations.run_schema_setup(conn)
-            assert resolved in db_migrations._SCHEMA_SETUP_GUARD
+            assert resolved in db_migrations._CLEAN_MIGRATION_CACHE
+            assert len(enforce_calls) == 2
         finally:
             conn.close()
 
-        # Delete & recreate DB file at the exact same path -> guard must invalidate & run full setup
+        # Delete & recreate DB file at the exact same path -> cache invalidates & runs full setup
         db_path.unlink()
         for suffix in ("-wal", "-shm"):
             Path(f"{db_path}{suffix}").unlink(missing_ok=True)
@@ -436,9 +624,9 @@ class TestMigration088AndSetupGuard:
             }
             assert _EXPECTED_088_INDEXES.issubset(indexes)
 
-            # Warm guard, then tamper checksums -> must fail closed and evict guard
+            # Warm cache, then tamper checksums -> must fail closed and evict cache
             db_migrations.run_schema_setup(conn2)
-            assert resolved in db_migrations._SCHEMA_SETUP_GUARD
+            assert resolved in db_migrations._CLEAN_MIGRATION_CACHE
             cs = json.loads(
                 conn2.execute("SELECT checksums FROM schema_version WHERE id=1").fetchone()[0]
             )
@@ -450,6 +638,6 @@ class TestMigration088AndSetupGuard:
             conn2.commit()
             with pytest.raises(RuntimeError, match="checksum verification FAILED"):
                 db_migrations.run_schema_setup(conn2)
-            assert resolved not in db_migrations._SCHEMA_SETUP_GUARD
+            assert resolved not in db_migrations._CLEAN_MIGRATION_CACHE
         finally:
             conn2.close()

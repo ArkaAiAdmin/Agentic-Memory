@@ -122,6 +122,7 @@ TABLES_BY_MIGRATION: dict[int, list[str]] = {
     85: ["kg_fact_extraction_state"],  # incremental KG backfill watermark table
     86: [],  # covering/partial/expression indexes + scoped FTS trigger
     87: [],  # Wave-2 partial/covering indexes + scoped kg_facts FTS trigger
+    88: [],  # Wave-4 tenant-scoped covering/partial indexes
 }
 
 # Column checks: for migrations that add specific columns, verify a

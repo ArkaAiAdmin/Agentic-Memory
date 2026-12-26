@@ -189,9 +189,9 @@ _EXPECTED_087_INDEXES = {
 def test_migration_087_roundtrip_and_trigger_scope(tmp_path: Path) -> None:
     conn = _new_migrated_conn(tmp_path / "m087.db")
     try:
-        assert SCHEMA_VERSION == 87
+        assert SCHEMA_VERSION >= 87
         ver = conn.execute("SELECT MAX(version) FROM schema_version").fetchone()[0]
-        assert ver == 87
+        assert ver == SCHEMA_VERSION
 
         indexes = {
             r[0]
@@ -269,9 +269,9 @@ def test_migration_087_roundtrip_and_trigger_scope(tmp_path: Path) -> None:
         # Data preserved across rollback
         assert conn.execute("SELECT subject FROM kg_facts WHERE id = 8702").fetchone() == ("GammaFact",)
 
-        # Re-apply 86 -> 87
+        # Re-apply 86 -> current schema version
         run_migrations(conn)
-        assert conn.execute("SELECT MAX(version) FROM schema_version").fetchone()[0] == 87
+        assert conn.execute("SELECT MAX(version) FROM schema_version").fetchone()[0] == SCHEMA_VERSION
         reup_indexes = {
             r[0]
             for r in conn.execute("SELECT name FROM sqlite_master WHERE type='index'").fetchall()

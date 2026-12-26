@@ -83,47 +83,58 @@ def set_include_global(enabled: bool) -> None:
     active tenant's rows plus global ('default') rows.
     Must be reset to False after the query completes.
 
-    If this thread currently holds checked-out pooled connections whose
-    ``tenant_memories`` view mode differs from *enabled*, swap their view DDL
-    immediately so callers that toggle ``include_global`` after
+    If this thread currently holds checked-out writable pooled connections
+    whose ``tenant_memories`` view mode differs from *enabled*, swap their view
+    DDL immediately so callers that toggle ``include_global`` after
     ``connection_pool.get()`` (e.g. ``search/orchestrator.py``) never read a
     stale view mode.
     """
     new_val = bool(enabled)
     old_val = bool(getattr(_tenant_local, "include_global", False))
     _tenant_local.include_global = new_val
-    if new_val == old_val:
-        return
     active_map: dict[int, tuple[Any, Any, list[str]]] | None = getattr(
         _tenant_local, "active_pool_conns", None
     )
     if not active_map:
         return
-    for conn_id, (pool_ref, active_conn, _t_stack) in list(active_map.items()):
-        entry = pool_ref._get_tenant_cell(conn_id)
-        if entry is None or entry[0] is not active_conn:
+    cur_tid = threading.current_thread().ident or 0
+    for conn_id, (pool_ref, active_conn, t_stack) in list(active_map.items()):
+        is_live, owner_tenant, view_state = pool_ref._get_checked_out_state(
+            conn_id, active_conn, cur_tid
+        )
+        if not is_live:
+            active_map.pop(conn_id, None)
             continue
-        if entry[6] == new_val:
+        saved_ig: bool | None = view_state[1] if view_state is not None else None
+        if saved_ig is new_val:
             continue
-        if getattr(active_conn, "in_transaction", False):
-            continue
-        cur_tenant = entry[1][0]
+        cur_tenant = t_stack[-1] if t_stack else (owner_tenant or "default")
+        was_in_txn = bool(getattr(active_conn, "in_transaction", False))
         try:
             cur_sv = _get_schema_versions(active_conn)
             post_sv = pool_ref._bind_tenant_view_from_pool(
                 active_conn, cur_tenant, cur_sv
             )
-            if post_sv is not None:
+            if was_in_txn or post_sv is None:
+                # Fail closed: never leave cached view metadata across an open
+                # transaction whose ROLLBACK could revert the temp view DDL.
+                pool_ref._clear_view_state(conn_id)
+            else:
                 pool_ref._set_view_state(
                     conn_id, (cur_tenant, new_val, post_sv[0], post_sv[1])
                 )
-            else:
-                pool_ref._clear_view_state(conn_id)
         except sqlite3.ProgrammingError as exc:
             if "closed" in str(exc).lower():
+                pool_ref._clear_view_state(conn_id)
                 active_map.pop(conn_id, None)
             else:
+                _tenant_local.include_global = old_val
+                pool_ref._clear_view_state(conn_id)
                 raise
+        except Exception:
+            _tenant_local.include_global = old_val
+            pool_ref._clear_view_state(conn_id)
+            raise
 
 
 def _register_thread_pool_conn(pool: Any, conn: AnyConnection, tenant_id: str) -> None:
@@ -409,21 +420,25 @@ def _setup_tenant_view(
             deterministic=True,
         )
         conn.execute("DROP VIEW IF EXISTS tenant_memories")
-        # Equality predicate (include_global=False) lets SQLite stream ORDER BY
+        # Gate the equality view strictly to writable pooled connections
+        # (_from_pool=True and include_global=False) so SQLite streams ORDER BY
         # updated_at DESC directly off idx_memories_tenant_updated with zero
-        # TEMP B-TREE. When include_global=True, keep IN (never UNION ALL inside
-        # the view, which measured 8.42 ms/q on 50k rows).
-        if cur_ig:
+        # TEMP B-TREE. Keep IN (tenant_id(), tenant_id_global()) for pooled
+        # include_global=True (never UNION ALL inside the view, which measured
+        # 8.42 ms/q on 50k rows) and for raw, unpooled, :memory:,
+        # db_write_queue, and query_only get_readonly() handles so live
+        # set_include_global() toggles remain effective on untracked connections.
+        if _from_pool and not cur_ig:
             conn.execute(
                 "CREATE TEMP VIEW tenant_memories AS "
                 "SELECT * FROM memories "
-                "WHERE tenant_id IN (tenant_id(), tenant_id_global())"
+                "WHERE tenant_id = tenant_id()"
             )
         else:
             conn.execute(
                 "CREATE TEMP VIEW tenant_memories AS "
                 "SELECT * FROM memories "
-                "WHERE tenant_id = tenant_id()"
+                "WHERE tenant_id IN (tenant_id(), tenant_id_global())"
             )
         # INSTEAD OF UPDATE trigger: redirect writes to the base table.
         conn.execute("DROP TRIGGER IF EXISTS _tenant_memories_update")
@@ -754,6 +769,25 @@ class _ConnectionPool:
     def _set_view_state(self, conn_id: int, state: tuple[str, bool, int, int]) -> None:
         with self._view_lock:
             self._view_state[conn_id] = state
+
+    def _get_checked_out_state(
+        self, conn_id: int, conn: AnyConnection, thread_ident: int
+    ) -> tuple[bool, str | None, tuple[str, bool, int, int] | None]:
+        """Return ``(is_live_owner, owner_tenant, view_state)`` under ``self._lock``."""
+        with self._lock:
+            if conn_id not in self._pooled_ids:
+                return False, None, None
+            key = self._conn_key.get(conn_id)
+            if (
+                key is None
+                or key[1] != thread_ident
+                or self._pool.get(key) is not conn
+                or self._depth.get(key, 0) <= 0
+            ):
+                return False, None, None
+            stack = self._tenant_stack.get(key)
+            owner_tenant = stack[-1] if stack else key[2]
+            return True, owner_tenant, self._get_view_state(conn_id)
 
     def invalidate_view_state(self, conn: AnyConnection) -> None:
         """Drop cached tenant view metadata for *conn* (fail-closed on external mutation)."""

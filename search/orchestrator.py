@@ -981,10 +981,10 @@ def search_memories(
         try:
             from infra._lazy_imports import connection_pool
             from infra.db import set_include_global
-            db = connection_pool.get(str(db_path), timeout=30.0, tenant_id=effective_tenant)
-            # Set thread-local include_global flag so tenant_memories view returns
-            # the active tenant's rows plus global ('default') rows when requested.
+            # Set thread-local include_global flag BEFORE checkout so
+            # tenant_memories binds in the requested mode with zero DDL rebuild.
             set_include_global(include_global)
+            db = connection_pool.get(str(db_path), timeout=30.0, tenant_id=effective_tenant)
         except Exception as exc:
             _phase_inc("search.orchestrator", exc)
             logger.warning("search_memories failed to obtain DB connection: %s", exc)
@@ -1136,13 +1136,13 @@ def search_memories(
         _entered_pipeline = True
     finally:
         if not _entered_pipeline:
-            from infra.db import set_include_global as _reset_include_global
-            _reset_include_global(False)
             if db is not None:
                 try:
                     safe_close_db(db)
                 except Exception as _early_close_exc:
                     logger.warning("safe_close_db failed on early exit: %s", _early_close_exc)
+            from infra.db import set_include_global as _reset_include_global
+            _reset_include_global(False)
 
     try:
         from search.enrichment import _enrichment_maps_local
@@ -1427,9 +1427,9 @@ def search_memories(
                         logger.warning("fts_worker failed: %s", _fts_exc)
                         return []
                     finally:
-                        set_include_global(False)
                         if conn is not None:
                             connection_pool.put(conn)
+                        set_include_global(False)
 
                 def _kg_worker() -> list:
                     from infra.db import set_include_global
@@ -1452,9 +1452,9 @@ def search_memories(
                         logger.warning("kg_worker failed: %s", _kg_exc)
                         return []
                     finally:
-                        set_include_global(False)
                         if conn is not None:
                             connection_pool.put(conn)
+                        set_include_global(False)
 
                 fts_future = _EXECUTOR.submit(_fts_worker)
                 kg_future = _EXECUTOR.submit(_kg_worker)
@@ -2213,13 +2213,13 @@ def search_memories(
         from search.enrichment import _enrichment_maps_local
         _enrichment_maps_local.active = False
         _enrichment_maps_local.entry = None
-        from infra.db import set_include_global
-        set_include_global(False)
         if db is not None:
             try:
                 safe_close_db(db)
             except Exception as e:
                 logger.warning("safe_close_db failed: %s", e)
+        from infra.db import set_include_global
+        set_include_global(False)
 
 
 # Backward-compatible phase latency helper for test_observability.py.

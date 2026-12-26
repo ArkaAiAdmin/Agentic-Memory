@@ -526,6 +526,7 @@ class TestZeroDdlTenantSwitching:
                 sv[1],
                 frozenset({"_tenant_memories_update"}),
                 frozenset({"memories"}),
+                False,
             )
             ddl_stmts: list[str] = []
             c0.set_trace_callback(
