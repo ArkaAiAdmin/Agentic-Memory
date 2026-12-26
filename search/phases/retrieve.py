@@ -94,7 +94,8 @@ _fts_mode_cache: collections.OrderedDict[tuple[str, int, int], bool] = collectio
 _STD_TENANT_VIEW_RE = re.compile(
     r"^create\s+(?:temp(?:orary)?\s+)?view\s+(?:if\s+not\s+exists\s+)?tenant_memories\s+as\s+"
     r"select\s+\*\s+from\s+memories\s+where\s+"
-    r"tenant_id\s*=\s*tenant_id\(\s*\)\s+or\s+\(\s*is_global\(\s*\)\s*=\s*1\s+and\s+tenant_id\s*=\s*'default'\s*\)$"
+    r"(?:tenant_id\s*=\s*tenant_id\(\s*\)\s+or\s+\(\s*is_global\(\s*\)\s*=\s*1\s+and\s+tenant_id\s*=\s*'default'\s*\)"
+    r"|tenant_id\s+in\s*\(\s*tenant_id\(\s*\)\s*,\s*tenant_id_global\(\s*\)\s*\))$"
 )
 
 
