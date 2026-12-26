@@ -6,12 +6,14 @@ real-time WebSocket event streaming interface using the database Outbox pattern.
 
 from __future__ import annotations
 
+import atexit
 import gzip
 import json
 import logging
 import os
 import re
 import socket
+import sys
 import threading
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
@@ -226,6 +228,22 @@ class APIRequestHandler(
                     return
                 if cl < 0 or cl > 65536 or (status_code >= 400 and cl > 0):
                     self.close_connection = True
+
+    def _client_ip(self) -> str:
+        """Return peer IP string, or 'unix' for AF_UNIX sockets (empty client_address)."""
+        addr = getattr(self, "client_address", None)
+        if isinstance(addr, tuple) and addr:
+            return str(addr[0])
+        if isinstance(addr, (str, bytes)) and addr:
+            return addr.decode("utf-8", errors="replace") if isinstance(addr, bytes) else addr
+        return "unix"
+
+    def address_string(self) -> str:
+        """Guard BaseHTTPRequestHandler.address_string for empty AF_UNIX client_address."""
+        addr = getattr(self, "client_address", None)
+        if isinstance(addr, tuple) and addr:
+            return str(addr[0])
+        return "unix"
 
     def log_message(self, format: str, *args) -> None:
         logger.debug("api_server: " + format, *args)
@@ -473,6 +491,8 @@ class APIRequestHandler(
             self._handle_cloud_signup()
         elif path == "/api/v1/tools/call":
             self._handle_tool_call()
+        elif path == "/api/v1/internal/embed":
+            self._handle_internal_embed()
         elif path == "/api/v1/memories/session/start":
             self._handle_session_start()
         elif path == "/api/v1/memories/session/end":
@@ -1140,8 +1160,11 @@ class APIRequestHandler(
             logger.warning("_handle_tool_call: %s", e)
             self._error("Tool call failed", 500)
 
+    def _handle_internal_embed(self) -> None:
+        """Serve float32 embeddings locally to authenticated MCP daemon clients."""
+        from infra.api_unix_daemon import handle_internal_embed
 
-
+        handle_internal_embed(self)
 
 
 class APIServer(WebSocketServerMixin, ThreadingHTTPServer):
@@ -1157,6 +1180,7 @@ class APIServer(WebSocketServerMixin, ThreadingHTTPServer):
         insecure_loopback: bool = False,
         auth_mode: str | None = None,
         trust_proxy: bool | None = None,
+        unix_socket_path: str | Path | None = None,
     ):
         self.db_path = Path(db_path)
         self.agent_id = agent_id
@@ -1267,12 +1291,28 @@ class APIServer(WebSocketServerMixin, ThreadingHTTPServer):
         
         self._thread: Optional[threading.Thread] = None
         self._outbox_thread: Optional[threading.Thread] = None
+        self._unix_server: Any = None
+        self._unix_thread: Optional[threading.Thread] = None
+        self._bound_unix_socket: Optional[Path] = None
+        self._prev_daemon_flag: Optional[bool] = None
+        self._unix_atexit_cb: Optional[Any] = None
         self._stop_event = threading.Event()
+
+        from infra.api_unix_daemon import resolve_unix_socket_path
+
+        self.unix_socket_path: Optional[Path] = resolve_unix_socket_path(unix_socket_path)
 
         self.allow_reuse_address = True
         super().__init__((host, port), APIRequestHandler)
         # Update self.port with actual assigned port (in case port was 0 / ephemeral)
         self.port = self.server_address[1]
+
+    def _cleanup_unix_socket(self) -> None:
+        from infra.api_unix_daemon import cleanup_unix_socket_path
+
+        bound = self._bound_unix_socket
+        self._bound_unix_socket = None
+        cleanup_unix_socket_path(bound)
 
     def get_write_epoch(self) -> int:
         with self._write_epoch_lock:
@@ -1290,13 +1330,12 @@ class APIServer(WebSocketServerMixin, ThreadingHTTPServer):
         # Write runtime discovery file for dynamic port allocation
         self._discovery_file = _write_kernel_discovery(self.port, self.token, os.getpid())
 
-        import atexit
         import signal
-        import sys
 
         atexit.register(_remove_kernel_discovery, os.getpid())
 
         def _sig_cleanup(signum: int, frame: Any) -> None:
+            self._cleanup_unix_socket()
             _remove_kernel_discovery(os.getpid())
             sys.exit(0)
 
@@ -1306,6 +1345,11 @@ class APIServer(WebSocketServerMixin, ThreadingHTTPServer):
         except (ValueError, RuntimeError):
             # Signal handling may only work in the main thread
             pass
+
+        # Start optional AF_UNIX listener for local shared-daemon inference
+        from infra.api_unix_daemon import start_unix_listener
+
+        start_unix_listener(self, APIRequestHandler)
 
         # Start SQLite Outbox Broadcaster
         self._outbox_thread = threading.Thread(target=self._outbox_loop, daemon=True)
@@ -1318,6 +1362,10 @@ class APIServer(WebSocketServerMixin, ThreadingHTTPServer):
     def stop(self) -> None:
         """Gracefully shut down the server."""
         self._stop_event.set()
+        from infra.api_unix_daemon import stop_unix_listener
+
+        stop_unix_listener(self)
+
         self.shutdown()
         self.server_close()
         

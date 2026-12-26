@@ -1106,6 +1106,11 @@ def api_server_main() -> None:
     parser.add_argument("--port", type=int, help="Port to run on (overrides config)")
     parser.add_argument("--host", help="Host to run on (overrides config)")
     parser.add_argument("--db", help="Path to memory.db (overrides config)")
+    parser.add_argument(
+        "--unix-socket",
+        default=os.environ.get("MEMORY_KERNEL_SOCKET", ""),
+        help="Optional AF_UNIX socket path for shared local embedding daemon",
+    )
     
     # Handle sys.argv correctly
     args_slice = sys.argv[2:] if len(sys.argv) > 1 and sys.argv[1] == "api" else sys.argv[1:]
@@ -1194,6 +1199,11 @@ def api_server_main() -> None:
                 os._exit(1)
             threading.Event().wait(60)
 
+    from infra.embedding_daemon_client import mark_daemon_server_process
+
+    os.environ["MEMORY_EMBEDDING_DAEMON_SERVER"] = "1"
+    mark_daemon_server_process(True)
+
     server = APIServer(
         db_path=db_path,
         agent_id=agent_id,
@@ -1201,6 +1211,7 @@ def api_server_main() -> None:
         port=port,
         token=api_token,
         insecure_loopback=api_insecure_loopback,
+        unix_socket_path=parsed.unix_socket or "",
     )
     server.start()
 

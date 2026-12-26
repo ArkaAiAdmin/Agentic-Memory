@@ -65,6 +65,8 @@ while true; do
     export MEMORY_SYNC_LISTEN_PORT=9880
     export MEMORY_AUTH_MODE=token
     export MEMORY_API_TOKEN="$TOKEN"
+    export MEMORY_KERNEL_SOCKET="${MEMORY_KERNEL_SOCKET:-$REPO_DIR/kernel.sock}"
+    export MEMORY_EMBEDDING_DAEMON_SERVER=1
     export PYTHONUNBUFFERED=1
     export OBJC_DISABLE_INITIALIZE_FORK_SAFETY=YES
     export HF_HUB_OFFLINE=1
@@ -78,7 +80,8 @@ while true; do
     export PYTHONPATH="$REPO_DIR"
 
     "$REPO_DIR/venv/bin/python" "$REPO_DIR/cli.py" api \
-        --db "$DB_PATH" --port "$PORT" --host "$HOST" &
+        --db "$DB_PATH" --port "$PORT" --host "$HOST" \
+        --unix-socket "$MEMORY_KERNEL_SOCKET" &
     CHILD_PID=$!
     wait "$CHILD_PID" || true
     unset CHILD_PID

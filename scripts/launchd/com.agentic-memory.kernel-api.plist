@@ -47,6 +47,8 @@
         <string>1</string>
         <key>TOKENIZERS_PARALLELISM</key>
         <string>false</string>
+        <key>MEMORY_KERNEL_SOCKET</key>
+        <string>/Users/arka/.config/agentic-memory/kernel.sock</string>
     </dict>
 
     <key>KeepAlive</key>

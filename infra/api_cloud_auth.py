@@ -100,7 +100,12 @@ class AuthCloudMixin:
         if limit <= 0:
             return False
         if key is None:
-            key = self.client_address[0]
+            if hasattr(self, "_client_ip"):
+                key = self._client_ip()
+            elif isinstance(self.client_address, tuple) and self.client_address:
+                key = str(self.client_address[0])
+            else:
+                key = "unix"
         window = getattr(self.server, "rate_window", 60)
         now = time.time()
         store = self.server._rate_buckets  # type: ignore[attr-defined]
@@ -299,7 +304,12 @@ class AuthCloudMixin:
         self._principal = None
         self._principal_id = None
         self._tenant_id = None
-        peer = self.client_address[0]
+        if hasattr(self, "_client_ip"):
+            peer = self._client_ip()
+        elif isinstance(self.client_address, tuple) and self.client_address:
+            peer = str(self.client_address[0])
+        else:
+            peer = "unix"
         if getattr(self.server, "insecure_loopback", False) and _srv()._is_loopback(peer):
             self._principal_id = getattr(self.server, "agent_id", "") or os.environ.get("MEMORY_AGENT_ID", "ami")
             return self._bind_and_validate_tenant_header(

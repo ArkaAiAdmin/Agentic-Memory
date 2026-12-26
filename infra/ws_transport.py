@@ -132,7 +132,12 @@ class WebSocketHandlerMixin:
         self._principal = None
         self._principal_id = None
         self._tenant_id = None
-        peer = self.client_address[0]
+        if hasattr(self, "_client_ip"):
+            peer = self._client_ip()
+        elif isinstance(self.client_address, tuple) and self.client_address:
+            peer = str(self.client_address[0])
+        else:
+            peer = "unix"
         if getattr(self.server, "insecure_loopback", False) and _srv()._is_loopback(peer):
             self._principal_id = getattr(self.server, "agent_id", "") or os.environ.get("MEMORY_AGENT_ID", "ami")
             return self._bind_and_validate_tenant_header(
@@ -296,7 +301,10 @@ class WebSocketHandlerMixin:
         sock.settimeout(None)
         self.close_connection = True
 
-        client_id = f"{self.client_address[0]}:{self.client_address[1]}"
+        if isinstance(self.client_address, tuple) and len(self.client_address) >= 2:
+            client_id = f"{self.client_address[0]}:{self.client_address[1]}"
+        else:
+            client_id = f"unix:{id(self.connection)}"
         logger.info(f"WebSocket connected: {client_id}")
         with self.server._outbox_sync_lock:
             self.server.register_ws_client(

@@ -664,21 +664,56 @@ class EmbeddingSearch:
         """
         return (query, category, tuple(tags) if tags else (), source_file)
 
-    def _embed_query(self, query: str, category: str = "", tags: Optional[list] = None, source_file: str = "") -> Any:
-        """Get query embedding with optional LRU cache."""
-        if not self._ensure_model():
+    def _should_use_embedding_daemon(self) -> bool:
+        """True when opt-in daemon proxy should handle encoding (never overrides loaded/mock model)."""
+        if getattr(self, "model", None) is not None:
+            return False
+        from infra.embedding_daemon_client import is_shared_embedding_daemon_enabled
+
+        return is_shared_embedding_daemon_enabled()
+
+    def _encode_via_daemon(self, texts: list[str]) -> Any:
+        """Fetch float32 embeddings from the local daemon, or return None to fail open."""
+        if not texts:
             return None
+        from infra.embedding_daemon_client import embed_texts
+
+        result = embed_texts(texts)
+        if result is None:
+            return None
+        if getattr(self, "np", None) is None:
+            import numpy as np
+
+            self.np = np
+        arr = (
+            self.np.frombuffer(result.data, dtype=self.np.float32)
+            .reshape(result.rows, result.dim)
+            .copy()
+        )
+        if result.model_revision:
+            self._model_revision = result.model_revision
+        return arr
+
+    def _embed_query(self, query: str, category: str = "", tags: Optional[list] = None, source_file: str = "") -> Any:
+        """Get query embedding with optional LRU cache and daemon proxy fallback."""
         key = self._cache_key(query, category, tags, source_file)
         if self._QUERY_CACHE_ENABLED:
             if key in self._query_cache:
                 self._query_cache.move_to_end(key)
                 return self._query_cache[key]
-        # Cache miss or disabled — encode and optionally cache.
         text = _embed_text_with_context(query, category=category, tags=tags, source_file=source_file)
-        query_vec = self.model.encode([text])
-        if query_vec.ndim == 1:
-            query_vec = query_vec.reshape(1, -1)
-        query_vec = query_vec[0]  # shape (dim,)
+        query_vec: Any = None
+        if self._should_use_embedding_daemon():
+            daemon_vecs = self._encode_via_daemon([text])
+            if daemon_vecs is not None:
+                query_vec = daemon_vecs[0]  # shape (dim,)
+        if query_vec is None:
+            if not self._ensure_model():
+                return None
+            query_vec = self.model.encode([text])
+            if query_vec.ndim == 1:
+                query_vec = query_vec.reshape(1, -1)
+            query_vec = query_vec[0]  # shape (dim,)
         if self._QUERY_CACHE_ENABLED:
             self._query_cache[key] = query_vec
             self._query_cache.move_to_end(key)
@@ -921,6 +956,10 @@ class EmbeddingSearch:
         return bool(self._model_loaded)
 
     def encode(self, texts) -> np.ndarray | None:
+        if texts and self._should_use_embedding_daemon():
+            daemon_vecs = self._encode_via_daemon(list(texts))
+            if daemon_vecs is not None:
+                return daemon_vecs
         if not self._ensure_model():
             return None
         if not texts:
@@ -1439,7 +1478,7 @@ class EmbeddingSearch:
         discoverable: a LEFT JOIN against memory_vec_keys surfaces them,
         and they are reranked alongside the ANN candidates.
         """
-        if not self._ensure_model():
+        if not self._should_use_embedding_daemon() and not self._ensure_model():
             return None
         raw_metric = meta.get("metric")
         metric = "cos" if raw_metric is None else str(raw_metric).strip().lower()
@@ -1457,6 +1496,8 @@ class EmbeddingSearch:
         ann_k = min(max(limit * 5, 500), n_vectors, 2000)
 
         query_vec = self._embed_query(query, category=category, tags=tags, source_file=source_file)
+        if query_vec is None:
+            return None
 
         try:
             matches = idx.search(query_vec, ann_k, threads=1)
@@ -1606,11 +1647,15 @@ class EmbeddingSearch:
             items.append((mid, row, vec, chash))
 
         if text_to_encode:
-            try:
-                fresh = self.model.encode(text_to_encode)
-            except Exception as e:
-                fresh = None
-                logger.warning("batch re-encode failed: %s", e)
+            fresh = None
+            if self._should_use_embedding_daemon():
+                fresh = self._encode_via_daemon(text_to_encode)
+            if fresh is None and self._ensure_model():
+                try:
+                    fresh = self.model.encode(text_to_encode)
+                except Exception as e:
+                    fresh = None
+                    logger.warning("batch re-encode failed: %s", e)
             if fresh is not None:
                 for k, index_in_items in enumerate(text_to_indices):
                     mid, row, _old_vec, chash = items[index_in_items]
@@ -1637,7 +1682,15 @@ class EmbeddingSearch:
                     sim = 1.0 - dist
                 scored.append((sim, row))
 
-        if to_save and _can_write_model_embeddings(db, self.model):
+        _allow_writeback = _can_write_model_embeddings(db, self.model)
+        if _allow_writeback and self.model is None:
+            _rev = str(getattr(self, "_model_revision", ""))
+            if _rev == MOCK_MODEL_REVISION or _rev.startswith("mock"):
+                _allow_writeback = (
+                    os.environ.get("MEMORY_ALLOW_MOCK_EMBEDDING_WRITE") == "1"
+                    or bool(_db_file_path(db) and _is_temp_or_memory_db(_db_file_path(db) or ""))
+                )
+        if to_save and _allow_writeback:
             try:
                 now = time.time()
                 model_rev = self._effective_model_revision()
@@ -1799,7 +1852,15 @@ class EmbeddingSearch:
         # Best-effort save-back. Wrapped in a single transaction so it's
         # fast; failures here are non-fatal because we already have the
         # in-memory vectors for this call.
-        if to_save and _can_write_model_embeddings(db, self.model):
+        _allow_writeback = _can_write_model_embeddings(db, self.model)
+        if _allow_writeback and self.model is None:
+            _rev = str(getattr(self, "_model_revision", ""))
+            if _rev == MOCK_MODEL_REVISION or _rev.startswith("mock"):
+                _allow_writeback = (
+                    os.environ.get("MEMORY_ALLOW_MOCK_EMBEDDING_WRITE") == "1"
+                    or bool(_db_file_path(db) and _is_temp_or_memory_db(_db_file_path(db) or ""))
+                )
+        if to_save and _allow_writeback:
             try:
                 now = time.time()
                 try:
@@ -2059,7 +2120,7 @@ class EmbeddingSearch:
         tenant_id=None,
         include_global: bool = False,
     ) -> str | list[dict]:
-        if not self._ensure_model():
+        if not self._should_use_embedding_daemon() and not self._ensure_model():
             return "Embedding search unavailable. Install model2vec: pip install model2vec numpy"
 
         from infra.memory_common import connection_pool
@@ -2298,7 +2359,7 @@ class EmbeddingSearch:
         tenant_id: str | None = None,
         include_global: bool = False,
     ) -> list[dict] | None:
-        if not self._ensure_model():
+        if not self._should_use_embedding_daemon() and not self._ensure_model():
             return None
         raw_metric = meta.get("metric")
         metric = "cos" if raw_metric is None else str(raw_metric).strip().lower()
