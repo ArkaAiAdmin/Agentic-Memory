@@ -72,26 +72,6 @@ BLOCK_TIMEOUT_S: float = 5.0
 # Schema
 # ---------------------------------------------------------------------------
 
-_TASK_QUEUE_DDL = """
-CREATE TABLE IF NOT EXISTS task_queue (
-    id          INTEGER PRIMARY KEY AUTOINCREMENT,
-    task_type   TEXT NOT NULL,
-    payload     TEXT NOT NULL DEFAULT '{}',
-    status      TEXT NOT NULL DEFAULT 'pending',
-    priority    INTEGER NOT NULL DEFAULT 0,
-    created_at  TEXT NOT NULL DEFAULT (datetime('now')),
-    started_at  TEXT,
-    completed_at TEXT,
-    error       TEXT,
-    attempts    INTEGER NOT NULL DEFAULT 0,
-    max_attempts INTEGER NOT NULL DEFAULT 3
-);
-
-CREATE INDEX IF NOT EXISTS idx_task_queue_status ON task_queue(status);
-CREATE INDEX IF NOT EXISTS idx_task_queue_priority ON task_queue(priority DESC, created_at ASC);
-"""
-
-
 _TASK_QUEUE_DDL_STATEMENTS: tuple[str, ...] = (
     """
     CREATE TABLE IF NOT EXISTS task_queue (
@@ -111,6 +91,8 @@ _TASK_QUEUE_DDL_STATEMENTS: tuple[str, ...] = (
     "CREATE INDEX IF NOT EXISTS idx_task_queue_status ON task_queue(status)",
     "CREATE INDEX IF NOT EXISTS idx_task_queue_priority ON task_queue(priority DESC, created_at ASC)",
 )
+
+_TASK_QUEUE_DDL = ";\n".join(s.strip() for s in _TASK_QUEUE_DDL_STATEMENTS) + ";\n"
 
 
 def init_task_queue(conn: AnyConnection) -> None:
@@ -335,8 +317,12 @@ def enqueue_tasks_batch(
             raise ValueError(
                 f"Expected task tuple of length 2 or 3, got {len(item)}"
             )
+        if not isinstance(task_type, str) or not task_type.strip():
+            raise ValueError(
+                f"task_type must be a non-empty string, got {task_type!r}"
+            )
         payload_json = json.dumps(payload or {}, sort_keys=True, default=str)
-        normalized.append((str(task_type), payload_json, int(priority)))
+        normalized.append((task_type, payload_json, int(priority)))
 
     max_qs, policy = _resolve_backpressure(max_queue_size, reject_policy)
     in_outer = bool(getattr(conn, "in_transaction", False))
@@ -348,12 +334,26 @@ def enqueue_tasks_batch(
         ).fetchone()
         pending = int(pending_row[0]) if pending_row is not None else 0
         if pending >= max_qs:
+            if in_outer:
+                # Never sleep while holding an outer BEGIN IMMEDIATE + flock +
+                # frozen WAL snapshot; fail fast so the caller can retry outside.
+                return [
+                    {
+                        "queued": False,
+                        "reason": "timeout",
+                        "pending": pending,
+                        "max_queue_size": max_qs,
+                        "retry_after": 0.0,
+                    }
+                    for _ in normalized
+                ]
             import time as _time
 
             deadline = _time.monotonic() + BLOCK_TIMEOUT_S
             sleep_s = 0.05
             while pending >= max_qs:
-                if _time.monotonic() > deadline:
+                remaining = deadline - _time.monotonic()
+                if remaining <= 0.0:
                     return [
                         {
                             "queued": False,
@@ -364,7 +364,7 @@ def enqueue_tasks_batch(
                         }
                         for _ in normalized
                     ]
-                _time.sleep(sleep_s)
+                _time.sleep(min(sleep_s, remaining))
                 sleep_s = min(sleep_s * 2, BLOCK_TIMEOUT_S)
                 pending_row = conn.execute(
                     "SELECT COUNT(*) FROM task_queue WHERE status = 'pending'"
@@ -423,39 +423,20 @@ def enqueue_tasks_batch(
                 to_insert.append((ttype, pjson, prio))
                 pending_slot_refs.append((idx, slot))
                 current_pending += 1
-        elif max_qs > 0 and policy == RejectPolicy.REJECT_OLD:
-            # Evict oldest lowest-priority rows while inserting unique batch keys
-            # would exceed max_qs. Looping handles the edge case where an evicted
-            # row matched an existing_map entry (turning a dedup into a new insert).
-            batch_keys = list(dict.fromkeys((t, p) for t, p, _ in normalized))
-            while True:
-                new_count = sum(1 for k in batch_keys if k not in existing_map)
-                overflow = (pending + new_count) - max_qs
-                if overflow <= 0:
-                    break
-                evict_rows = conn.execute(
-                    "SELECT id FROM task_queue "
-                    "WHERE status = 'pending' "
-                    "ORDER BY priority ASC, created_at ASC, id ASC "
-                    "LIMIT ?",
-                    (overflow,),
-                ).fetchall()
-                evict_ids = [int(r[0]) for r in evict_rows]
-                if not evict_ids:
-                    break
-                for i in range(0, len(evict_ids), 900):
-                    id_chunk = evict_ids[i : i + 900]
-                    ph = ",".join("?" for _ in id_chunk)
-                    conn.execute(
-                        f"DELETE FROM task_queue WHERE id IN ({ph})",
-                        id_chunk,
-                    )
-                pending -= len(evict_ids)
-                evict_set = set(evict_ids)
-                existing_map = {
-                    k: v for k, v in existing_map.items() if v not in evict_set
-                }
+        elif max_qs > 0 and policy == RejectPolicy.BLOCK:
+            # Enforce capacity inside the transaction so multi-item batches and
+            # post-poll races never overflow max_queue_size.
+            current_pending = pending
             for idx, (ttype, pjson, prio) in enumerate(normalized):
+                if current_pending >= max_qs:
+                    results[idx] = {
+                        "queued": False,
+                        "reason": "timeout",
+                        "pending": current_pending,
+                        "max_queue_size": max_qs,
+                        "retry_after": 0.0,
+                    }
+                    continue
                 key = (ttype, pjson)
                 if key in existing_map:
                     results[idx] = existing_map[key]
@@ -467,6 +448,102 @@ def enqueue_tasks_batch(
                 batch_key_to_slot[key] = slot
                 to_insert.append((ttype, pjson, prio))
                 pending_slot_refs.append((idx, slot))
+                current_pending += 1
+        elif max_qs > 0 and policy == RejectPolicy.REJECT_OLD:
+            # Fast path when existing pending + all unique new batch items fit.
+            unique_new_keys: list[tuple[str, str]] = []
+            seen_new: set[tuple[str, str]] = set()
+            for ttype, pjson, _prio in normalized:
+                key = (ttype, pjson)
+                if key not in existing_map and key not in seen_new:
+                    seen_new.add(key)
+                    unique_new_keys.append(key)
+
+            if pending + len(unique_new_keys) <= max_qs:
+                for idx, (ttype, pjson, prio) in enumerate(normalized):
+                    key = (ttype, pjson)
+                    if key in existing_map:
+                        results[idx] = existing_map[key]
+                        continue
+                    if key in batch_key_to_slot:
+                        pending_slot_refs.append((idx, batch_key_to_slot[key]))
+                        continue
+                    slot = len(to_insert)
+                    batch_key_to_slot[key] = slot
+                    to_insert.append((ttype, pjson, prio))
+                    pending_slot_refs.append((idx, slot))
+            else:
+                # Select surviving top `max_qs` unique tasks over combined
+                # existing pending rows + incoming unique batch items ranked by
+                # (priority DESC, recency DESC). Prevents both overflow (> max_qs)
+                # and priority-inversion cascades when an existing row matches an
+                # incoming duplicate key.
+                existing_rows = conn.execute(
+                    "SELECT id, task_type, payload, priority FROM task_queue "
+                    "WHERE status = 'pending' "
+                    "ORDER BY priority ASC, created_at ASC, id ASC"
+                ).fetchall()
+                # Tuple: (priority, src_order, rank, kind, key, existing_id_or_None)
+                candidates: dict[tuple[str, str], tuple[int, int, int, str, tuple[str, str], int | None]] = {}
+                for rank, (row_id, row_type, row_payload, row_prio) in enumerate(existing_rows):
+                    key = (row_type, row_payload)
+                    if key not in candidates:
+                        candidates[key] = (int(row_prio), 0, rank, "existing", key, int(row_id))
+                for rank, (ttype, pjson, prio) in enumerate(normalized):
+                    key = (ttype, pjson)
+                    if key not in candidates:
+                        candidates[key] = (int(prio), 1, rank, "new", key, None)
+
+                ranked = sorted(
+                    candidates.values(),
+                    key=lambda item: (item[0], item[1], item[2]),
+                    reverse=True,
+                )
+                surviving = ranked[:max_qs]
+                evicted = ranked[max_qs:]
+
+                evict_ids = [
+                    item[5] for item in evicted if item[3] == "existing" and item[5] is not None
+                ]
+                if evict_ids:
+                    for i in range(0, len(evict_ids), 900):
+                        id_chunk = evict_ids[i : i + 900]
+                        ph = ",".join("?" for _ in id_chunk)
+                        conn.execute(
+                            f"DELETE FROM task_queue WHERE id IN ({ph})",
+                            id_chunk,
+                        )
+
+                surviving_existing: dict[tuple[str, str], int] = {
+                    item[4]: item[5]
+                    for item in surviving
+                    if item[3] == "existing" and item[5] is not None
+                }
+                surviving_new_keys: set[tuple[str, str]] = {
+                    item[4] for item in surviving if item[3] == "new"
+                }
+
+                for idx, (ttype, pjson, prio) in enumerate(normalized):
+                    key = (ttype, pjson)
+                    if key in surviving_existing:
+                        results[idx] = surviving_existing[key]
+                        continue
+                    if key in surviving_new_keys:
+                        if key in batch_key_to_slot:
+                            pending_slot_refs.append((idx, batch_key_to_slot[key]))
+                            continue
+                        slot = len(to_insert)
+                        batch_key_to_slot[key] = slot
+                        to_insert.append((ttype, pjson, prio))
+                        pending_slot_refs.append((idx, slot))
+                        continue
+                    results[idx] = {
+                        "queued": False,
+                        "reason": "evicted",
+                        "pending": max_qs,
+                        "max_queue_size": max_qs,
+                        "retry_after": 0.0,
+                    }
         else:
             for idx, (ttype, pjson, prio) in enumerate(normalized):
                 key = (ttype, pjson)
@@ -525,7 +602,11 @@ def enqueue_tasks_batch(
             except Exception:
                 pass
         else:
-            conn.rollback()
+            try:
+                if getattr(conn, "in_transaction", True):
+                    conn.rollback()
+            except Exception:
+                pass
         raise
 
     logger.debug("batch-enqueued %d task(s) (%d new)", len(normalized), len(to_insert))

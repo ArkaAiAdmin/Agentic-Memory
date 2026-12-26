@@ -15,10 +15,13 @@ import queue
 import sqlite3
 import threading
 import time
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Callable, Optional, Union, cast
 
 logger = logging.getLogger(__name__)
+
+_MAX_PATH_CONNS = 32
 
 
 def _leading_sql_keyword(sql: str) -> str:
@@ -409,7 +412,7 @@ class SQLiteWriteQueue:
         self._sessions_lock = threading.Lock()
         self._pending_futures: set[concurrent.futures.Future] = set()
         self._pending_lock = threading.Lock()
-        self._path_conns: dict[Path, sqlite3.Connection] = {}
+        self._path_conns: OrderedDict[Path, sqlite3.Connection] = OrderedDict()
         self._path_conn_inodes: dict[Path, int] = {}
         self._session_cmd_queues: dict[int, queue.Queue] = {}
 
@@ -450,35 +453,60 @@ class SQLiteWriteQueue:
                 self._sessions[session_id] = {"conn": conn, "db_path": db_path}
             return cast(sqlite3.Connection, self._sessions[session_id]["conn"])  # type: ignore[no-any-return]
 
+    @staticmethod
+    def _canonical_path(db_path: Path) -> Path:
+        try:
+            return db_path.resolve()
+        except OSError:
+            return db_path
+
     def _get_reusable_conn(self, db_path: Path) -> sqlite3.Connection:
+        key = self._canonical_path(db_path)
         current_inode: int | None = None
         try:
-            current_inode = os.stat(db_path).st_ino
+            current_inode = os.stat(key).st_ino
         except OSError:
             current_inode = None
-        existing = self._path_conns.get(db_path)
+        existing = self._path_conns.get(key)
         if existing is not None:
-            cached_inode = self._path_conn_inodes.get(db_path)
+            cached_inode = self._path_conn_inodes.get(key)
             if current_inode is not None and cached_inode == current_inode:
-                return existing
-            self._evict_reusable_conn(db_path)
-        conn = sqlite3.connect(str(db_path), timeout=30.0)
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA busy_timeout=30000")
-        conn.execute("PRAGMA foreign_keys=ON")
-        conn.execute("PRAGMA wal_autocheckpoint=500")
+                try:
+                    existing.row_factory = None
+                    if not existing.in_transaction:
+                        self._path_conns.move_to_end(key)
+                        return existing
+                except sqlite3.Error:
+                    pass
+            self._evict_reusable_conn(key)
+        while len(self._path_conns) >= _MAX_PATH_CONNS:
+            oldest_key = next(iter(self._path_conns))
+            self._evict_reusable_conn(oldest_key)
+        conn = sqlite3.connect(str(key), timeout=30.0)
         try:
-            current_inode = os.stat(db_path).st_ino
-        except OSError:
-            current_inode = None
-        self._path_conns[db_path] = conn
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA busy_timeout=30000")
+            conn.execute("PRAGMA foreign_keys=ON")
+            conn.execute("PRAGMA wal_autocheckpoint=500")
+            try:
+                current_inode = os.stat(key).st_ino
+            except OSError:
+                current_inode = None
+        except Exception:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            raise
+        self._path_conns[key] = conn
         if current_inode is not None:
-            self._path_conn_inodes[db_path] = current_inode
+            self._path_conn_inodes[key] = current_inode
         return conn
 
     def _evict_reusable_conn(self, db_path: Path) -> None:
-        conn = self._path_conns.pop(db_path, None)
-        self._path_conn_inodes.pop(db_path, None)
+        key = self._canonical_path(db_path)
+        conn = self._path_conns.pop(key, None)
+        self._path_conn_inodes.pop(key, None)
         if conn is not None:
             try:
                 if conn.in_transaction:
@@ -578,12 +606,19 @@ class SQLiteWriteQueue:
         self,
         db_path: Union[str, Path],
         callback: Callable[[sqlite3.Connection], Any],
+        *,
+        caller_waiting: Optional[threading.Event] = None,
     ) -> concurrent.futures.Future:
         """Enqueue an entire transactional callback to run serially on the writer thread.
 
         The callback function is passed a live, open connection and runs inside
         a BEGIN IMMEDIATE block. If the callback succeeds, the transaction is committed.
         If it raises an exception, it is rolled back.
+
+        Flock delegation to the caller thread only occurs when the caller
+        explicitly supplies ``caller_waiting`` and keeps that event set while
+        synchronously blocked on the returned ``Future`` (clearing it in a
+        ``finally`` block on return or timeout).
 
         Returns:
             Future resolving to the callback's return value.
@@ -592,8 +627,10 @@ class SQLiteWriteQueue:
         future: concurrent.futures.Future = concurrent.futures.Future()
         with self._pending_lock:
             self._pending_futures.add(future)
-        caller_tid = threading.get_ident()
-        self._queue.put((Path(db_path), "callback", (callback, caller_tid), future))
+        caller_tid = threading.get_ident() if caller_waiting is not None else None
+        self._queue.put(
+            (Path(db_path), "callback", (callback, caller_tid, caller_waiting), future)
+        )
         return future
 
     def _run_loop(self) -> None:
@@ -885,15 +922,29 @@ class SQLiteWriteQueue:
                             self._close_session(session_id)
 
                 else:
+                    if future.cancelled() or future.done():
+                        continue
                     cb_caller_tid: int | None = None
+                    cb_waiting: threading.Event | None = None
                     if task_type == "callback":
                         if callable(payload):
                             cb_fn = payload
+                        elif len(payload) == 3:
+                            cb_fn, cb_caller_tid, cb_waiting = payload
                         else:
                             cb_fn, cb_caller_tid = payload
-                    with delegated_flock_owner(cb_caller_tid):
+                    effective_owner_tid = (
+                        cb_caller_tid
+                        if (cb_caller_tid is not None and cb_waiting is not None and cb_waiting.is_set())
+                        else None
+                    )
+                    with delegated_flock_owner(effective_owner_tid):
+                        if future.cancelled() or future.done():
+                            continue
                         lock_ctx = db_path_flock(db_path)
                         with lock_ctx:
+                            if future.cancelled() or future.done():
+                                continue
                             conn = None
                             try:
                                 conn = self._get_reusable_conn(db_path)
@@ -923,22 +974,26 @@ class SQLiteWriteQueue:
                                         except Exception:
                                             pass
                                         raise cb_exc
+                                try:
+                                    conn.row_factory = None
+                                    if conn.in_transaction:
+                                        self._evict_reusable_conn(db_path)
+                                except Exception:
+                                    self._evict_reusable_conn(db_path)
                             except Exception as e:
                                 logger.debug("SQLiteWriteQueue error in task: %s", e)
                                 if conn is not None:
+                                    evict = isinstance(
+                                        e, (sqlite3.ProgrammingError, sqlite3.DatabaseError)
+                                    ) and not isinstance(e, sqlite3.IntegrityError)
                                     try:
                                         if conn.in_transaction:
                                             conn.rollback()
+                                        if conn.in_transaction:
+                                            evict = True
                                     except Exception:
-                                        pass
-                                    msg = str(e).lower()
-                                    if (
-                                        isinstance(e, sqlite3.OperationalError)
-                                        and any(
-                                            tok in msg
-                                            for tok in ("readonly", "cantopen", "disk i/o", "corrupt", "not a database", "no such file")
-                                        )
-                                    ):
+                                        evict = True
+                                    if evict:
                                         self._evict_reusable_conn(db_path)
                                 if not future.done():
                                     future.set_exception(e)

@@ -684,6 +684,8 @@ def _batch_task_enqueue_enabled() -> bool:
         "false",
         "no",
         "off",
+        "disable",
+        "disabled",
     )
 
 
@@ -759,50 +761,68 @@ def _enqueue_background_tasks(db_path_obj: Path, note_id: str, conn=None) -> Non
             SKILL_ENRICH = True  # Sprint 3: always on; promote to config flag later
 
             if use_batch:
-                tasks: list[tuple[str, dict, int]] = [
-                    ("entity_resolution", {"memory_id": note_id}, 0),
-                ]
-                if _check_consolidation_pending() is None:
-                    tasks.append(("fact_consolidation", {"memory_id": note_id}, 0))
-                if SKILL_ENRICH:
-                    tasks.extend(
-                        [
-                            (
-                                "entailment_chains",
-                                {"memory_id": note_id, "batch_size": 200, "min_confidence": 0.3},
-                                0,
-                            ),
-                            (
-                                "concept_compilation",
-                                {"memory_id": note_id, "min_confidence": 0.4},
-                                0,
-                            ),
-                            (
-                                "skill_enrichment",
-                                {"memory_id": note_id},
-                                0,
-                            ),
-                        ]
-                    )
+                # Wrap both the consolidation check and batch insert in one
+                # transaction when the caller passed an idle connection (direct
+                # sqlite3.Connection or ProxyConnection), avoiding both TOCTOU
+                # duplicates and leaked open transactions on ProxyConnection.
+                started_txn = not bool(getattr(target_conn, "in_transaction", False))
+                if started_txn:
+                    target_conn.execute("BEGIN IMMEDIATE")
                 try:
-                    results = enqueue_tasks_batch(
-                        target_conn,
-                        tasks,
-                        max_queue_size=max_qs,
-                        reject_policy=reject_pol,
-                    )
-                except Exception as _eq_exc:
-                    if "no such table" in str(_eq_exc).lower():
-                        _invalidate_task_queue_init_cache(db_path_obj)
-                        _ensure_task_queue_initialized(target_conn, db_path_obj)
+                    tasks: list[tuple[str, dict, int]] = [
+                        ("entity_resolution", {"memory_id": note_id}, 0),
+                    ]
+                    if _check_consolidation_pending() is None:
+                        tasks.append(("fact_consolidation", {"memory_id": note_id}, 0))
+                    if SKILL_ENRICH:
+                        tasks.extend(
+                            [
+                                (
+                                    "entailment_chains",
+                                    {"memory_id": note_id, "batch_size": 200, "min_confidence": 0.3},
+                                    0,
+                                ),
+                                (
+                                    "concept_compilation",
+                                    {"memory_id": note_id, "min_confidence": 0.4},
+                                    0,
+                                ),
+                                (
+                                    "skill_enrichment",
+                                    {"memory_id": note_id},
+                                    0,
+                                ),
+                            ]
+                        )
+                    try:
                         results = enqueue_tasks_batch(
                             target_conn,
                             tasks,
                             max_queue_size=max_qs,
                             reject_policy=reject_pol,
                         )
-                    else:
-                        raise
+                    except Exception as _eq_exc:
+                        if "no such table" in str(_eq_exc).lower():
+                            _invalidate_task_queue_init_cache(db_path_obj)
+                            _ensure_task_queue_initialized(target_conn, db_path_obj)
+                            results = enqueue_tasks_batch(
+                                target_conn,
+                                tasks,
+                                max_queue_size=max_qs,
+                                reject_policy=reject_pol,
+                            )
+                        else:
+                            raise
+                    if started_txn:
+                        target_conn.commit()
+                except Exception:
+                    if started_txn:
+                        try:
+                            if getattr(target_conn, "in_transaction", True):
+                                target_conn.rollback()
+                        except Exception:
+                            pass
+                    raise
                 for (task_name, _payload, _prio), res in zip(tasks, results):
                     _check_enqueue(res, task_name)
                 return
@@ -858,8 +878,18 @@ def _enqueue_background_tasks(db_path_obj: Path, note_id: str, conn=None) -> Non
 
             if use_batch:
                 timeout_s = float(os.environ.get("MEMORY_WRITE_QUEUE_SESSION_TIMEOUT", "15.0"))
-                fut = sqlite_write_queue.enqueue_transaction(db_path_obj, _run_enqueue_on_conn)
-                fut.result(timeout=timeout_s)
+                caller_waiting = threading.Event()
+                caller_waiting.set()
+                fut = sqlite_write_queue.enqueue_transaction(
+                    db_path_obj, _run_enqueue_on_conn, caller_waiting=caller_waiting
+                )
+                try:
+                    fut.result(timeout=timeout_s)
+                except TimeoutError:
+                    fut.cancel()
+                    raise
+                finally:
+                    caller_waiting.clear()
             else:
                 _bq_conn = sqlite_write_queue.start_session(db_path_obj)
                 _owns_conn = True

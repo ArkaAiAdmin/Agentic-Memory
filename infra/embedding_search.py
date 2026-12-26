@@ -2281,7 +2281,7 @@ class EmbeddingSearch:
         if query_vec is None:
             query_vec = self._embed_query(query, category=category, tags=tags, source_file=source_file)
         if query_vec is None:
-            return []
+            return "Embedding model not loaded."
         q_vec = np_mod.asarray(query_vec).reshape(-1)
         if q_vec.dtype != np_mod.float64:
             q_vec = q_vec.astype(np_mod.float32, copy=False)

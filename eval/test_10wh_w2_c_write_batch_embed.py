@@ -302,59 +302,154 @@ class TestEnqueueTasksBatch:
         conn = _make_task_conn()
         try:
             l1 = bq.enqueue_task(conn, "low", {"p": "1"}, priority=0)
-            bq.enqueue_task(conn, "low", {"p": "2"}, priority=0)
+            l2 = bq.enqueue_task(conn, "low", {"p": "2"}, priority=0)
             res = bq.enqueue_tasks_batch(
                 conn,
                 [
-                    ("low", {"p": "1"}, 0),  # dup of oldest
-                    ("new", {"p": "x"}, 0),  # triggers eviction
+                    ("low", {"p": "1"}, 0),  # dup of oldest existing row
+                    ("new", {"p": "x"}, 0),  # triggers eviction of oldest
                 ],
                 max_queue_size=2,
                 reject_policy="reject_old",
             )
-            assert all(isinstance(r, int) for r in res)
+            assert bq.pending_count(conn) == 2
             remaining = {
                 r[0] for r in conn.execute("SELECT id FROM task_queue WHERE status='pending'").fetchall()
             }
-            assert len(remaining) == 2
-            assert set(res).issubset(remaining)
-            assert l1 in remaining or res[0] != l1
+            assert l2 in remaining
+            assert l1 not in remaining
+            assert isinstance(res[0], dict) and res[0]["reason"] == "evicted"
+            assert isinstance(res[1], int) and res[1] in remaining
         finally:
             conn.close()
 
-    def test_block_policy_waits_and_timeout(self) -> None:
+    def test_reject_old_oversized_batch_and_no_priority_inversion(self) -> None:
         conn = _make_task_conn()
+        try:
+            # 1) Priority-inversion dup cascade regression (R1 P1 #2)
+            a_id = bq.enqueue_task(conn, "task_a", {"k": "a"}, priority=0)
+            b_id = bq.enqueue_task(conn, "task_b", {"k": "b"}, priority=10)
+            res = bq.enqueue_tasks_batch(
+                conn,
+                [
+                    ("task_a", {"k": "a"}, 0),
+                    ("task_c", {"k": "c"}, 0),
+                ],
+                max_queue_size=2,
+                reject_policy="reject_old",
+            )
+            assert bq.pending_count(conn) == 2
+            remaining = {
+                r[0] for r in conn.execute("SELECT id FROM task_queue WHERE status='pending'").fetchall()
+            }
+            assert b_id in remaining, "higher-priority existing task must not be evicted"
+            assert a_id not in remaining
+            assert isinstance(res[0], dict) and res[0]["reason"] == "evicted"
+            assert isinstance(res[1], int) and res[1] in remaining
+
+            # 2) Oversized unique batch (> max_queue_size) must cap at max_queue_size
+            res2 = bq.enqueue_tasks_batch(
+                conn,
+                [(f"bulk_{i}", {"i": i}, 0) for i in range(5)],
+                max_queue_size=3,
+                reject_policy="reject_old",
+            )
+            assert bq.pending_count(conn) == 3
+            assert sum(1 for r in res2 if isinstance(r, int)) == 2  # b_id (prio=10) keeps 1 slot
+            assert sum(1 for r in res2 if isinstance(r, dict) and r["reason"] == "evicted") == 3
+            assert b_id in {
+                r[0] for r in conn.execute("SELECT id FROM task_queue WHERE status='pending'").fetchall()
+            }
+        finally:
+            conn.close()
+
+    def test_block_policy_waits_and_timeout(self, tmp_path: Path) -> None:
+        db_path = tmp_path / "block_policy.db"
+        conn = _make_task_conn(db_path)
         try:
             bq.enqueue_task(conn, "t", {"i": 0}, max_queue_size=2)
             bq.enqueue_task(conn, "t", {"i": 1}, max_queue_size=2)
 
             def drain_soon() -> None:
-                time.sleep(0.08)
-                t = bq.dequeue_task(conn)
-                if t:
-                    bq.complete_task(conn, t["id"])
+                worker_conn = sqlite3.connect(str(db_path), timeout=5.0)
+                worker_conn.execute("PRAGMA busy_timeout=5000")
+                try:
+                    time.sleep(0.08)
+                    t = bq.dequeue_task(worker_conn)
+                    if t:
+                        bq.complete_task(worker_conn, t["id"])
+                finally:
+                    worker_conn.close()
 
             th = threading.Thread(target=drain_soon)
             th.start()
-            res = bq.enqueue_tasks_batch(
-                conn,
-                [("t", {"i": 2})],
-                max_queue_size=2,
-                reject_policy="block",
-            )
-            th.join(timeout=2.0)
-            assert len(res) == 1 and isinstance(res[0], int)
-
-            # Timeout case when nothing drains
-            with patch.object(bq, "BLOCK_TIMEOUT_S", 0.08):
-                timeout_res = bq.enqueue_tasks_batch(
+            # Submit 2 items with only 1 slot freeing -> 1 admitted, 1 timed out (never overflows!)
+            with patch.object(bq, "BLOCK_TIMEOUT_S", 0.5):
+                res = bq.enqueue_tasks_batch(
                     conn,
-                    [("t", {"i": 3}), ("t", {"i": 4})],
+                    [("t", {"i": 2}), ("t", {"i": 3})],
                     max_queue_size=2,
                     reject_policy="block",
                 )
+            th.join(timeout=2.0)
+            assert isinstance(res[0], int)
+            assert isinstance(res[1], dict) and res[1]["reason"] == "timeout"
+            assert bq.pending_count(conn) == 2
+
+            # Timeout case when nothing drains (also verifies clamped sleep)
+            t0 = time.monotonic()
+            with patch.object(bq, "BLOCK_TIMEOUT_S", 0.08):
+                timeout_res = bq.enqueue_tasks_batch(
+                    conn,
+                    [("t", {"i": 4}), ("t", {"i": 5})],
+                    max_queue_size=2,
+                    reject_policy="block",
+                )
+            elapsed = time.monotonic() - t0
             assert len(timeout_res) == 2
             assert all(isinstance(r, dict) and r["reason"] == "timeout" for r in timeout_res)
+            assert elapsed < 0.5
+
+            # in_outer=True at capacity must fail fast instead of sleeping inside a held txn
+            conn.execute("BEGIN IMMEDIATE")
+            t1 = time.monotonic()
+            with patch.object(bq, "BLOCK_TIMEOUT_S", 5.0):
+                outer_res = bq.enqueue_tasks_batch(
+                    conn,
+                    [("t", {"i": 6})],
+                    max_queue_size=2,
+                    reject_policy="block",
+                )
+            assert time.monotonic() - t1 < 0.25
+            assert len(outer_res) == 1 and isinstance(outer_res[0], dict) and outer_res[0]["reason"] == "timeout"
+            conn.rollback()
+        finally:
+            conn.close()
+
+    def test_invalid_task_type_and_savepoint_rollback(self) -> None:
+        conn = _make_task_conn()
+        try:
+            for bad in (None, "", "   ", 123):
+                with pytest.raises(ValueError):
+                    bq.enqueue_tasks_batch(conn, [(bad, {})])
+
+            # Outer transaction survives savepoint rollback when executemany fails
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("INSERT INTO task_queue (task_type, payload) VALUES ('outer_ok', '{}')")
+            conn.execute(
+                "CREATE TRIGGER fail_bad_task BEFORE INSERT ON task_queue "
+                "WHEN NEW.task_type = 'boom' BEGIN SELECT RAISE(ABORT, 'boom'); END"
+            )
+            with pytest.raises(sqlite3.IntegrityError):
+                bq.enqueue_tasks_batch(
+                    conn,
+                    [("good_in_batch", {"i": 1}), ("boom", {"i": 2})],
+                    max_queue_size=0,
+                )
+            assert conn.in_transaction is True
+            conn.commit()
+            types = [r[0] for r in conn.execute("SELECT task_type FROM task_queue").fetchall()]
+            assert types == ["outer_ok"]
         finally:
             conn.close()
 
@@ -476,15 +571,114 @@ class TestPostSaveEnqueueAndWriteQueue:
 
         db_path = tmp_path / "delegated.db"
         _setup_memory_db(db_path)
-        with db_path_flock(db_path):
-            fut = sqlite_write_queue.enqueue_transaction(
-                db_path,
-                lambda c: bq.enqueue_tasks_batch(
-                    c, [("entity_resolution", {"memory_id": "nested"})], max_queue_size=0
-                ),
-            )
-            res = fut.result(timeout=5.0)
+        caller_waiting = threading.Event()
+        caller_waiting.set()
+        try:
+            with db_path_flock(db_path):
+                fut = sqlite_write_queue.enqueue_transaction(
+                    db_path,
+                    lambda c: bq.enqueue_tasks_batch(
+                        c, [("entity_resolution", {"memory_id": "nested"})], max_queue_size=0
+                    ),
+                    caller_waiting=caller_waiting,
+                )
+                res = fut.result(timeout=5.0)
+        finally:
+            caller_waiting.clear()
         assert len(res) == 1 and isinstance(res[0], int)
+
+    def test_enqueue_transaction_async_no_delegation_and_cancelled_skip(self, tmp_path: Path) -> None:
+        from infra.db_path_flock import db_path_flock
+
+        db_path = tmp_path / "async_guard.db"
+        _setup_memory_db(db_path)
+
+        # Cancelled future must not execute its callback at all
+        ran = threading.Event()
+        gate = threading.Event()
+        gate_entered = threading.Event()
+
+        def blocker(_c: sqlite3.Connection) -> None:
+            gate_entered.set()
+            gate.wait(timeout=3.0)
+
+        f_block = sqlite_write_queue.enqueue_transaction(db_path, blocker)
+        assert gate_entered.wait(timeout=3.0)
+        f_cancelled = sqlite_write_queue.enqueue_transaction(db_path, lambda _c: ran.set())
+        assert f_cancelled.cancel() is True
+        gate.set()
+        f_block.result(timeout=5.0)
+        # Flush queue with a sentinel callback
+        sqlite_write_queue.enqueue_transaction(db_path, lambda _c: None).result(timeout=5.0)
+        assert not ran.is_set()
+
+        # Async enqueue_transaction (no caller_waiting) must NOT inherit caller's flock
+        entered_while_locked = threading.Event()
+        with db_path_flock(db_path):
+            f_async = sqlite_write_queue.enqueue_transaction(
+                db_path, lambda _c: entered_while_locked.set()
+            )
+            assert not entered_while_locked.wait(timeout=0.15)
+        f_async.result(timeout=5.0)
+        assert entered_while_locked.is_set()
+
+    def test_reusable_conn_eviction_reset_and_lru_cap(self, tmp_path: Path) -> None:
+        from infra import db_write_queue as dwq
+
+        db_path = tmp_path / "reuse.db"
+        _setup_memory_db(db_path)
+
+        # 1) Closing conn inside callback triggers ProgrammingError eviction & recovery
+        def close_conn(c: sqlite3.Connection) -> None:
+            c.row_factory = sqlite3.Row
+            c.close()
+
+        with pytest.raises(sqlite3.ProgrammingError):
+            sqlite_write_queue.enqueue_transaction(db_path, close_conn).result(timeout=5.0)
+        rf = sqlite_write_queue.enqueue_transaction(db_path, lambda c: c.row_factory).result(timeout=5.0)
+        assert rf is None
+
+        # 2) row_factory set by a successful callback is reset for the next callback
+        def set_rf(c: sqlite3.Connection) -> None:
+            c.row_factory = sqlite3.Row
+
+        sqlite_write_queue.enqueue_transaction(db_path, set_rf).result(timeout=5.0)
+        rf2 = sqlite_write_queue.enqueue_transaction(db_path, lambda c: c.row_factory).result(timeout=5.0)
+        assert rf2 is None
+
+        # 3) Path canonicalization (relative/symlink alias maps to single cache entry)
+        alias = tmp_path / "reuse_alias.db"
+        os.symlink(db_path, alias)
+        sqlite_write_queue.enqueue_transaction(alias, lambda _c: None).result(timeout=5.0)
+        with sqlite_write_queue._sessions_lock:
+            resolved_key = db_path.resolve()
+            matching = [k for k in sqlite_write_queue._path_conns if k == resolved_key]
+        assert len(matching) == 1
+
+        # 4) LRU cap bounds _path_conns
+        for i in range(dwq._MAX_PATH_CONNS + 4):
+            p = tmp_path / f"lru_{i}.db"
+            sqlite3.connect(str(p)).close()
+            sqlite_write_queue.enqueue_transaction(p, lambda _c: None).result(timeout=5.0)
+        assert len(sqlite_write_queue._path_conns) <= dwq._MAX_PATH_CONNS
+
+    def test_idle_proxy_conn_not_left_in_transaction(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        db_path = tmp_path / "proxy_txn.db"
+        _setup_memory_db(db_path)
+        monkeypatch.setenv("MEMORY_BATCH_TASK_ENQUEUE", "1")
+        sess = sqlite_write_queue.start_session(db_path)
+        try:
+            assert sess.in_transaction is False
+            psh._enqueue_background_tasks(db_path, "lessons/proxy-test", conn=sess)
+            assert sess.in_transaction is False
+        finally:
+            sess.close()
+        c = sqlite3.connect(str(db_path))
+        try:
+            cnt = c.execute("SELECT COUNT(*) FROM task_queue WHERE payload LIKE '%proxy-test%'").fetchone()[0]
+            assert cnt == 5
+        finally:
+            c.close()
 
     def test_concurrent_4w_4r_contention_and_solo_benchmark(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -560,6 +754,22 @@ class TestPostSaveEnqueueAndWriteQueue:
                     f.result()
 
             assert not errors, f"mode={batch_flag} errors: {errors}"
+            # 6 solo + 20 concurrent = 26 saves -> 9 per-save tasks (4 from
+            # _enqueue_background_tasks + 5 deferred indexing tasks) + 1 deduped
+            # fact_consolidation = 235 rows.
+            expected_total = 26 * 9 + 1
+            c_chk = sqlite3.connect(str(db_path))
+            try:
+                tq_total = c_chk.execute("SELECT COUNT(*) FROM task_queue").fetchone()[0]
+                fc_total = c_chk.execute(
+                    "SELECT COUNT(*) FROM task_queue WHERE task_type = 'fact_consolidation'"
+                ).fetchone()[0]
+            finally:
+                c_chk.close()
+            assert tq_total == expected_total, (
+                f"mode={batch_flag} expected {expected_total} task_queue rows, got {tq_total}"
+            )
+            assert fc_total == 1, f"mode={batch_flag} expected 1 deduped fact_consolidation row, got {fc_total}"
             write_sorted = sorted(write_ms)
             p95_idx = min(len(write_sorted) - 1, int(0.95 * len(write_sorted)))
             return {
@@ -567,6 +777,7 @@ class TestPostSaveEnqueueAndWriteQueue:
                 "w4r4_med_ms": statistics.median(write_sorted),
                 "w4r4_p95_ms": write_sorted[p95_idx],
                 "reads": len(read_ms),
+                "task_rows": tq_total,
             }
 
         legacy = _run_mode("0")
@@ -576,8 +787,7 @@ class TestPostSaveEnqueueAndWriteQueue:
             f"legacy solo={legacy['solo_med_ms']:.2f}ms w4r4_med={legacy['w4r4_med_ms']:.2f}ms p95={legacy['w4r4_p95_ms']:.2f}ms | "
             f"batched solo={batched['solo_med_ms']:.2f}ms w4r4_med={batched['w4r4_med_ms']:.2f}ms p95={batched['w4r4_p95_ms']:.2f}ms"
         )
-        assert batched["w4r4_p95_ms"] >= 0.0
-        assert legacy["w4r4_p95_ms"] >= 0.0
+        assert batched["task_rows"] == legacy["task_rows"] == 235
 
 
 # ---------------------------------------------------------------------------
@@ -727,6 +937,60 @@ class TestVectorizedEmbeddingScan:
             raw_conn.close()
         wal_pragmas = [s for s in rec.sqls if "journal_mode" in s.lower()]
         assert wal_pragmas == [], f"Unexpected mutating journal_mode pragma on read path: {wal_pragmas}"
+
+        # query_vec is None must return "Embedding model not loaded." (not [])
+        es._embed_query = lambda *_args, **_kwargs: None
+        conn_none = sqlite3.connect(str(db_path))
+        try:
+            assert es._search_full_scan(conn_none, "hello", limit=5, tenant_id="default") == "Embedding model not loaded."
+        finally:
+            conn_none.close()
+
+    def test_search_full_scan_multichunk_mixed_hits_and_misses(self, tmp_path: Path) -> None:
+        db_path = tmp_path / "emb_multichunk.db"
+        dim = 16
+        n_rows = 2105
+        vecs, query_vec = _setup_embedding_db(db_path, n_rows, dim, seed=99)
+        # Delete embeddings for 15 rows spanning both chunks so mixed hit+miss scoring runs.
+        miss_ids = [f"lessons/m-{i:05d}" for i in (0, 10, 500, 2047, 2048, 2049, 2100, 2104)]
+        c = sqlite3.connect(str(db_path))
+        c.executemany("DELETE FROM memory_embeddings WHERE memory_id = ?", [(m,) for m in miss_ids])
+        c.commit()
+        c.close()
+
+        class _MissModel:
+            dim = 16
+
+            def encode(self, texts, **_kwargs):
+                out = []
+                for t in texts:
+                    idx = int(t.rsplit(" ", 1)[-1])
+                    out.append(vecs[idx])
+                return np.stack(out)
+
+        es = es_mod.EmbeddingSearch.__new__(es_mod.EmbeddingSearch)
+        es.np = np
+        es.model = _MissModel()
+        es._model_lock = threading.RLock()
+        es._model_snapshot_cond = threading.Condition(es._model_lock)
+        es._model_in_flight = 0
+        es._last_used = time.monotonic()
+        es._effective_model_revision = lambda: "mock-rev"
+        es._should_use_embedding_daemon = lambda: False
+        es._embed_query = lambda *_args, **_kwargs: query_vec
+        es._can_write_embeddings = lambda *_args, **_kwargs: False
+
+        conn = sqlite3.connect(str(db_path))
+        try:
+            got = es._search_full_scan(conn, "hello", limit=15, tenant_id="default")
+        finally:
+            conn.close()
+        ref_sims = vecs @ query_vec
+        ref_top = np.argsort(ref_sims)[::-1][:15]
+        assert isinstance(got, list)
+        assert [r["id"] for r in got] == [f"lessons/m-{idx:05d}" for idx in ref_top]
+        for r, idx in zip(got, ref_top):
+            assert r["score"] == pytest.approx(float(ref_sims[idx]), abs=1e-5)
 
     def test_25k_384d_full_scan_benchmark(self, tmp_path: Path) -> None:
         n_rows = 25_000
