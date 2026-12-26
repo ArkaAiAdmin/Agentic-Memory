@@ -1153,17 +1153,25 @@ from memory_integrity_repair import (
 # ---------------------------------------------------------------------------
 
 
-def _scan_existing_rel_paths(memory_root: Path) -> tuple[bool, set[str]]:
+def _scan_existing_rel_paths(
+    memory_root: Path, *, include_broken_symlinks: bool = False
+) -> tuple[bool, set[str]]:
     """Collect existing relative POSIX paths under ``memory_root`` via ``os.scandir``.
 
     Returns ``(scan_ok, existing)``:
     - ``scan_ok`` is False when ``memory_root`` cannot be traversed/listed (or an
-      entry cannot be inspected), telling the caller to fall back to ``Path.exists()``.
+      entry cannot be inspected), telling the caller to fall back to ``Path.exists()``
+      or ``Path.rglob()``.
     - ``existing`` holds exact-case relative POSIX paths for every entry in
-      searchable directories and valid (non-broken) symlinks encountered directly.
-      Callers treat ``existing`` strictly as a positive fast-path and verify any
-      miss with ``Path.exists()`` to preserve full OS semantics (case/Unicode
-      normalization, symlinked directories, ``..``/``.``/trailing slashes, etc.).
+      searchable directories and symlinks encountered directly.  When
+      ``include_broken_symlinks`` is False (default), broken symlinks are omitted
+      so ``find_orphan_files`` treats them as missing; when True, broken symlinks
+      are included to match ``Path.rglob("*.md")`` parity for
+      ``find_forward_orphan_files``.
+      Callers of ``find_orphan_files`` treat ``existing`` strictly as a positive
+      fast-path and verify any miss with ``Path.exists()`` to preserve full OS
+      semantics (case/Unicode normalization, symlinked directories,
+      ``..``/``.``/trailing slashes, etc.).
     """
     existing: set[str] = set()
     root_str = os.fspath(memory_root)
@@ -1182,7 +1190,7 @@ def _scan_existing_rel_paths(memory_root: Path) -> tuple[bool, set[str]]:
                     except OSError:
                         return False, set()
                     if is_link:
-                        if os.path.exists(entry.path):
+                        if include_broken_symlinks or os.path.exists(entry.path):
                             existing.add(rel)
                         continue
                     existing.add(rel)
@@ -1319,6 +1327,28 @@ def find_forward_orphan_files(
     except sqlite3.DatabaseError:
         return findings
     live_ids = {r[0] for r in rows}
+
+    scan_ok, existing = _scan_existing_rel_paths(
+        memory_root, include_broken_symlinks=True
+    )
+    if scan_ok:
+        for rel in existing:
+            # Only consider entries that look like category/title_slug.md.
+            if not rel.endswith(".md"):
+                continue
+            slash = rel.find("/")
+            if slash == -1 or rel.find("/", slash + 1) != -1:
+                continue
+            name = rel[slash + 1 :]
+            # Skip the human index and conflict/lock sidecar files.
+            if name == "MEMORY.md" or ".conflict" in name or name.endswith(".lock"):
+                continue
+            stem = name if name == ".md" else name[:-3]
+            note_id = f"{rel[:slash]}/{stem}"
+            if note_id not in live_ids:
+                findings.append({"note_id": note_id, "md_path": str(memory_root / rel)})
+        return findings
+
     if not memory_root.exists():
         return findings
     for md_path in memory_root.rglob("*.md"):
