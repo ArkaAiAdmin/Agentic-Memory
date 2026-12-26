@@ -239,7 +239,7 @@ def _search_kg_facts(
         belief_params: list = []
         if not include_invalid and as_of is None:
             invalid_filter = (
-                " AND (kf.invalid_at IS NULL OR kf.invalid_at = '')"
+                " AND kf.invalid_at IS NULL"
                 " AND kf.superseded_by IS NULL"
             )
         elif as_of is not None:

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """L82: Migration forward/rollback tests.
 
-Verifies that each migration (000-085):
+Verifies that each migration (000-086):
   1. Applies cleanly on a fresh DB (and legacy pre-000 / altered v81 DBs)
   2. Creates expected tables and columns matching Rust v5 schema parity
   3. Preserves seeded rows across migration and rollback (Rule 19)
@@ -120,6 +120,7 @@ TABLES_BY_MIGRATION: dict[int, list[str]] = {
     83: [],  # drop redundant indexes + add covering/partial/expression indexes
     84: [],  # repair backlinks recovery/FK/tenant_id, kg_entities, idx_memories_project
     85: ["kg_fact_extraction_state"],  # incremental KG backfill watermark table
+    86: [],  # covering/partial/expression indexes + scoped FTS trigger
 }
 
 # Column checks: for migrations that add specific columns, verify a
@@ -273,9 +274,9 @@ class TestMigrationsForward:
     """Verify full forward migration state (migrated once per module)."""
 
     def test_run_all_migrations_forward(self, migrated_conn):
-        """All migrations 000-085 apply cleanly on a fresh DB."""
+        """All migrations 000-086 apply cleanly on a fresh DB."""
         version = _get_schema_version(migrated_conn)
-        assert SCHEMA_VERSION == 85
+        assert SCHEMA_VERSION == 86
         assert version == SCHEMA_VERSION, (
             f"Expected schema_version={SCHEMA_VERSION} after full forward, got {version}"
         )
@@ -834,7 +835,7 @@ class TestWave1Migration084Regressions:
         assert conn.execute("SELECT metadata FROM memories WHERE id = 'seed/badjson'").fetchone() == ("{bad json",)
 
         run_migrations(conn)
-        assert _get_schema_version(conn) == 85
+        assert _get_schema_version(conn) == SCHEMA_VERSION
         assert conn.execute("SELECT centrality FROM kg_entities WHERE id = 101").fetchone() == (0.75,)
         assert conn.execute("SELECT metadata FROM memories WHERE id = 'seed/badjson'").fetchone() == ("{bad json",)
         assert conn.execute(
@@ -886,8 +887,182 @@ class TestWave1Migration084Regressions:
         assert "kg_fact_extraction_state" not in _get_tables(conn)
 
         run_migrations(conn)
-        assert _get_schema_version(conn) == 85
+        assert _get_schema_version(conn) == SCHEMA_VERSION
         assert "kg_fact_extraction_state" in _get_tables(conn)
+
+    def test_086_perf_indexes_trigger_normalization_roundtrip(self, migrated_db_copy):
+        """Migration 086 adds 7 indexes, normalizes invalid_at='', scopes FTS trigger, and roundtrips 86->85->86."""
+        conn, _ = migrated_db_copy
+        expected_indexes = {
+            "idx_memories_concepts_active",
+            "idx_kg_facts_active_conf_mentions",
+            "idx_kg_facts_source_memory",
+            "idx_kg_entities_tenant_lower_name_type",
+            "idx_belief_due_review",
+            "idx_kg_facts_txn_time",
+            "idx_kg_facts_invalid_at",
+        }
+        actual_indexes = {
+            r[0]
+            for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='index'"
+            ).fetchall()
+        }
+        assert expected_indexes.issubset(actual_indexes)
+
+        trig_sql = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='trigger' AND name='kg_entities_fts_au'"
+        ).fetchone()[0]
+        assert "UPDATE OF id, name, entity_type ON kg_entities" in trig_sql
+
+        # Verify composite index column coverage for findings #1/#5.
+        concepts_cols = [
+            r[2] for r in conn.execute("PRAGMA index_info('idx_memories_concepts_active')").fetchall()
+        ]
+        assert concepts_cols == ["tenant_id", "id", "metadata"]
+        txn_cols = [
+            r[2] for r in conn.execute("PRAGMA index_info('idx_kg_facts_txn_time')").fetchall()
+        ]
+        assert txn_cols == ["transaction_time", "invalid_at"]
+
+        # Seed entity and verify centrality update does NOT fire kg_entities_fts_au,
+        # while id/name updates DO fire it.
+        conn.execute(
+            "INSERT INTO kg_entities (id, name, entity_type, fingerprint, tenant_id, centrality) "
+            "VALUES (8601, 'V86Alpha', 'concept', 'fp-8601', 'default', 0.1)"
+        )
+        assert conn.execute(
+            "SELECT rowid FROM kg_entities_fts WHERE kg_entities_fts MATCH 'V86Alpha'"
+        ).fetchall() == [(8601,)]
+        # Temporarily remove the FTS entry: an unscoped trigger would re-insert it
+        # on centrality UPDATE, whereas the scoped trigger must leave it absent.
+        conn.execute(
+            "INSERT INTO kg_entities_fts(kg_entities_fts, rowid, name, entity_type) "
+            "VALUES ('delete', 8601, 'V86Alpha', 'concept')"
+        )
+        conn.execute("UPDATE kg_entities SET centrality = 0.9 WHERE id = 8601")
+        assert conn.execute(
+            "SELECT rowid FROM kg_entities_fts WHERE kg_entities_fts MATCH 'V86Alpha'"
+        ).fetchall() == []
+        # Restore FTS row, then verify id change and rename both update FTS.
+        conn.execute(
+            "INSERT INTO kg_entities_fts(rowid, name, entity_type) "
+            "VALUES (8601, 'V86Alpha', 'concept')"
+        )
+        conn.execute("UPDATE kg_entities SET id = 8602 WHERE id = 8601")
+        assert conn.execute(
+            "SELECT rowid FROM kg_entities_fts WHERE kg_entities_fts MATCH 'V86Alpha'"
+        ).fetchall() == [(8602,)]
+        conn.execute("UPDATE kg_entities SET name = 'V86Beta' WHERE id = 8602")
+        assert conn.execute(
+            "SELECT rowid FROM kg_entities_fts WHERE kg_entities_fts MATCH 'V86Beta'"
+        ).fetchall() == [(8602,)]
+
+        # Roll back to 85, inject legacy invalid_at='', verify unscoped trigger restored.
+        migrate_down(conn, target_version=85)
+        assert _get_schema_version(conn) == 85
+        after_down_indexes = {
+            r[0]
+            for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='index'"
+            ).fetchall()
+        }
+        assert expected_indexes.isdisjoint(after_down_indexes)
+        down_trig = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='trigger' AND name='kg_entities_fts_au'"
+        ).fetchone()[0]
+        assert "UPDATE OF" not in down_trig
+
+        conn.execute(
+            "INSERT INTO kg_facts (id, subject, predicate, object, invalid_at, tenant_id) "
+            "VALUES (86001, 's86', 'p86', 'o86', '', 'default')"
+        )
+        conn.commit()
+
+        # Re-apply 86: normalizes invalid_at='' -> NULL, restores indexes and scoped trigger.
+        run_migrations(conn)
+        assert _get_schema_version(conn) == SCHEMA_VERSION
+        assert conn.execute(
+            "SELECT invalid_at FROM kg_facts WHERE id = 86001"
+        ).fetchone() == (None,)
+        reup_indexes = {
+            r[0]
+            for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='index'"
+            ).fetchall()
+        }
+        assert expected_indexes.issubset(reup_indexes)
+        reup_trig = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='trigger' AND name='kg_entities_fts_au'"
+        ).fetchone()[0]
+        assert "UPDATE OF id, name, entity_type ON kg_entities" in reup_trig
+
+        # Seed skewed active vs superseded rows and ANALYZE, then verify facts_list
+        # emits INDEXED BY without probing sqlite_master and plans without temp sort.
+        conn.executemany(
+            "INSERT INTO kg_facts (id, subject, predicate, object, confidence, mention_count, "
+            "superseded_by, invalid_at, tenant_id) VALUES (?, ?, 'p', 'o', ?, ?, ?, NULL, 'default')",
+            [
+                (86100 + i, f"sa{i}", 0.5 + (i % 5) * 0.1, i, None if i < 20 else 86001)
+                for i in range(25)
+            ],
+        )
+        conn.execute("ANALYZE")
+
+        class _CaptureConn:
+            def __init__(self, real):
+                self._real = real
+                self.queries = []
+
+            def execute(self, sql, params=()):
+                self.queries.append((sql, params))
+                return self._real.execute(sql, params)
+
+        from fact.fact_search import facts_list
+        cap = _CaptureConn(conn)
+        fl = facts_list(cap, limit=10, tenant_id="default")
+        assert any(r["id"] == 86001 for r in fl)
+        assert not any("sqlite_master" in q for q, _ in cap.queries)
+        hinted = [(q, p) for q, p in cap.queries if "INDEXED BY idx_kg_facts_active_conf_mentions" in q]
+        assert len(hinted) == 1
+        plan_details = " | ".join(
+            r[3] for r in conn.execute(f"EXPLAIN QUERY PLAN {hinted[0][0]}", hinted[0][1]).fetchall()
+        )
+        assert "idx_kg_facts_active_conf_mentions" in plan_details
+        assert "USE TEMP B-TREE FOR ORDER BY" not in plan_details
+
+        # Verify facts_list falls back cleanly when a TEMP VIEW shadows kg_facts.
+        conn.execute(
+            "CREATE TEMP VIEW kg_facts AS SELECT * FROM main.kg_facts WHERE tenant_id = 'default'"
+        )
+        try:
+            fl_view = facts_list(conn, limit=10, tenant_id="default")
+            assert any(r["id"] == 86001 for r in fl_view)
+        finally:
+            conn.execute("DROP VIEW temp.kg_facts")
+
+    def test_fts_repair_recreates_scoped_kg_entities_fts_au(self):
+        """Finding #4/#6: infra.fts._migrate_ensure_fts_triggers scopes kg_entities_fts_au to id, name, entity_type."""
+        from infra.fts import _migrate_ensure_fts_triggers
+
+        mem_conn = sqlite3.connect(":memory:")
+        try:
+            mem_conn.execute("CREATE TABLE memories(id TEXT, content TEXT)")
+            mem_conn.execute("CREATE VIRTUAL TABLE memories_fts USING fts5(content)")
+            mem_conn.execute(
+                "CREATE TABLE kg_entities(id INTEGER PRIMARY KEY, name TEXT, entity_type TEXT)"
+            )
+            mem_conn.execute(
+                "CREATE VIRTUAL TABLE kg_entities_fts USING fts5("
+                "name, entity_type, content='kg_entities', content_rowid='id')"
+            )
+            _migrate_ensure_fts_triggers(mem_conn)
+            trig_sql = mem_conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type='trigger' AND name='kg_entities_fts_au'"
+            ).fetchone()[0]
+            assert "UPDATE OF id, name, entity_type ON kg_entities" in trig_sql
+        finally:
+            mem_conn.close()
 
     def test_migrate_fix_kg_edges_fk_uses_column_names(self):
         """P1-M6: _migrate_fix_kg_edges_fk() uses d[1] (name), preserves rows, and recreates tenant index."""

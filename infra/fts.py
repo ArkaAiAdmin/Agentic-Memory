@@ -380,7 +380,8 @@ def _migrate_ensure_fts_triggers(conn: AnyConnection) -> None:
             )
         if "kg_entities_fts_au" not in existing:
             conn.execute(
-                "CREATE TRIGGER kg_entities_fts_au AFTER UPDATE ON kg_entities BEGIN"
+                "CREATE TRIGGER kg_entities_fts_au"
+                " AFTER UPDATE OF id, name, entity_type ON kg_entities BEGIN"
                 " INSERT INTO kg_entities_fts(kg_entities_fts, rowid, name, entity_type)"
                 " VALUES ('delete', old.id, old.name, old.entity_type);"
                 " INSERT INTO kg_entities_fts(rowid, name, entity_type)"

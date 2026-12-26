@@ -204,6 +204,104 @@ class TestEvidenceChain:
         ba = get_beliefs_for_fact(conn, fid_main)
         assert ba["belief_status"] == "deprecated"
 
+    def test_evidence_chain_staleness_batched_queries_and_edge_cases(self, conn):
+        now = time.time()
+        fid_sup = fe._upsert_fact(conn, "sup_batched", "is", "old", 0.9, now)
+        fid_new = fe._upsert_fact(conn, "sup_batched", "is", "new", 0.95, now)
+        fid_ok = fe._upsert_fact(conn, "ok_batched", "is", "valid", 0.9, now)
+        conn.execute("UPDATE kg_facts SET superseded_by = ? WHERE id = ?", (fid_new, fid_sup))
+
+        # 30 stale beliefs referencing int + string fact IDs, plus 5 clean beliefs.
+        stale_fids = []
+        clean_fids = []
+        for i in range(30):
+            fid = fe._upsert_fact(conn, f"stale_{i}", "is", "claim", 0.7, now)
+            chain = [str(fid_sup)] if i % 2 == 0 else [fid_sup]
+            ensure_belief_assertion(conn, fid, evidence_chain=chain)
+            stale_fids.append(fid)
+        for i in range(5):
+            fid = fe._upsert_fact(conn, f"clean_{i}", "is", "claim", 0.7, now)
+            ensure_belief_assertion(conn, fid, evidence_chain=[fid_ok])
+            clean_fids.append(fid)
+        conn.commit()
+
+        class _CountingConn:
+            def __init__(self, real):
+                self._real = real
+                self.count = 0
+
+            def execute(self, sql, params=()):
+                self.count += 1
+                return self._real.execute(sql, params)
+
+            def executemany(self, sql, seq):
+                self.count += 1
+                return self._real.executemany(sql, seq)
+
+        cc = _CountingConn(conn)
+        result = handle_evidence_chain_staleness(cc, batch_size=100)
+        assert result["checked"] == 35
+        assert result["deprecated"] == 30
+        assert cc.count <= 5  # 1 SELECT beliefs + 1 chunk SELECT kg_facts + 2 executemany UPDATEs
+        for fid in stale_fids[:3]:
+            assert get_beliefs_for_fact(conn, fid)["belief_status"] == "deprecated"
+        for fid in clean_fids[:3]:
+            assert get_beliefs_for_fact(conn, fid)["belief_status"] == "active"
+
+    def test_evidence_chain_staleness_edge_cases_and_multichunk(self, conn):
+        now = time.time()
+        fid_sup = fe._upsert_fact(conn, "sup_edge", "is", "old", 0.9, now)
+        fid_new = fe._upsert_fact(conn, "sup_edge", "is", "new", 0.95, now)
+        fid_ok = fe._upsert_fact(conn, "ok_edge", "is", "valid", 0.9, now)
+        conn.execute("UPDATE kg_facts SET superseded_by = ? WHERE id = ?", (fid_new, fid_sup))
+
+        # Padded numeric string, whole float, and multi-chunk (>900 IDs) should deprecate.
+        fid_padded = fe._upsert_fact(conn, "edge_padded", "is", "claim", 0.7, now)
+        ensure_belief_assertion(conn, fid_padded, evidence_chain=[f" {fid_sup} "])
+
+        fid_float = fe._upsert_fact(conn, "edge_float", "is", "claim", 0.7, now)
+        ensure_belief_assertion(conn, fid_float, evidence_chain=[float(fid_sup)])
+
+        fid_multichunk = fe._upsert_fact(conn, "edge_multichunk", "is", "claim", 0.7, now)
+        big_chain = list(range(100000, 100950)) + [fid_sup]
+        ensure_belief_assertion(conn, fid_multichunk, evidence_chain=big_chain)
+
+        # Unicode isdigit(), >64-bit string, >64-bit int, fractional float, bool must not crash
+        # or falsely deprecate.
+        fid_unicode = fe._upsert_fact(conn, "edge_unicode", "is", "claim", 0.7, now)
+        ensure_belief_assertion(conn, fid_unicode, evidence_chain=["\u00b2", "9" * 30, 1 << 63, fid_sup + 0.5, True, fid_ok])
+
+        # Explicitly verify bool True doesn't match id=1 if id=1 is superseded.
+        fid_bool = fe._upsert_fact(conn, "edge_bool", "is", "claim", 0.7, now)
+        ensure_belief_assertion(conn, fid_bool, evidence_chain=[True])
+        conn.execute("UPDATE kg_facts SET superseded_by = ? WHERE id = 1", (fid_new,))
+        conn.commit()
+
+        class _CountingConn:
+            def __init__(self, real):
+                self._real = real
+                self.select_chunks = 0
+
+            def execute(self, sql, params=()):
+                if "SELECT id FROM kg_facts WHERE id IN" in sql:
+                    self.select_chunks += 1
+                return self._real.execute(sql, params)
+
+            def executemany(self, sql, seq):
+                return self._real.executemany(sql, seq)
+
+        cc = _CountingConn(conn)
+        result = handle_evidence_chain_staleness(cc, batch_size=100)
+        assert result["checked"] == 5
+        assert result["deprecated"] == 3
+        assert cc.select_chunks == 2  # >900 unique IDs split into 2 chunks
+
+        assert get_beliefs_for_fact(conn, fid_padded)["belief_status"] == "deprecated"
+        assert get_beliefs_for_fact(conn, fid_float)["belief_status"] == "deprecated"
+        assert get_beliefs_for_fact(conn, fid_multichunk)["belief_status"] == "deprecated"
+        assert get_beliefs_for_fact(conn, fid_unicode)["belief_status"] == "active"
+        assert get_beliefs_for_fact(conn, fid_bool)["belief_status"] == "active"
+
     def test_retract_dependent_beliefs_cascade(self, conn):
         fid_base = fe._upsert_fact(conn, "base_fact", "is", "foundation", 0.9, time.time())
         fid_dep = fe._upsert_fact(conn, "dependent", "depends_on", "base", 0.7, time.time())
