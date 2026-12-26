@@ -944,6 +944,131 @@ TECHNICAL_ANTONYMS: dict[str, set[str]] = {
 }
 
 
+_CLAIM_WORD_RE = re.compile(r"\b[\w']+\b")
+
+_POSITIVE_INDICATORS: tuple[str, ...] = (
+    "blazing fast",
+    "lightning fast",
+    "incredibly fast",
+    "so stable",
+    "super stable",
+    "highly stable",
+    "perfectly stable",
+    "works perfectly",
+    "works fine",
+    "works great",
+    "perfectly fine",
+    "amazing",
+    "wonderful",
+)
+
+_NEGATIVE_INDICATORS: tuple[str, ...] = (
+    "crashed",
+    "crashes",
+    "hung",
+    "hangs",
+    "failed",
+    "fails",
+    "broke",
+    "breaks",
+    "timed out",
+    "timeout",
+    "garbage",
+    "useless",
+    "terrible",
+    "took 10 seconds",
+    "took forever",
+    "took a long time",
+    "slow as",
+)
+
+_AntonymEntry = tuple[str, tuple[str, ...], int]
+_AntonymIndex = tuple[
+    dict[str, int],
+    dict[str, int],
+    dict[str, tuple[str, ...]],
+]
+_ANTONYM_INDEX_CACHE: (
+    tuple[tuple[tuple[str, frozenset[str]], ...], _AntonymIndex] | None
+) = None
+
+
+def _get_antonym_index() -> _AntonymIndex:
+    """Return cached bitmask index for TECHNICAL_ANTONYMS, rebuilding if mutated."""
+    global _ANTONYM_INDEX_CACHE
+    snapshot = tuple(
+        (key, frozenset(values)) for key, values in TECHNICAL_ANTONYMS.items()
+    )
+    cached = _ANTONYM_INDEX_CACHE
+    if cached is not None and cached[0] == snapshot:
+        return cached[1]
+
+    word_bits: dict[str, int] = {}
+    for key, values in snapshot:
+        key_lower = key.lower()
+        if key_lower not in word_bits:
+            word_bits[key_lower] = 1 << len(word_bits)
+        for val in values:
+            val_lower = val.lower()
+            if val_lower not in word_bits:
+                word_bits[val_lower] = 1 << len(word_bits)
+
+    antonym_masks: dict[str, int] = {}
+    antonym_tuples: dict[str, tuple[str, ...]] = {}
+    for key in TECHNICAL_ANTONYMS:
+        if key != key.lower():
+            continue
+        ant_tuple = tuple(TECHNICAL_ANTONYMS[key])
+        mask = 0
+        for val in ant_tuple:
+            bit = word_bits.get(val, 0)
+            if bit:
+                mask |= bit
+        antonym_masks[key] = mask
+        antonym_tuples[key] = ant_tuple
+
+    index: _AntonymIndex = (word_bits, antonym_masks, antonym_tuples)
+    _ANTONYM_INDEX_CACHE = (snapshot, index)
+    return index
+
+
+def _build_antonym_evidence(
+    ant_words_a: frozenset[str],
+    ant_words_b: frozenset[str],
+    ant_entries_a: tuple[_AntonymEntry, ...],
+    ant_entries_b: tuple[_AntonymEntry, ...],
+    hit_b: int,
+    hit_a: int,
+) -> list[tuple[str, str, str]]:
+    """Build deduplicated antonym evidence matching _check_antonym_polarity."""
+    evidence: list[tuple[str, str, str]] = []
+    if hit_b:
+        for word_a, antonyms, ant_bits in ant_entries_a:
+            if ant_bits & hit_b:
+                for antonym in antonyms:
+                    if antonym in ant_words_b:
+                        evidence.append((word_a, antonym, antonym))
+    if hit_a:
+        for word_b, antonyms, ant_bits in ant_entries_b:
+            if ant_bits & hit_a:
+                for antonym in antonyms:
+                    if antonym in ant_words_a:
+                        if not any(
+                            e[0] == antonym and e[2] == word_b for e in evidence
+                        ):
+                            evidence.append((antonym, antonym, word_b))
+    if len(evidence) <= 1:
+        return evidence
+    seen: set[tuple[str, str]] = set()
+    unique_evidence: list[tuple[str, str, str]] = []
+    for e in evidence:
+        key = (e[0], e[2]) if e[0] <= e[2] else (e[2], e[0])
+        if key not in seen:
+            seen.add(key)
+            unique_evidence.append(e)
+    return unique_evidence
+
+
 def _get_antonym(word: str) -> set[str] | None:
     return TECHNICAL_ANTONYMS.get(word.lower())
 
@@ -959,8 +1084,8 @@ def _check_antonym_polarity(
         Position 0 is the word from claim_a, position 2 is the word from
         claim_b that is the antonym of position 0.
     """
-    words_a = set(re.findall(r"\b[\w']+\b", claim_a.lower()))
-    words_b = set(re.findall(r"\b[\w']+\b", claim_b.lower()))
+    words_a = set(_CLAIM_WORD_RE.findall(claim_a.lower()))
+    words_b = set(_CLAIM_WORD_RE.findall(claim_b.lower()))
 
     evidence = []
 
@@ -1095,6 +1220,20 @@ def _extract_claims(text, min_words=5, max_words=50):
     return claims
 
 
+def _claim_polarity_from_lower(lower_claim: str, words: set[str]) -> tuple[int, int]:
+    """Return (negation_count, affirmation_count) from pre-lowercased claim and words."""
+    neg = len(NEGATION_CUES & words)
+    aff = len(AFFIRMATION_CUES & words)
+
+    has_pos = any(pos in lower_claim for pos in _POSITIVE_INDICATORS)
+    has_neg = any(neg_ind in lower_claim for neg_ind in _NEGATIVE_INDICATORS)
+
+    if has_pos and has_neg:
+        neg += 1
+
+    return neg, aff
+
+
 def _claim_polarity(claim: str) -> tuple[int, int]:
     """Return (negation_count, affirmation_count) for the claim.
 
@@ -1102,53 +1241,9 @@ def _claim_polarity(claim: str) -> tuple[int, int]:
     "so stable") are coupled with negative outcomes (e.g. "crashed", "failed", "broke")
     in the same claim, we invert the polarity by incrementing negation count.
     """
-    words = set(re.findall(r"\b[\w']+\b", claim.lower()))
-    neg = len(NEGATION_CUES & words)
-    aff = len(AFFIRMATION_CUES & words)
-
     lower_claim = claim.lower()
-    positive_indicators = [
-        "blazing fast",
-        "lightning fast",
-        "incredibly fast",
-        "so stable",
-        "super stable",
-        "highly stable",
-        "perfectly stable",
-        "works perfectly",
-        "works fine",
-        "works great",
-        "perfectly fine",
-        "amazing",
-        "wonderful",
-    ]
-    negative_indicators = [
-        "crashed",
-        "crashes",
-        "hung",
-        "hangs",
-        "failed",
-        "fails",
-        "broke",
-        "breaks",
-        "timed out",
-        "timeout",
-        "garbage",
-        "useless",
-        "terrible",
-        "took 10 seconds",
-        "took forever",
-        "took a long time",
-        "slow as",
-    ]
-
-    has_pos = any(pos in lower_claim for pos in positive_indicators)
-    has_neg = any(neg_ind in lower_claim for neg_ind in negative_indicators)
-
-    if has_pos and has_neg:
-        neg += 1
-
-    return neg, aff
+    words = set(_CLAIM_WORD_RE.findall(lower_claim))
+    return _claim_polarity_from_lower(lower_claim, words)
 
 
 def _cosine_sim(a, b) -> float:
@@ -1259,64 +1354,136 @@ def detect_contradictions_semantic(memory_dir, threshold=SEMANTIC_THRESHOLD, ten
     except Exception as e:
         logger.error("Embedding failed: %s", e)
         return []
-    embeddings = np.asarray(embeddings)
+    embeddings = np.ascontiguousarray(embeddings, dtype=np.float32)
 
     contradictions = []
     n = len(claim_texts)
-    seen_pairs = set()
+    if n <= 1:
+        return []
+    seen_pairs: set[tuple[Any, Any]] = set()
+
+    # Precompute claim metadata, polarity, and antonym bitmasks once (O(N)).
+    word_bits, antonym_masks, antonym_tuples = _get_antonym_index()
+    claim_nids: list[Any] = []
+    claim_evidences: list[str] = []
+    claim_has_neg: list[bool] = []
+    claim_pol_a: list[str] = []
+    claim_pol_b: list[str] = []
+    claim_word_masks: list[int] = []
+    claim_ant_masks: list[int] = []
+    claim_ant_words: list[frozenset[str]] = []
+    claim_ant_entries: list[tuple[_AntonymEntry, ...]] = []
+    empty_fs: frozenset[str] = frozenset()
+    empty_entries: tuple[_AntonymEntry, ...] = ()
+
+    for nid, claim, _ in note_claims:
+        claim_nids.append(nid)
+        claim_evidences.append(claim[:200])
+        lower_claim = claim.lower()
+        words = set(_CLAIM_WORD_RE.findall(lower_claim))
+        neg, aff = _claim_polarity_from_lower(lower_claim, words)
+        claim_has_neg.append(neg > 0)
+        claim_pol_a.append(f"a_neg={neg} a_aff={aff}")
+        claim_pol_b.append(f"b_neg={neg} b_aff={aff}")
+
+        w_mask = 0
+        a_mask = 0
+        a_words: list[str] | None = None
+        a_entries: list[_AntonymEntry] | None = None
+        for w in words:
+            bit = word_bits.get(w, 0)
+            if bit:
+                w_mask |= bit
+                if a_words is None:
+                    a_words = [w]
+                else:
+                    a_words.append(w)
+                am = antonym_masks.get(w, 0)
+                if am:
+                    a_mask |= am
+                    entry = (w, antonym_tuples[w], am)
+                    if a_entries is None:
+                        a_entries = [entry]
+                    else:
+                        a_entries.append(entry)
+        claim_word_masks.append(w_mask)
+        claim_ant_masks.append(a_mask)
+        claim_ant_words.append(frozenset(a_words) if a_words is not None else empty_fs)
+        claim_ant_entries.append(
+            tuple(a_entries) if a_entries is not None else empty_entries
+        )
 
     # Try using usearch ANN index for claim pair contradiction detection
     usearch_success = False
     try:
         from usearch.index import Index
+
         dim = embeddings.shape[1]
         index = Index(ndim=dim, metric="cos")
-        index.add(np.arange(n), embeddings)
+        index.add(np.arange(n), embeddings, copy=False)
+
+        k_neighbors = min(50, n)
+        batch_res = index.search(embeddings, k_neighbors)
+        all_keys = batch_res.keys.tolist()
+        all_dists = batch_res.distances.tolist()
 
         for i in range(n):
-            nid_a, claim_a, _ = note_claims[i]
-            res = index.search(embeddings[i], 50)
-            for j, dist in zip(res.keys, res.distances):
-                j = int(j)
+            nid_a = claim_nids[i]
+            ev_a = claim_evidences[i]
+            has_neg_a = claim_has_neg[i]
+            pol_a = claim_pol_a[i]
+            w_mask_a = claim_word_masks[i]
+            a_mask_a = claim_ant_masks[i]
+            for j, dist in zip(all_keys[i], all_dists[i]):
                 if i == j:
                     continue
-                sim = 1.0 - float(dist)
+                sim = 1.0 - dist
                 if sim < threshold:
                     continue
 
-                nid_b, claim_b, _ = note_claims[j]
+                nid_b = claim_nids[j]
                 if nid_a == nid_b:
                     continue
-                pair_key = tuple(sorted([nid_a, nid_b]))
+
+                # Fast bitmask/polarity gate before pair_key allocation and evidence build.
+                hit_b = a_mask_a & claim_word_masks[j]
+                hit_a = claim_ant_masks[j] & w_mask_a
+                has_antonym = bool(hit_b or hit_a)
+                if has_neg_a == claim_has_neg[j] and not has_antonym:
+                    continue
+
+                pair_key = (nid_a, nid_b) if nid_a <= nid_b else (nid_b, nid_a)
                 if pair_key in seen_pairs:
                     continue
-
-                # Check 1: Negation polarity flip
-                neg_a, aff_a = _claim_polarity(claim_a)
-                neg_b, aff_b = _claim_polarity(claim_b)
-                polarity_flipped = (neg_a > 0 and neg_b == 0) or (neg_b > 0 and neg_a == 0)
-
-                # Check 2: Antonym polarity flip
-                has_antonym, antonym_evidence = _check_antonym_polarity(claim_a, claim_b)
-
-                if not polarity_flipped and not has_antonym:
-                    continue
-
                 seen_pairs.add(pair_key)
-                confidence = "high" if sim >= SEMANTIC_HIGH_THRESHOLD else "medium"
 
+                confidence = "high" if sim >= SEMANTIC_HIGH_THRESHOLD else "medium"
                 if has_antonym:
-                    antonym_str = ", ".join(f"{e[0]}<->{e[1]}" for e in antonym_evidence)
+                    antonym_evidence = _build_antonym_evidence(
+                        claim_ant_words[i],
+                        claim_ant_words[j],
+                        claim_ant_entries[i],
+                        claim_ant_entries[j],
+                        hit_b,
+                        hit_a,
+                    )
+                    if len(antonym_evidence) == 1:
+                        e0 = antonym_evidence[0]
+                        antonym_str = f"{e0[0]}<->{e0[1]}"
+                    else:
+                        antonym_str = ", ".join(
+                            f"{e[0]}<->{e[1]}" for e in antonym_evidence
+                        )
                     contradictions.append(
                         {
                             "source": nid_a,
                             "target": nid_b,
                             "type": "semantic_antonym",
                             "confidence": confidence,
-                            "evidence_a": claim_a[:200],
-                            "evidence_b": claim_b[:200],
+                            "evidence_a": ev_a,
+                            "evidence_b": claim_evidences[j],
                             "cosine": round(sim, 3),
-                            "polarity": f"antonyms=[{antonym_str}] a_neg={neg_a} a_aff={aff_a} | b_neg={neg_b} b_aff={aff_b}",
+                            "polarity": f"antonyms=[{antonym_str}] {pol_a} | {claim_pol_b[j]}",
                         }
                     )
                 else:
@@ -1326,10 +1493,10 @@ def detect_contradictions_semantic(memory_dir, threshold=SEMANTIC_THRESHOLD, ten
                             "target": nid_b,
                             "type": "semantic_negation",
                             "confidence": confidence,
-                            "evidence_a": claim_a[:200],
-                            "evidence_b": claim_b[:200],
+                            "evidence_a": ev_a,
+                            "evidence_b": claim_evidences[j],
                             "cosine": round(sim, 3),
-                            "polarity": f"a_neg={neg_a} a_aff={aff_a} | b_neg={neg_b} b_aff={aff_b}",
+                            "polarity": f"{pol_a} | {claim_pol_b[j]}",
                         }
                     )
         usearch_success = True
@@ -1361,47 +1528,59 @@ def detect_contradictions_semantic(memory_dir, threshold=SEMANTIC_THRESHOLD, ten
             # Vectorized cosine within the window
             i = sorted_idx[i_pos]
             js = sorted_idx[i_pos + 1 : end]
-            sims = normed[js] @ normed[i]  # (window-1,) vector
-            nid_a, claim_a, _ = note_claims[i]
-            for j_local, j in enumerate(js):
-                sim = float(sims[j_local])
+            sims = (normed[js] @ normed[i]).tolist()  # (window-1,) vector
+            nid_a = claim_nids[i]
+            ev_a = claim_evidences[i]
+            has_neg_a = claim_has_neg[i]
+            pol_a = claim_pol_a[i]
+            w_mask_a = claim_word_masks[i]
+            a_mask_a = claim_ant_masks[i]
+            for j, sim in zip(js, sims):
                 if sim < threshold:
                     continue
-                nid_b, claim_b, _ = note_claims[j]
+                nid_b = claim_nids[j]
                 if nid_a == nid_b:
                     continue
-                pair_key = tuple(sorted([nid_a, nid_b]))
+
+                # Fast bitmask/polarity gate before pair_key allocation and evidence build.
+                hit_b = a_mask_a & claim_word_masks[j]
+                hit_a = claim_ant_masks[j] & w_mask_a
+                has_antonym = bool(hit_b or hit_a)
+                if has_neg_a == claim_has_neg[j] and not has_antonym:
+                    continue
+
+                pair_key = (nid_a, nid_b) if nid_a <= nid_b else (nid_b, nid_a)
                 if pair_key in seen_pairs:
                     continue
-
-                # Check 1: Negation polarity flip
-                neg_a, aff_a = _claim_polarity(claim_a)
-                neg_b, aff_b = _claim_polarity(claim_b)
-                polarity_flipped = (neg_a > 0 and neg_b == 0) or (neg_b > 0 and neg_a == 0)
-
-                # Check 2: Antonym polarity flip
-                has_antonym, antonym_evidence = _check_antonym_polarity(claim_a, claim_b)
-
-                if not polarity_flipped and not has_antonym:
-                    continue
-
                 seen_pairs.add(pair_key)
-                confidence = "high" if sim >= SEMANTIC_HIGH_THRESHOLD else "medium"
-                neg_a, aff_a = _claim_polarity(claim_a)
-                neg_b, aff_b = _claim_polarity(claim_b)
 
+                confidence = "high" if sim >= SEMANTIC_HIGH_THRESHOLD else "medium"
                 if has_antonym:
-                    antonym_str = ", ".join(f"{e[0]}<->{e[1]}" for e in antonym_evidence)
+                    antonym_evidence = _build_antonym_evidence(
+                        claim_ant_words[i],
+                        claim_ant_words[j],
+                        claim_ant_entries[i],
+                        claim_ant_entries[j],
+                        hit_b,
+                        hit_a,
+                    )
+                    if len(antonym_evidence) == 1:
+                        e0 = antonym_evidence[0]
+                        antonym_str = f"{e0[0]}<->{e0[1]}"
+                    else:
+                        antonym_str = ", ".join(
+                            f"{e[0]}<->{e[1]}" for e in antonym_evidence
+                        )
                     contradictions.append(
                         {
                             "source": nid_a,
                             "target": nid_b,
                             "type": "semantic_antonym",
                             "confidence": confidence,
-                            "evidence_a": claim_a[:200],
-                            "evidence_b": claim_b[:200],
+                            "evidence_a": ev_a,
+                            "evidence_b": claim_evidences[j],
                             "cosine": round(sim, 3),
-                            "polarity": f"antonyms=[{antonym_str}] a_neg={neg_a} a_aff={aff_a} | b_neg={neg_b} b_aff={aff_b}",
+                            "polarity": f"antonyms=[{antonym_str}] {pol_a} | {claim_pol_b[j]}",
                         }
                     )
                 else:
@@ -1411,10 +1590,10 @@ def detect_contradictions_semantic(memory_dir, threshold=SEMANTIC_THRESHOLD, ten
                             "target": nid_b,
                             "type": "semantic_negation",
                             "confidence": confidence,
-                            "evidence_a": claim_a[:200],
-                            "evidence_b": claim_b[:200],
+                            "evidence_a": ev_a,
+                            "evidence_b": claim_evidences[j],
                             "cosine": round(sim, 3),
-                            "polarity": f"a_neg={neg_a} a_aff={aff_a} | b_neg={neg_b} b_aff={aff_b}",
+                            "polarity": f"{pol_a} | {claim_pol_b[j]}",
                         }
                     )
 
