@@ -175,26 +175,33 @@ def _index_kg(db, note_id: str, content: str):
     """Index entities and relations into the knowledge graph."""
     try:
         from knowledge_graph import KG_ENABLED, ensure_kg_schema, index_kg_for_memory
+        from knowledge_graph.kg_schema import _resolve_db_key
 
         if KG_ENABLED:
-            ensure_kg_schema(db)
-            pre_entity_ids = {
-                row[0]
-                for row in db.execute("SELECT id FROM kg_entities").fetchall()
-            }
+            db_key = _resolve_db_key(db)
+            ensure_kg_schema(db, _db_key=db_key)
+            max_id_row = db.execute(
+                "SELECT COALESCE(MAX(id), 0) FROM kg_entities"
+            ).fetchone()
+            pre_max_id = int(max_id_row[0]) if max_id_row is not None else 0
             index_kg_for_memory(db, note_id, content)
-            post_entity_ids = {
+            new_entity_ids = {
                 row[0]
-                for row in db.execute("SELECT id FROM kg_entities").fetchall()
+                for row in db.execute(
+                    "SELECT id FROM kg_entities WHERE id > ?", (pre_max_id,)
+                ).fetchall()
             }
-            new_entity_ids = post_entity_ids - pre_entity_ids
-            _record_kg_crdt_ops(db, note_id, new_entity_ids)
+            _record_kg_crdt_ops(db, note_id, new_entity_ids, _db_key=db_key)
     except Exception as ke:
         logger.debug("KG indexing skipped for %s: %s", note_id, ke)
 
 
 def _record_kg_crdt_ops(
-    db, note_id: str, new_entity_ids: set[int] | None = None
+    db,
+    note_id: str,
+    new_entity_ids: set[int] | None = None,
+    *,
+    _db_key: tuple[str, int, int] | None = None,
 ) -> None:
     """After entity/fact extraction, write CRDT ops for the written entities/edges.
 
@@ -209,7 +216,7 @@ def _record_kg_crdt_ops(
     try:
         from knowledge_graph.kg_crdt import record_entity_add, record_edge_add, ensure_kg_crdt_schema
 
-        ensure_kg_crdt_schema(db)
+        ensure_kg_crdt_schema(db, _db_key=_db_key)
         agent_id = "default"
         try:
             from agent_context import get_agent
@@ -279,11 +286,13 @@ def _index_facts(db, note_id: str, content: str, belief_status: str = "active",
         from knowledge_graph import KG_ENABLED
 
         if KG_ENABLED:
-            from fact import ensure_facts_schema, index_facts_for_memory
             from belief import ensure_beliefs_schema
+            from fact import ensure_facts_schema, index_facts_for_memory
+            from knowledge_graph.kg_schema import _resolve_db_key
 
-            ensure_facts_schema(db)
-            ensure_beliefs_schema(db)
+            db_key = _resolve_db_key(db)
+            ensure_facts_schema(db, _db_key=db_key)
+            ensure_beliefs_schema(db, _db_key=db_key)
             # belief_assertions now created inside index_facts_for_memory (G1)
             index_facts_for_memory(db, note_id, content,
                                    belief_status=belief_status,
