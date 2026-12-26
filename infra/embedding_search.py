@@ -374,7 +374,11 @@ class _TransformerModelWrapper:
         self.dim = self.model.config.hidden_size
 
     def encode(self, texts) -> Any:
-        import torch
+        from infra.optional_ml import get_torch
+
+        torch = get_torch()
+        if torch is None:
+            raise ImportError("torch unavailable (memoized)")
 
         inputs = self.tokenizer(
             texts,
@@ -946,9 +950,10 @@ class EmbeddingSearch:
                     self.is_transformer = False
                 else:
                     try:
-                        import importlib
+                        from infra.optional_ml import get_sentence_transformers
 
-                        importlib.import_module("sentence_transformers")
+                        if get_sentence_transformers() is None:
+                            raise ImportError("sentence_transformers unavailable (memoized)")
                         self.model = self._load_sentence_transformer_with_fallback(
                             model_id, {}, _local_only
                         )
@@ -1011,7 +1016,12 @@ class EmbeddingSearch:
 
     def _load_sentence_transformer_with_fallback(self, model_id, st_kwargs, local_only):
         """Try local_files_only first; fall back to network download."""
-        from sentence_transformers import SentenceTransformer
+        from infra.optional_ml import get_sentence_transformers
+
+        st_mod = get_sentence_transformers()
+        if st_mod is None:
+            raise ImportError("sentence_transformers unavailable (memoized)")
+        SentenceTransformer = st_mod.SentenceTransformer
         try:
             return SentenceTransformer(model_id, local_files_only=True, **st_kwargs)
         except (OSError, ValueError):

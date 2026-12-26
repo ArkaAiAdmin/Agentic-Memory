@@ -376,6 +376,93 @@ def _check_closed_auth_startup_diagnostic(
     return msg
 
 
+class _PostInitCheckpointSendStream:
+    """Proxy send stream that triggers background WAL checkpoint after MCP initialize responds."""
+
+    def __init__(
+        self,
+        inner: Any,
+        on_initialized: Any,
+        _state: dict[str, bool] | None = None,
+    ) -> None:
+        self._inner = inner
+        self._on_initialized = on_initialized
+        self._state = _state if _state is not None else {"fired": False}
+
+    async def send(self, item: Any) -> Any:
+        result = await self._inner.send(item)
+        if not self._state["fired"]:
+            self._state["fired"] = True
+            try:
+                self._on_initialized()
+            except Exception as exc:
+                logger.debug("post-initialize WAL checkpoint dispatch skipped: %s", exc)
+        return result
+
+    async def aclose(self) -> Any:
+        return await self._inner.aclose()
+
+    def clone(self) -> _PostInitCheckpointSendStream:
+        return _PostInitCheckpointSendStream(
+            self._inner.clone(), self._on_initialized, self._state
+        )
+
+    async def __aenter__(self) -> _PostInitCheckpointSendStream:
+        await self._inner.__aenter__()
+        return self
+
+    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> Any:
+        return await self._inner.__aexit__(exc_type, exc, tb)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+
+def _install_post_initialize_wal_checkpoint(
+    mcp_app: Any,
+    db_path: str | Path | None = None,
+) -> bool:
+    """Install a one-shot hook running startup WAL checkpoint after MCP initialize replies."""
+    lowlevel = getattr(mcp_app, "_mcp_server", None)
+    if lowlevel is None or not hasattr(lowlevel, "run"):
+        return False
+    if getattr(lowlevel, "_tcw_wal_hook_installed", False):
+        return True
+
+    orig_run = lowlevel.run
+
+    def _trigger_checkpoint() -> None:
+        try:
+            from infra.db import schedule_startup_wal_checkpoint
+
+            target_str = str(db_path).strip() if db_path is not None else ""
+            if not target_str:
+                target_str = os.environ.get("MEMORY_DB_PATH", "").strip()
+            if not target_str:
+                from infra.infrastructure import resolve_active_memory_dir
+
+                target_str = str(resolve_active_memory_dir() / "memory.db")
+            schedule_startup_wal_checkpoint(Path(target_str))
+        except Exception as exc:
+            logger.debug("startup WAL checkpoint trigger failed: %s", exc)
+
+    async def _wrapped_run(read_stream: Any, write_stream: Any, *args: Any, **kwargs: Any) -> Any:
+        wrapped_write = _PostInitCheckpointSendStream(write_stream, _trigger_checkpoint)
+        try:
+            return await orig_run(read_stream, wrapped_write, *args, **kwargs)
+        finally:
+            try:
+                from infra.db import stop_startup_wal_checkpoint
+
+                stop_startup_wal_checkpoint(timeout_s=0.5)
+            except Exception:
+                pass
+
+    lowlevel.run = _wrapped_run
+    lowlevel._tcw_wal_hook_installed = True
+    return True
+
+
 def _maybe_acquire_mcp_singleton() -> bool:
     """Enforce the MCP singleton lock only when explicitly opted in.
 
@@ -467,6 +554,7 @@ if __name__ == "__main__":
     except Exception as e:
         logger.debug("write_journal config check skipped: %s", e)
 
+    _install_post_initialize_wal_checkpoint(mcp, _effective_db)
     logger.info("memory_mcp: step1 - signal setup")
     signal.signal(signal.SIGPIPE, signal.SIG_IGN)
     logger.info("memory_mcp: step2 - about to call mcp.run()")

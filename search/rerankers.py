@@ -52,12 +52,27 @@ _CROSS_ENCODER_BLEND = 0.6
 _LATE_INTERACTION_BLEND = 0.3
 
 # CE chunk rerank cache: query_hash -> (timestamp, ce_scores_list)
+from collections import OrderedDict
 import threading
+
+_TOKEN_RE = re.compile(r"[\w@#\.\+\-]+", flags=re.UNICODE)
+_WORD_RE = re.compile(r"\w+")
+
 _ce_score_cache: dict[str, tuple[float, list[float]]] = {}
 _ce_cache_lock = threading.Lock()
 _ce_model_load_lock = threading.Lock()
 _CE_CACHE_TTL = 300  # 5 minutes
 _CE_CACHE_MAX = 128  # max cached entries
+
+# Per-doc CE feature cache: (memory_id, content_hash) -> (content_len, token_frozenset, bigram_frozenset)
+_ce_doc_cache: OrderedDict[
+    tuple[Any, int], tuple[int, frozenset[str], frozenset[tuple[str, str]]]
+] = OrderedDict()
+_ce_doc_cache_lock = threading.Lock()
+_ce_doc_cache_feature_count = 0
+_CE_DOC_CACHE_MAX = 1000
+_CE_DOC_CACHE_MAX_CONTENT_CHARS = 16_384
+_CE_DOC_CACHE_MAX_FEATURES = 50_000
 
 # Late-interaction content tokenization and ngrams cache: memory_id -> (content_hash, content_tokens, content_ngrams)
 _li_content_cache: dict[str, tuple[int, list[str], list[set[str]]]] = {}
@@ -66,9 +81,13 @@ _LI_CACHE_MAX = 1000
 
 
 def clear_reranker_caches() -> None:
-    """Clear all cross-encoder score and late-interaction content caches."""
+    """Clear all cross-encoder score, doc-feature, and late-interaction content caches."""
+    global _ce_doc_cache_feature_count
     with _ce_cache_lock:
         _ce_score_cache.clear()
+    with _ce_doc_cache_lock:
+        _ce_doc_cache.clear()
+        _ce_doc_cache_feature_count = 0
     with _li_cache_lock:
         _li_content_cache.clear()
 
@@ -90,14 +109,76 @@ def _tokenize_for_ce(text: str | None) -> list:
     """
     if not text:
         return []
-    return [
-        t
-        for t in re.findall("[\\w@\\#\\.\\+\\-]+", text.lower(), flags=re.UNICODE)
-        if t
-    ]
+    return [t for t in _TOKEN_RE.findall(text.lower()) if t]
 
 
-def _cross_encoder_score(query: str, content: str) -> float:
+def _get_ce_doc_features(
+    memory_id: Any,
+    content: str,
+    *,
+    content_hash: int | None = None,
+) -> tuple[frozenset[str], frozenset[tuple[str, str]]]:
+    """Return cached ``(token_set, bigram_set)`` keyed on ``(memory_id, content_hash)``.
+
+    Documents larger than ``_CE_DOC_CACHE_MAX_CONTENT_CHARS`` (or whose feature
+    count exceeds ``_CE_DOC_CACHE_MAX_FEATURES``) are tokenized on demand
+    without being retained in ``_ce_doc_cache`` so long-lived MCP processes stay
+    memory-bounded.
+    """
+    global _ce_doc_cache_feature_count
+    c_len = len(content)
+    cacheable = c_len <= _CE_DOC_CACHE_MAX_CONTENT_CHARS
+    h_val = hash(content) if content_hash is None else content_hash
+    key = (memory_id, h_val)
+    if cacheable:
+        with _ce_doc_cache_lock:
+            entry = _ce_doc_cache.get(key)
+            if entry is not None and entry[0] == c_len:
+                _ce_doc_cache.move_to_end(key)
+                return entry[1], entry[2]
+
+    c_tokens = _tokenize_for_ce(content)
+    if not c_tokens:
+        c_set: frozenset[str] = frozenset()
+        c_bigrams: frozenset[tuple[str, str]] = frozenset()
+    else:
+        c_set = frozenset(c_tokens)
+        c_bigrams = (
+            frozenset((c_tokens[i], c_tokens[i + 1]) for i in range(len(c_tokens) - 1))
+            if len(c_tokens) >= 2
+            else frozenset()
+        )
+
+    feat_count = len(c_set) + len(c_bigrams)
+    if cacheable and feat_count <= _CE_DOC_CACHE_MAX_FEATURES:
+        with _ce_doc_cache_lock:
+            prev = _ce_doc_cache.get(key)
+            if prev is not None:
+                _ce_doc_cache_feature_count = max(
+                    0, _ce_doc_cache_feature_count - (len(prev[1]) + len(prev[2]))
+                )
+            _ce_doc_cache[key] = (c_len, c_set, c_bigrams)
+            _ce_doc_cache.move_to_end(key)
+            _ce_doc_cache_feature_count += feat_count
+            while (
+                len(_ce_doc_cache) > _CE_DOC_CACHE_MAX
+                or _ce_doc_cache_feature_count > _CE_DOC_CACHE_MAX_FEATURES
+            ):
+                _, evicted = _ce_doc_cache.popitem(last=False)
+                _ce_doc_cache_feature_count = max(
+                    0,
+                    _ce_doc_cache_feature_count - (len(evicted[1]) + len(evicted[2])),
+                )
+    return c_set, c_bigrams
+
+
+def _cross_encoder_score(
+    query: str,
+    content: str,
+    *,
+    _doc_key: tuple[Any, int] | None = None,
+    _doc_features: tuple[frozenset[str], frozenset[tuple[str, str]]] | None = None,
+) -> float:
     """QW4: weak cross-encoder via IDF-weighted query coverage + phrase bonus.
 
     Returns a score clamped to [0, 1]. A score of 0 means the doc
@@ -110,13 +191,27 @@ def _cross_encoder_score(query: str, content: str) -> float:
     if not query or not content:
         return 0.0
     q_tokens = _tokenize_for_ce(query)
-    c_tokens = _tokenize_for_ce(content)
-    if not q_tokens or not c_tokens:
+    if not q_tokens:
+        return 0.0
+    if _doc_features is not None:
+        c_set, c_bigrams = _doc_features
+    elif _doc_key is not None:
+        c_set, c_bigrams = _get_ce_doc_features(_doc_key[0], content, content_hash=_doc_key[1])
+    else:
+        c_tokens = _tokenize_for_ce(content)
+        if not c_tokens:
+            return 0.0
+        c_set = frozenset(c_tokens)
+        c_bigrams = (
+            frozenset((c_tokens[i], c_tokens[i + 1]) for i in range(len(c_tokens) - 1))
+            if len(c_tokens) >= 2
+            else frozenset()
+        )
+    if not c_set:
         return 0.0
     q_freq: dict = {}
     for t in q_tokens:
         q_freq[t] = q_freq.get(t, 0) + 1
-    c_set = set(c_tokens)
     weighted_total = 0.0
     weighted_matched = 0.0
     for tok, freq in q_freq.items():
@@ -130,9 +225,8 @@ def _cross_encoder_score(query: str, content: str) -> float:
         return 0.0
     coverage = weighted_matched / weighted_total
     bonus = 0.0
-    if len(q_tokens) >= 2 and len(c_tokens) >= 2:
+    if len(q_tokens) >= 2 and c_bigrams:
         q_bigrams = [(q_tokens[i], q_tokens[i + 1]) for i in range(len(q_tokens) - 1)]
-        c_bigrams = {(c_tokens[i], c_tokens[i + 1]) for i in range(len(c_tokens) - 1)}
         matched = sum((1 for bg in q_bigrams if bg in c_bigrams))
         if q_bigrams:
             bonus = min(0.2, 0.2 * matched / len(q_bigrams))
@@ -186,7 +280,10 @@ def _apply_cross_encoder_rerank(
             if raw is not None:
                 backend = reranker.backend()
                 deep_scores = [normalize_rerank_score(s, backend=backend) for s in raw]
-                tail_scores = [_cross_encoder_score(query, d) for d in docs[_DEEP_CE_CAP:]]
+                tail_scores = [
+                    _cross_encoder_score(query, d, _doc_key=(r[0], hash(d)))
+                    for r, d in zip(head[_DEEP_CE_CAP:], docs[_DEEP_CE_CAP:])
+                ]
                 ce_scores = deep_scores + tail_scores
             else:
                 logger.debug(
@@ -196,7 +293,10 @@ def _apply_cross_encoder_rerank(
             logger.debug("reranker: import/call failed (%s); using weak CE", e)
             ce_scores = []
     if not ce_scores:
-        ce_scores = [_cross_encoder_score(query, d) for d in docs]
+        ce_scores = [
+            _cross_encoder_score(query, d, _doc_key=(r[0], hash(d)))
+            for r, d in zip(head, docs)
+        ]
     reranked = []
     for r, ce in zip(head, ce_scores):
         final_score = float(r[6]) if len(r) > 6 and r[6] is not None else 0.0
@@ -453,13 +553,13 @@ def _build_content_chunk_pairs(query: str, contents: list[str]) -> tuple[list, l
     """
     all_pairs: list = []
     counts: list = []
-    q_words = {w.lower() for w in re.findall(r"\w+", query) if len(w) > 2}
+    q_words = {w.lower() for w in _WORD_RE.findall(query) if len(w) > 2}
     for content in contents:
         chunks = _chunk_text(content or "")
         if len(chunks) > _CE_MAX_SCORED_CHUNKS:
             if q_words:
                 def chunk_overlap(c: str) -> int:
-                    c_words = {w.lower() for w in re.findall(r"\w+", c)}
+                    c_words = {w.lower() for w in _WORD_RE.findall(c)}
                     return len(q_words & c_words)
                 # Sort chunks by query term overlap descending, keeping stable order for ties
                 scored_chunks = sorted(enumerate(chunks), key=lambda x: chunk_overlap(x[1]), reverse=True)
@@ -490,8 +590,11 @@ def _get_best_device() -> str:
     if env_dev:
         return env_dev
     try:
-        import torch
+        from infra.optional_ml import get_torch
 
+        torch = get_torch()
+        if torch is None:
+            return "cpu"
         if torch.cuda.is_available():
             return "cuda"
         if torch.backends.mps.is_available():
@@ -541,7 +644,12 @@ def _get_ce_chunk_model():
             if _time_mod.time() - _CE_CHUNK_MODEL_ERROR < _CE_CHUNK_RETRY_COOLDOWN:
                 return None
         try:
-            from sentence_transformers import CrossEncoder
+            from infra.optional_ml import get_sentence_transformers
+
+            st_mod = get_sentence_transformers()
+            if st_mod is None:
+                raise ImportError("sentence_transformers unavailable (memoized)")
+            CrossEncoder = st_mod.CrossEncoder
             device = _get_best_device()
             logger.debug("_get_ce_chunk_model: loading CrossEncoder on device=%r", device)
             _CE_CHUNK_MODEL = CrossEncoder("cross-encoder/ms-marco-MiniLM-L-12-v2", max_length=512, device=device)
@@ -953,9 +1061,15 @@ def _apply_weak_ce_rerank(
             ce_norm = [max(0.0, min(1.0, (max(-20.0, min(20.0, s)) + 20.0) / 40.0)) for s in ce_scores]
         except Exception as e:  # pragma: no cover - model present but scored badly
             logger.debug("weak CE model scoring failed (%s); hand-rolled fallback", e)
-            ce_norm = [_cross_encoder_score(query, d) for d in docs]
+            ce_norm = [
+                _cross_encoder_score(query, d, _doc_key=(r[0], hash(d)))
+                for r, d in zip(head, docs)
+            ]
     else:
-        ce_norm = [_cross_encoder_score(query, d) for d in docs]
+        ce_norm = [
+            _cross_encoder_score(query, d, _doc_key=(r[0], hash(d)))
+            for r, d in zip(head, docs)
+        ]
     reranked = []
     for r, ce in zip(head, ce_norm):
         final_score = float(r[6]) if r[6] is not None else 0.0
@@ -1112,7 +1226,10 @@ def _apply_combined_ce_rerank(
         if ce_norm_w is not None:
             ce = ce_norm_w[i]
         else:
-            ce = _cross_encoder_score(query, scored_results[i][1] or "")
+            d_text = scored_results[i][1] or ""
+            ce = _cross_encoder_score(
+                query, d_text, _doc_key=(scored_results[i][0], hash(d_text))
+            )
         blended = w6[i] * (1.0 - weak_blend) + ce * weak_blend
         w6[i] = max(raw[i] * 0.75, blended) if raw[i] >= 0.5 else blended
 

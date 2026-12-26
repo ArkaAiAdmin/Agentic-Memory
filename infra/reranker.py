@@ -165,8 +165,11 @@ class Reranker:
     def _resolve_device(self) -> str:
         """Pick the best available torch device. Order: cuda > mps > cpu."""
         try:
-            import torch
+            from infra.optional_ml import get_torch
 
+            torch = get_torch()
+            if torch is None:
+                return "cpu"
             if hasattr(torch, "cuda") and torch.cuda.is_available():
                 return "cuda"
             if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
@@ -320,8 +323,11 @@ class Reranker:
         input position.
         """
         try:
-            import torch
+            from infra.optional_ml import get_torch
 
+            torch = get_torch()
+            if torch is None:
+                return None
             if model is None or tokenizer is None:
                 with self._load_lock:
                     model = model if model is not None else self._model
@@ -394,8 +400,11 @@ class Reranker:
     ) -> Optional[List[float]]:
         """Plain cross-encoder scoring using BGE-m3. Returns sigmoid(logits)."""
         try:
-            import torch
+            from infra.optional_ml import get_torch
 
+            torch = get_torch()
+            if torch is None:
+                return None
             if model is None or tokenizer is None:
                 with self._load_lock:
                     model = model if model is not None else self._model

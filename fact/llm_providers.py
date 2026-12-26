@@ -64,14 +64,18 @@ from __future__ import annotations
 
 import logging
 
+import http.client
 import json
 import os
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from abc import ABC, abstractmethod
-from typing import Any, Optional
+from collections import OrderedDict
+from dataclasses import dataclass
+from typing import Any, Callable, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -333,50 +337,297 @@ class LlamaCppProvider(BaseLLMProvider):
             return ""
 
 
+_CB_REGISTRY_MAX = 128
+
+
+@dataclass
+class _CircuitBreakerEntry:
+    open_until: Optional[float] = None
+    half_open_in_flight: bool = False
+    available_cache: Optional[bool] = None
+    available_cache_ts: float = 0.0
+
+
+_cb_registry_lock = threading.Lock()
+_cb_registry: OrderedDict[tuple[str, str, int, str], _CircuitBreakerEntry] = OrderedDict()
+
+
+def _normalize_endpoint_key(host: str) -> tuple[str, str, int, str]:
+    """Normalize *host* into ``(scheme, hostname, port, base_path)``."""
+    parsed = urllib.parse.urlsplit(host.rstrip("/"))
+    scheme = parsed.scheme.lower()
+    base_path = parsed.path.rstrip("/")
+    try:
+        parsed_port = parsed.port
+    except ValueError:
+        return (scheme, parsed.netloc.lower(), 0, base_path)
+    hostname = (parsed.hostname or "").lower()
+    if parsed_port is not None:
+        port = parsed_port
+    elif scheme == "https":
+        port = 443
+    elif scheme == "http":
+        port = 80
+    else:
+        port = 0
+    return (scheme, hostname, port, base_path)
+
+
+def _get_or_create_registry_entry(key: tuple[str, str, int, str]) -> _CircuitBreakerEntry:
+    with _cb_registry_lock:
+        entry = _cb_registry.get(key)
+        if entry is not None:
+            _cb_registry.move_to_end(key)
+            return entry
+        entry = _CircuitBreakerEntry()
+        _cb_registry[key] = entry
+        while len(_cb_registry) > _CB_REGISTRY_MAX:
+            _cb_registry.popitem(last=False)
+        return entry
+
+
+def reset_circuit_breaker(host: Optional[str] = None) -> None:
+    """Clear shared circuit-breaker state for *host*, or all endpoints if ``None``."""
+    with _cb_registry_lock:
+        if host is None:
+            _cb_registry.clear()
+        else:
+            _cb_registry.pop(_normalize_endpoint_key(host), None)
+
+
 class OpenAICompatibleProvider(BaseLLMProvider):
     """HTTP client for any OpenAI-compatible local server (LM Studio, etc).
 
     Uses the standard ``/v1/chat/completions`` endpoint. This covers
     LM Studio, llama.cpp in OpenAI-compat mode, vLLM, TGI, and any
     server that speaks the OpenAI chat schema.
+
+    Enforces a fast-fail TCP connect timeout (default 250 ms for ``http://``;
+    2.0 s for ``https://`` to cover TLS handshakes) separate from the read
+    timeout (``timeout_s``), plus a 60 s endpoint-scoped circuit breaker with
+    half-open probe recovery so an unreachable local server never stalls
+    request paths repeatedly across fresh ``get_provider()`` calls.
     """
 
     name = "openai_compatible"
+    DEFAULT_CONNECT_TIMEOUT_S = 0.25
+    DEFAULT_HTTPS_CONNECT_TIMEOUT_S = 2.0
+    DEFAULT_CIRCUIT_BREAKER_COOLDOWN_S = 60.0
+    _HEALTH_READ_TIMEOUT_S = 2.0
+    _MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 
-    def __init__(self, host: str, model: str, timeout_s: float = 30.0):
+    def __init__(
+        self,
+        host: str,
+        model: str,
+        timeout_s: float = 30.0,
+        *,
+        connect_timeout_s: Optional[float] = None,
+        circuit_breaker_cooldown_s: Optional[float] = None,
+        clock: Callable[[], float] = time.monotonic,
+    ):
         self.host = host.rstrip("/")
         self.model = model
         self.timeout_s = timeout_s
-        self._available_cache: Optional[bool] = None
-        self._available_cache_ts: float = 0.0
+        raw_ct = os.environ.get("MEMORY_OPENAI_COMPATIBLE_CONNECT_TIMEOUT_S", "").strip()
+        self._explicit_connect_timeout = connect_timeout_s is not None or bool(raw_ct)
+        if connect_timeout_s is None:
+            try:
+                connect_timeout_s = float(raw_ct) if raw_ct else self.DEFAULT_CONNECT_TIMEOUT_S
+            except ValueError:
+                self._explicit_connect_timeout = False
+                connect_timeout_s = self.DEFAULT_CONNECT_TIMEOUT_S
+        if circuit_breaker_cooldown_s is None:
+            raw_cd = os.environ.get("MEMORY_OPENAI_COMPATIBLE_CB_COOLDOWN_S", "").strip()
+            try:
+                circuit_breaker_cooldown_s = (
+                    float(raw_cd) if raw_cd else self.DEFAULT_CIRCUIT_BREAKER_COOLDOWN_S
+                )
+            except ValueError:
+                circuit_breaker_cooldown_s = self.DEFAULT_CIRCUIT_BREAKER_COOLDOWN_S
+        self.connect_timeout_s = max(0.01, min(30.0, float(connect_timeout_s)))
+        self.circuit_breaker_cooldown_s = max(0.0, float(circuit_breaker_cooldown_s))
+        self._clock = clock
+        self._use_shared_cb = clock is time.monotonic
         self._lock = threading.Lock()
+        self._local_cb_entries: OrderedDict[tuple[str, str, int, str], _CircuitBreakerEntry] = (
+            OrderedDict()
+        )
+
+    def _cb_lock(self) -> threading.Lock:
+        return _cb_registry_lock if self._use_shared_cb else self._lock
+
+    def _cb_entry(self) -> _CircuitBreakerEntry:
+        key = _normalize_endpoint_key(self.host)
+        if self._use_shared_cb:
+            return _get_or_create_registry_entry(key)
+        with self._lock:
+            entry = self._local_cb_entries.get(key)
+            if entry is not None:
+                self._local_cb_entries.move_to_end(key)
+                return entry
+            entry = _CircuitBreakerEntry()
+            self._local_cb_entries[key] = entry
+            while len(self._local_cb_entries) > _CB_REGISTRY_MAX:
+                self._local_cb_entries.popitem(last=False)
+            return entry
+
+    @property
+    def circuit_breaker_state(self) -> str:
+        """Return ``'closed'``, ``'open'``, or ``'half_open'``."""
+        entry = self._cb_entry()
+        with self._cb_lock():
+            if entry.open_until is None:
+                return "closed"
+            if entry.half_open_in_flight or self._clock() >= entry.open_until:
+                return "half_open"
+            return "open"
+
+    def reset_circuit_breaker(self) -> None:
+        """Reset circuit-breaker and availability cache state (for tests/recovery)."""
+        key = _normalize_endpoint_key(self.host)
+        if self._use_shared_cb:
+            with _cb_registry_lock:
+                _cb_registry.pop(key, None)
+        else:
+            with self._lock:
+                self._local_cb_entries.pop(key, None)
+
+    def _acquire_request(self, entry: _CircuitBreakerEntry) -> tuple[bool, bool]:
+        """Check circuit breaker; return ``(allowed, is_half_open_probe)``."""
+        with self._cb_lock():
+            if entry.open_until is None:
+                return True, False
+            now = self._clock()
+            if now < entry.open_until:
+                return False, False
+            if entry.half_open_in_flight:
+                return False, False
+            entry.half_open_in_flight = True
+            return True, True
+
+    def _allow_request(self, entry: Optional[_CircuitBreakerEntry] = None) -> bool:
+        """Check circuit breaker; admit a single probe when cooldown elapses."""
+        target = self._cb_entry() if entry is None else entry
+        allowed, _ = self._acquire_request(target)
+        return allowed
+
+    def _release_half_open(self, entry: _CircuitBreakerEntry) -> None:
+        with self._cb_lock():
+            entry.half_open_in_flight = False
+
+    def _record_success(self, entry: Optional[_CircuitBreakerEntry] = None) -> None:
+        target = self._cb_entry() if entry is None else entry
+        with self._cb_lock():
+            target.open_until = None
+            target.half_open_in_flight = False
+            target.available_cache = True
+            target.available_cache_ts = self._clock()
+
+    def _record_failure(self, entry: Optional[_CircuitBreakerEntry] = None) -> None:
+        target = self._cb_entry() if entry is None else entry
+        with self._cb_lock():
+            now = self._clock()
+            target.half_open_in_flight = False
+            if self.circuit_breaker_cooldown_s > 0.0:
+                target.open_until = now + self.circuit_breaker_cooldown_s
+            else:
+                target.open_until = None
+            target.available_cache = False
+            target.available_cache_ts = now
+
+    def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        body: Optional[bytes] = None,
+        headers: Optional[dict[str, str]] = None,
+        read_timeout_s: float,
+    ) -> tuple[int, bytes]:
+        """Issue HTTP/HTTPS request with distinct connect timeout and read timeout."""
+        parsed = urllib.parse.urlsplit(self.host)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            raise ValueError(f"Unsupported OpenAI-compatible host URL: {self.host!r}")
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        base_path = parsed.path.rstrip("/")
+        full_path = f"{base_path}{path}"
+        if parsed.query:
+            full_path = f"{full_path}?{parsed.query}"
+
+        if parsed.scheme == "https":
+            conn_cls: type[http.client.HTTPConnection] = http.client.HTTPSConnection
+            effective_connect_timeout = (
+                self.connect_timeout_s
+                if self._explicit_connect_timeout
+                else max(self.connect_timeout_s, self.DEFAULT_HTTPS_CONNECT_TIMEOUT_S)
+            )
+        else:
+            conn_cls = http.client.HTTPConnection
+            effective_connect_timeout = self.connect_timeout_s
+
+        conn = conn_cls(parsed.hostname, port, timeout=effective_connect_timeout)
+        try:
+            conn.connect()
+            if conn.sock is not None:
+                conn.sock.settimeout(read_timeout_s)
+            conn.request(method, full_path, body=body, headers=headers or {})
+            resp = conn.getresponse()
+            raw = resp.read(self._MAX_RESPONSE_BYTES + 1)
+            if len(raw) > self._MAX_RESPONSE_BYTES:
+                raise ValueError("response exceeded maximum allowed size")
+            return resp.status, raw
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
 
     def is_available(self) -> bool:
-        with self._lock:
-            now = time.time()
+        entry = self._cb_entry()
+        with self._cb_lock():
+            now = self._clock()
             if (
-                self._available_cache is not None
-                and (now - self._available_cache_ts) < 30.0
+                entry.available_cache is True
+                and entry.open_until is None
+                and (now - entry.available_cache_ts) < 30.0
             ):
-                return bool(self._available_cache)
-        cached: bool = False
+                return True
+            if entry.open_until is not None and now < entry.open_until:
+                return False
+        allowed, is_probe = self._acquire_request(entry)
+        if not allowed:
+            return False
+        completed = False
         try:
-            url = f"{self.host}/v1/models"
-            req = urllib.request.Request(url, method="GET")
-            with urllib.request.urlopen(req, timeout=2.0) as resp:
-                cached = resp.status == 200
+            status, _ = self._request(
+                "GET",
+                "/v1/models",
+                read_timeout_s=self._HEALTH_READ_TIMEOUT_S,
+            )
+            if status == 200:
+                self._record_success(entry)
+                completed = True
+                return True
+            self._record_failure(entry)
+            completed = True
+            return False
         except Exception as e:
-            logger.warning("OpenAICompatibleProvider: is_available failed: %s", e)
-            cached = False
-        with self._lock:
-            self._available_cache = cached
-            self._available_cache_ts = now
-        return cached
+            logger.debug("OpenAICompatibleProvider: is_available failed: %s", e)
+            self._record_failure(entry)
+            completed = True
+            return False
+        finally:
+            if is_probe and not completed:
+                self._release_half_open(entry)
 
     def generate(
         self, prompt: str, max_tokens: int = 256, temperature: float = 0.0
     ) -> str:
-        url = f"{self.host}/v1/chat/completions"
+        entry = self._cb_entry()
+        allowed, is_probe = self._acquire_request(entry)
+        if not allowed:
+            return ""
         payload = {
             "model": self.model,
             "messages": [{"role": "user", "content": prompt}],
@@ -385,16 +636,26 @@ class OpenAICompatibleProvider(BaseLLMProvider):
             "reasoning_effort": "none",
         }
         body = json.dumps(payload).encode("utf-8")
-        req = urllib.request.Request(
-            url,
-            data=body,
-            method="POST",
-            headers={"Content-Type": "application/json"},
-        )
+        completed = False
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
-                raw = resp.read().decode("utf-8")
-            data = json.loads(raw)
+            status, raw = self._request(
+                "POST",
+                "/v1/chat/completions",
+                body=body,
+                headers={"Content-Type": "application/json"},
+                read_timeout_s=self.timeout_s,
+            )
+            if 400 <= status < 500:
+                self._release_half_open(entry)
+                completed = True
+                return ""
+            if status != 200:
+                self._record_failure(entry)
+                completed = True
+                return ""
+            data = json.loads(raw.decode("utf-8"))
+            self._record_success(entry)
+            completed = True
             choices = data.get("choices") or []
             if choices:
                 content = str(choices[0].get("message", {}).get("content", "")).strip()
@@ -407,9 +668,12 @@ class OpenAICompatibleProvider(BaseLLMProvider):
             return ""
         except Exception as e:
             logger.debug("OpenAICompatibleProvider: generate failed: %s", e)
-            with self._lock:
-                self._available_cache = None
+            self._record_failure(entry)
+            completed = True
             return ""
+        finally:
+            if is_probe and not completed:
+                self._release_half_open(entry)
 
 
 # ---------------------------------------------------------------------------
@@ -663,11 +927,12 @@ def get_provider() -> Optional[BaseLLMProvider]:
 
 
 def reset_provider_cache() -> None:
-    """Drop the cached provider. Used by tests and config reloads."""
+    """Drop the cached provider and shared circuit-breaker state."""
     global _provider_singleton, _provider_singleton_name
     with _singleton_lock:
         _provider_singleton = None
         _provider_singleton_name = None
+    reset_circuit_breaker()
 
 
 def get_provider_name() -> Optional[str]:

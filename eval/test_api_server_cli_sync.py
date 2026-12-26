@@ -292,7 +292,8 @@ class TestStartServerFromConfig(unittest.TestCase):
             enable_server=True,
             listen_host="0.0.0.0",
         )
-        with patch("infra._lazy_imports.get_config", return_value=cfg), \
+        with patch.dict("os.environ", {"MEMORY_SYNC_TOKEN": "test-sync-token"}), \
+             patch("infra._lazy_imports.get_config", return_value=cfg), \
              patch("infra.sync_server.SyncServer", FakeServer), \
              patch("save_pipeline._crdt_agent_id", return_value="TESTAGENT"):
             result = mod.start_server_from_config("/tmp/x.db")
@@ -322,7 +323,8 @@ class TestStartServerFromConfig(unittest.TestCase):
             enable_server=True,
             listen_host="127.0.0.1",
         )
-        with patch("infra._lazy_imports.get_config", return_value=cfg), \
+        with patch.dict("os.environ", {"MEMORY_SYNC_TOKEN": "test-sync-token"}), \
+             patch("infra._lazy_imports.get_config", return_value=cfg), \
              patch("infra.sync_server.SyncServer", FakeServer), \
              patch("save_pipeline._crdt_agent_id", return_value="GHOST"):
             result = mod.start_server_from_config("/tmp/y.db")
