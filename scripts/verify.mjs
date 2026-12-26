@@ -132,7 +132,7 @@ function buildDag(includeIde) {
       args: isFast
         ? ["eval/run_full_suite.py", "--fast"]
         : ["eval/run_full_suite.py"],
-      deps: ["py-ruff", "py-mypy", "verify-rules"],
+      deps: ["py-ruff"],
     },
   ];
 

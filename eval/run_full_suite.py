@@ -15,6 +15,8 @@ Counts and per-file timings are parsed from JUnit XML reports (--junit-xml).
 
 from __future__ import annotations
 
+import ast
+from collections import deque
 import contextlib
 import os
 import re
@@ -88,7 +90,7 @@ def _terminate_active_procs(grace_s: float = 2.5) -> None:
         while time.monotonic() < deadline:
             if all(p.poll() is not None for p in procs):
                 return
-            time.sleep(0.05)
+            time.sleep(0.02)
     survivors = [p for p in procs if p.poll() is None]
     for proc in survivors:
         _terminate_proc(proc, force=True)
@@ -97,7 +99,7 @@ def _terminate_active_procs(grace_s: float = 2.5) -> None:
         while time.monotonic() < kill_deadline:
             if all(p.poll() is not None for p in survivors):
                 return
-            time.sleep(0.05)
+            time.sleep(0.02)
 
 _ISOLATE_PATTERN = re.compile(
     r"pytest\.mark\.isolate_native|os\.kill\(\s*os\.getpid\(\)|signal\.SIGSEGV|signal\.SIGABRT"
@@ -173,32 +175,452 @@ _LOW_CONTENTION_ENV_VARS = (
 )
 
 
-def _detect_perf_cores() -> int | None:
-    """Return Apple Silicon performance-core count on macOS, else None."""
-    if sys.platform != "darwin":
-        return None
-    try:
-        out = subprocess.check_output(
-            ["sysctl", "-n", "hw.perflevel0.physicalcpu"],
-            text=True,
-            timeout=2,
-            stderr=subprocess.DEVNULL,
-        )
-        n = int(out.strip())
-        return n if n > 0 else None
-    except (OSError, ValueError, subprocess.SubprocessError):
-        return None
-
-
 def _resolve_default_workers(env: dict[str, str] | None = None) -> int:
-    """Right-size default shard workers for P-cores and low-contention envs."""
+    """Right-size default shard workers from CPU count and low-contention envs."""
     environ = os.environ if env is None else env
-    perf_cores = _detect_perf_cores()
-    base = perf_cores if perf_cores is not None else (os.cpu_count() or 6)
-    workers = min(max(base, 4), 6)
+    workers = min(8, max(4, (os.cpu_count() or 4) // 2))
     if any(environ.get(name) for name in _LOW_CONTENTION_ENV_VARS):
         workers = min(workers, 4)
     return workers
+
+
+_AFFECTED_SKIP_DIRS = frozenset({
+    ".git",
+    "venv",
+    ".venv",
+    "__pycache__",
+    "node_modules",
+    "ide",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    "memory",
+    "build",
+    "dist",
+    "results",
+})
+_AFFECTED_GLOBAL_EXACT = frozenset({
+    "conftest.py",
+    "eval/conftest.py",
+    "tests/conftest.py",
+    "memory.toml",
+    "pyproject.toml",
+    "pytest.ini",
+    "setup.py",
+    "setup.cfg",
+    "Makefile",
+    "uv.lock",
+    "eval/run_full_suite.py",
+    "eval/_fixtures.py",
+    "eval/_compute_slot.py",
+    "infra/_lazy_imports.py",
+    "scripts/verify.mjs",
+})
+_AFFECTED_SYS_PATH_SUBDIRS = ("eval", "cron", "infra", "scripts", "dashboard")
+_MOD_LITERAL_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*$")
+_DYNAMIC_IMPORT_FUNCS = frozenset({"import_module", "__import__", "run_module"})
+_STRING_IMPORT_FUNCS = _DYNAMIC_IMPORT_FUNCS | frozenset({"patch", "find_spec", "reload"})
+_AFFECTED_GLOBAL_PREFIXES = (
+    "migrations/",
+    "infra/db",
+    "infra/migration",
+    "infra/config",
+    "infra/connection",
+    "infra/saga",
+    "infra/lock_manager",
+)
+
+
+def _normalize_repo_path(raw: str) -> str:
+    """Normalize a git-reported path to a clean POSIX repo-relative string."""
+    p = raw.strip().replace("\\", "/")
+    while p.startswith("./"):
+        p = p[2:]
+    return p
+
+
+def _is_global_affected_path(rel_path: str) -> bool:
+    """Return True if changing *rel_path* must fail closed to the full suite."""
+    norm = _normalize_repo_path(rel_path)
+    if not norm:
+        return True
+    if norm in _AFFECTED_GLOBAL_EXACT:
+        return True
+    name = Path(norm).name
+    if name == "conftest.py" or (name.startswith("requirements") and name.endswith(".txt")):
+        return True
+    return norm.startswith(_AFFECTED_GLOBAL_PREFIXES)
+
+
+def _parse_affected_args(argv: list[str]) -> tuple[bool, str | None]:
+    """Parse ``--affected`` and optional ``--base <ref>`` flags from argv."""
+    affected = False
+    base_ref: str | None = None
+    idx = 0
+    while idx < len(argv):
+        arg = argv[idx]
+        if arg == "--affected":
+            affected = True
+        elif arg.startswith("--base="):
+            val = arg.split("=", 1)[1].strip()
+            base_ref = val if val else ""
+        elif arg == "--base":
+            if idx + 1 < len(argv):
+                val = argv[idx + 1].strip()
+                base_ref = val if val else ""
+                idx += 1
+            else:
+                base_ref = ""
+        idx += 1
+    return affected, base_ref
+
+
+def _parse_git_z_paths(stdout: str) -> list[str]:
+    """Parse NUL-delimited git path output into normalized repo-relative paths."""
+    paths: list[str] = []
+    for entry in stdout.split("\0"):
+        if not entry:
+            continue
+        norm = _normalize_repo_path(entry)
+        if norm:
+            paths.append(norm)
+    return paths
+
+
+def _detect_changed_files(repo_root: Path, base_ref: str | None = None) -> list[str] | None:
+    """Return repo-relative changed paths, or None when git diff fails."""
+    if base_ref is not None and (not base_ref or base_ref.startswith("-")):
+        return None
+    changed: set[str] = set()
+    try:
+        if base_ref is not None:
+            proc = subprocess.run(
+                [
+                    "git",
+                    "-c",
+                    "core.quotePath=false",
+                    "diff",
+                    "--name-only",
+                    "--no-renames",
+                    "-z",
+                    base_ref,
+                    "--",
+                ],
+                cwd=str(repo_root),
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            if proc.returncode != 0:
+                return None
+            changed.update(_parse_git_z_paths(proc.stdout))
+        else:
+            proc = subprocess.run(
+                [
+                    "git",
+                    "-c",
+                    "core.quotePath=false",
+                    "diff",
+                    "--name-only",
+                    "--no-renames",
+                    "-z",
+                    "HEAD",
+                    "--",
+                ],
+                cwd=str(repo_root),
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            if proc.returncode != 0:
+                # Fallback for repos without an initial HEAD commit.
+                for extra_args in (
+                    ["-c", "core.quotePath=false", "diff", "--name-only", "--no-renames", "-z", "--"],
+                    [
+                        "-c",
+                        "core.quotePath=false",
+                        "diff",
+                        "--cached",
+                        "--name-only",
+                        "--no-renames",
+                        "-z",
+                        "--",
+                    ],
+                ):
+                    sub = subprocess.run(
+                        ["git", *extra_args],
+                        cwd=str(repo_root),
+                        capture_output=True,
+                        text=True,
+                        timeout=15,
+                    )
+                    if sub.returncode != 0:
+                        return None
+                    changed.update(_parse_git_z_paths(sub.stdout))
+            else:
+                changed.update(_parse_git_z_paths(proc.stdout))
+
+        untracked = subprocess.run(
+            [
+                "git",
+                "-c",
+                "core.quotePath=false",
+                "ls-files",
+                "--others",
+                "--exclude-standard",
+                "-z",
+            ],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        if untracked.returncode != 0:
+            return None
+        changed.update(_parse_git_z_paths(untracked.stdout))
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return sorted(changed)
+
+
+def _iter_repo_python_files(repo_root: Path) -> list[Path]:
+    """Yield repo Python files while skipping venvs, caches, IDE, and benchmark subtrees."""
+    py_files: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(repo_root):
+        rel_dir = Path(dirpath).relative_to(repo_root).as_posix()
+        pruned: list[str] = []
+        for d in sorted(dirnames):
+            if d in _AFFECTED_SKIP_DIRS or d.startswith("."):
+                continue
+            if rel_dir == "eval" and d == "longmemeval_v2":
+                continue
+            pruned.append(d)
+        dirnames[:] = pruned
+        for fname in sorted(filenames):
+            if fname.endswith(".py"):
+                py_files.append(Path(dirpath) / fname)
+    return py_files
+
+
+def _docstring_constant_ids(tree: ast.AST) -> set[int]:
+    """Return ``id(node)`` for module/class/function docstring Constant nodes."""
+    ids: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(
+            node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
+        ):
+            body = node.body
+            if (
+                body
+                and isinstance(body[0], ast.Expr)
+                and isinstance(body[0].value, ast.Constant)
+                and isinstance(body[0].value.value, str)
+            ):
+                ids.add(id(body[0].value))
+    return ids
+
+
+def _call_func_name(node: ast.Call) -> str:
+    """Return the bare function or method name called by *node*."""
+    func = node.func
+    if isinstance(func, ast.Name):
+        return func.id
+    if isinstance(func, ast.Attribute):
+        return func.attr
+    return ""
+
+
+def _build_reverse_import_graph(
+    repo_root: Path,
+) -> tuple[dict[str, set[str]], set[str], list[str], set[str]]:
+    """Build AST reverse-import graph: ``(reverse_imports, known_rels, parse_errors, dynamic_import_files)``."""
+    py_files = _iter_repo_python_files(repo_root)
+    mod_to_rel: dict[str, str] = {}
+    subdir_mod_to_rels: dict[str, set[str]] = {}
+    basename_py_to_rels: dict[str, set[str]] = {}
+    rel_to_pkg: dict[str, list[str]] = {}
+    known_rels: set[str] = set()
+
+    for path in py_files:
+        rel_path = path.relative_to(repo_root)
+        rel = rel_path.as_posix()
+        known_rels.add(rel)
+        basename_py_to_rels.setdefault(path.name, set()).add(rel)
+        parts = list(rel_path.with_suffix("").parts)
+        if parts and parts[-1] == "__init__":
+            pkg_parts = parts[:-1]
+            if pkg_parts:
+                mod_to_rel[".".join(pkg_parts)] = rel
+            rel_to_pkg[rel] = pkg_parts
+            if len(pkg_parts) >= 2 and pkg_parts[0] in _AFFECTED_SYS_PATH_SUBDIRS:
+                subdir_mod_to_rels.setdefault(".".join(pkg_parts[1:]), set()).add(rel)
+        else:
+            mod_to_rel[".".join(parts)] = rel
+            rel_to_pkg[rel] = parts[:-1]
+            if len(parts) >= 2 and parts[0] in _AFFECTED_SYS_PATH_SUBDIRS:
+                subdir_mod_to_rels.setdefault(".".join(parts[1:]), set()).add(rel)
+
+    reverse_imports: dict[str, set[str]] = {}
+    parse_errors: list[str] = []
+    dynamic_import_files: set[str] = set()
+
+    def _add_edge(target_rel: str, importer_rel: str) -> None:
+        if target_rel != importer_rel:
+            reverse_imports.setdefault(target_rel, set()).add(importer_rel)
+
+    def _add_candidate(mod_name: str, importer_rel: str, *, include_subdir: bool = True) -> None:
+        if not mod_name:
+            return
+        cur = mod_name
+        while cur:
+            target_rel = mod_to_rel.get(cur)
+            if target_rel is not None:
+                _add_edge(target_rel, importer_rel)
+            if include_subdir:
+                for sub_rel in subdir_mod_to_rels.get(cur, ()):
+                    _add_edge(sub_rel, importer_rel)
+            if "." not in cur:
+                break
+            cur = cur.rsplit(".", 1)[0]
+
+    def _add_string_literal(value: str, importer_rel: str, *, in_import_call: bool) -> None:
+        raw = value.strip()
+        if not raw or "\n" in raw or " " in raw:
+            return
+        norm = _normalize_repo_path(raw)
+        if norm in known_rels:
+            _add_edge(norm, importer_rel)
+            return
+        if norm.endswith(".py") and "/" not in norm:
+            for target_rel in basename_py_to_rels.get(norm, ()):
+                _add_edge(target_rel, importer_rel)
+            return
+        if _MOD_LITERAL_RE.match(raw) and ("." in raw or in_import_call):
+            _add_candidate(raw, importer_rel, include_subdir=True)
+
+    for path in py_files:
+        rel = path.relative_to(repo_root).as_posix()
+        try:
+            source = path.read_text(encoding="utf-8")
+            tree = ast.parse(source, filename=rel)
+        except (OSError, UnicodeDecodeError, SyntaxError, ValueError):
+            parse_errors.append(rel)
+            continue
+
+        docstring_ids = _docstring_constant_ids(tree)
+        pkg_parts = rel_to_pkg.get(rel, [])
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    _add_candidate(alias.name, rel)
+            elif isinstance(node, ast.ImportFrom):
+                if node.level == 0:
+                    base = node.module or ""
+                else:
+                    up = node.level - 1
+                    if up > len(pkg_parts):
+                        continue
+                    prefix = pkg_parts[: len(pkg_parts) - up] if up else pkg_parts
+                    base = ".".join(prefix + ([node.module] if node.module else []))
+                if base:
+                    _add_candidate(base, rel)
+                for alias in node.names:
+                    if alias.name == "*":
+                        continue
+                    full = f"{base}.{alias.name}" if base else alias.name
+                    _add_candidate(full, rel)
+            elif isinstance(node, ast.Call):
+                fname = _call_func_name(node)
+                if fname in _DYNAMIC_IMPORT_FUNCS:
+                    target_arg: ast.AST | None = node.args[0] if node.args else None
+                    if target_arg is None:
+                        for kw in node.keywords:
+                            if kw.arg == "name":
+                                target_arg = kw.value
+                                break
+                    if (
+                        target_arg is None
+                        or not (isinstance(target_arg, ast.Constant) and isinstance(target_arg.value, str))
+                    ):
+                        dynamic_import_files.add(rel)
+                    elif fname in _DYNAMIC_IMPORT_FUNCS:
+                        _add_string_literal(target_arg.value, rel, in_import_call=True)
+                elif fname in _STRING_IMPORT_FUNCS and node.args:
+                    first = node.args[0]
+                    if isinstance(first, ast.Constant) and isinstance(first.value, str):
+                        _add_string_literal(first.value, rel, in_import_call=True)
+            elif (
+                isinstance(node, ast.Constant)
+                and isinstance(node.value, str)
+                and id(node) not in docstring_ids
+            ):
+                _add_string_literal(node.value, rel, in_import_call=False)
+
+    return reverse_imports, known_rels, parse_errors, dynamic_import_files
+
+
+def select_affected_tests(
+    all_test_files: list[Path],
+    *,
+    repo_root: Path = REPO_ROOT,
+    changed_files: list[str] | None = None,
+    base_ref: str | None = None,
+) -> tuple[list[Path], bool, str]:
+    """Select affected test files using AST reverse imports; fail closed on risk.
+
+    Returns ``(selected_tests, failed_closed, reason)``.
+    """
+    if changed_files is None:
+        changed_files = _detect_changed_files(repo_root, base_ref=base_ref)
+    if changed_files is None:
+        return list(all_test_files), True, "git_diff_failed"
+    if not changed_files:
+        return [], False, "no_changes"
+
+    norm_changed = [_normalize_repo_path(p) for p in changed_files]
+    for rel in norm_changed:
+        if _is_global_affected_path(rel):
+            return list(all_test_files), True, f"global_file:{rel}"
+        if not rel.endswith(".py"):
+            return list(all_test_files), True, f"unmapped_file:{rel}"
+
+    reverse_imports, known_rels, parse_errors, dynamic_import_files = _build_reverse_import_graph(
+        repo_root
+    )
+    if parse_errors:
+        return list(all_test_files), True, f"parse_error:{parse_errors[0]}"
+
+    test_by_rel = {
+        f.relative_to(repo_root).as_posix() if f.is_relative_to(repo_root) else f.name: f
+        for f in all_test_files
+    }
+
+    selected_rels: set[str] = set()
+    for rel in norm_changed:
+        if rel not in known_rels:
+            return list(all_test_files), True, f"unknown_python_file:{rel}"
+        visited: set[str] = {rel}
+        queue: deque[str] = deque([rel])
+        matched_for_file: set[str] = set()
+        if rel in test_by_rel:
+            matched_for_file.add(rel)
+        while queue:
+            cur = queue.popleft()
+            if cur in dynamic_import_files:
+                return list(all_test_files), True, f"dynamic_import:{cur}"
+            for importer in reverse_imports.get(cur, ()):
+                if importer in visited:
+                    continue
+                visited.add(importer)
+                if importer in test_by_rel:
+                    matched_for_file.add(importer)
+                queue.append(importer)
+        if not matched_for_file:
+            return list(all_test_files), True, f"no_importers:{rel}"
+        selected_rels.update(matched_for_file)
+
+    selected = [f for rel, f in sorted(test_by_rel.items()) if rel in selected_rels]
+    return selected, False, f"selected:{len(selected)}/{len(all_test_files)}"
 
 
 def _resolve_num_shards(
@@ -658,6 +1080,8 @@ def _run_pytest_batch(
         "no:xdist",
         "-p",
         "no:faulthandler",
+        "-p",
+        "no:cacheprovider",
         *plugin_args,
         *marker_args,
         f"--timeout={per_test_timeout}",
@@ -775,6 +1199,28 @@ def main() -> int:
     ]
     if tests_dir.is_dir():
         test_files.extend(sorted(tests_dir.glob("test_*.py")))
+
+    affected_mode, base_ref = _parse_affected_args(sys.argv[1:])
+    if affected_mode:
+        test_files, failed_closed, reason = select_affected_tests(
+            test_files,
+            repo_root=REPO_ROOT,
+            base_ref=base_ref,
+        )
+        if failed_closed:
+            print(
+                f"[affected] fail-closed to full suite ({len(test_files)} files; reason={reason})",
+                flush=True,
+            )
+        elif not test_files:
+            print(f"[affected] 0 test files selected (reason={reason})", flush=True)
+            return 0
+        else:
+            results_file = HERE / "results" / "affected_suite_results.txt"
+            print(
+                f"[affected] selected {len(test_files)} test file(s) ({reason})",
+                flush=True,
+            )
 
     include_slow = _resolve_include_slow(sys.argv)
     default_workers = _resolve_default_workers()

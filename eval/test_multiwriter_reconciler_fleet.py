@@ -30,6 +30,23 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 
+def _wait_until(
+    predicate,
+    *,
+    timeout_s: float,
+    interval_s: float = 0.02,
+) -> bool:
+    """Poll *predicate* every *interval_s* until it returns truthy or *timeout_s* expires."""
+    deadline = time.monotonic() + timeout_s
+    while True:
+        if predicate():
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(interval_s, remaining))
+
+
 def _prepopulate_journal(journal_path: Path, n: int = 1000) -> None:
     """Fill journal.db with n pending entries."""
     from infra.write_journal import init_journal_db
@@ -238,16 +255,17 @@ class TestMultiwriterFleet:
 
         popen = _launch_fleet(journal_path, target_base, n_workers, timeout_s=20)
         self._fleet_popens.append(popen)
+        def _processing_started_or_exited() -> bool:
+            if popen.poll() is not None:
+                return True
+            try:
+                return _count_journal_status(journal_path).get("processing", 0) > 0
+            except Exception:
+                return False
+
         # Poll immediately until at least one entry is claimed (processing > 0)
         # instead of blocking on a blind 5s communicate(timeout=5).
-        deadline = time.monotonic() + 20
-        while time.monotonic() < deadline and popen.poll() is None:
-            try:
-                if _count_journal_status(journal_path).get("processing", 0) > 0:
-                    break
-            except Exception:
-                pass
-            time.sleep(0.05)
+        _wait_until(_processing_started_or_exited, timeout_s=20.0, interval_s=0.02)
         # Kill the *entire* fleet process tree (supervisor + fleet_worker
         # children).  popen.kill() only SIGKILLs the supervisor and leaves the
         # worker subprocesses orphaned; they keep materializing the journal and
@@ -255,10 +273,18 @@ class TestMultiwriterFleet:
         # suite-level concurrency (the observed flake).
         _kill_fleet_tree(popen)
 
-        time.sleep(STUCK + 0.5)
-
         from infra.write_journal import reset_stuck_processing
-        reset_stuck_processing(journal_path)
+
+        def _stuck_reclaimed() -> bool:
+            reset_stuck_processing(journal_path)
+            return _count_journal_status(journal_path).get("processing", 0) == 0
+
+        reclaimed = _wait_until(
+            _stuck_reclaimed,
+            timeout_s=float(STUCK) + 5.0,
+            interval_s=0.02,
+        )
+        assert reclaimed, "Stuck processing entries were not reclaimed within timeout"
 
         popen2 = _launch_fleet(journal_path, target_base, n_workers, timeout_s=180)
         self._fleet_popens.append(popen2)

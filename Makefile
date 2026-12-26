@@ -1,5 +1,5 @@
 .PHONY: verify verify-fast lint lint-dashboard typecheck verify-rules doc-drift
-.PHONY: test test-safe test-quick test-file test-results test-clean
+.PHONY: test test-safe test-quick test-affected test-file test-results test-clean
 .PHONY: update-docs update-agents-md update-ide-tools update-architecture update-mcp-tools update-schema update-config update-readme update-mcp-surface update-repowiki
 .PHONY: precommit help
 
@@ -46,6 +46,9 @@ test-safe: ## Run the full test suite subprocess-per-file (MPS/OpenMP crash-safe
 
 test-quick: ## Run only fast unit tests across eval/ and tests/ (skips slow-marked)
 	$(MACOS_TEST_ENV) $(PYTHON) eval/run_full_suite.py --fast
+
+test-affected: ## Run tests affected by local changes (fail-closed AST selector)
+	$(MACOS_TEST_ENV) $(PYTHON) eval/run_full_suite.py --affected
 
 test-file: ## Run a single test file: make test-file FILE=eval/test_foo.py
 	@test -n "$(FILE)" || (echo "Usage: make test-file FILE=eval/test_foo.py" && exit 1)

@@ -1298,12 +1298,15 @@ class APIServer(WebSocketServerMixin, ThreadingHTTPServer):
         self._ws_send_lock = threading.Lock()
         self._outbox_sync_lock = threading.Lock()
         self._db_lock = threading.Lock()
+        self._lifecycle_lock = threading.Lock()
         
         self._thread: Optional[threading.Thread] = None
         self._outbox_thread: Optional[threading.Thread] = None
         self._stop_event = threading.Event()
         self._bound_unix_socket: Optional[Path] = None
         self._bound_unix_socket_id: Optional[tuple[int, int, int]] = None
+        self._unix_server: Any = None
+        self._unix_thread: Optional[threading.Thread] = None
         from infra.api_unix_daemon import init_unix_listener_state
         init_unix_listener_state(self, unix_socket_path)
         self.allow_reuse_address = True
@@ -1329,72 +1332,70 @@ class APIServer(WebSocketServerMixin, ThreadingHTTPServer):
 
     def start(self) -> None:
         """Launch server in background thread."""
-        self._stop_event.clear()
-        
-        # Write runtime discovery file for dynamic port allocation
-        self._discovery_file = _write_kernel_discovery(self.port, self.token, os.getpid())
+        with self._lifecycle_lock:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            self._stop_event.clear()
+            # Write runtime discovery file for dynamic port allocation
+            self._discovery_file = _write_kernel_discovery(self.port, self.token, os.getpid())
 
-        import signal
+            import signal
 
-        atexit.register(_remove_kernel_discovery, os.getpid())
+            atexit.register(_remove_kernel_discovery, os.getpid())
 
-        def _sig_cleanup(signum: int, frame: Any) -> None:
-            self._cleanup_unix_socket()
-            _remove_kernel_discovery(os.getpid())
-            sys.exit(0)
+            def _sig_cleanup(signum: int, frame: Any) -> None:
+                self._cleanup_unix_socket()
+                _remove_kernel_discovery(os.getpid())
+                sys.exit(0)
 
-        try:
-            signal.signal(signal.SIGTERM, _sig_cleanup)
-            signal.signal(signal.SIGINT, _sig_cleanup)
-        except (ValueError, RuntimeError):
-            # Signal handling may only work in the main thread
-            pass
+            try:
+                signal.signal(signal.SIGTERM, _sig_cleanup)
+                signal.signal(signal.SIGINT, _sig_cleanup)
+            except (ValueError, RuntimeError):
+                # Signal handling may only work in the main thread
+                pass
 
-        # Start optional AF_UNIX listener for local shared-daemon inference
-        from infra.api_unix_daemon import start_unix_listener
+            from infra.api_unix_daemon import resolve_serve_poll_interval, start_unix_listener
 
-        start_unix_listener(self, APIRequestHandler)
-
-        # Start SQLite Outbox Broadcaster
-        self._outbox_thread = threading.Thread(target=self._outbox_loop, daemon=True)
-        self._outbox_thread.start()
-        
-        self._thread = threading.Thread(target=self.serve_forever, daemon=True)
-        self._thread.start()
+            start_unix_listener(self, APIRequestHandler)
+            self._outbox_thread = threading.Thread(target=self._outbox_loop, daemon=True)
+            self._outbox_thread.start()
+            self._thread = threading.Thread(
+                target=self.serve_forever,
+                kwargs={"poll_interval": resolve_serve_poll_interval()},
+                daemon=True,
+            )
+            self._thread.start()
         logger.info(f"API Server running on http://{self.host}:{self.port}")
 
     def stop(self) -> None:
-        """Gracefully shut down the server."""
-        self._stop_event.set()
-        from infra.api_unix_daemon import stop_unix_listener
+        """Gracefully shut down TCP and AF_UNIX listeners concurrently."""
+        with self._lifecycle_lock:
+            self._stop_event.set()
+            from infra.api_unix_daemon import shutdown_server_listeners
 
-        stop_unix_listener(self)
-
-        self.shutdown()
-        self.server_close()
-        
-        # Clean up discovery file
-        _remove_kernel_discovery(pid=os.getpid())
-
-        # Close all WebSocket client sockets
-        with self._ws_lock:
-            for sock in self._ws_clients.values():
-                try:
-                    sock.close()
-                except Exception as _wp_exc:
-                    logger.warning("stop: broad except swallowed: %s", _wp_exc)
-                    pass
-            self._ws_clients.clear()
-            self._ws_client_meta.clear()
-            self._ws_sock_deflate.clear()
-            self._ws_sock_bits.clear()
-
-        if self._thread:
-            self._thread.join(timeout=5.0)
+            tcp_thread = self._thread
             self._thread = None
-        if self._outbox_thread:
-            self._outbox_thread.join(timeout=5.0)
-            self._outbox_thread = None
+            try:
+                shutdown_server_listeners(self, tcp_thread)
+            finally:
+                _remove_kernel_discovery(pid=os.getpid())
+                with self._ws_lock:
+                    for sock in self._ws_clients.values():
+                        try:
+                            sock.close()
+                        except Exception as _wp_exc:
+                            logger.warning("stop: broad except swallowed: %s", _wp_exc)
+                    self._ws_clients.clear()
+                    self._ws_client_meta.clear()
+                    self._ws_sock_deflate.clear()
+                    self._ws_sock_bits.clear()
+                if tcp_thread is not None:
+                    tcp_thread.join(timeout=5.0)
+                outbox_thread = self._outbox_thread
+                self._outbox_thread = None
+                if outbox_thread is not None:
+                    outbox_thread.join(timeout=5.0)
         logger.info("API Server stopped")
 
     def handle_request_direct(

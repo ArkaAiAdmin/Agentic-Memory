@@ -309,6 +309,25 @@ def cleanup_unix_socket_path(
         logger.debug("api_server: failed to unlink Unix socket %s: %s", bound, exc)
 
 
+_DEFAULT_SERVE_POLL_INTERVAL = 0.25
+_TEST_SERVE_POLL_INTERVAL = 0.02
+
+
+def resolve_serve_poll_interval() -> float:
+    """Return server poll interval: env override, 0.02s in pytest, 0.25s in prod."""
+    raw = os.environ.get("MEMORY_API_POLL_INTERVAL")
+    if raw:
+        try:
+            val = float(raw)
+            if val > 0:
+                return val
+        except ValueError:
+            logger.debug("Ignoring invalid MEMORY_API_POLL_INTERVAL=%r", raw)
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return _TEST_SERVE_POLL_INTERVAL
+    return _DEFAULT_SERVE_POLL_INTERVAL
+
+
 def resolve_unix_socket_path(unix_socket_path: str | Path | None) -> Optional[Path]:
     """Resolve explicit AF_UNIX socket path (never implicitly reads env vars)."""
     if unix_socket_path is None:
@@ -338,6 +357,7 @@ def start_unix_listener(server: Any, handler_cls: type[BaseHTTPRequestHandler]) 
     atexit.register(server._unix_atexit_cb)
     server._unix_thread = threading.Thread(
         target=unix_srv.serve_forever,
+        kwargs={"poll_interval": resolve_serve_poll_interval()},
         name="api-unix-socket",
         daemon=True,
     )
@@ -345,22 +365,58 @@ def start_unix_listener(server: Any, handler_cls: type[BaseHTTPRequestHandler]) 
     logger.info("API Server Unix socket listening on %s", server._bound_unix_socket)
 
 
-def stop_unix_listener(server: Any) -> None:
+def shutdown_server_listeners(server: Any, tcp_thread: Optional[threading.Thread]) -> None:
+    """Concurrently shut down AF_UNIX and TCP HTTP listeners and close both."""
+    unix_srv = server._unix_server
+    unix_thread = server._unix_thread
+    unix_shutdown_thread: Optional[threading.Thread] = None
+    if unix_srv is not None and unix_thread is not None and unix_thread.is_alive():
+
+        def _shutdown_unix() -> None:
+            try:
+                unix_srv.shutdown()
+            except Exception as exc:
+                logger.debug("stop: unix server shutdown error: %s", exc)
+
+        unix_shutdown_thread = threading.Thread(
+            target=_shutdown_unix, name="api-unix-shutdown", daemon=True
+        )
+        unix_shutdown_thread.start()
+
+    try:
+        if tcp_thread is not None and tcp_thread.is_alive():
+            try:
+                server.shutdown()
+            except Exception as exc:
+                logger.debug("stop: tcp server shutdown error: %s", exc)
+        try:
+            server.server_close()
+        except Exception as exc:
+            logger.debug("stop: tcp server close error: %s", exc)
+    finally:
+        if unix_shutdown_thread is not None:
+            unix_shutdown_thread.join(timeout=5.0)
+        stop_unix_listener(server, skip_shutdown=unix_shutdown_thread is not None)
+
+
+def stop_unix_listener(server: Any, *, skip_shutdown: bool = False) -> None:
     """Shut down APIServer's AF_UNIX listener, unlink owned socket, unregister token."""
     import atexit
 
+    unix_thread = server._unix_thread
     if server._unix_server is not None:
-        try:
-            server._unix_server.shutdown()
-        except Exception as exc:
-            logger.debug("stop: unix server shutdown error: %s", exc)
+        if not skip_shutdown and unix_thread is not None and unix_thread.is_alive():
+            try:
+                server._unix_server.shutdown()
+            except Exception as exc:
+                logger.debug("stop: unix server shutdown error: %s", exc)
         try:
             server._unix_server.server_close()
         except Exception as exc:
             logger.debug("stop: unix server close error: %s", exc)
         server._unix_server = None
-    if server._unix_thread is not None:
-        server._unix_thread.join(timeout=5.0)
+    if unix_thread is not None:
+        unix_thread.join(timeout=5.0)
         server._unix_thread = None
     if server._unix_atexit_cb is not None:
         try:
