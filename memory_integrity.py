@@ -567,6 +567,12 @@ def _add_required_table_findings(
             )
 
 
+def _fetch_count(db: AnyConnection, sql: str, params: tuple[Any, ...] = ()) -> int:
+    """Execute a COUNT(*) query and return its integer result (0 if empty)."""
+    row = db.execute(sql, params).fetchone()
+    return int(row[0]) if row is not None else 0
+
+
 def _check_embedding_drift(
     db: AnyConnection, tables: set[str]
 ) -> list[dict[str, Any]]:
@@ -575,9 +581,7 @@ def _check_embedding_drift(
         return []
     findings: list[dict[str, Any]] = []
     try:
-        emb_count = int(
-            db.execute("SELECT COUNT(*) FROM memory_embeddings").fetchone()[0]
-        )
+        emb_count = _fetch_count(db, "SELECT COUNT(*) FROM memory_embeddings")
         vec_idx_dim: int | None = None
         has_vec_idx = False
         if "memory_vec_idx" in tables:
@@ -593,32 +597,29 @@ def _check_embedding_drift(
             }
             has_deleted = "deleted_at" in mem_cols
             m_active = "m.deleted_at IS NULL" if has_deleted else "1=1"
-            missing_cnt = int(
-                db.execute(
-                    f"SELECT COUNT(*) FROM memories m "
-                    f"LEFT JOIN memory_embeddings e ON e.memory_id = m.id "
-                    f"WHERE {m_active} AND COALESCE(m.content, '') != '' "
-                    "AND e.memory_id IS NULL"
-                ).fetchone()[0]
+            missing_cnt = _fetch_count(
+                db,
+                f"SELECT COUNT(*) FROM memories m "
+                f"LEFT JOIN memory_embeddings e ON e.memory_id = m.id "
+                f"WHERE {m_active} AND COALESCE(m.content, '') != '' "
+                "AND e.memory_id IS NULL",
             )
             orphan_where = (
                 "m.id IS NULL OR m.deleted_at IS NOT NULL"
                 if has_deleted
                 else "m.id IS NULL"
             )
-            orphan_cnt = int(
-                db.execute(
-                    f"SELECT COUNT(*) FROM memory_embeddings e "
-                    f"LEFT JOIN memories m ON m.id = e.memory_id "
-                    f"WHERE {orphan_where}"
-                ).fetchone()[0]
+            orphan_cnt = _fetch_count(
+                db,
+                f"SELECT COUNT(*) FROM memory_embeddings e "
+                f"LEFT JOIN memories m ON m.id = e.memory_id "
+                f"WHERE {orphan_where}",
             )
             if missing_cnt > 0 or orphan_cnt > 0:
-                active_non_empty = int(
-                    db.execute(
-                        f"SELECT COUNT(*) FROM memories m "
-                        f"WHERE {m_active} AND COALESCE(m.content, '') != ''"
-                    ).fetchone()[0]
+                active_non_empty = _fetch_count(
+                    db,
+                    f"SELECT COUNT(*) FROM memories m "
+                    f"WHERE {m_active} AND COALESCE(m.content, '') != ''",
                 )
                 findings.append(
                     {
@@ -634,11 +635,10 @@ def _check_embedding_drift(
                 )
 
         if emb_count > 0:
-            bad_blob_cnt = int(
-                db.execute(
-                    "SELECT COUNT(*) FROM memory_embeddings "
-                    "WHERE embedding IS NULL OR length(embedding) != dim * 4"
-                ).fetchone()[0]
+            bad_blob_cnt = _fetch_count(
+                db,
+                "SELECT COUNT(*) FROM memory_embeddings "
+                "WHERE embedding IS NULL OR length(embedding) != dim * 4",
             )
             dims = [
                 r[0]
@@ -648,11 +648,10 @@ def _check_embedding_drift(
             ]
             vec_dim_mismatch = 0
             if vec_idx_dim is not None:
-                vec_dim_mismatch = int(
-                    db.execute(
-                        "SELECT COUNT(*) FROM memory_embeddings WHERE dim != ?",
-                        (vec_idx_dim,),
-                    ).fetchone()[0]
+                vec_dim_mismatch = _fetch_count(
+                    db,
+                    "SELECT COUNT(*) FROM memory_embeddings WHERE dim != ?",
+                    (vec_idx_dim,),
                 )
             if bad_blob_cnt > 0 or len(dims) > 1 or vec_dim_mismatch > 0:
                 findings.append(
@@ -667,12 +666,11 @@ def _check_embedding_drift(
                     }
                 )
 
-            mock_cnt = int(
-                db.execute(
-                    "SELECT COUNT(*) FROM memory_embeddings "
-                    "WHERE LOWER(model_revision) LIKE 'mock-%' "
-                    "OR LOWER(model_revision) LIKE 'mock:%'"
-                ).fetchone()[0]
+            mock_cnt = _fetch_count(
+                db,
+                "SELECT COUNT(*) FROM memory_embeddings "
+                "WHERE LOWER(model_revision) LIKE 'mock-%' "
+                "OR LOWER(model_revision) LIKE 'mock:%'",
             )
             if mock_cnt > 0:
                 findings.append(
@@ -699,16 +697,15 @@ def _check_chunk_embedding_drift(
         return []
     findings: list[dict[str, Any]] = []
     try:
-        chunk_emb_cnt = int(
-            db.execute("SELECT COUNT(*) FROM memory_chunk_embeddings").fetchone()[0]
+        chunk_emb_cnt = _fetch_count(
+            db, "SELECT COUNT(*) FROM memory_chunk_embeddings"
         )
         if "memory_chunks" in tables:
-            orphan_cnt = int(
-                db.execute(
-                    "SELECT COUNT(*) FROM memory_chunk_embeddings ce "
-                    "LEFT JOIN memory_chunks c ON c.id = ce.chunk_id "
-                    "WHERE c.id IS NULL"
-                ).fetchone()[0]
+            orphan_cnt = _fetch_count(
+                db,
+                "SELECT COUNT(*) FROM memory_chunk_embeddings ce "
+                "LEFT JOIN memory_chunks c ON c.id = ce.chunk_id "
+                "WHERE c.id IS NULL",
             )
             if orphan_cnt > 0:
                 findings.append(
@@ -735,11 +732,10 @@ def _check_chunk_embedding_drift(
                     if row[0]:
                         cvec_dim = int(row[0])
 
-            bad_blob_cnt = int(
-                db.execute(
-                    "SELECT COUNT(*) FROM memory_chunk_embeddings "
-                    "WHERE embedding IS NULL OR length(embedding) != dim * 4"
-                ).fetchone()[0]
+            bad_blob_cnt = _fetch_count(
+                db,
+                "SELECT COUNT(*) FROM memory_chunk_embeddings "
+                "WHERE embedding IS NULL OR length(embedding) != dim * 4",
             )
             dims = [
                 r[0]
@@ -749,11 +745,10 @@ def _check_chunk_embedding_drift(
             ]
             dim_mismatch = 0
             if cvec_dim is not None:
-                dim_mismatch = int(
-                    db.execute(
-                        "SELECT COUNT(*) FROM memory_chunk_embeddings WHERE dim != ?",
-                        (cvec_dim,),
-                    ).fetchone()[0]
+                dim_mismatch = _fetch_count(
+                    db,
+                    "SELECT COUNT(*) FROM memory_chunk_embeddings WHERE dim != ?",
+                    (cvec_dim,),
                 )
             if bad_blob_cnt > 0 or len(dims) > 1 or dim_mismatch > 0:
                 findings.append(
@@ -768,12 +763,11 @@ def _check_chunk_embedding_drift(
                     }
                 )
 
-            mock_cnt = int(
-                db.execute(
-                    "SELECT COUNT(*) FROM memory_chunk_embeddings "
-                    "WHERE LOWER(model_revision) LIKE 'mock-%' "
-                    "OR LOWER(model_revision) LIKE 'mock:%'"
-                ).fetchone()[0]
+            mock_cnt = _fetch_count(
+                db,
+                "SELECT COUNT(*) FROM memory_chunk_embeddings "
+                "WHERE LOWER(model_revision) LIKE 'mock-%' "
+                "OR LOWER(model_revision) LIKE 'mock:%'",
             )
             if mock_cnt > 0:
                 findings.append(
@@ -789,10 +783,8 @@ def _check_chunk_embedding_drift(
                 )
 
             if "memory_chunk_vec_keys" in tables:
-                vk_cnt = int(
-                    db.execute(
-                        "SELECT COUNT(*) FROM memory_chunk_vec_keys"
-                    ).fetchone()[0]
+                vk_cnt = _fetch_count(
+                    db, "SELECT COUNT(*) FROM memory_chunk_vec_keys"
                 )
                 if (vk_cnt > 0 or has_cvec_idx) and vk_cnt != chunk_emb_cnt:
                     findings.append(
@@ -807,8 +799,8 @@ def _check_chunk_embedding_drift(
                         }
                     )
         elif "memory_chunk_vec_keys" in tables:
-            vk_cnt = int(
-                db.execute("SELECT COUNT(*) FROM memory_chunk_vec_keys").fetchone()[0]
+            vk_cnt = _fetch_count(
+                db, "SELECT COUNT(*) FROM memory_chunk_vec_keys"
             )
             if vk_cnt > 0:
                 findings.append(
@@ -839,12 +831,11 @@ def _check_vec_key_tenant_mismatch(
     ):
         return None
     try:
-        cnt = int(
-            db.execute(
-                "SELECT COUNT(*) FROM memory_vec_keys vk "
-                "JOIN memories m ON m.id = vk.memory_id "
-                "WHERE COALESCE(vk.tenant_id, 'default') != COALESCE(m.tenant_id, 'default')"
-            ).fetchone()[0]
+        cnt = _fetch_count(
+            db,
+            "SELECT COUNT(*) FROM memory_vec_keys vk "
+            "JOIN memories m ON m.id = vk.memory_id "
+            "WHERE COALESCE(vk.tenant_id, 'default') != COALESCE(m.tenant_id, 'default')",
         )
     except sqlite3.DatabaseError as exc:
         logger.debug("_check_vec_key_tenant_mismatch failed: %s", exc)

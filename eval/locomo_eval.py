@@ -265,15 +265,17 @@ def build_or_load_db(
     from eval.bench.db_manager import (
         _get_default_chunker_cfg,
         _get_default_model_id,
-        _get_git_sha,
+        _get_default_splade_enabled,
+        _get_ingest_code_hash,
         _get_schema_version,
     )
 
     key_payload = {
-        "git_sha": _get_git_sha(),
+        "ingest_code_hash": _get_ingest_code_hash(),
         "schema_version": _get_schema_version(),
         "model_id": _get_default_model_id(),
         "chunker_cfg": _get_default_chunker_cfg(),
+        "splade_enabled": _get_default_splade_enabled(),
         "content_hash": hashlib.sha256(
             json.dumps(data, sort_keys=True, ensure_ascii=False).encode("utf-8")
         ).hexdigest(),

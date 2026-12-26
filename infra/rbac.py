@@ -16,6 +16,10 @@ from __future__ import annotations
 import logging
 import sqlite3
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from infra.db import AnyConnection
 
 logger = logging.getLogger(__name__)
 
@@ -55,7 +59,7 @@ class Permission:
 # ---------------------------------------------------------------------------
 
 def check_permission(
-    conn: sqlite3.Connection,
+    conn: AnyConnection,
     principal_id: str,
     resource: str,
     action: str,
@@ -134,7 +138,7 @@ def check_permission(
     return False
 
 
-def get_principal_roles(conn: sqlite3.Connection, principal_id: str) -> list[str]:
+def get_principal_roles(conn: AnyConnection, principal_id: str) -> list[str]:
     """Return list of role names for *principal_id*."""
     try:
         rows = conn.execute(
@@ -150,7 +154,7 @@ def get_principal_roles(conn: sqlite3.Connection, principal_id: str) -> list[str
 
 
 def grant_role(
-    conn: sqlite3.Connection,
+    conn: AnyConnection,
     principal_id: str,
     role_id: str,
     granted_by: str | None = None,
@@ -176,7 +180,7 @@ def grant_role(
 
 
 def revoke_role(
-    conn: sqlite3.Connection,
+    conn: AnyConnection,
     principal_id: str,
     role_id: str,
     performed_by: str | None = None,

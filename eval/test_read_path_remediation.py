@@ -13,8 +13,9 @@ from infra.memory_common import rate_limit_check
 class TestReadPathRemediation(unittest.TestCase):
 
     def setUp(self):
-        # Reset rate limiter registry
+        # Reset rate limiter registry and cached scoring exploration mode
         RATE_LIMITERS.clear()
+        scoring.clear_scoring_caches()
         # Seed random for deterministic test exploration
         np.random.seed(42)
 

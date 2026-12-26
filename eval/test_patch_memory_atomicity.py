@@ -33,6 +33,16 @@ class TestPatchMemoryAtomicity(unittest.TestCase):
 
     def tearDown(self):
         from infra.lock_manager import clear_lock_manager_cache
+        try:
+            from infra.audit import flush_audit
+            flush_audit(timeout=2.0)
+        except Exception:
+            pass
+        try:
+            from infra.db import connection_pool
+            connection_pool.close(str(self.db_path))
+        except Exception:
+            pass
         self.env_patcher.stop()
         clear_lock_manager_cache()
         self.temp_dir.cleanup()

@@ -99,13 +99,13 @@ def index_memory_splade_batch(
             if not sparse:
                 continue
             conn.execute("DELETE FROM splade_tokens WHERE memory_id = ?", (memory_id,))
-            for vocab_id, weight in sparse:
-                conn.execute(
-                    "INSERT INTO splade_tokens (memory_id, vocab_id, weight, created_at) "
-                    "VALUES (?, ?, ?, ?)",
-                    (memory_id, vocab_id, weight, now),
-                )
-                total += 1
+            rows = [(memory_id, vocab_id, weight, now) for vocab_id, weight in sparse]
+            conn.executemany(
+                "INSERT INTO splade_tokens (memory_id, vocab_id, weight, created_at) "
+                "VALUES (?, ?, ?, ?)",
+                rows,
+            )
+            total += len(rows)
     return total
 
 

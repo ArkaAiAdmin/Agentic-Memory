@@ -14,6 +14,7 @@ import shutil
 import sqlite3
 import tempfile
 import threading as _threading
+import time
 import uuid
 from pathlib import Path
 
@@ -46,15 +47,27 @@ def _compute_migrations_hash(migrations_dir: Path | None = None) -> str:
             hasher.update(b"\0")
             hasher.update(fact_schema.read_bytes())
             hasher.update(b"\0")
+        db_migrations = _REPO_ROOT / "infra" / "db_migrations.py"
+        if db_migrations.is_file():
+            hasher.update(b"infra/db_migrations.py")
+            hasher.update(b"\0")
+            hasher.update(db_migrations.read_bytes())
+            hasher.update(b"\0")
     return hasher.hexdigest()
 
 
-def _cleanup_stale_templates(cache_dir: Path, keep_name: str) -> None:
+def _cleanup_stale_templates(cache_dir: Path, keep_name: str, min_age_s: float = 3600.0) -> None:
     """Best-effort removal of template DBs from older migration hashes."""
+    cutoff = time.time() - min_age_s
     for candidate in cache_dir.glob(f"{_TEMPLATE_PREFIX}*.db*"):
         if candidate.name == keep_name:
             continue
         if candidate.name.endswith(".tmp"):
+            continue
+        try:
+            if candidate.stat().st_mtime > cutoff:
+                continue
+        except OSError:
             continue
         try:
             os.chmod(candidate, 0o644)
@@ -136,8 +149,8 @@ def _get_or_create_template_db() -> Path:
 
 def _clone_template_db(db_path: Path | str) -> Path:
     """Clone the immutable cached schema template into *db_path* (writable)."""
+    global _TEMPLATE_DB_PATH, _TEMPLATE_DB_HASH
     target = Path(db_path)
-    template = _get_or_create_template_db()
     target.parent.mkdir(parents=True, exist_ok=True)
     for suffix in ("-wal", "-shm"):
         sidecar = Path(f"{target}{suffix}")
@@ -152,7 +165,19 @@ def _clone_template_db(db_path: Path | str) -> Path:
         except OSError as err:
             logger.debug("chmod failed for existing target %s: %s", target, err)
     # copyfile does not copy 0o444 mode bits, leaving the cloned DB writable.
-    shutil.copyfile(template, target)
+    # Retry once if another process sharing $TMPDIR unlinked the template.
+    for attempt in range(2):
+        template = _get_or_create_template_db()
+        try:
+            shutil.copyfile(template, target)
+            return target
+        except FileNotFoundError:
+            if attempt == 1:
+                raise
+            with _TEMPLATE_DB_LOCK:
+                if _TEMPLATE_DB_PATH == template:
+                    _TEMPLATE_DB_PATH = None
+                    _TEMPLATE_DB_HASH = None
     return target
 
 
@@ -175,16 +200,33 @@ def set_benchmark_env() -> None:
     """Set optimal environment variables for benchmark execution on CPU / macOS."""
     import os
 
-    os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
-    os.environ["OMP_NUM_THREADS"] = "1"
-    os.environ["OBJC_DISABLE_INITIALIZE_FORK_SAFETY"] = "YES"
-    os.environ["MEMORY_FAIL_ON_INTEGRITY_DRIFT"] = "0"
-    os.environ["MEMORY_DB_FLOCK"] = "0"
-    os.environ["MEMORY_AUTO_SAVE_DISABLED"] = "1"
-    os.environ["MEMORY_AGENT_ID"] = "default"
-    os.environ["PYTORCH_MPS_HIGH_WATERMARK_RATIO"] = "0.0"
-    os.environ["TOKENIZERS_PARALLELISM"] = "false"
+    os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
+    os.environ.setdefault("OMP_NUM_THREADS", "1")
+    os.environ.setdefault("RAYON_NUM_THREADS", "1")
+    os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+    os.environ.setdefault("MKL_NUM_THREADS", "1")
+    os.environ.setdefault("VECLIB_MAXIMUM_THREADS", "1")
+    os.environ.setdefault("NUMEXPR_NUM_THREADS", "1")
+    os.environ.setdefault("OBJC_DISABLE_INITIALIZE_FORK_SAFETY", "YES")
+    os.environ.setdefault("MEMORY_FAIL_ON_INTEGRITY_DRIFT", "0")
+    os.environ.setdefault("MEMORY_DB_FLOCK", "0")
+    os.environ.setdefault("MEMORY_AUTO_SAVE_DISABLED", "1")
+    os.environ.setdefault("MEMORY_AGENT_ID", "default")
+    os.environ.setdefault("PYTORCH_MPS_HIGH_WATERMARK_RATIO", "0.0")
+    os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 
+
+
+def _is_splade_enabled(enable_splade: bool | None = None) -> bool:
+    """Return explicit override or configured ``search.splade_enabled`` flag."""
+    if enable_splade is not None:
+        return bool(enable_splade)
+    try:
+        from infra.config import get_config
+
+        return bool(getattr(getattr(get_config(), "search", None), "splade_enabled", False))
+    except Exception:
+        return False
 
 
 def populate_eval_memory_indexes(
@@ -194,6 +236,7 @@ def populate_eval_memory_indexes(
     category: str = "sessions",
     tags: list[str] | None = None,
     tenant_id: str = "default",
+    enable_splade: bool | None = None,
 ) -> None:
     """Populate multi-indexes (chunk FTS5, embeddings, colbert, splade, KG, facts) for an evaluation memory."""
     if not content or not content.strip():
@@ -234,14 +277,15 @@ def populate_eval_memory_indexes(
     except Exception as err:
         logger.warning("Failed ColBERT indexing for %s: %s", memory_id, err, exc_info=True)
 
-    # 4. SPLADE indexing
-    try:
-        from search.splade_index import _ensure_splade_schema, index_memory_splade_batch
+    # 4. SPLADE indexing (gated on splade_enabled config unless explicitly overridden)
+    if _is_splade_enabled(enable_splade):
+        try:
+            from search.splade_index import _ensure_splade_schema, index_memory_splade_batch
 
-        _ensure_splade_schema(conn)
-        index_memory_splade_batch(conn, [(memory_id, content)])
-    except Exception as err:
-        logger.warning("Failed SPLADE indexing for %s: %s", memory_id, err, exc_info=True)
+            _ensure_splade_schema(conn)
+            index_memory_splade_batch(conn, [(memory_id, content)])
+        except Exception as err:
+            logger.warning("Failed SPLADE indexing for %s: %s", memory_id, err, exc_info=True)
 
     # 5. KG indexing
     try:
@@ -268,6 +312,7 @@ def populate_eval_memory_indexes_batch(
     use_llm_facts: bool = False,
     max_kg_facts: int | None = 2000,
     tenant_id: str = "default",
+    enable_splade: bool | None = None,
 ) -> None:
     """Batch-index multiple memories across all multi-indexes in parallel/batched passes.
 
@@ -317,17 +362,18 @@ def populate_eval_memory_indexes_batch(
     except Exception as err:
         logger.warning("Batch ColBERT indexing error: %s", err, exc_info=True)
 
-    # 4. SPLADE (Batched)
-    try:
-        from search.splade_index import _ensure_splade_schema, index_memory_splade_batch
+    # 4. SPLADE (Batched — gated on splade_enabled config unless explicitly overridden)
+    if _is_splade_enabled(enable_splade):
+        try:
+            from search.splade_index import _ensure_splade_schema, index_memory_splade_batch
 
-        _ensure_splade_schema(conn)
-        splade_inputs = [(mid, cnt) for mid, cnt, _, _ in items if cnt and cnt.strip()]
-        if splade_inputs:
-            print("\n[4/6] Indexing SPLADE Neural Sparse Vectors...", flush=True)
-            index_memory_splade_batch(conn, splade_inputs)
-    except Exception as err:
-        logger.warning("Batch SPLADE indexing error: %s", err, exc_info=True)
+            _ensure_splade_schema(conn)
+            splade_inputs = [(mid, cnt) for mid, cnt, _, _ in items if cnt and cnt.strip()]
+            if splade_inputs:
+                print("\n[4/6] Indexing SPLADE Neural Sparse Vectors...", flush=True)
+                index_memory_splade_batch(conn, splade_inputs)
+        except Exception as err:
+            logger.warning("Batch SPLADE indexing error: %s", err, exc_info=True)
 
     kg_items = items[:max_kg_facts] if max_kg_facts is not None else items
 

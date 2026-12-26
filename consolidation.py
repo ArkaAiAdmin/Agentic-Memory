@@ -615,7 +615,7 @@ def compact_episodic_traces(
             summary_lines.append(f"Derived From: {', '.join(derived_from_ids[:20])}")
             consolidated_content = "\n".join(summary_lines)
 
-            consolidated_entry = {
+            consolidated_entry: dict[str, Any] = {
                 "session_key": sess_key,
                 "goal": goal,
                 "status": status,

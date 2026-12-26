@@ -558,33 +558,40 @@ class PostgresLockManager(LockManager):
 
 
 _GLOBAL_LOCK_MANAGER: LockManager | None = None
+_GLOBAL_LOCK_MANAGER_LOCK = threading.Lock()
 
 
 def get_lock_manager() -> LockManager:
     """Get or initialize the global pluggable lock manager based on configuration."""
     global _GLOBAL_LOCK_MANAGER
-    if _GLOBAL_LOCK_MANAGER is not None:
+    lm = _GLOBAL_LOCK_MANAGER
+    if lm is not None:
+        return lm
+
+    with _GLOBAL_LOCK_MANAGER_LOCK:
+        if _GLOBAL_LOCK_MANAGER is not None:
+            return _GLOBAL_LOCK_MANAGER
+
+        engine = os.environ.get("MEMORY_LOCK_ENGINE", "local").strip().lower()
+        if engine == "redis":
+            url = os.environ.get("MEMORY_REDIS_URL", "redis://localhost:6379/0")
+            _GLOBAL_LOCK_MANAGER = RedisLockManager(url)
+        elif engine == "postgres":
+            dsn = os.environ.get("MEMORY_POSTGRES_URL", "host=localhost dbname=postgres")
+            _GLOBAL_LOCK_MANAGER = PostgresLockManager(dsn)
+        else:
+            # Default: local file-descriptor lock (fcntl.flock).
+            # SQLiteLockManager is deprecated because it opens SQLite connections
+            # to the very DB it coordinates, creating a circular dependency.
+            from infra.infrastructure import resolve_active_memory_dir
+            db_path = resolve_active_memory_dir() / "memory.db"
+            _GLOBAL_LOCK_MANAGER = FlockLockManager(db_path)
+
         return _GLOBAL_LOCK_MANAGER
-
-    engine = os.environ.get("MEMORY_LOCK_ENGINE", "local").strip().lower()
-    if engine == "redis":
-        url = os.environ.get("MEMORY_REDIS_URL", "redis://localhost:6379/0")
-        _GLOBAL_LOCK_MANAGER = RedisLockManager(url)
-    elif engine == "postgres":
-        dsn = os.environ.get("MEMORY_POSTGRES_URL", "host=localhost dbname=postgres")
-        _GLOBAL_LOCK_MANAGER = PostgresLockManager(dsn)
-    else:
-        # Default: local file-descriptor lock (fcntl.flock).
-        # SQLiteLockManager is deprecated because it opens SQLite connections
-        # to the very DB it coordinates, creating a circular dependency.
-        from infra.infrastructure import resolve_active_memory_dir
-        db_path = resolve_active_memory_dir() / "memory.db"
-        _GLOBAL_LOCK_MANAGER = FlockLockManager(db_path)
-
-    return _GLOBAL_LOCK_MANAGER
 
 
 def clear_lock_manager_cache() -> None:
     """Clear the cached lock manager configuration (useful for testing)."""
     global _GLOBAL_LOCK_MANAGER
-    _GLOBAL_LOCK_MANAGER = None
+    with _GLOBAL_LOCK_MANAGER_LOCK:
+        _GLOBAL_LOCK_MANAGER = None

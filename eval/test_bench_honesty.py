@@ -207,6 +207,15 @@ def test_cache_key_invalidates_on_every_input():
         sessions=sessions, tenant_id="t1", git_sha="aaa111",
         schema_version=82, model_id="model-a", chunker_cfg="chunk-v2",
     )
+    assert compute_cache_key(
+        sessions=sessions, tenant_id="t1", git_sha="aaa111",
+        schema_version=82, model_id="model-a", chunker_cfg="chunk-v1",
+        splade_enabled=False,
+    ) != compute_cache_key(
+        sessions=sessions, tenant_id="t1", git_sha="aaa111",
+        schema_version=82, model_id="model-a", chunker_cfg="chunk-v1",
+        splade_enabled=True,
+    )
     modified = [
         BenchmarkSession(
             session_id="s1",

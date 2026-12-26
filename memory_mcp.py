@@ -21,6 +21,17 @@ import threading
 from pathlib import Path
 from typing import Any
 
+# Pure stdlib thread-pool clamps (zero heavy imports — preserves cold-start
+# budget). Must run before any model2vec/numpy/tokenizers import.
+os.environ.setdefault("RAYON_NUM_THREADS", "1")
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+os.environ.setdefault("MKL_NUM_THREADS", "1")
+os.environ.setdefault("VECLIB_MAXIMUM_THREADS", "1")
+os.environ.setdefault("NUMEXPR_NUM_THREADS", "1")
+os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
+os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
+
 # The agentic-memory project is special: scripts live at the top level of
 # ~/.config/agentic-memory/, while global memories live one level deeper at
 # ~/.config/agentic-memory/memory/.

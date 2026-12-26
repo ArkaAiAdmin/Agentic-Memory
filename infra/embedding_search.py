@@ -7,6 +7,8 @@ Run with: ~/.config/agentic-memory/venv/bin/python embedding_search.py <query>
 
 from __future__ import annotations
 
+import atexit
+import gc
 import hashlib
 import json
 import logging
@@ -102,6 +104,7 @@ __all__ = [
     "UNINDEXED_SAFETY_NET_LIMIT",
     "EmbeddingSearch",
     "get_embedding_search",
+    "unload_idle_models",
 ]
 
 # H3 fix: this venv check was producing stdout output on import, which
@@ -144,6 +147,92 @@ MOCK_MODEL_REVISION = "mock-128d"
 # If a user has truly added more than this many memories without a
 # rebuild, `rebuild_vec_index` is the right answer and runs in seconds.
 UNINDEXED_SAFETY_NET_LIMIT = 1000
+_SQL_IN_CHUNK_SIZE = 900
+_DEFAULT_BULK_EMBED_CHUNK_SIZE = 512
+_DEFAULT_INDEX_CACHE_MAX = 4
+_DEFAULT_IDLE_UNLOAD_SECONDS = 600.0
+
+
+def _chunked(seq: list, size: int = _SQL_IN_CHUNK_SIZE):
+    """Yield contiguous slices of ``seq`` with length at most ``size``."""
+    step = max(1, size)
+    for i in range(0, len(seq), step):
+        yield seq[i : i + step]
+
+
+def _resolve_bulk_embed_chunk_size() -> int:
+    """Resolve bulk embedding rebuild chunk size (default 512) to bound peak RAM."""
+    raw = os.environ.get("MEMORY_EMBED_REBUILD_CHUNK_SIZE", "").strip()
+    if raw:
+        try:
+            return max(1, int(raw))
+        except ValueError:
+            logger.warning(
+                "Invalid MEMORY_EMBED_REBUILD_CHUNK_SIZE=%r; using default %d",
+                raw,
+                _DEFAULT_BULK_EMBED_CHUNK_SIZE,
+            )
+    return _DEFAULT_BULK_EMBED_CHUNK_SIZE
+
+
+def _resolve_index_cache_max(env_key: str, default: int = _DEFAULT_INDEX_CACHE_MAX) -> int:
+    """Resolve LRU cap for cached usearch indexes."""
+    raw = os.environ.get(env_key, "").strip()
+    if raw:
+        try:
+            return max(1, int(raw))
+        except ValueError:
+            logger.warning("Invalid %s=%r; using default %d", env_key, raw, default)
+    return max(1, default)
+
+
+def _resolve_idle_unload_seconds() -> float:
+    """Read idle model eviction TTL from env override or config.embedding.idle_unload_seconds."""
+    for env_key in (
+        "MEMORY_MODEL_IDLE_UNLOAD_SECONDS",
+        "MEMORY_LLM_EXTRACTION_IDLE_UNLOAD_SECONDS",
+    ):
+        raw = os.environ.get(env_key, "").strip()
+        if raw:
+            try:
+                return float(raw)
+            except ValueError:
+                logger.warning("Invalid %s=%r; falling back to config", env_key, raw)
+    try:
+        from infra._lazy_imports import get_config
+
+        cfg = get_config()
+        emb_cfg = getattr(cfg, "embedding", None)
+        if emb_cfg is not None and hasattr(emb_cfg, "idle_unload_seconds"):
+            return float(emb_cfg.idle_unload_seconds)
+        if hasattr(cfg, "embedding_idle_unload_seconds"):
+            return float(cfg.embedding_idle_unload_seconds)
+    except Exception:
+        pass
+    return _DEFAULT_IDLE_UNLOAD_SECONDS
+
+
+def _release_accelerator_memory() -> None:
+    """Best-effort GC + MPS/CUDA cache release without importing torch eagerly."""
+    gc.collect()
+    torch_mod = sys.modules.get("torch")
+    if torch_mod is None:
+        return
+    try:
+        mps = getattr(torch_mod, "mps", None)
+        if mps is not None and hasattr(mps, "empty_cache"):
+            backends = getattr(torch_mod, "backends", None)
+            mps_backend = getattr(backends, "mps", None) if backends is not None else None
+            if mps_backend is not None and getattr(mps_backend, "is_available", lambda: False)():
+                mps.empty_cache()
+    except Exception:
+        pass
+    try:
+        cuda = getattr(torch_mod, "cuda", None)
+        if cuda is not None and getattr(cuda, "is_available", lambda: False)():
+            cuda.empty_cache()
+    except Exception:
+        pass
 
 
 # ---------------------------------------------------------------------------
@@ -429,6 +518,9 @@ class _MockEmbeddingModel:
 # Search class
 # ---------------------------------------------------------------------------
 
+_EMBEDDING_INIT_LOCK = threading.Lock()
+
+
 class EmbeddingSearch:
     model: Any
     np: Any
@@ -444,21 +536,98 @@ class EmbeddingSearch:
         # happened) or when the persisted dim no longer matches the
         # current model. Test isolation: tests that need a clean cache
         # can call self.clear_vec_index_cache().
-        self._vec_index_cache: dict[str, tuple[Any, dict]] = {}
+        self._vec_index_cache: OrderedDict[str, tuple[Any, dict]] = OrderedDict()
+        self._vec_index_cache_max = _resolve_index_cache_max("MEMORY_VEC_INDEX_CACHE_MAX")
+        self._index_cache_lock = threading.RLock()
         # Query embedding cache (LRU 128) — opt-in via MEMORY_QUERY_CACHE=1
         # Maps query_text -> embedding_vector (numpy array).
         self._query_cache: OrderedDict = OrderedDict()
         from infra._lazy_imports import get_config
         self._QUERY_CACHE_MAX = get_config().query_cache_max
         self._QUERY_CACHE_ENABLED = get_config().query_cache
-        self._chunk_index_cache: dict = {}
+        self._chunk_index_cache: OrderedDict[str, tuple[Any, dict]] = OrderedDict()
+        self._chunk_index_cache_max = _resolve_index_cache_max("MEMORY_CHUNK_INDEX_CACHE_MAX")
         self._CHUNK_SEARCH_ENABLED = os.environ.get("MEMORY_CHUNK_SEARCH", "1") not in ("0", "false", "no")
         # Lazy model load: load on first use instead of background thread
         # Background thread was hanging; synchronous first-use is more reliable.
         self._model_loaded = False
         self._model_load_failed = False
         self._model_load_attempts = 0
+        self._last_used_at: float = 0.0
+        self._in_flight: int = 0
         self._load_lock = threading.Lock()
+
+    def _get_load_lock(self) -> threading.Lock:
+        lock = getattr(self, "_load_lock", None)
+        if lock is None:
+            with _EMBEDDING_INIT_LOCK:
+                lock = getattr(self, "_load_lock", None)
+                if lock is None:
+                    lock = threading.Lock()
+                    self._load_lock = lock
+        return lock
+
+    def _touch_last_used(self) -> None:
+        self._last_used_at = time.monotonic()
+
+    def _unload_model_locked(self) -> bool:
+        if self.model is None and not getattr(self, "_model_loaded", False):
+            return False
+        self.model = None
+        self._model_loaded = False
+        self._model_load_failed = False
+        self._model_load_attempts = 0
+        self._last_used_at = 0.0
+        return True
+
+    def _acquire_model_snapshot(self) -> tuple[Any, Any]:
+        """Atomically snapshot ``(model, np)`` and mark the model in-flight."""
+        with self._get_load_lock():
+            model = self.model
+            np_mod = getattr(self, "np", None)
+            if model is None or np_mod is None:
+                return None, None
+            self._in_flight = getattr(self, "_in_flight", 0) + 1
+            self._last_used_at = time.monotonic()
+            return model, np_mod
+
+    def _release_model_snapshot(self) -> None:
+        with self._get_load_lock():
+            self._in_flight = max(0, getattr(self, "_in_flight", 0) - 1)
+            self._last_used_at = time.monotonic()
+
+    def unload_model(self) -> bool:
+        """Release the loaded embedding model and free accelerator memory."""
+        with self._get_load_lock():
+            unloaded = self._unload_model_locked()
+        if not unloaded:
+            return False
+        _release_accelerator_memory()
+        logger.info("Embedding model unloaded")
+        return True
+
+    def unload_if_idle(
+        self,
+        idle_seconds: float | None = None,
+        now: float | None = None,
+    ) -> bool:
+        """Unload the embedding model when idle for at least ``idle_seconds``."""
+        ttl = _resolve_idle_unload_seconds() if idle_seconds is None else float(idle_seconds)
+        if ttl <= 0:
+            return False
+        current = time.monotonic() if now is None else now
+        with self._get_load_lock():
+            last_used = getattr(self, "_last_used_at", 0.0)
+            if getattr(self, "_in_flight", 0) > 0 or self.model is None or last_used <= 0.0:
+                return False
+            if (current - last_used) < ttl:
+                return False
+            unloaded = self._unload_model_locked()
+        if not unloaded:
+            return False
+        _release_accelerator_memory()
+        logger.info("Embedding model unloaded")
+        return True
 
     def _ensure_model(self) -> bool:
         """Try to load the embedding model if not yet loaded.
@@ -469,12 +638,20 @@ class EmbeddingSearch:
         lazy-load attempt instead of scattered None-checks.
         """
         if self.model is not None and getattr(self, "np", None) is not None:
+            self._touch_last_used()
             return True
-        with self._load_lock:
-            if self._model_loaded or self._model_load_failed:
-                return self.model is not None and getattr(self, "np", None) is not None
+        with self._get_load_lock():
+            if getattr(self, "_model_loaded", False) or getattr(self, "_model_load_failed", False):
+                ok = self.model is not None and getattr(self, "np", None) is not None
+                if ok:
+                    self._touch_last_used()
+                return ok
             self._load_model()
-        return self.model is not None and getattr(self, "np", None) is not None
+            if self.model is not None and getattr(self, "np", None) is not None:
+                self._touch_last_used()
+                _start_idle_model_sweeper_if_needed()
+                return True
+        return False
 
     @staticmethod
     def _cache_key(query: str, category: str, tags: Optional[list], source_file: str) -> tuple:
@@ -907,15 +1084,20 @@ class EmbeddingSearch:
         """Batch-index a list of (memory_id, content) tuples.
 
         Returns the number of rows actually written (skips model2vec-
-        unavailable case and DB write failures). Best-effort.
+        unavailable case and DB write failures). Best-effort and atomic via
+        a SQLite SAVEPOINT across all chunks.
         """
         if not items:
             return 0
         if not self._ensure_model():
             return 0
-        if not _can_write_model_embeddings(db, self.model):
+        model, np_mod = self._acquire_model_snapshot()
+        if model is None or np_mod is None:
             return 0
+        sp_name: str | None = None
         try:
+            if not _can_write_model_embeddings(db, model):
+                return 0
             import sys
 
             _self = sys.modules[__name__]
@@ -944,85 +1126,118 @@ class EmbeddingSearch:
                     )
                     pass
 
-            texts = []
-            for mid, content in items:
-                if _self._CONTEXTUAL_ENABLED and mid in meta_map:
-                    tags_json, source_file = meta_map[mid]
-                    tags = _parse_tags(tags_json) if tags_json else []
-                    category = mid.split("/")[0] if "/" in mid else ""
-                    texts.append(
-                        _embed_text_with_context(content, category, tags, source_file)
-                    )
-                else:
-                    texts.append(_cache_text(content))
-
-            chashes = [_content_hash(t) for t in texts]
+            texts_all_count = len(items)
+            outer_chunk_size = _resolve_bulk_embed_chunk_size()
             batch_size = int(os.environ.get("MEMORY_EMBED_BATCH_SIZE", "128"))
-            try:
-                vecs = self.model.encode(texts, batch_size=batch_size, show_progress_bar=len(texts) > 50)
-            except TypeError:
-                vecs = self.model.encode(texts)
             model_rev = self._effective_model_revision()
             has_tenant_col = _table_has_column(db, "memory_embeddings", "tenant_id")
+            explicit_non_default = bool(tenant_id and tenant_id != "default")
+            fallback_tenant = (
+                tenant_id if explicit_non_default else _resolve_tenant_id(db, tenant_id)
+            )
             now = time.time()
-            if has_tenant_col:
-                explicit_non_default = bool(tenant_id and tenant_id != "default")
-                fallback_tenant = tenant_id if explicit_non_default else _resolve_tenant_id(db, tenant_id)
-                row_tenants: dict[str, str] = {}
-                if not explicit_non_default:
-                    mids = [mid for mid, _ in items]
-                    for i in range(0, len(mids), 900):
-                        chunk = mids[i : i + 900]
-                        ph = ",".join("?" for _ in chunk)
-                        try:
-                            for mid, m_tid in db.execute(
-                                f"SELECT id, tenant_id FROM memories WHERE id IN ({ph})",
-                                chunk,
-                            ).fetchall():
-                                if m_tid:
-                                    row_tenants[mid] = m_tid
-                        except sqlite3.OperationalError:
-                            break
-                rows = [
-                    (
-                        mid,
-                        ch,
-                        (vec_arr := self.np.asarray(vec, dtype=self.np.float32)).tobytes(),
-                        model_rev,
-                        int(vec_arr.size),
-                        now,
-                        tenant_id if explicit_non_default else (row_tenants.get(mid) or fallback_tenant),
+            total_written = 0
+
+            sp_candidate = f"_emb_batch_{id(items) & 0xFFFFFFFF:x}"
+            try:
+                db.execute(f"SAVEPOINT {sp_candidate}")
+                sp_name = sp_candidate
+            except Exception:
+                sp_name = None
+
+            for chunk_items in _chunked(items, outer_chunk_size):
+                self._touch_last_used()
+                texts = []
+                for mid, content in chunk_items:
+                    if _self._CONTEXTUAL_ENABLED and mid in meta_map:
+                        tags_json, source_file = meta_map[mid]
+                        tags = _parse_tags(tags_json) if tags_json else []
+                        category = mid.split("/")[0] if "/" in mid else ""
+                        texts.append(
+                            _embed_text_with_context(content, category, tags, source_file)
+                        )
+                    else:
+                        texts.append(_cache_text(content))
+
+                chashes = [_content_hash(t) for t in texts]
+                try:
+                    vecs = model.encode(
+                        texts,
+                        batch_size=min(batch_size, len(texts)),
+                        show_progress_bar=texts_all_count > 50,
                     )
-                    for (mid, _content), ch, vec in zip(items, chashes, vecs)
-                ]
-                db.executemany(
-                    "INSERT OR REPLACE INTO memory_embeddings "
-                    "(memory_id, content_hash, embedding, model_revision, dim, updated_at, tenant_id) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    rows,
-                )
-            else:
-                rows = [
-                    (
-                        mid,
-                        ch,
-                        (vec_arr := self.np.asarray(vec, dtype=self.np.float32)).tobytes(),
-                        model_rev,
-                        int(vec_arr.size),
-                        now,
+                except TypeError:
+                    vecs = model.encode(texts)
+
+                rows: list[tuple[Any, ...]]
+                if has_tenant_col:
+                    row_tenants: dict[str, str] = {}
+                    if not explicit_non_default:
+                        mids = [mid for mid, _ in chunk_items]
+                        for id_chunk in _chunked(mids, _SQL_IN_CHUNK_SIZE):
+                            ph = ",".join("?" for _ in id_chunk)
+                            try:
+                                for mid, m_tid in db.execute(
+                                    f"SELECT id, tenant_id FROM memories WHERE id IN ({ph})",
+                                    id_chunk,
+                                ).fetchall():
+                                    if m_tid:
+                                        row_tenants[mid] = m_tid
+                            except sqlite3.OperationalError:
+                                break
+                    rows = [
+                        (
+                            mid,
+                            ch,
+                            (vec_arr := np_mod.asarray(vec, dtype=np_mod.float32)).tobytes(),
+                            model_rev,
+                            int(vec_arr.size),
+                            now,
+                            tenant_id if explicit_non_default else (row_tenants.get(mid) or fallback_tenant),
+                        )
+                        for (mid, _content), ch, vec in zip(chunk_items, chashes, vecs)
+                    ]
+                    db.executemany(
+                        "INSERT OR REPLACE INTO memory_embeddings "
+                        "(memory_id, content_hash, embedding, model_revision, dim, updated_at, tenant_id) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        rows,
                     )
-                    for (mid, _content), ch, vec in zip(items, chashes, vecs)
-                ]
-                db.executemany(
-                    "INSERT OR REPLACE INTO memory_embeddings "
-                    "(memory_id, content_hash, embedding, model_revision, dim, updated_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?)",
-                    rows,
-                )
-            return len(rows)
+                else:
+                    rows = [
+                        (
+                            mid,
+                            ch,
+                            (vec_arr := np_mod.asarray(vec, dtype=np_mod.float32)).tobytes(),
+                            model_rev,
+                            int(vec_arr.size),
+                            now,
+                        )
+                        for (mid, _content), ch, vec in zip(chunk_items, chashes, vecs)
+                    ]
+                    db.executemany(
+                        "INSERT OR REPLACE INTO memory_embeddings "
+                        "(memory_id, content_hash, embedding, model_revision, dim, updated_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?)",
+                        rows,
+                    )
+                total_written += len(rows)
+
+            if sp_name is not None:
+                db.execute(f"RELEASE SAVEPOINT {sp_name}")
+                sp_name = None
+            return total_written
         except Exception as e:
+            if sp_name is not None:
+                try:
+                    db.execute(f"ROLLBACK TO SAVEPOINT {sp_name}")
+                    db.execute(f"RELEASE SAVEPOINT {sp_name}")
+                except Exception:
+                    pass
             logger.warning("index_embeddings_batch failed: %s", e)
             return 0
+        finally:
+            self._release_model_snapshot()
 
     # ------------------------------------------------------------------
     # Cache-aware search
@@ -1034,7 +1249,28 @@ class EmbeddingSearch:
         Test helper. Production code does not need this — the cache
         self-invalidates when the singleton row's built_at changes.
         """
-        self._vec_index_cache.clear()
+        with self._index_cache_lock:
+            self._vec_index_cache.clear()
+
+    def clear_chunk_index_cache(self) -> None:
+        """Drop the in-process chunk usearch index cache."""
+        with self._index_cache_lock:
+            self._chunk_index_cache.clear()
+
+    def _index_cache_get(self, cache: OrderedDict, key: str) -> tuple[Any, dict] | None:
+        with self._index_cache_lock:
+            entry = cache.get(key)
+            if entry is not None:
+                cache.move_to_end(key)
+            return entry
+
+    def _index_cache_put(self, cache: OrderedDict, key: str, value: tuple[Any, dict], max_entries: int) -> None:
+        cap = max(1, int(max_entries))
+        with self._index_cache_lock:
+            cache[key] = value
+            cache.move_to_end(key)
+            while len(cache) > cap:
+                cache.popitem(last=False)
 
     # ------------------------------------------------------------------
     # Vector index (usearch) integration — Sprint 4 / P2 #8
@@ -1121,7 +1357,7 @@ class EmbeddingSearch:
         if not current_model_id:
             current_model_id = MODEL_ID
 
-        cached = self._vec_index_cache.get(cache_key)
+        cached = self._index_cache_get(self._vec_index_cache, cache_key)
         if (
             cached is not None
             and cached[1]["built_at"] == built_at
@@ -1147,22 +1383,25 @@ class EmbeddingSearch:
         if self.model is not None and dim != int(self.model.dim):
             return None, None
 
-        # Load the BLOB.
+        # Load the BLOB via immutable content-addressed mmap sidecar when possible.
         try:
             blob = db.execute(
                 "SELECT index_blob FROM memory_vec_idx WHERE id=1"
             ).fetchone()[0]
-            from usearch.index import Index as USearchIndex
+            from infra.vector_store import _sidecar_dir_for_db, load_usearch_index_with_mmap
 
-            idx = USearchIndex(
+            idx = load_usearch_index_with_mmap(
+                blob,
                 ndim=dim,
                 metric=metric,
                 dtype=qdtype,
                 connectivity=connectivity,
                 expansion_add=exp_add,
                 expansion_search=exp_s,
+                sidecar_dir=_sidecar_dir_for_db(db_path),
+                prefix="vec",
+                db_path=db_path,
             )
-            idx.load(blob)
         except Exception as e:
             # Corrupt BLOB, dimension mismatch with what's actually
             # in the bytes, missing usearch, whatever. Caller falls
@@ -1171,7 +1410,7 @@ class EmbeddingSearch:
             logger.warning("usearch index load failed for %s: %s", db_path, e)
             return None, None
 
-        self._vec_index_cache[cache_key] = (idx, meta)
+        self._index_cache_put(self._vec_index_cache, cache_key, (idx, meta), self._vec_index_cache_max)
         return idx, meta
 
     def _search_via_index(
@@ -1220,27 +1459,27 @@ class EmbeddingSearch:
         query_vec = self._embed_query(query, category=category, tags=tags, source_file=source_file)
 
         try:
-            matches = idx.search(query_vec, ann_k)
+            matches = idx.search(query_vec, ann_k, threads=1)
         except Exception as e:
             logger.warning("usearch search failed: %s", e)
             return None
 
         candidate_keys = [int(k) for k in matches.keys.tolist()]
 
-        # Pull key -> memory_id for the ANN candidates. Unindexed
-        # memories (added since the last rebuild) are handled below.
+        # Pull key -> memory_id for the ANN candidates (chunked <=900 params).
         key_to_mid: dict = {}
         if candidate_keys:
-            placeholders = ",".join("?" for _ in candidate_keys)
             try:
-                rows = db.execute(
-                    f"SELECT key, memory_id FROM memory_vec_keys "
-                    f"WHERE key IN ({placeholders})",
-                    candidate_keys,
-                ).fetchall()
+                for key_chunk in _chunked(candidate_keys, _SQL_IN_CHUNK_SIZE):
+                    placeholders = ",".join("?" for _ in key_chunk)
+                    for k, mid in db.execute(
+                        f"SELECT key, memory_id FROM memory_vec_keys "
+                        f"WHERE key IN ({placeholders})",
+                        key_chunk,
+                    ).fetchall():
+                        key_to_mid[int(k)] = mid
             except sqlite3.OperationalError:
-                rows = []
-            key_to_mid = {int(k): mid for k, mid in rows}
+                pass
 
         # Surface unindexed memories too. After a `memory_save` that
         # hasn't been followed by a rebuild, the new row exists in
@@ -1279,8 +1518,8 @@ class EmbeddingSearch:
         if not candidate_mids:
             return []
 
-        # Fetch memory rows for the candidate set with explicit tenant filter.
-        placeholders = ",".join("?" for _ in candidate_mids)
+        # Fetch memory rows for the candidate set with explicit tenant filter
+        # (chunked <=900 params to stay below SQLite SQLITE_MAX_VARIABLE_NUMBER).
         tenant_filter, fetch_tparams = _tenant_where_clause(
             "", effective_tenant, include_global
         )
@@ -1291,29 +1530,33 @@ class EmbeddingSearch:
             if has_mem_tenant
             else "SELECT id, content, source_file, tags FROM memories "
         )
+        mem_by_id: dict = {}
         try:
-            mem_rows = db.execute(
-                f"{mem_select}"
-                f"WHERE id IN ({placeholders}) AND deleted_at IS NULL{tenant_filter}",
-                (*candidate_mids, *fetch_tparams),
-            ).fetchall()
+            for mid_chunk in _chunked(candidate_mids, _SQL_IN_CHUNK_SIZE):
+                placeholders = ",".join("?" for _ in mid_chunk)
+                for row in db.execute(
+                    f"{mem_select}"
+                    f"WHERE id IN ({placeholders}) AND deleted_at IS NULL{tenant_filter}",
+                    (*mid_chunk, *fetch_tparams),
+                ).fetchall():
+                    mem_by_id[row[0]] = row
         except sqlite3.OperationalError:
             return []
-        mem_by_id = {r[0]: r for r in mem_rows}
         if not mem_by_id:
             return []
 
-        # Fetch FP32 cache rows strictly for tenant-authorized candidates.
+        # Fetch FP32 cache rows strictly for tenant-authorized candidates (chunked <=900).
         cached: dict = {}
         allowed_mids = list(mem_by_id.keys())
-        emb_placeholders = ",".join("?" for _ in allowed_mids)
         try:
-            for mid, chash, emb_blob, rev in db.execute(
-                f"SELECT memory_id, content_hash, embedding, model_revision "
-                f"FROM memory_embeddings WHERE memory_id IN ({emb_placeholders})",
-                allowed_mids,
-            ).fetchall():
-                cached[mid] = (chash, emb_blob, rev)
+            for emb_chunk in _chunked(allowed_mids, _SQL_IN_CHUNK_SIZE):
+                emb_placeholders = ",".join("?" for _ in emb_chunk)
+                for mid, chash, emb_blob, rev in db.execute(
+                    f"SELECT memory_id, content_hash, embedding, model_revision "
+                    f"FROM memory_embeddings WHERE memory_id IN ({emb_placeholders})",
+                    emb_chunk,
+                ).fetchall():
+                    cached[mid] = (chash, emb_blob, rev)
         except sqlite3.OperationalError:
             # memory_embeddings table missing — rerank will re-encode
             # everything. Slower, but correct.
@@ -1343,9 +1586,6 @@ class EmbeddingSearch:
             row = mem_by_id.get(mid)
             if row is None:
                 continue
-            content = row[1]
-            text = _cache_text(content)
-            chash = _content_hash(text)
             entry = cached.get(mid)
             vec = None
             if entry is not None:
@@ -1355,9 +1595,12 @@ class EmbeddingSearch:
                         vec = v
                 except Exception:
                     vec = None
+            chash = None
             if vec is None:
-                # If unindexed or small count, queue for batch re-encode
+                # Lazy NFKC + SHA-256 only on ANN / embedding-cache misses.
                 if len(text_to_encode) < 10:
+                    text = _cache_text(row[1])
+                    chash = _content_hash(text)
                     text_to_encode.append(text)
                     text_to_indices.append(len(items))
             items.append((mid, row, vec, chash))
@@ -1522,13 +1765,27 @@ class EmbeddingSearch:
             vectors.append(None)
 
         if miss_texts:
+            snap_model, _snap_np = self._acquire_model_snapshot()
+            if snap_model is None:
+                return "Embedding model not loaded."
             try:
-                encoded_batch = self.model.encode(miss_texts, batch_size=128)
-            except TypeError:
-                encoded_batch = self.model.encode(miss_texts)
-            for pos, (mid, chash, row_tenant), vec in zip(miss_positions, miss_meta, encoded_batch):
-                vectors[pos] = vec
-                to_save.append((mid, chash, vec, model_dim, row_tenant))
+                embed_chunk_size = _resolve_bulk_embed_chunk_size()
+                for start in range(0, len(miss_texts), embed_chunk_size):
+                    self._touch_last_used()
+                    sub_texts = miss_texts[start : start + embed_chunk_size]
+                    sub_positions = miss_positions[start : start + embed_chunk_size]
+                    sub_meta = miss_meta[start : start + embed_chunk_size]
+                    try:
+                        encoded_batch = snap_model.encode(
+                            sub_texts, batch_size=min(128, len(sub_texts))
+                        )
+                    except TypeError:
+                        encoded_batch = snap_model.encode(sub_texts)
+                    for pos, (mid, chash, row_tenant), vec in zip(sub_positions, sub_meta, encoded_batch):
+                        vectors[pos] = vec
+                        to_save.append((mid, chash, vec, model_dim, row_tenant))
+            finally:
+                self._release_model_snapshot()
 
         # Single matrix-multiply. We handle the n=1 case explicitly
         # because np.stack of one vector gives shape (1, dim), and the
@@ -1643,7 +1900,7 @@ class EmbeddingSearch:
             if idx is not None and meta is not None and meta.get("n_vectors", 0) > 0:
                 try:
                     ann_k = min(200, meta["n_vectors"])
-                    matches = idx.search(query_vec, ann_k)
+                    matches = idx.search(query_vec, ann_k, threads=1)
                     candidate_keys = [int(k) for k in matches.keys.tolist()]
                 except Exception:
                     logger.warning("Failed to search vec index")
@@ -1919,36 +2176,68 @@ class EmbeddingSearch:
             return 0
         if not self._ensure_model():
             return 0
-        if not _can_write_model_embeddings(db, self.model):
+        model, _np_mod = self._acquire_model_snapshot()
+        if model is None:
             return 0
+        sp_name: str | None = None
         try:
-            texts = [_chunk_cache_text(c["content"]) for c in chunks]
-            chashes = [_chunk_content_hash(t) for t in texts]
-            vecs = self.model.encode(texts)
+            if not _can_write_model_embeddings(db, model):
+                return 0
+            outer_chunk_size = _resolve_bulk_embed_chunk_size()
             now = time.time()
             model_rev = self._effective_model_revision()
-            rows = [
-                (
-                    c.get("chunk_id"),
-                    c["parent_id"],
-                    ch,
-                    vec.tobytes(),
-                    model_rev,
-                    int(self.model.dim),
-                    now,
+            model_dim = int(model.dim)
+            total_written = 0
+            sp_candidate = f"_chunk_emb_batch_{id(chunks) & 0xFFFFFFFF:x}"
+            try:
+                db.execute(f"SAVEPOINT {sp_candidate}")
+                sp_name = sp_candidate
+            except Exception:
+                sp_name = None
+            for chunk_batch in _chunked(chunks, outer_chunk_size):
+                self._touch_last_used()
+                texts = [_chunk_cache_text(c["content"]) for c in chunk_batch]
+                chashes = [_chunk_content_hash(t) for t in texts]
+                try:
+                    vecs = model.encode(
+                        texts, batch_size=min(128, len(texts))
+                    )
+                except TypeError:
+                    vecs = model.encode(texts)
+                rows = [
+                    (
+                        c.get("chunk_id"),
+                        c["parent_id"],
+                        ch,
+                        vec.tobytes(),
+                        model_rev,
+                        model_dim,
+                        now,
+                    )
+                    for c, ch, vec in zip(chunk_batch, chashes, vecs)
+                ]
+                db.executemany(
+                    "INSERT OR REPLACE INTO memory_chunk_embeddings "
+                    "(chunk_id, parent_id, content_hash, embedding, model_revision, dim, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    rows,
                 )
-                for c, ch, vec in zip(chunks, chashes, vecs)
-            ]
-            db.executemany(
-                "INSERT OR REPLACE INTO memory_chunk_embeddings "
-                "(chunk_id, parent_id, content_hash, embedding, model_revision, dim, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                rows,
-            )
-            return len(rows)
+                total_written += len(rows)
+            if sp_name is not None:
+                db.execute(f"RELEASE SAVEPOINT {sp_name}")
+                sp_name = None
+            return total_written
         except Exception as e:
+            if sp_name is not None:
+                try:
+                    db.execute(f"ROLLBACK TO SAVEPOINT {sp_name}")
+                    db.execute(f"RELEASE SAVEPOINT {sp_name}")
+                except Exception:
+                    pass
             logger.warning("index_chunk_embeddings_batch failed: %s", e)
             return 0
+        finally:
+            self._release_model_snapshot()
 
     def _load_chunk_vec_index(self, db_path, db) -> tuple[Any, dict | None] | tuple[None, None]:
         cache_key = str(db_path)
@@ -1969,23 +2258,31 @@ class EmbeddingSearch:
             "expansion_add": exp_add, "expansion_search": exp_s,
             "built_at": built_at, "blob_len": blob_len,
         }
-        cached = self._chunk_index_cache.get(cache_key)
+        cached = self._index_cache_get(self._chunk_index_cache, cache_key)
         if cached is not None and cached[1]["built_at"] == built_at and cached[1]["blob_len"] == blob_len:
             return cast(tuple[Any, dict[Any, Any] | None], cached)
         if self.model is not None and dim != int(self.model.dim):
             return None, None
         try:
             blob = db.execute("SELECT index_blob FROM memory_chunk_vec_idx WHERE id=1").fetchone()[0]
-            from usearch.index import Index as USearchIndex
-            idx = USearchIndex(
-                ndim=dim, metric=metric, dtype=qdtype,
-                connectivity=connectivity, expansion_add=exp_add, expansion_search=exp_s,
+            from infra.vector_store import _sidecar_dir_for_db, load_usearch_index_with_mmap
+
+            idx = load_usearch_index_with_mmap(
+                blob,
+                ndim=dim,
+                metric=metric,
+                dtype=qdtype,
+                connectivity=connectivity,
+                expansion_add=exp_add,
+                expansion_search=exp_s,
+                sidecar_dir=_sidecar_dir_for_db(db_path),
+                prefix="chunk",
+                db_path=db_path,
             )
-            idx.load(blob)
         except Exception as e:
             logger.warning("chunk usearch index load failed for %s: %s", db_path, e)
             return None, None
-        self._chunk_index_cache[cache_key] = (idx, meta)
+        self._index_cache_put(self._chunk_index_cache, cache_key, (idx, meta), self._chunk_index_cache_max)
         return idx, meta
 
     def _search_chunks_via_index(
@@ -2015,7 +2312,7 @@ class EmbeddingSearch:
         if query_vec is None:
             return None
         try:
-            matches = idx.search(query_vec, ann_k)
+            matches = idx.search(query_vec, ann_k, threads=1)
         except Exception as e:
             logger.warning("chunk usearch search failed: %s", e)
             return None
@@ -2240,6 +2537,108 @@ def _chunk_content_hash(text: str) -> str:
 # hot path (a single None-check on subsequent calls).
 _es_singleton: Optional[EmbeddingSearch] = None
 _es_singleton_lock = threading.Lock()
+_idle_sweeper_started = False
+_idle_sweeper_lock = threading.Lock()
+_idle_sweeper_stop = threading.Event()
+_idle_sweeper_atexit_registered = False
+
+
+def _stop_idle_model_sweeper() -> None:
+    """Signal the idle model sweeper daemon thread to exit cleanly."""
+    _idle_sweeper_stop.set()
+
+
+def unload_idle_models(
+    idle_seconds: float | None = None,
+    now: float | None = None,
+) -> dict[str, bool | int]:
+    """Evict idle cached ML models across all already-imported loader modules.
+
+    Never imports heavy ML modules just to check them; inspects ``sys.modules``
+    only. Passing explicit ``idle_seconds`` and ``now`` makes eviction
+    deterministically testable without sleeping.
+    """
+    ttl = _resolve_idle_unload_seconds() if idle_seconds is None else float(idle_seconds)
+    current = time.monotonic() if now is None else now
+    results: dict[str, bool | int] = {
+        "embedding": False,
+        "reranker": False,
+        "ce_chunk": False,
+        "splade": False,
+        "colbert": False,
+        "spacy": False,
+        "onnx_sessions": 0,
+    }
+    if ttl <= 0:
+        return results
+
+    with _es_singleton_lock:
+        es = _es_singleton
+    if es is not None:
+        results["embedding"] = es.unload_if_idle(idle_seconds=ttl, now=current)
+
+    for key, mod_name, fn_name in (
+        ("reranker", "infra.reranker", "unload_idle_reranker"),
+        ("ce_chunk", "search.rerankers", "unload_idle_ce_chunk_model"),
+        ("splade", "infra.splade_encoder", "unload_idle_splade_model"),
+        ("colbert", "infra.colbert_encoder", "unload_idle_colbert_model"),
+        ("spacy", "knowledge_graph.ner_spacy", "unload_idle_spacy_model"),
+        ("onnx_sessions", "skill_extractor", "unload_idle_onnx_sessions"),
+    ):
+        mod = sys.modules.get(mod_name)
+        if mod is None:
+            continue
+        fn = getattr(mod, fn_name, None)
+        if fn is None:
+            continue
+        try:
+            results[key] = fn(idle_seconds=ttl, now=current)
+        except Exception as exc:
+            logger.debug("unload_idle_models(%s) failed: %s", key, exc)
+
+    return results
+
+
+def _start_idle_model_sweeper_if_needed() -> None:
+    """Start a lightweight daemon thread to evict idle models periodically.
+
+    Disabled under pytest or when ``MEMORY_DISABLE_IDLE_SWEEPER`` is truthy
+    so tests stay deterministic and thread-free. Uses a ``threading.Event``
+    signaled via ``atexit`` so shutdown exits promptly without sleeping.
+    """
+    global _idle_sweeper_started, _idle_sweeper_atexit_registered
+    if (
+        "pytest" in sys.modules
+        or "PYTEST_CURRENT_TEST" in os.environ
+        or os.environ.get("MEMORY_DISABLE_IDLE_SWEEPER", "").strip().lower()
+        in ("1", "true", "yes", "on")
+    ):
+        return
+    ttl = _resolve_idle_unload_seconds()
+    if ttl <= 0:
+        return
+    with _idle_sweeper_lock:
+        if _idle_sweeper_started:
+            return
+        _idle_sweeper_stop.clear()
+        _idle_sweeper_started = True
+        if not _idle_sweeper_atexit_registered:
+            atexit.register(_stop_idle_model_sweeper)
+            _idle_sweeper_atexit_registered = True
+
+    def _sweep_loop() -> None:
+        cur_ttl = _resolve_idle_unload_seconds()
+        sleep_s = 60.0 if cur_ttl <= 0 else max(10.0, min(60.0, cur_ttl / 4.0))
+        while not _idle_sweeper_stop.wait(timeout=sleep_s):
+            try:
+                unload_idle_models()
+            except Exception as exc:
+                logger.debug("idle model sweeper error: %s", exc)
+            cur_ttl = _resolve_idle_unload_seconds()
+            sleep_s = 60.0 if cur_ttl <= 0 else max(10.0, min(60.0, cur_ttl / 4.0))
+
+    t = threading.Thread(target=_sweep_loop, name="model-idle-eviction", daemon=True)
+    t.start()
 
 
 def get_embedding_search() -> EmbeddingSearch:

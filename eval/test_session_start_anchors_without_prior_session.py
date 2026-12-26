@@ -8,16 +8,14 @@ from pathlib import Path
 from unittest.mock import patch
 
 from mcp_surface.mcp_search import memory_session_start
-from infra.db import open_db
-from infra.db_migrations import run_schema_setup
+from eval._fixtures import bootstrap_temp_db
 
 
 class TestSessionStartAnchoring(unittest.TestCase):
     def setUp(self):
         self.tmpdir = tempfile.mkdtemp()
         self.db_path = Path(self.tmpdir) / "memory.db"
-        with open_db(self.db_path) as db:
-            run_schema_setup(db)
+        bootstrap_temp_db(self.db_path)
 
     def tearDown(self):
         import shutil

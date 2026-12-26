@@ -15,9 +15,11 @@ Counts and per-file timings are parsed from JUnit XML reports (--junit-xml).
 
 from __future__ import annotations
 
+import contextlib
 import os
 import re
 import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -44,14 +46,72 @@ try:
 except Exception:
     bootstrap_temp_db_clean = None
 
+try:
+    from eval._compute_slot import compute_slot as _compute_slot
+except ImportError:
+    _compute_slot = None
+
+_active_procs: set[subprocess.Popen[str]] = set()
+_active_procs_lock = threading.Lock()
+_shutting_down = threading.Event()
+
+
+def _terminate_proc(proc: subprocess.Popen[str], *, force: bool = False) -> None:
+    """Signal a pytest child (and its POSIX process group) without raising."""
+    if proc.poll() is not None:
+        return
+    if os.name != "nt":
+        sig = signal.SIGKILL if force else signal.SIGTERM
+        try:
+            os.killpg(proc.pid, sig)
+            return
+        except ProcessLookupError:
+            return
+        except OSError:
+            pass
+    with contextlib.suppress(OSError):
+        if force:
+            proc.kill()
+        else:
+            proc.terminate()
+
+
+def _terminate_active_procs(grace_s: float = 2.5) -> None:
+    """Set shutdown flag, signal active child groups, wait briefly, then SIGKILL survivors."""
+    _shutting_down.set()
+    with _active_procs_lock:
+        procs = list(_active_procs)
+    for proc in procs:
+        _terminate_proc(proc, force=False)
+    if grace_s > 0 and procs:
+        deadline = time.monotonic() + grace_s
+        while time.monotonic() < deadline:
+            if all(p.poll() is not None for p in procs):
+                return
+            time.sleep(0.05)
+    survivors = [p for p in procs if p.poll() is None]
+    for proc in survivors:
+        _terminate_proc(proc, force=True)
+    if survivors:
+        kill_deadline = time.monotonic() + 0.5
+        while time.monotonic() < kill_deadline:
+            if all(p.poll() is not None for p in survivors):
+                return
+            time.sleep(0.05)
+
 _ISOLATE_PATTERN = re.compile(
     r"pytest\.mark\.isolate_native|os\.kill\(\s*os\.getpid\(\)|signal\.SIGSEGV|signal\.SIGABRT"
 )
 _TIMING_LINE_RE = re.compile(r"^\s*([0-9]+\.[0-9]+)s\s*\|\s*(\S+)\s*\|")
 
-_SHARD_TIMEOUT_S = 75
+_SHARD_TIMEOUT_S = 150
 _ISOLATED_TIMEOUT_S = 180
 _SUITE_DEADLINE_S = 600
+
+
+def _resolve_shard_timeout(shard_size: int) -> int:
+    """Scale shard timeout proportionally with file count (150s floor)."""
+    return max(_SHARD_TIMEOUT_S, shard_size * 4)
 _HEAVY_ISOLATED_FILES = frozenset({
     "test_multiwriter_reconciler_fleet.py",
     "test_write_contention_no_spin.py",
@@ -105,6 +165,70 @@ def _get_template_db() -> Path:
         return tpl
 
 
+_LOW_CONTENTION_ENV_VARS = (
+    "T3CODE_THREAD_ID",
+    "T3_ACP_MCP_ENDPOINT",
+    "ANTIGRAVITY_APP_DATA_DIR",
+    "T3_AGENT",
+)
+
+
+def _detect_perf_cores() -> int | None:
+    """Return Apple Silicon performance-core count on macOS, else None."""
+    if sys.platform != "darwin":
+        return None
+    try:
+        out = subprocess.check_output(
+            ["sysctl", "-n", "hw.perflevel0.physicalcpu"],
+            text=True,
+            timeout=2,
+            stderr=subprocess.DEVNULL,
+        )
+        n = int(out.strip())
+        return n if n > 0 else None
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+def _resolve_default_workers(env: dict[str, str] | None = None) -> int:
+    """Right-size default shard workers for P-cores and low-contention envs."""
+    environ = os.environ if env is None else env
+    perf_cores = _detect_perf_cores()
+    base = perf_cores if perf_cores is not None else (os.cpu_count() or 6)
+    workers = min(max(base, 4), 6)
+    if any(environ.get(name) for name in _LOW_CONTENTION_ENV_VARS):
+        workers = min(workers, 4)
+    return workers
+
+
+def _resolve_num_shards(
+    shardable_count: int, max_workers: int, has_prior_timings: bool
+) -> int:
+    """Compute shard count: 2x workers with warm timings, 3x when cold."""
+    if shardable_count <= 0:
+        return 0
+    multiplier = 2 if has_prior_timings else 3
+    return min(shardable_count, max(1, max_workers) * multiplier)
+
+
+def _resolve_include_slow(argv: list[str], env: dict[str, str] | None = None) -> bool:
+    """Resolve whether slow-marked tests should run (CLI flags override env)."""
+    environ = os.environ if env is None else env
+    for idx, arg in enumerate(argv):
+        if arg == "--fast" or arg == "-m=not slow":
+            return False
+        if arg == "-m" and idx + 1 < len(argv) and argv[idx + 1].strip() == "not slow":
+            return False
+    if "--include-slow" in argv:
+        return True
+    if environ.get("INCLUDE_SLOW") == "0" or environ.get("MEMORY_TEST_INCLUDE_SLOW") == "0":
+        return False
+    return (
+        environ.get("INCLUDE_SLOW") == "1"
+        or environ.get("MEMORY_TEST_INCLUDE_SLOW") == "1"
+    )
+
+
 def _build_base_env() -> dict[str, str]:
     base = os.environ.copy()
     base["KMP_DUPLICATE_LIB_OK"] = "TRUE"
@@ -118,6 +242,8 @@ def _build_base_env() -> dict[str, str]:
     base["RAYON_NUM_THREADS"] = "1"
     base["OBJC_DISABLE_INITIALIZE_FORK_SAFETY"] = "YES"
     base["HF_HUB_OFFLINE"] = "1"
+    base.setdefault("MEMORY_SQLITE_CACHE_SIZE", "-2000")
+    base.setdefault("MEMORY_SQLITE_MMAP_SIZE", "0")
     # Keep existing test runner parity; eval/conftest.py also configures test drift policy.
     base["MEMORY_FAIL_ON_INTEGRITY_DRIFT"] = "0"
     base["PYTHONPATH"] = str(REPO_ROOT)
@@ -483,6 +609,21 @@ def _run_pytest_batch(
     timeout_s: int,
 ) -> dict:
     """Execute one pytest subprocess covering *files* inside a hermetic temp dir."""
+    if _shutting_down.is_set():
+        return {
+            "files": files,
+            "rc": -1,
+            "dur": 0.0,
+            "timed_out": False,
+            "is_segfault": False,
+            "all_slow": False,
+            "output": "[ABORTED: suite shutting down]",
+            "totals": _empty_counts(),
+            "per_file": {},
+            "per_file_dur": {},
+            "per_file_msgs": {},
+        }
+
     start = time.time()
     worker_dir = Path(tempfile.mkdtemp(prefix="runner_shard_"))
     junit_path = worker_dir / "junit.xml"
@@ -529,23 +670,58 @@ def _run_pytest_batch(
     timed_out = False
     output = ""
     rc = -1
+    proc: subprocess.Popen[str] | None = None
     try:
-        proc = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            timeout=timeout_s,
-            env=test_env,
-        )
-        rc = proc.returncode
-        output = (proc.stdout or "") + (proc.stderr or "")
-    except subprocess.TimeoutExpired as exc:
+        if _shutting_down.is_set():
+            output = "[ABORTED: suite shutting down]"
+        else:
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=test_env,
+                start_new_session=(os.name != "nt"),
+            )
+            abort_now = False
+            with _active_procs_lock:
+                _active_procs.add(proc)
+                if _shutting_down.is_set():
+                    abort_now = True
+            if abort_now:
+                _terminate_proc(proc, force=False)
+                try:
+                    stdout_s, stderr_s = proc.communicate(timeout=2.0)
+                    output = (stdout_s or "") + (stderr_s or "")
+                except subprocess.TimeoutExpired:
+                    _terminate_proc(proc, force=True)
+                    with contextlib.suppress(Exception):
+                        stdout_s, stderr_s = proc.communicate(timeout=2.0)
+                        output = (stdout_s or "") + (stderr_s or "")
+                rc = proc.returncode if proc.returncode is not None else -1
+            else:
+                stdout_s, stderr_s = proc.communicate(timeout=timeout_s)
+                rc = proc.returncode
+                output = (stdout_s or "") + (stderr_s or "")
+    except subprocess.TimeoutExpired:
         timed_out = True
-        stdout = exc.stdout.decode(errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
-        stderr = exc.stderr.decode(errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
-        output = f"{stdout}{stderr}\n[TIMEOUT after {timeout_s}s]"
+        partial_out = ""
+        partial_err = ""
+        if proc is not None:
+            _terminate_proc(proc, force=True)
+            try:
+                stdout_s, stderr_s = proc.communicate(timeout=5)
+                partial_out = stdout_s or ""
+                partial_err = stderr_s or ""
+            except Exception:
+                pass
+        output = f"{partial_out}{partial_err}\n[TIMEOUT after {timeout_s}s]"
     except Exception as exc:
         output = str(exc)
+    finally:
+        if proc is not None:
+            with _active_procs_lock:
+                _active_procs.discard(proc)
 
     totals, per_file, per_file_dur, per_file_msgs = _parse_junit_by_file(junit_path, files)
     shutil.rmtree(str(worker_dir), ignore_errors=True)
@@ -584,11 +760,15 @@ def _run_pytest_batch(
 
 
 def main() -> int:
+    _shutting_down.clear()
     wall_start = time.time()
     results_file = HERE / "results" / "full_suite_results.txt"
     results_file.parent.mkdir(parents=True, exist_ok=True)
     prior_timings = _load_prior_timings(results_file)
 
+    # Top-level glob intentionally matches pytest --collect-only (6,469 tests):
+    # the only nested test_*.py outside cache/submodule eval subtrees is
+    # eval/longmemeval_s/test_harness.py, a standalone benchmark script (0 tests).
     tests_dir = REPO_ROOT / "tests"
     test_files = [
         f for f in sorted(HERE.glob("test_*.py")) if not f.name.startswith("test_all_")
@@ -596,12 +776,8 @@ def main() -> int:
     if tests_dir.is_dir():
         test_files.extend(sorted(tests_dir.glob("test_*.py")))
 
-    include_slow = (
-        os.environ.get("INCLUDE_SLOW") == "1"
-        or os.environ.get("MEMORY_TEST_INCLUDE_SLOW") == "1"
-        or "--include-slow" in sys.argv
-    )
-    default_workers = min(max(os.cpu_count() or 6, 4), 8)
+    include_slow = _resolve_include_slow(sys.argv)
+    default_workers = _resolve_default_workers()
     max_workers = max(1, int(os.environ.get("SUITE_WORKERS") or default_workers))
     base_env = _build_base_env()
 
@@ -613,12 +789,15 @@ def main() -> int:
         else:
             shardable_files.append(f)
 
-    # Balance shardable files into smaller work-stealing micro-shards
-    # (~12-15 files/shard) so slow files cannot block an entire 69-file shard.
-    num_shards = min(len(shardable_files), max_workers * 5) if shardable_files else 0
+    # Balance shardable files into smaller work-stealing shards
+    # (2x workers when LPT timing cache is warm, 3x when cold) to cut
+    # subprocess boot overhead without creating straggler tails.
+    num_shards = _resolve_num_shards(
+        len(shardable_files), max_workers, bool(prior_timings)
+    )
     batches: list[tuple[list[Path], int]] = []
     for shard in _pack_shards(shardable_files, num_shards, prior_timings):
-        batches.append((shard, _SHARD_TIMEOUT_S))
+        batches.append((shard, _resolve_shard_timeout(len(shard))))
     for iso in isolated_files:
         batches.append(([iso], _ISOLATED_TIMEOUT_S))
 
@@ -732,30 +911,56 @@ def main() -> int:
                 summary["errors"] += ee
                 print(f"  {lbl} ... {status}", flush=True)
 
-    def _suite_watchdog() -> None:
-        threading.Event().wait(timeout=_SUITE_DEADLINE_S)
-        print(f"\nSUITE WATCHDOG: {_SUITE_DEADLINE_S}s elapsed — terminating", flush=True)
-        import faulthandler
-
-        faulthandler.dump_traceback()
-        os._exit(2)
-
-    watchdog_thread = threading.Thread(
-        target=_suite_watchdog, daemon=True, name="suite-watchdog"
+    slot_ctx = (
+        _compute_slot(
+            env=os.environ,
+            label="kernel-full-suite",
+            repo_root=REPO_ROOT,
+            on_signal=lambda _sig: _terminate_active_procs(),
+            on_wait=lambda info: print(
+                f"Waiting for host compute slot (max {info['max_slots']} in {info['slot_dir']})...",
+                flush=True,
+            ),
+        )
+        if _compute_slot is not None
+        else contextlib.nullcontext(None)
     )
-    watchdog_thread.start()
 
-    try:
-        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+    with slot_ctx as slot_handle:
+        if slot_handle is not None and slot_handle.token and not slot_handle.bypassed:
+            base_env["AMI_COMPUTE_SLOT_TOKEN"] = slot_handle.token
+
+        watchdog_stop = threading.Event()
+
+        def _suite_watchdog() -> None:
+            if watchdog_stop.wait(timeout=_SUITE_DEADLINE_S):
+                return
+            print(f"\nSUITE WATCHDOG: {_SUITE_DEADLINE_S}s elapsed — terminating", flush=True)
+            _terminate_active_procs(grace_s=2.5)
+            if slot_handle is not None:
+                slot_handle.release()
+            import faulthandler
+
+            faulthandler.dump_traceback()
+            os._exit(2)
+
+        watchdog_thread = threading.Thread(
+            target=_suite_watchdog, daemon=True, name="suite-watchdog"
+        )
+        watchdog_thread.start()
+
+        executor = ThreadPoolExecutor(max_workers=max_workers)
+        try:
             pending = {
                 executor.submit(_run_pytest_batch, batch_files, base_env, include_slow, timeout_s): batch_files
                 for batch_files, timeout_s in batches
             }
-            while pending:
+            while pending and not _shutting_down.is_set():
                 elapsed = time.time() - wall_start
                 remaining = max(1.0, _SUITE_DEADLINE_S - elapsed)
                 done, _ = wait(pending, timeout=remaining, return_when=FIRST_COMPLETED)
                 if not done:
+                    _shutting_down.set()
                     for fut, batch_files in list(pending.items()):
                         fut.cancel()
                         for f in batch_files:
@@ -784,7 +989,11 @@ def main() -> int:
                         continue
                     # Re-submit timed-out/crashed shard files back to the pool in
                     # parallel instead of retrying them sequentially on 1 worker.
-                    if len(batch_files) > 1 and (res["is_segfault"] or res["timed_out"]):
+                    if (
+                        not _shutting_down.is_set()
+                        and len(batch_files) > 1
+                        and (res["is_segfault"] or res["timed_out"])
+                    ):
                         print(
                             f"  [shard fallback] {len(batch_files)} files exited rc={res['rc']} "
                             f"(segfault={res['is_segfault']}, timeout={res['timed_out']}); "
@@ -802,10 +1011,14 @@ def main() -> int:
                             pending[retry_fut] = [f]
                         continue
                     _record_single_result(res)
-    finally:
-        watchdog_thread.join(timeout=0)
-        if _template_db_dir and _template_db_dir.exists():
-            shutil.rmtree(str(_template_db_dir), ignore_errors=True)
+        finally:
+            if _shutting_down.is_set():
+                _terminate_active_procs(grace_s=0.5)
+            executor.shutdown(wait=True, cancel_futures=True)
+            watchdog_stop.set()
+            watchdog_thread.join(timeout=0.5)
+            if _template_db_dir and _template_db_dir.exists():
+                shutil.rmtree(str(_template_db_dir), ignore_errors=True)
 
     wall_elapsed = time.time() - wall_start
     sorted_timings = sorted(file_timings, key=lambda x: x[0], reverse=True)

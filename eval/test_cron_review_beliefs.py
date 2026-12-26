@@ -47,11 +47,11 @@ def _setup_clean_db() -> tuple[sqlite3.Connection, str]:
     """Create a temp DB with the full schema (migrations + KG + beliefs)."""
     fd, db_path = tempfile.mkstemp(suffix=".db")
     os.close(fd)
+    from eval._fixtures import bootstrap_temp_db
+    bootstrap_temp_db(db_path)
     conn = sqlite3.connect(db_path)
     conn.execute("PRAGMA journal_mode = WAL")
     conn.execute("PRAGMA foreign_keys = ON")
-    from infra.db_migrations import run_schema_setup
-    run_schema_setup(conn)
     from knowledge_graph.kg_schema import ensure_kg_schema
     ensure_kg_schema(conn)
     from belief.belief_schema import ensure_beliefs_schema

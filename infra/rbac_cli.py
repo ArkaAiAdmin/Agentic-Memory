@@ -437,7 +437,7 @@ def prune_principal(
         return {
             "status": "pruned",
             "principal_id": pid,
-            "deleted": cur.rowcount > 0,
+            "deleted": cur.rowcount is not None and cur.rowcount > 0,
             "performed_by": actor,
             "revoked_roles": revoked,
         }

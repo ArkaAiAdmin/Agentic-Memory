@@ -16,6 +16,7 @@ The model is loaded lazily on first use and cached at module level.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import logging
 import math
@@ -51,6 +52,17 @@ _FALLBACK_VOCAB_SIZE = 30522
 _splade_model = None
 _splade_tokenizer = None
 _splade_lock = threading.Lock()
+_splade_last_used_at: float = 0.0
+_splade_in_flight: int = 0
+
+
+def _start_sweeper_best_effort() -> None:
+    try:
+        from infra.embedding_search import _start_idle_model_sweeper_if_needed
+
+        _start_idle_model_sweeper_if_needed()
+    except Exception:
+        pass
 # CHANGE 1: the load-failure cache is now *retryable*, not permanent.  We keep
 # a failure count and a "load attempted" flag, but a transient/offline failure
 # no longer permanently disables SPLADE for the whole process.  When
@@ -112,11 +124,12 @@ def _get_splade_model():
     model/tokenizer to module globals happens inside the lock.
     """
     global _splade_model, _splade_tokenizer, _splade_load_attempted, _splade_import_error
-    global _splade_failure_count, _splade_cooldown_until
+    global _splade_failure_count, _splade_cooldown_until, _splade_last_used_at
     with _splade_lock:
         if _splade_import_error:
             return None, None
         if _splade_load_attempted and _splade_model is not None:
+            _splade_last_used_at = time.monotonic()
             return _splade_model, _splade_tokenizer
 
         is_testing = (
@@ -184,9 +197,33 @@ def _get_splade_model():
         _splade_load_attempted = True
         _splade_failure_count = 0
         _splade_cooldown_until = 0.0
+        _splade_last_used_at = time.monotonic()
         result = (_splade_model, _splade_tokenizer)
+    _start_sweeper_best_effort()
     logger.info("SPLADE model loaded (vocab=%d, device=%s)", loaded_tokenizer.vocab_size, device)
     return result
+
+
+@contextlib.contextmanager
+def _splade_inference_scope():
+    """Snapshot SPLADE handles atomically and mark them in-flight."""
+    global _splade_in_flight, _splade_last_used_at
+    _get_splade_model()
+    with _splade_lock:
+        pair = (_splade_model, _splade_tokenizer)
+        if pair[0] is not None and pair[1] is not None:
+            _splade_in_flight += 1
+            _splade_last_used_at = time.monotonic()
+            active = True
+        else:
+            active = False
+    try:
+        yield pair
+    finally:
+        if active:
+            with _splade_lock:
+                _splade_in_flight = max(0, _splade_in_flight - 1)
+                _splade_last_used_at = time.monotonic()
 
 
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
@@ -255,34 +292,34 @@ def encode_sparse(
     or None if the model is unavailable.  Weights are SPLADE activation
     values (ReLU * log(1+ReLU)) that represent token importance.
     """
-    model, tokenizer = _get_splade_model()
-    if model is None or tokenizer is None:
-        # CHANGE 1: degrade to the deterministic offline encoder instead of
-        # permanently killing the sparse stage.  Falls back only when enabled.
-        if _splade_fallback_enabled():
-            return _fallback_encode(text)
-        return None
-    try:
-        # Get device from model parameters
-        device = next(model.parameters()).device
-        inputs = tokenizer(
-            text,
-            return_tensors="pt",
-            truncation=True,
-            max_length=max_length,
-            padding=False,
-        ).to(device)
-        with torch.no_grad():
-            outputs = model(**inputs)
-        # SPLADE: use the MLM logits directly!
-        logits = outputs.logits[0]  # [seq_len, vocab_size]
-        activated = _splade_activation(logits)
-        # Max pooling across sequence positions
-        sparse_vec = activated.max(dim=0).values
-        return _extract_sparse_pairs(sparse_vec, threshold=0.01)
-    except Exception as e:
-        logger.warning("SPLADE encode_sparse failed: %s", e)
-        return None
+    with _splade_inference_scope() as (model, tokenizer):
+        if model is None or tokenizer is None:
+            # CHANGE 1: degrade to the deterministic offline encoder instead of
+            # permanently killing the sparse stage.  Falls back only when enabled.
+            if _splade_fallback_enabled():
+                return _fallback_encode(text)
+            return None
+        try:
+            # Get device from model parameters
+            device = next(model.parameters()).device
+            inputs = tokenizer(
+                text,
+                return_tensors="pt",
+                truncation=True,
+                max_length=max_length,
+                padding=False,
+            ).to(device)
+            with torch.no_grad():
+                outputs = model(**inputs)
+            # SPLADE: use the MLM logits directly!
+            logits = outputs.logits[0]  # [seq_len, vocab_size]
+            activated = _splade_activation(logits)
+            # Max pooling across sequence positions
+            sparse_vec = activated.max(dim=0).values
+            return _extract_sparse_pairs(sparse_vec, threshold=0.01)
+        except Exception as e:
+            logger.warning("SPLADE encode_sparse failed: %s", e)
+            return None
 
 
 def encode_sparse_batch(
@@ -293,38 +330,101 @@ def encode_sparse_batch(
     Returns a list of sparse vectors, or None if the model is unavailable.
     More efficient than calling encode_sparse individually.
     """
-    model, tokenizer = _get_splade_model()
-    if model is None or tokenizer is None:
-        # CHANGE 1: degrade to the deterministic offline encoder instead of
-        # permanently killing the sparse stage.  Falls back only when enabled.
-        if _splade_fallback_enabled():
-            return [_fallback_encode(t) for t in texts]
-        return None
+    with _splade_inference_scope() as (model, tokenizer):
+        if model is None or tokenizer is None:
+            # CHANGE 1: degrade to the deterministic offline encoder instead of
+            # permanently killing the sparse stage.  Falls back only when enabled.
+            if _splade_fallback_enabled():
+                return [_fallback_encode(t) for t in texts]
+            return None
+        try:
+            # Get device from model parameters
+            device = next(model.parameters()).device
+            inputs = tokenizer(
+                texts,
+                return_tensors="pt",
+                truncation=True,
+                max_length=max_length,
+                padding=True,
+            ).to(device)
+            with torch.no_grad():
+                outputs = model(**inputs)
+
+            logits = outputs.logits  # [batch, seq_len, vocab_size]
+            results = []
+
+            for i in range(len(texts)):
+                activated = _splade_activation(logits[i])
+                sparse_vec = activated.max(dim=0).values
+                results.append(_extract_sparse_pairs(sparse_vec, threshold=0.01))
+
+            return results
+        except Exception as e:
+            logger.warning("SPLADE encode_sparse_batch failed: %s", e)
+            return None
+
+
+def _unload_splade_locked() -> bool:
+    global _splade_model, _splade_tokenizer, _splade_load_attempted
+    global _splade_failure_count, _splade_cooldown_until, _splade_last_used_at
+    if _splade_model is None and _splade_tokenizer is None:
+        return False
+    _splade_model = None
+    _splade_tokenizer = None
+    _splade_load_attempted = False
+    _splade_failure_count = 0
+    _splade_cooldown_until = 0.0
+    _splade_last_used_at = 0.0
+    return True
+
+
+def unload_splade_model() -> bool:
+    """Release the cached SPLADE model/tokenizer and free accelerator memory."""
+    with _splade_lock:
+        unloaded = _unload_splade_locked()
+    if not unloaded:
+        return False
     try:
-        # Get device from model parameters
-        device = next(model.parameters()).device
-        inputs = tokenizer(
-            texts,
-            return_tensors="pt",
-            truncation=True,
-            max_length=max_length,
-            padding=True,
-        ).to(device)
-        with torch.no_grad():
-            outputs = model(**inputs)
+        from infra.embedding_search import _release_accelerator_memory
 
-        logits = outputs.logits  # [batch, seq_len, vocab_size]
-        results = []
+        _release_accelerator_memory()
+    except Exception:
+        pass
+    logger.info("SPLADE model unloaded")
+    return True
 
-        for i in range(len(texts)):
-            activated = _splade_activation(logits[i])
-            sparse_vec = activated.max(dim=0).values
-            results.append(_extract_sparse_pairs(sparse_vec, threshold=0.01))
 
-        return results
-    except Exception as e:
-        logger.warning("SPLADE encode_sparse_batch failed: %s", e)
-        return None
+def unload_idle_splade_model(
+    idle_seconds: float | None = None,
+    now: float | None = None,
+) -> bool:
+    """Unload the SPLADE model when idle for at least ``idle_seconds``."""
+    if idle_seconds is None:
+        try:
+            from infra.embedding_search import _resolve_idle_unload_seconds
+
+            idle_seconds = _resolve_idle_unload_seconds()
+        except Exception:
+            idle_seconds = 600.0
+    if idle_seconds <= 0:
+        return False
+    current = time.monotonic() if now is None else now
+    with _splade_lock:
+        if _splade_in_flight > 0 or _splade_model is None or _splade_last_used_at <= 0.0:
+            return False
+        if (current - _splade_last_used_at) < idle_seconds:
+            return False
+        unloaded = _unload_splade_locked()
+    if not unloaded:
+        return False
+    try:
+        from infra.embedding_search import _release_accelerator_memory
+
+        _release_accelerator_memory()
+    except Exception:
+        pass
+    logger.info("SPLADE model unloaded")
+    return True
 
 
 def is_available() -> bool:

@@ -1060,7 +1060,7 @@ class TestAutoSaveAsyncBatch(unittest.TestCase):
                             break
                     except (OSError, ValueError):
                         pass
-                time.sleep(0.05)
+                time.sleep(0.01)
             child_poll = proc.poll()
             child_err = ""
             if child_poll is not None:

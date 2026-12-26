@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import logging
 import re
+import threading
+import time
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -40,18 +42,97 @@ _GARBAGE_RE = re.compile(
 
 
 _SPACY_MODEL: Any = None
+_SPACY_LOCK = threading.Lock()
+_SPACY_LAST_USED_AT: float = 0.0
+_SPACY_IN_FLIGHT: int = 0
+
+
+def _start_sweeper_best_effort() -> None:
+    try:
+        from infra.embedding_search import _start_idle_model_sweeper_if_needed
+
+        _start_idle_model_sweeper_if_needed()
+    except Exception:
+        pass
 
 
 def _get_spacy_model() -> Any:
-    global _SPACY_MODEL
-    if _SPACY_MODEL is None:
+    global _SPACY_MODEL, _SPACY_LAST_USED_AT
+    loaded_new = False
+    with _SPACY_LOCK:
+        if _SPACY_MODEL is not None:
+            _SPACY_LAST_USED_AT = time.monotonic()
+            return _SPACY_MODEL
         try:
             import spacy
             _SPACY_MODEL = spacy.load("en_core_web_trf")
+            _SPACY_LAST_USED_AT = time.monotonic()
+            loaded_new = True
         except Exception as e:
             logger.warning("spaCy NER unavailable: %s", e)
             return None
-    return _SPACY_MODEL
+        model = _SPACY_MODEL
+    if loaded_new:
+        _start_sweeper_best_effort()
+    return model
+
+
+def _unload_spacy_locked() -> bool:
+    global _SPACY_MODEL, _SPACY_LAST_USED_AT
+    if _SPACY_MODEL is None:
+        return False
+    _SPACY_MODEL = None
+    _SPACY_LAST_USED_AT = 0.0
+    return True
+
+
+def unload_spacy_model() -> bool:
+    """Release the cached spaCy NER model and run GC/cache cleanup."""
+    with _SPACY_LOCK:
+        unloaded = _unload_spacy_locked()
+    if not unloaded:
+        return False
+    try:
+        from infra.embedding_search import _release_accelerator_memory
+
+        _release_accelerator_memory()
+    except Exception:
+        pass
+    logger.info("spaCy NER model unloaded")
+    return True
+
+
+def unload_idle_spacy_model(
+    idle_seconds: float | None = None,
+    now: float | None = None,
+) -> bool:
+    """Unload the spaCy model when idle for at least ``idle_seconds``."""
+    if idle_seconds is None:
+        try:
+            from infra.embedding_search import _resolve_idle_unload_seconds
+
+            idle_seconds = _resolve_idle_unload_seconds()
+        except Exception:
+            idle_seconds = 600.0
+    if idle_seconds <= 0:
+        return False
+    current = time.monotonic() if now is None else now
+    with _SPACY_LOCK:
+        if _SPACY_IN_FLIGHT > 0 or _SPACY_MODEL is None or _SPACY_LAST_USED_AT <= 0.0:
+            return False
+        if (current - _SPACY_LAST_USED_AT) < idle_seconds:
+            return False
+        unloaded = _unload_spacy_locked()
+    if not unloaded:
+        return False
+    try:
+        from infra.embedding_search import _release_accelerator_memory
+
+        _release_accelerator_memory()
+    except Exception:
+        pass
+    logger.info("spaCy NER model unloaded")
+    return True
 
 
 def augment_entities(text: str, existing: list[tuple[str, str]]) -> list[tuple[str, str]]:
@@ -62,10 +143,19 @@ def augment_entities(text: str, existing: list[tuple[str, str]]) -> list[tuple[s
     precedence.  Garbage patterns (ISO dates, UUIDs, pure numbers) are
     filtered to match the regex pipeline's garbage filter.
     """
+    global _SPACY_IN_FLIGHT, _SPACY_LAST_USED_AT
     model = _get_spacy_model()
     if model is None:
         return []
-    doc = model(text[:100_000])
+    with _SPACY_LOCK:
+        _SPACY_IN_FLIGHT += 1
+        _SPACY_LAST_USED_AT = time.monotonic()
+    try:
+        doc = model(text[:100_000])
+    finally:
+        with _SPACY_LOCK:
+            _SPACY_IN_FLIGHT = max(0, _SPACY_IN_FLIGHT - 1)
+            _SPACY_LAST_USED_AT = time.monotonic()
     existing_texts = {e[0].lower() for e in existing}
     new: list[tuple[str, str]] = []
     for ent in doc.ents:

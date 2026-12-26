@@ -22,8 +22,7 @@ from pathlib import Path
 INSTALL_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(INSTALL_DIR))
 
-from infra.db import open_db
-from infra.db_migrations import run_schema_setup
+from eval._fixtures import bootstrap_temp_db
 from infra.api_server import APIServer
 
 
@@ -52,8 +51,7 @@ class TestContractKernelV1(unittest.TestCase):
         self.tmpdir = tempfile.mkdtemp()
         self.db_path = Path(self.tmpdir) / "memory.db"
         self.journal_db_path = Path(self.tmpdir) / "journal.db"
-        with open_db(self.db_path) as db:
-            run_schema_setup(db)
+        bootstrap_temp_db(self.db_path)
 
         # Initialize journal.db
         conn = sqlite3.connect(str(self.journal_db_path))

@@ -219,8 +219,8 @@ class TestMultiwriterFleet:
         conn.close()
         assert n_in_mem == n_entries, f"Expected {n_entries} in memories, got {n_in_mem}"
 
-    def test_stuck_entries_reclaimed_on_restart(self, tmp_path: Path) -> None:
-        os.environ.setdefault("MEMORY_JOURNAL_STUCK_AGE", "3")
+    def test_stuck_entries_reclaimed_on_restart(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("MEMORY_JOURNAL_STUCK_AGE", "1")
         import importlib
         from infra import write_journal
         importlib.reload(write_journal)
@@ -238,24 +238,16 @@ class TestMultiwriterFleet:
 
         popen = _launch_fleet(journal_path, target_base, n_workers, timeout_s=20)
         self._fleet_popens.append(popen)
-        try:
-            popen.communicate(timeout=5)
-        except subprocess.TimeoutExpired:
-            pass
-        # Make sure the first fleet actually claimed at least one entry
-        # before we kill it.  Otherwise there is nothing "stuck" to reclaim
-        # on restart, so the test would not be exercising its contract.  The
-        # workers can take longer to spin up under heavy machine load, so poll
-        # briefly instead of assuming the 5s above was enough.
-        if popen.poll() is None:
-            deadline = time.monotonic() + 20
-            while time.monotonic() < deadline and popen.poll() is None:
-                try:
-                    if _count_journal_status(journal_path).get("processing", 0) > 0:
-                        break
-                except Exception:
-                    pass
-                time.sleep(0.25)
+        # Poll immediately until at least one entry is claimed (processing > 0)
+        # instead of blocking on a blind 5s communicate(timeout=5).
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline and popen.poll() is None:
+            try:
+                if _count_journal_status(journal_path).get("processing", 0) > 0:
+                    break
+            except Exception:
+                pass
+            time.sleep(0.05)
         # Kill the *entire* fleet process tree (supervisor + fleet_worker
         # children).  popen.kill() only SIGKILLs the supervisor and leaves the
         # worker subprocesses orphaned; they keep materializing the journal and
@@ -263,7 +255,7 @@ class TestMultiwriterFleet:
         # suite-level concurrency (the observed flake).
         _kill_fleet_tree(popen)
 
-        time.sleep(STUCK + 2)
+        time.sleep(STUCK + 0.5)
 
         from infra.write_journal import reset_stuck_processing
         reset_stuck_processing(journal_path)

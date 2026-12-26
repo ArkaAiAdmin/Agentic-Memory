@@ -49,6 +49,7 @@ from infra.embedding_search import (
     _table_has_column,
     get_embedding_search,
 )
+from infra.vector_store import _resolve_usearch_add_threads
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -466,7 +467,7 @@ def rebuild_vec_index(db_path, *, force: bool = False, allow_mock: bool = False)
         # Batch C++ add (P-017) — far faster than per-vector Python loop.
         if keys_list:
             keys_arr = np.asarray(keys_list, dtype=np.uint64)
-            index.add(keys_arr, vec_array)
+            index.add(keys_arr, vec_array, threads=_resolve_usearch_add_threads())
 
         # Serialize for storage. usearch Index.save() with no arg
         # returns the serialized bytes.
@@ -859,7 +860,11 @@ def rebuild_chunk_vec_index(db_path, *, force: bool = False, allow_mock: bool = 
             key_to_chunk.append((key, chunk_id, parent_id, tenant_id))
 
         if chunk_keys_list:
-            index.add(np.asarray(chunk_keys_list, dtype=np.uint64), vec_array)
+            index.add(
+                np.asarray(chunk_keys_list, dtype=np.uint64),
+                vec_array,
+                threads=_resolve_usearch_add_threads(),
+            )
 
         serialized = index.save() or b""
         serialized_len = len(serialized)

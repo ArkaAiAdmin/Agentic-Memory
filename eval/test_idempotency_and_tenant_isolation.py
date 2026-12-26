@@ -8,7 +8,7 @@ from pathlib import Path
 import tempfile
 import shutil
 
-from infra.db_migrations import run_schema_setup
+from eval._fixtures import bootstrap_temp_db
 from fact import ensure_facts_schema
 from memory_delete import soft_delete_note
 from infra.idempotency import (
@@ -24,8 +24,8 @@ from agent_context import temporary_agent_context
 def temp_db():
     d = Path(tempfile.mkdtemp(prefix="test_idem_tenant_"))
     db_file = d / "memory.db"
+    bootstrap_temp_db(db_file)
     conn = sqlite3.connect(str(db_file))
-    run_schema_setup(conn)
     ensure_facts_schema(conn)
     conn.commit()
     conn.close()

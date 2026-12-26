@@ -405,10 +405,27 @@ def _apply_late_interaction_rerank(
 
 _CE_CHUNK_MODEL = None
 _CE_CHUNK_MODEL_ERROR = None  # timestamp of last failed load attempt
+_CE_CHUNK_LAST_USED_AT: float = 0.0
 _CE_CHUNK_RETRY_COOLDOWN = 60.0  # seconds before retrying after failure
 _CE_CHUNK_SIZE = 150
 _CE_CHUNK_OVERLAP = 30
 _CE_MAX_SCORED_CHUNKS = 2
+_DEFAULT_CE_MICRO_BATCH = 16
+
+
+def _resolve_ce_micro_batch() -> int:
+    """Resolve bounded CrossEncoder predict batch size to prevent OOM spikes."""
+    raw = os.environ.get("MEMORY_CE_BATCH_SIZE", "").strip()
+    if raw:
+        try:
+            return max(1, int(raw))
+        except ValueError:
+            logger.warning(
+                "Invalid MEMORY_CE_BATCH_SIZE=%r; using default %d",
+                raw,
+                _DEFAULT_CE_MICRO_BATCH,
+            )
+    return _DEFAULT_CE_MICRO_BATCH
 
 
 def _chunk_text(text: str, chunk_size: int = _CE_CHUNK_SIZE, overlap: int = _CE_CHUNK_OVERLAP) -> list[str]:
@@ -484,6 +501,18 @@ def _get_best_device() -> str:
     return "cpu"
 
 
+_CE_CHUNK_IN_FLIGHT: int = 0
+
+
+def _start_sweeper_best_effort() -> None:
+    try:
+        from infra.embedding_search import _start_idle_model_sweeper_if_needed
+
+        _start_idle_model_sweeper_if_needed()
+    except Exception:
+        pass
+
+
 def _get_ce_chunk_model():
     """Load and cache the chunk-level CrossEncoder model.
 
@@ -495,19 +524,20 @@ def _get_ce_chunk_model():
     calls retry after ``_CE_CHUNK_RETRY_COOLDOWN`` seconds rather than
     staying broken permanently.
     """
-    global _CE_CHUNK_MODEL, _CE_CHUNK_MODEL_ERROR
-    if _CE_CHUNK_MODEL is not None:
-        return _CE_CHUNK_MODEL
+    global _CE_CHUNK_MODEL, _CE_CHUNK_MODEL_ERROR, _CE_CHUNK_LAST_USED_AT
+    import time as _time_mod
+
+    loaded_new = False
     with _ce_model_load_lock:
+        if _CE_CHUNK_MODEL is not None:
+            _CE_CHUNK_LAST_USED_AT = _time_mod.monotonic()
+            return _CE_CHUNK_MODEL
         if os.environ.get("MEMORY_RERANKER_DISABLED") == "1" or (
             "PYTEST_CURRENT_TEST" in os.environ and os.environ.get("MEMORY_TEST_RERANKER") != "1"
         ):
             return None
-        if _CE_CHUNK_MODEL is not None:
-            return _CE_CHUNK_MODEL
         # If previous load failed, check cooldown before retrying
         if _CE_CHUNK_MODEL_ERROR is not None:
-            import time as _time_mod
             if _time_mod.time() - _CE_CHUNK_MODEL_ERROR < _CE_CHUNK_RETRY_COOLDOWN:
                 return None
         try:
@@ -516,12 +546,93 @@ def _get_ce_chunk_model():
             logger.debug("_get_ce_chunk_model: loading CrossEncoder on device=%r", device)
             _CE_CHUNK_MODEL = CrossEncoder("cross-encoder/ms-marco-MiniLM-L-12-v2", max_length=512, device=device)
             _CE_CHUNK_MODEL_ERROR = None  # Clear error on success
-            return _CE_CHUNK_MODEL
+            _CE_CHUNK_LAST_USED_AT = _time_mod.monotonic()
+            loaded_new = True
+            model = _CE_CHUNK_MODEL
         except Exception as e:
             logger.warning("_get_ce_chunk_model: failed to load CE model: %s", e)
-            import time as _time_mod2
-            _CE_CHUNK_MODEL_ERROR = _time_mod2.time()
+            _CE_CHUNK_MODEL_ERROR = _time_mod.time()
             return None
+    if loaded_new:
+        _start_sweeper_best_effort()
+    return model
+
+
+def _unload_ce_chunk_locked() -> bool:
+    global _CE_CHUNK_MODEL, _CE_CHUNK_MODEL_ERROR, _CE_CHUNK_LAST_USED_AT
+    if _CE_CHUNK_MODEL is None:
+        return False
+    _CE_CHUNK_MODEL = None
+    _CE_CHUNK_MODEL_ERROR = None
+    _CE_CHUNK_LAST_USED_AT = 0.0
+    return True
+
+
+def unload_ce_chunk_model() -> bool:
+    """Release the cached CrossEncoder chunk model and free accelerator memory."""
+    with _ce_model_load_lock:
+        unloaded = _unload_ce_chunk_locked()
+    if not unloaded:
+        return False
+    try:
+        from infra.embedding_search import _release_accelerator_memory
+
+        _release_accelerator_memory()
+    except Exception:
+        pass
+    logger.info("CrossEncoder chunk model unloaded")
+    return True
+
+
+def unload_idle_ce_chunk_model(
+    idle_seconds: float | None = None,
+    now: float | None = None,
+) -> bool:
+    """Unload the cached CrossEncoder model when idle for at least ``idle_seconds``."""
+    import time as _time_mod
+
+    if idle_seconds is None:
+        try:
+            from infra.embedding_search import _resolve_idle_unload_seconds
+
+            idle_seconds = _resolve_idle_unload_seconds()
+        except Exception:
+            idle_seconds = 600.0
+    if idle_seconds <= 0:
+        return False
+    current = _time_mod.monotonic() if now is None else now
+    with _ce_model_load_lock:
+        if _CE_CHUNK_IN_FLIGHT > 0 or _CE_CHUNK_MODEL is None or _CE_CHUNK_LAST_USED_AT <= 0.0:
+            return False
+        if (current - _CE_CHUNK_LAST_USED_AT) < idle_seconds:
+            return False
+        unloaded = _unload_ce_chunk_locked()
+    if not unloaded:
+        return False
+    try:
+        from infra.embedding_search import _release_accelerator_memory
+
+        _release_accelerator_memory()
+    except Exception:
+        pass
+    logger.info("CrossEncoder chunk model unloaded")
+    return True
+
+
+def _ce_chunk_predict(model: Any, pairs: list, *, show_progress_bar: bool = False, batch_size: int = 16):
+    """Run CrossEncoder prediction while marking the model in-flight against idle eviction."""
+    global _CE_CHUNK_IN_FLIGHT, _CE_CHUNK_LAST_USED_AT
+    import time as _time_mod
+
+    with _ce_model_load_lock:
+        _CE_CHUNK_IN_FLIGHT += 1
+        _CE_CHUNK_LAST_USED_AT = _time_mod.monotonic()
+    try:
+        return model.predict(pairs, show_progress_bar=show_progress_bar, batch_size=batch_size)
+    finally:
+        with _ce_model_load_lock:
+            _CE_CHUNK_IN_FLIGHT = max(0, _CE_CHUNK_IN_FLIGHT - 1)
+            _CE_CHUNK_LAST_USED_AT = _time_mod.monotonic()
 
 
 def _get_ce_score_cache() -> dict[str, tuple[float, list[float]]]:
@@ -667,9 +778,11 @@ def _apply_ce_chunk_rerank(
     logger.debug("_apply_ce_chunk_rerank: %d sessions, %d total chunks (%.2fms chunking)",
                  len(ce_candidates), len(all_pairs), (_t.time()-_t0)*1000)
 
-    # Single batched prediction
+    # Single batched prediction (chunked to bounded micro-batch size)
     _t1 = _t.time()
-    all_scores = model.predict(all_pairs, show_progress_bar=False, batch_size=128)
+    all_scores = _ce_chunk_predict(
+        model, all_pairs, show_progress_bar=False, batch_size=_resolve_ce_micro_batch()
+    )
     logger.debug("_apply_ce_chunk_rerank: batch predict %.2fs", _t.time()-_t1)
 
     # Extract best chunk score per session
@@ -831,7 +944,9 @@ def _apply_weak_ce_rerank(
     if model is not None:
         try:
             pairs, counts = _build_content_chunk_pairs(query, docs)
-            raw = model.predict(pairs, show_progress_bar=False, batch_size=64)
+            raw = _ce_chunk_predict(
+                model, pairs, show_progress_bar=False, batch_size=_resolve_ce_micro_batch()
+            )
             maxes, _ = _max_over_chunk_scores(raw, counts)
             ce_scores = [float(x) for x in maxes]
             # M11 fix: widen logit clipping from [-10,10] to [-20,20] to preserve signal
@@ -985,7 +1100,9 @@ def _apply_combined_ce_rerank(
         weak_contents = [(scored_results[i][1] or "") for i in range(weak_k)]
         weak_pairs, weak_counts = _build_content_chunk_pairs(query, weak_contents)
         try:
-            raw_w = model_w.predict(weak_pairs, show_progress_bar=False, batch_size=64)
+            raw_w = _ce_chunk_predict(
+                model_w, weak_pairs, show_progress_bar=False, batch_size=_resolve_ce_micro_batch()
+            )
             weak_maxes, _ = _max_over_chunk_scores(raw_w, weak_counts)
             ce_norm_w = [max(0.0, min(1.0, (max(-20.0, min(20.0, x)) + 20.0) / 40.0)) for x in weak_maxes]
         except Exception as e:  # pragma: no cover - model present but failed
@@ -1041,7 +1158,9 @@ def _apply_combined_ce_rerank(
     if not all_pairs:
         return _assign_rank_once(scored_results, final, chunk_k)
 
-    raw_scores = model.predict(all_pairs, show_progress_bar=False, batch_size=128)
+    raw_scores = _ce_chunk_predict(
+        model, all_pairs, show_progress_bar=False, batch_size=_resolve_ce_micro_batch()
+    )
     idx = 0
     ce_norm_map: dict = {}
     for j, i in enumerate(idx_map):

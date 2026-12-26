@@ -114,8 +114,11 @@ class _FakeIndex:
     def __init__(self, keys: list[int], distances: list[float]) -> None:
         self._keys = np.array(keys, dtype=np.int64)
         self._distances = np.array(distances, dtype=np.float32)
+        self.search_calls: int = 0
 
-    def search(self, query_vec: Any, k: int) -> Any:
+    def search(self, query_vec: Any, k: int, threads: int = 1) -> Any:
+        assert threads == 1, f"expected threads=1, got {threads!r}"
+        self.search_calls += 1
         res = MagicMock()
         res.keys = self._keys[:k]
         res.distances = self._distances[:k]
@@ -455,6 +458,11 @@ class TestVectorSearchIsolationBS002:
             assert isinstance(sbv_b, list)
             assert "lessons/va" not in {r["id"] for r in sbv_b}
             assert "lessons/vd" not in {r["id"] for r in sbv_b}
+
+            assert fake_idx.search_calls == 4, (
+                f"expected indexed _FakeIndex.search to run 4 times (no silent fallback), "
+                f"got {fake_idx.search_calls}"
+            )
 
         # Full scan with tenant_id=None must fail closed to 'default'
         pconn = connection_pool.get(str(isolated_db), tenant_id="default")

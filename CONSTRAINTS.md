@@ -17,7 +17,7 @@ Every change to `agentic-memory` must satisfy this file. Do not weaken any rule 
 ## Boundaries
 
 - **IDE isolation boundary (read-only):** perform ZERO writes, edits, builds, tests, or git mutations inside `ide/` or `/Users/arka/.config/agentic-memory-ide` during kernel-only remediation. Validate parity read-only with `./venv/bin/python scripts/gen_ide_memory_tools.py --check`.
-- **Single-worktree rule (`AGENTS.md` Rule 16):** maintain at most 1 persistent git worktree (`./venv/bin/python scripts/check_worktrees.py`).
+- **Single-worktree rule (`AGENTS.md` Rule 16):** maintain at most 1 persistent primary git worktree (active T3 Code worktrees under `~/.t3/worktrees` within the active TTL are allowed; orphaned, stale, or non-T3 parallel worktrees fail `./venv/bin/python scripts/check_worktrees.py`).
 - **Dirty-file preservation:** leave unrelated dirty files untouched.
 - **macOS test & benchmark environment (`AGENTS.md` Rules 20 & 25):** export `KMP_DUPLICATE_LIB_OK=TRUE OMP_NUM_THREADS=1 OBJC_DISABLE_INITIALIZE_FORK_SAFETY=YES HF_HUB_OFFLINE=1` before pytest or benchmark runs.
 

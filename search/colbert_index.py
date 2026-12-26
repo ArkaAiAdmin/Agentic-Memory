@@ -136,14 +136,16 @@ def index_memory_colbert_batch(
             mid, cidx = chunk_batch[j][0], chunk_batch[j][1]
             if j == 0 or mid != chunk_batch[j-1][0]:
                 conn.execute("DELETE FROM colbert_tokens WHERE memory_id = ?", (mid,))
-            for pos, (tok_text, vec) in enumerate(token_list):
-                blob = _vec_to_blob(vec)
-                conn.execute(
-                    "INSERT INTO colbert_tokens (memory_id, chunk_id, position, token_text, vec, created_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?)",
-                    (mid, cidx, pos, tok_text, blob, now),
-                )
-                total += 1
+            rows = [
+                (mid, cidx, pos, tok_text, _vec_to_blob(vec), now)
+                for pos, (tok_text, vec) in enumerate(token_list)
+            ]
+            conn.executemany(
+                "INSERT INTO colbert_tokens (memory_id, chunk_id, position, token_text, vec, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                rows,
+            )
+            total += len(rows)
 
     return total
 

@@ -17,6 +17,8 @@ import { execFileSync, spawn } from "node:child_process";
 import os from "node:os";
 import { performance } from "node:perf_hooks";
 
+import { COMPUTE_SLOT_TOKEN_ENV, withComputeSlot } from "./lib/computeSlot.mjs";
+
 const args = process.argv.slice(2);
 const isFast = args.includes("--fast");
 const isAffected = args.includes("--affected");
@@ -36,10 +38,17 @@ const MAX_CONCURRENCY = Math.max(2, Math.min(4, os.cpus().length || 2));
 
 const VERIFY_ENV = {
   ...process.env,
-  KMP_DUPLICATE_LIB_OK: "TRUE",
-  OMP_NUM_THREADS: "1",
-  OBJC_DISABLE_INITIALIZE_FORK_SAFETY: "YES",
-  HF_HUB_OFFLINE: "1",
+  KMP_DUPLICATE_LIB_OK: process.env.KMP_DUPLICATE_LIB_OK ?? "TRUE",
+  RAYON_NUM_THREADS: process.env.RAYON_NUM_THREADS ?? "1",
+  OMP_NUM_THREADS: process.env.OMP_NUM_THREADS ?? "1",
+  OPENBLAS_NUM_THREADS: process.env.OPENBLAS_NUM_THREADS ?? "1",
+  MKL_NUM_THREADS: process.env.MKL_NUM_THREADS ?? "1",
+  VECLIB_MAXIMUM_THREADS: process.env.VECLIB_MAXIMUM_THREADS ?? "1",
+  NUMEXPR_NUM_THREADS: process.env.NUMEXPR_NUM_THREADS ?? "1",
+  TOKENIZERS_PARALLELISM: process.env.TOKENIZERS_PARALLELISM ?? "false",
+  OBJC_DISABLE_INITIALIZE_FORK_SAFETY:
+    process.env.OBJC_DISABLE_INITIALIZE_FORK_SAFETY ?? "YES",
+  HF_HUB_OFFLINE: process.env.HF_HUB_OFFLINE ?? "1",
 };
 
 /**
@@ -120,19 +129,9 @@ function buildDag(includeIde) {
       name: isFast ? "Python Fast Tests (eval/ + tests/)" : "Python Tests (eval/ + tests/)",
       group: "kernel",
       cmd: "./venv/bin/python",
-      args: [
-        "-m",
-        "pytest",
-        "eval/",
-        "tests/",
-        "-q",
-        "-m",
-        "not slow",
-        "--tb=line",
-        "-p",
-        "no:cacheprovider",
-        "--timeout=60",
-      ],
+      args: isFast
+        ? ["eval/run_full_suite.py", "--fast"]
+        : ["eval/run_full_suite.py"],
       deps: ["py-ruff", "py-mypy", "verify-rules"],
     },
   ];
@@ -201,9 +200,11 @@ function buildDag(includeIde) {
 
 /**
  * @param {DagNode} node
+ * @param {Record<string, string | undefined>} nodeEnv
+ * @param {Set<import("node:child_process").ChildProcess>} activeProcs
  * @returns {Promise<{ id: string, name: string, durationMs: number, status: "pass" | "fail", error?: string }>}
  */
-function runNode(node) {
+function runNode(node, nodeEnv, activeProcs) {
   return new Promise((resolve) => {
     const start = performance.now();
     console.log(`  ${colors.cyan}▶${colors.reset} [${node.id}] ${node.name}`);
@@ -211,8 +212,10 @@ function runNode(node) {
     const proc = spawn(node.cmd, node.args, {
       cwd: node.cwd || process.cwd(),
       stdio: ["ignore", "pipe", "pipe"],
-      env: VERIFY_ENV,
+      env: nodeEnv,
+      detached: process.platform !== "win32",
     });
+    activeProcs.add(proc);
 
     let stderr = "";
     let stdout = "";
@@ -226,6 +229,7 @@ function runNode(node) {
     });
 
     proc.on("close", (code) => {
+      activeProcs.delete(proc);
       const durationMs = Math.round(performance.now() - start);
       if (code === 0) {
         console.log(`  ${colors.green}✔${colors.reset} [${node.id}] ${node.name} ${colors.dim}(${durationMs}ms)${colors.reset}`);
@@ -241,6 +245,7 @@ function runNode(node) {
     });
 
     proc.on("error", (err) => {
+      activeProcs.delete(proc);
       const durationMs = Math.round(performance.now() - start);
       console.log(`  ${colors.red}✖${colors.reset} [${node.id}] ${node.name} ${colors.dim}(${durationMs}ms)${colors.reset}`);
       console.error(`\n${colors.red}${err.message}${colors.reset}\n`);
@@ -254,8 +259,11 @@ function runNode(node) {
  * Independent nodes still run to completion so all errors surface in one pass.
  *
  * @param {DagNode[]} nodes
+ * @param {Record<string, string | undefined>} nodeEnv
+ * @param {Set<import("node:child_process").ChildProcess>} activeProcs
+ * @param {() => boolean} [isShuttingDown]
  */
-async function executeDag(nodes) {
+async function executeDag(nodes, nodeEnv, activeProcs, isShuttingDown = () => false) {
   const byId = new Map(nodes.map((n) => [n.id, n]));
   const status = new Map(); // id -> "pass" | "fail" | "skip"
   const running = new Map(); // id -> Promise
@@ -270,6 +278,9 @@ async function executeDag(nodes) {
   }
 
   while (status.size < nodes.length) {
+    if (isShuttingDown()) {
+      break;
+    }
     // Mark nodes whose dependency failed or was skipped
     let skippedAny = false;
     for (const node of nodes) {
@@ -285,11 +296,12 @@ async function executeDag(nodes) {
 
     // Launch all ready nodes up to MAX_CONCURRENCY
     for (const node of nodes) {
+      if (isShuttingDown()) break;
       if (running.size >= MAX_CONCURRENCY) break;
       if (status.has(node.id) || running.has(node.id)) continue;
       const deps = node.deps || [];
       if (deps.every((d) => status.get(d) === "pass")) {
-        const p = runNode(node).then((res) => {
+        const p = runNode(node, nodeEnv, activeProcs).then((res) => {
           running.delete(node.id);
           status.set(node.id, res.status);
           results.push(res);
@@ -335,7 +347,120 @@ async function main() {
   }
 
   const globalStart = performance.now();
-  const results = await executeDag(nodes);
+  const activeProcs = new Set();
+  const signalProc = (proc, sig) => {
+    if (proc.exitCode !== null || proc.signalCode !== null) return;
+    if (process.platform !== "win32" && Number.isInteger(proc.pid) && proc.pid > 0) {
+      try {
+        process.kill(-proc.pid, sig);
+        return;
+      } catch (err) {
+        if (err?.code === "ESRCH") return;
+      }
+    }
+    try {
+      proc.kill(sig);
+    } catch {
+      // Process already exited
+    }
+  };
+  const terminateActiveProcs = () => {
+    for (const proc of activeProcs) {
+      signalProc(proc, "SIGTERM");
+    }
+  };
+  const waitForActiveProcsExit = async (graceMs = 3000) => {
+    const procs = Array.from(activeProcs);
+    if (procs.length === 0) return;
+    const waitForExit = (proc) =>
+      new Promise((resolve) => {
+        if (proc.exitCode !== null || proc.signalCode !== null) {
+          resolve();
+          return;
+        }
+        proc.once("close", resolve);
+        proc.once("error", resolve);
+      });
+    let timer;
+    await Promise.race([
+      Promise.all(procs.map(waitForExit)),
+      new Promise((resolve) => {
+        timer = setTimeout(resolve, graceMs);
+      }),
+    ]);
+    if (timer) clearTimeout(timer);
+
+    const survivors = procs.filter(
+      (proc) => proc.exitCode === null && proc.signalCode === null,
+    );
+    if (survivors.length > 0) {
+      for (const proc of survivors) {
+        signalProc(proc, "SIGKILL");
+      }
+      let killTimer;
+      await Promise.race([
+        Promise.all(survivors.map(waitForExit)),
+        new Promise((resolve) => {
+          killTimer = setTimeout(resolve, 1000);
+        }),
+      ]);
+      if (killTimer) clearTimeout(killTimer);
+    }
+  };
+
+  const results = await withComputeSlot(
+    async (slot) => {
+      if (slot.acquired && !slot.reentrant) {
+        console.log(`${colors.dim}   Compute slot: #${slot.slotIndex} (${slot.slotDir})${colors.reset}\n`);
+      } else if (slot.reentrant) {
+        console.log(`${colors.dim}   Compute slot: inherited #${slot.slotIndex}${colors.reset}\n`);
+      }
+
+      const nodeEnv =
+        !slot.bypassed && slot.token
+          ? { ...VERIFY_ENV, [COMPUTE_SLOT_TOKEN_ENV]: slot.token }
+          : { ...VERIFY_ENV };
+
+      let handlingSignal = false;
+      let shutdownPromise = null;
+      const onSignal = (sig, exitCode) => {
+        if (handlingSignal) return;
+        handlingSignal = true;
+        console.error(`\n${colors.yellow}Received ${sig} — terminating child processes before releasing compute slot.${colors.reset}`);
+        terminateActiveProcs();
+        shutdownPromise = waitForActiveProcsExit(3000).finally(() => {
+          slot.release();
+          process.exit(exitCode);
+        });
+      };
+      const onSigInt = () => onSignal("SIGINT", 130);
+      const onSigTerm = () => onSignal("SIGTERM", 143);
+      process.on("SIGINT", onSigInt);
+      process.on("SIGTERM", onSigTerm);
+
+      try {
+        return await executeDag(nodes, nodeEnv, activeProcs, () => handlingSignal);
+      } finally {
+        process.off("SIGINT", onSigInt);
+        process.off("SIGTERM", onSigTerm);
+        if (shutdownPromise) {
+          await shutdownPromise;
+        } else {
+          terminateActiveProcs();
+        }
+      }
+    },
+    {
+      env: process.env,
+      label: isFast ? "kernel-verify-fast" : "kernel-verify",
+      repoRoot: process.cwd(),
+      onWait: ({ slotDir, maxSlots }) => {
+        console.log(
+          `${colors.yellow}   Waiting for host compute slot (max ${maxSlots} in ${slotDir})...${colors.reset}`,
+        );
+      },
+    },
+  );
   const totalDuration = ((performance.now() - globalStart) / 1000).toFixed(2);
 
   const failed = results.filter((r) => r.status === "fail");

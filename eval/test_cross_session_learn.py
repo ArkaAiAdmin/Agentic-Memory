@@ -13,7 +13,7 @@ INSTALL_DIR = Path.home() / ".config" / "agentic-memory"
 sys.path.insert(0, str(INSTALL_DIR))
 
 import cross_session_learn  # noqa: E402
-from infra.db_migrations import run_schema_setup  # noqa: E402
+from eval._fixtures import bootstrap_temp_db  # noqa: E402
 
 
 class TestCrossSessionLearn(unittest.TestCase):
@@ -37,8 +37,8 @@ class TestCrossSessionLearn(unittest.TestCase):
         # through save_pipeline.upsert_row — has every column
         # _upsert_memory_row expects (metadata, fitness_score,
         # importance, repo_id, valid_from, valid_to, superseded_by).
+        bootstrap_temp_db(self.db_path)
         self.conn = sqlite3.connect(self.db_path)
-        run_schema_setup(self.conn)
         self.conn.commit()
 
     def tearDown(self):

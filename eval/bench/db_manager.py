@@ -29,6 +29,32 @@ BENCH_ROOT = Path(__file__).resolve().parent.parent
 REPO_ROOT = BENCH_ROOT.parent
 CACHE_DIR = BENCH_ROOT / ".cache" / "dbs"
 VALID_INGESTION_MODES = ("fast_fixture", "save_memory")
+_INGEST_CODE_FILES = (
+    "eval/_fixtures.py",
+    "eval/bench/db_manager.py",
+    "search/chunk_index.py",
+    "search/colbert_index.py",
+    "search/splade_index.py",
+    "infra/embedding_search.py",
+    "infra/db_migrations.py",
+    "save/pipeline.py",
+    "rebuild_vec_index.py",
+    "fact/fact_extract.py",
+    "knowledge_graph/kg_extract.py",
+)
+
+
+def _get_ingest_code_hash() -> str:
+    """Return SHA-256 digest of ingestion/indexer source files (ignores unrelated commits)."""
+    hasher = hashlib.sha256()
+    for rel in _INGEST_CODE_FILES:
+        path = REPO_ROOT / rel
+        hasher.update(rel.encode("utf-8"))
+        hasher.update(b"\0")
+        if path.is_file():
+            hasher.update(path.read_bytes())
+        hasher.update(b"\0")
+    return hasher.hexdigest()
 
 
 def _get_schema_version() -> int:
@@ -90,6 +116,17 @@ def _get_default_chunker_cfg() -> str:
     return "default"
 
 
+def _get_default_splade_enabled() -> bool:
+    """Return configured search.splade_enabled flag for benchmark cache keying."""
+    try:
+        from infra.config import get_config
+
+        return bool(getattr(getattr(get_config(), "search", None), "splade_enabled", False))
+    except Exception as exc:
+        logger.debug("Unable to read splade_enabled for cache key: %s", exc)
+        return False
+
+
 def _load_fixture_helpers() -> tuple[Callable[..., Any], Callable[..., Any]]:
     """Import fixture bootstrap and batch-indexing helpers from either import root."""
     try:
@@ -124,27 +161,42 @@ def compute_cache_key(
     tenant_id: str = "",
     *,
     git_sha: str | None = None,
+    ingest_code_hash: str | None = None,
     schema_version: int | None = None,
     model_id: str | None = None,
     chunker_cfg: str | None = None,
     ingestion_mode: str = "fast_fixture",
+    splade_enabled: bool | None = None,
 ) -> str:
-    """Compute full SHA-256 cache key over code, schema, model, chunker, and content."""
-    sha = git_sha if git_sha is not None else _get_git_sha()
+    """Compute full SHA-256 cache key over ingestion code, schema, model, chunker, and content.
+
+    When callers explicitly pass ``git_sha`` it is included in the key for
+    backward compatibility; default callers key on ``ingest_code_hash`` so
+    unrelated commits do not invalidate cached benchmark DBs.
+    """
     sv = schema_version if schema_version is not None else _get_schema_version()
     mid = model_id if model_id is not None else _get_default_model_id()
     ccfg = chunker_cfg if chunker_cfg is not None else _get_default_chunker_cfg()
+    splade_on = (
+        _get_default_splade_enabled() if splade_enabled is None else bool(splade_enabled)
+    )
     chash = compute_content_hash(sessions)
 
-    payload = {
-        "git_sha": sha,
+    payload: dict[str, Any] = {
         "schema_version": int(sv),
         "model_id": str(mid),
         "chunker_cfg": str(ccfg),
+        "splade_enabled": splade_on,
         "ingestion_mode": str(ingestion_mode),
         "tenant_id": str(tenant_id),
         "content_hash": chash,
     }
+    if git_sha is not None:
+        payload["git_sha"] = git_sha
+    else:
+        payload["ingest_code_hash"] = (
+            ingest_code_hash if ingest_code_hash is not None else _get_ingest_code_hash()
+        )
     return hashlib.sha256(
         json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
     ).hexdigest()
@@ -263,7 +315,6 @@ class BenchmarkDBManager:
         d_hash = compute_cache_key(
             sessions=sessions,
             tenant_id=tenant_id,
-            git_sha=git_sha,
             schema_version=schema_version,
             ingestion_mode=ingestion_mode,
         )

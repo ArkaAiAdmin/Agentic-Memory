@@ -33,6 +33,20 @@
         <string>YES</string>
         <key>HF_HUB_OFFLINE</key>
         <string>1</string>
+        <key>RAYON_NUM_THREADS</key>
+        <string>1</string>
+        <key>OMP_NUM_THREADS</key>
+        <string>1</string>
+        <key>OPENBLAS_NUM_THREADS</key>
+        <string>1</string>
+        <key>MKL_NUM_THREADS</key>
+        <string>1</string>
+        <key>VECLIB_MAXIMUM_THREADS</key>
+        <string>1</string>
+        <key>NUMEXPR_NUM_THREADS</key>
+        <string>1</string>
+        <key>TOKENIZERS_PARALLELISM</key>
+        <string>false</string>
     </dict>
 
     <key>KeepAlive</key>
