@@ -164,6 +164,15 @@ def gdpr_erase(
             )
             rows_deleted["kg_facts"] = cur.rowcount
 
+            try:
+                cur = conn.execute(
+                    f"DELETE FROM kg_fact_extraction_state WHERE memory_id IN ({placeholders})",
+                    memory_ids,
+                )
+                rows_deleted["kg_fact_extraction_state"] = cur.rowcount
+            except sqlite3.OperationalError:
+                rows_deleted["kg_fact_extraction_state"] = 0
+
             # Collect orphan KG entity IDs for cleanup.  We re-query for
             # any remaining kg_facts referencing these entities (facts
             # from other tenants might still reference them) and only
@@ -202,6 +211,7 @@ def gdpr_erase(
                 rows_deleted["kg_entities"] = 0
         else:
             rows_deleted["kg_facts"] = 0
+            rows_deleted["kg_fact_extraction_state"] = 0
             rows_deleted["kg_edges"] = 0
             rows_deleted["kg_entities"] = 0
 

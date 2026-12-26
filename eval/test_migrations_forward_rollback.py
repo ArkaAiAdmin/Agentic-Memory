@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """L82: Migration forward/rollback tests.
 
-Verifies that each migration (000-084):
+Verifies that each migration (000-085):
   1. Applies cleanly on a fresh DB (and legacy pre-000 / altered v81 DBs)
   2. Creates expected tables and columns matching Rust v5 schema parity
   3. Preserves seeded rows across migration and rollback (Rule 19)
@@ -119,6 +119,7 @@ TABLES_BY_MIGRATION: dict[int, list[str]] = {
     82: [],  # IDE schema parity (belief_assertions + memory_skills)
     83: [],  # drop redundant indexes + add covering/partial/expression indexes
     84: [],  # repair backlinks recovery/FK/tenant_id, kg_entities, idx_memories_project
+    85: ["kg_fact_extraction_state"],  # incremental KG backfill watermark table
 }
 
 # Column checks: for migrations that add specific columns, verify a
@@ -272,9 +273,9 @@ class TestMigrationsForward:
     """Verify full forward migration state (migrated once per module)."""
 
     def test_run_all_migrations_forward(self, migrated_conn):
-        """All migrations 000-084 apply cleanly on a fresh DB."""
+        """All migrations 000-085 apply cleanly on a fresh DB."""
         version = _get_schema_version(migrated_conn)
-        assert SCHEMA_VERSION == 84
+        assert SCHEMA_VERSION == 85
         assert version == SCHEMA_VERSION, (
             f"Expected schema_version={SCHEMA_VERSION} after full forward, got {version}"
         )
@@ -833,7 +834,7 @@ class TestWave1Migration084Regressions:
         assert conn.execute("SELECT metadata FROM memories WHERE id = 'seed/badjson'").fetchone() == ("{bad json",)
 
         run_migrations(conn)
-        assert _get_schema_version(conn) == 84
+        assert _get_schema_version(conn) == 85
         assert conn.execute("SELECT centrality FROM kg_entities WHERE id = 101").fetchone() == (0.75,)
         assert conn.execute("SELECT metadata FROM memories WHERE id = 'seed/badjson'").fetchone() == ("{bad json",)
         assert conn.execute(
@@ -843,6 +844,50 @@ class TestWave1Migration084Regressions:
             "SELECT rowid FROM kg_entities_fts WHERE kg_entities_fts MATCH 'SeedAlpha'"
         ).fetchall()
         assert fts_hits == [(101,)]
+
+    def test_085_kg_fact_extraction_state_roundtrip_and_fk_cascade(self, migrated_db_copy):
+        """Migration 085 enforces ON DELETE CASCADE and roundtrips cleanly 85->84->85."""
+        conn, _ = migrated_db_copy
+        conn.execute("PRAGMA foreign_keys=ON")
+        _seed_core_rows(conn)
+        conn.execute(
+            "INSERT OR IGNORE INTO memories "
+            "(id, content, source_file, created_at, updated_at, observed_at, tenant_id) "
+            "VALUES ('seed/m2', 'second seeded memory', 'seed/m2.md', "
+            "'2026-12-26T00:00:00Z', '2026-12-26T00:00:00Z', '2026-12-26T00:00:00Z', 'default')"
+        )
+        conn.execute(
+            "INSERT INTO kg_fact_extraction_state "
+            "(memory_id, content_hash, updated_at, facts_count, fact_triples, extraction_mode, extracted_at) "
+            "VALUES ('seed/m1', 'hash-m1', '2026-12-26T00:00:00Z', 1, "
+            "'[[\"a\",\"b\",\"c\"]]', 'regex', 1234.5)"
+        )
+        conn.execute(
+            "INSERT INTO kg_fact_extraction_state "
+            "(memory_id, content_hash, updated_at, facts_count, fact_triples, extraction_mode, extracted_at) "
+            "VALUES ('seed/m2', 'hash-m2', '2026-12-26T00:00:00Z', 0, '[]', 'regex', 1234.5)"
+        )
+        conn.commit()
+
+        # Hard-deleting seed/m1 cascades to kg_fact_extraction_state
+        conn.execute("DELETE FROM memories WHERE id = 'seed/m1'")
+        conn.commit()
+        remaining = [
+            r[0]
+            for r in conn.execute(
+                "SELECT memory_id FROM kg_fact_extraction_state ORDER BY memory_id"
+            ).fetchall()
+        ]
+        assert remaining == ["seed/m2"]
+
+        # Down to 84 drops the table; up to 85 recreates it cleanly
+        migrate_down(conn, target_version=84)
+        assert _get_schema_version(conn) == 84
+        assert "kg_fact_extraction_state" not in _get_tables(conn)
+
+        run_migrations(conn)
+        assert _get_schema_version(conn) == 85
+        assert "kg_fact_extraction_state" in _get_tables(conn)
 
     def test_migrate_fix_kg_edges_fk_uses_column_names(self):
         """P1-M6: _migrate_fix_kg_edges_fk() uses d[1] (name), preserves rows, and recreates tenant index."""

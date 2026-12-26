@@ -585,6 +585,10 @@ def _remove_from_indices(conn: AnyConnection, note_id: str) -> None:
         conn.execute("DELETE FROM memory_vec_keys WHERE memory_id = ?", (note_id,))
     if _table_exists(conn, "kg_facts"):
         conn.execute("DELETE FROM kg_facts WHERE source_memory = ?", (note_id,))
+    if _table_exists(conn, "kg_fact_extraction_state"):
+        conn.execute(
+            "DELETE FROM kg_fact_extraction_state WHERE memory_id = ?", (note_id,)
+        )
     if _table_exists(conn, "memory_field_crdt"):
         conn.execute(
             "DELETE FROM memory_field_crdt WHERE memory_id = ?", (note_id,)
@@ -1031,6 +1035,11 @@ def purge_expired(db_path, dry_run: bool = False, *, tenant_id: str | None = Non
                 conn.execute(
                     f"DELETE FROM kg_facts WHERE source_memory IN ({placeholders}){kf_clause}",
                     tuple(expired_ids) + kf_args,
+                )
+            if _has_table(conn, "kg_fact_extraction_state"):
+                conn.execute(
+                    f"DELETE FROM kg_fact_extraction_state WHERE memory_id IN ({placeholders})",
+                    tuple(expired_ids),
                 )
 
             # ── 6. KG edges referencing orphaned entities ───────

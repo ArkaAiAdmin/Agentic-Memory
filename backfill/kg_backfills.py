@@ -14,6 +14,9 @@ backfill_all for backward compat.
 
 from __future__ import annotations
 
+import hashlib
+import inspect
+import json
 import logging
 
 import os
@@ -512,31 +515,114 @@ def _is_valid_entity(name: str, min_len: int = 3) -> bool:
     return True
 
 
+def _has_table(conn, name: str) -> bool:
+    """Return True if *name* exists in sqlite_master."""
+    try:
+        return (
+            conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name = ?",
+                (name,),
+            ).fetchone()
+            is not None
+        )
+    except Exception:
+        return False
+
+
+def _is_kg_extraction_enabled() -> bool:
+    """Return False when KG extraction is disabled via env var or config."""
+    if os.environ.get("MEMORY_KNOWLEDGE_GRAPH") == "0":
+        return False
+    try:
+        from infra._lazy_imports import get_config
+
+        cfg = get_config()
+        if cfg is not None and not bool(getattr(cfg, "knowledge_graph", True)):
+            return False
+    except Exception:
+        pass
+    return True
+
+
+def _current_extraction_mode() -> str:
+    """Return the active KG extraction policy string without loading models."""
+    llm_enabled = os.environ.get("MEMORY_LLM_EXTRACTION") == "1"
+    if not llm_enabled:
+        try:
+            from infra._lazy_imports import get_config
+
+            cfg = get_config()
+            if cfg is not None and bool(getattr(cfg, "llm_extraction", False)):
+                llm_enabled = True
+        except Exception:
+            pass
+    if llm_enabled:
+        if os.environ.get("MEMORY_LLM_FORCE") == "1":
+            base = "llm_force"
+        elif os.environ.get("MEMORY_LLM_HYBRID") == "0":
+            base = "regex"
+        else:
+            base = "llm_hybrid"
+    else:
+        base = "regex"
+    include_ops = os.environ.get("MEMORY_FACT_EXTRACTION_INCLUDE_OPERATIONAL") == "1"
+    return f"{base}:op1" if include_ops else base
+
+
+def _content_sha256(content: str) -> str:
+    """Return deterministic SHA-256 hex digest for memory content."""
+    return hashlib.sha256(content.encode("utf-8")).hexdigest()
+
+
+def _parse_fact_triples(raw: str | None) -> list[tuple[str, str, str]] | None:
+    """Parse serialized JSON triple list from kg_fact_extraction_state."""
+    if raw is None:
+        return None
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return None
+    if not isinstance(parsed, list):
+        return None
+    out: list[tuple[str, str, str]] = []
+    for item in parsed:
+        if not isinstance(item, (list, tuple)) or len(item) != 3:
+            return None
+        out.append((str(item[0]).lower(), str(item[1]), str(item[2]).lower()))
+    return out
+
+
+def _memories_has_updated_at(conn) -> bool:
+    """Return True if the memories table exposes an updated_at column."""
+    try:
+        cols = {
+            r[1] for r in conn.execute("PRAGMA table_info(memories)").fetchall()
+        }
+        return "updated_at" in cols
+    except Exception:
+        return False
+
+
 def _backfill_kg_facts(
     conn,
     commit_every: int = 50,
     progress_every: int = 100,
+    *,
+    full: bool = False,
 ):
-    """Extract facts from all memories into kg_facts.
+    """Extract facts from memories into kg_facts.
 
     2026-06-19 fix: per-batch commits + progress markers.
-
-    Previously this function held a single huge transaction and committed
-    only at the end, which made the 2-3 hour LLM extraction run risky
-    (any crash/kill lost all progress). It also logged nothing during
-    the extraction, so a stuck or slow run looked identical to a healthy
-    one. The function now:
-      - commits every `commit_every` memories (default 50)
-      - logs progress every `progress_every` memories (default 100)
-      - is safe to kill (Ctrl-C, OOM) — partial progress persists
-      - returns the total_facts count so callers can log final state
-
-    The extraction function ``index_facts_for_memory`` already uses
-    UPSERT semantics internally, so re-running on the same memory
-    is idempotent (no duplicate facts).
+    PR-7 incremental watermark: in default incremental mode (``full=False``),
+    memories whose ``(content_hash, updated_at, extraction_mode)`` already
+    match the recorded extraction watermark in ``kg_fact_extraction_state``
+    (created by migration 085) are skipped provided all extracted triples (or
+    per-memory fact count when triple membership is absent) remain present in
+    ``kg_facts``. Disabled or filtered skips are never stamped. Passing
+    ``full=True`` re-extracts all eligible memories and refreshes watermarks.
     """
-    if os.environ.get("MEMORY_KNOWLEDGE_GRAPH") == "0":
-        logger.info("KG backfill skipped (MEMORY_KNOWLEDGE_GRAPH=0)")
+    if not _is_kg_extraction_enabled():
+        logger.info("KG backfill skipped (KG extraction disabled)")
         return 0
 
     try:
@@ -547,58 +633,282 @@ def _backfill_kg_facts(
         logger.warning("Cannot initialize KG schema: %s", e)
         return 0
 
-    rows = conn.execute(
-        "SELECT id, content FROM memories WHERE deleted_at IS NULL ORDER BY id"
-    ).fetchall()
+    try:
+        _sig = inspect.signature(index_facts_for_memory)
+        _accepts_meta = "include_meta" in _sig.parameters or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD
+            for p in _sig.parameters.values()
+        )
+    except (TypeError, ValueError):
+        _accepts_meta = False
+
+    has_state_table = _has_table(conn, "kg_fact_extraction_state")
+    if not has_state_table:
+        logger.warning(
+            "kg_fact_extraction_state table missing (run migration 085); "
+            "running KG backfill without incremental watermarks"
+        )
+
+    current_mode = _current_extraction_mode()
+    has_updated_at = _memories_has_updated_at(conn)
+    if has_updated_at:
+        rows = conn.execute(
+            "SELECT id, content, updated_at FROM memories "
+            "WHERE deleted_at IS NULL ORDER BY id"
+        ).fetchall()
+    else:
+        rows = [
+            (mid, content, None)
+            for mid, content in conn.execute(
+                "SELECT id, content FROM memories WHERE deleted_at IS NULL ORDER BY id"
+            ).fetchall()
+        ]
+
+    # state_by_id: memory_id -> (hash, updated_at, facts_count, triples_or_none, mode)
+    state_by_id: dict[
+        str, tuple[str, str | None, int, list[tuple[str, str, str]] | None, str]
+    ] = {}
+    existing_fact_counts: dict[str, int] = {}
+    existing_triples: set[tuple[str, str, str]] = set()
+    if not full and has_state_table:
+        try:
+            for mid, chash, upd_at, fcount, ftriples, emode in conn.execute(
+                "SELECT memory_id, content_hash, updated_at, facts_count, "
+                "fact_triples, extraction_mode FROM kg_fact_extraction_state"
+            ).fetchall():
+                state_by_id[mid] = (
+                    chash,
+                    upd_at,
+                    int(fcount or 0),
+                    _parse_fact_triples(ftriples),
+                    str(emode or "regex"),
+                )
+            for src_mid, cnt in conn.execute(
+                "SELECT source_memory, COUNT(*) FROM kg_facts "
+                "WHERE source_memory IS NOT NULL GROUP BY source_memory"
+            ).fetchall():
+                existing_fact_counts[str(src_mid)] = int(cnt or 0)
+            for subj, pred, obj in conn.execute(
+                "SELECT subject, predicate, object FROM kg_facts"
+            ).fetchall():
+                existing_triples.add(
+                    (str(subj).lower(), str(pred), str(obj).lower())
+                )
+        except Exception as e:
+            logger.debug("KG watermark load failed; falling back to full pass: %s", e)
+            state_by_id.clear()
+            existing_fact_counts.clear()
+            existing_triples.clear()
+
     total = len(rows)
     total_facts = 0
+    batch_facts = 0
+    batch_processed = 0
+    skipped = 0
+    processed = 0
     errors = 0
+    pending_watermarks: list[
+        tuple[str, str, str | None, int, str | None, str, float]
+    ] = []
+    batch_count_deltas: list[tuple[str, int]] = []
+    batch_new_triples: list[tuple[str, str, str]] = []
     t_start = time.time()
     logger.info(
-        "KG facts backfill: starting on %d memories (commit_every=%d, progress_every=%d)",
+        "KG facts backfill: starting on %d memories (mode=%s, policy=%s, commit_every=%d, progress_every=%d)",
         total,
+        "full" if full else "incremental",
+        current_mode,
         commit_every,
         progress_every,
     )
-    for i, (mem_id, content) in enumerate(rows, start=1):
+
+    def _commit_batch(stage: str) -> None:
+        nonlocal total_facts, batch_facts, batch_processed, errors
+        try:
+            if pending_watermarks and has_state_table:
+                conn.executemany(
+                    "INSERT OR REPLACE INTO kg_fact_extraction_state "
+                    "(memory_id, content_hash, updated_at, facts_count, "
+                    "fact_triples, extraction_mode, extracted_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    pending_watermarks,
+                )
+            conn.commit()
+            # Clear pending watermarks and promote counters strictly after commit succeeds.
+            pending_watermarks.clear()
+            total_facts += batch_facts
+            for mid_d, cnt_d in batch_count_deltas:
+                existing_fact_counts[mid_d] = max(
+                    existing_fact_counts.get(mid_d, 0), cnt_d
+                )
+            existing_triples.update(batch_new_triples)
+        except Exception as e:
+            logger.warning("%s commit failed: %s", stage, e)
+            try:
+                conn.rollback()
+            except Exception as rb_err:
+                logger.debug("KG batch rollback failed: %s", rb_err)
+            errors += batch_processed
+            # Facts for this batch were rolled back; drop their watermarks so
+            # the next run retries them rather than stamping unpersisted facts.
+            pending_watermarks.clear()
+        finally:
+            batch_facts = 0
+            batch_processed = 0
+            batch_count_deltas.clear()
+            batch_new_triples.clear()
+
+    for i, (mem_id, content, updated_at) in enumerate(rows, start=1):
         if not content or len(content) < 20:
             continue
+        norm_updated_at = None if updated_at is None else str(updated_at)
+        chash = _content_sha256(content)
+        if not full and has_state_table:
+            prev = state_by_id.get(mem_id)
+            if prev is not None:
+                prev_hash, prev_updated_at, prev_facts_count, prev_triples, prev_mode = prev
+                if prev_triples is not None:
+                    if not prev_triples:
+                        facts_present = prev_facts_count == 0
+                    else:
+                        facts_present = all(
+                            triple in existing_triples for triple in prev_triples
+                        )
+                else:
+                    facts_present = (
+                        prev_facts_count == 0
+                        or existing_fact_counts.get(mem_id, 0) >= prev_facts_count
+                    )
+                if (
+                    prev_hash == chash
+                    and prev_updated_at == norm_updated_at
+                    and prev_mode == current_mode
+                    and facts_present
+                ):
+                    skipped += 1
+                    continue
+
+        sp_name = "kg_mem_sp"
+        sp_active = False
         try:
-            result = index_facts_for_memory(conn, mem_id, content)
-            total_facts += result.get("facts", 0)
+            # Ensure an outer transaction is open so RELEASE SAVEPOINT merges
+            # into the batch instead of auto-committing each memory standalone.
+            if not getattr(conn, "in_transaction", True):
+                conn.execute("BEGIN")
+            conn.execute(f"SAVEPOINT {sp_name}")
+            sp_active = True
+            if _accepts_meta:
+                try:
+                    result = index_facts_for_memory(
+                        conn, mem_id, content, include_meta=True
+                    )
+                except TypeError as te:
+                    if "include_meta" not in str(te):
+                        raise
+                    result = index_facts_for_memory(conn, mem_id, content)
+            else:
+                result = index_facts_for_memory(conn, mem_id, content)
+            conn.execute(f"RELEASE SAVEPOINT {sp_name}")
+            sp_active = False
         except Exception as e:
+            if sp_active:
+                try:
+                    conn.execute(f"ROLLBACK TO SAVEPOINT {sp_name}")
+                    conn.execute(f"RELEASE SAVEPOINT {sp_name}")
+                except Exception as rb_err:
+                    logger.debug("KG savepoint rollback failed for %s: %s", mem_id, rb_err)
             errors += 1
             logger.debug("Fact extraction failed for %s: %s", mem_id, e)
-        # Per-batch commit so progress survives crashes
-        if i % commit_every == 0:
-            try:
-                conn.commit()
-            except Exception as e:
-                logger.warning("Commit failed at i=%d: %s", i, e)
+            # Do not trigger batch commit on error step.
+            if i % progress_every == 0 or i == total:
+                elapsed = time.time() - t_start
+                rate = i / elapsed if elapsed > 0 else 0
+                eta = (total - i) / rate if rate > 0 else 0
+                logger.info(
+                    "KG facts backfill: %d/%d checked (processed=%d, skipped=%d, %.1f/s, "
+                    "%.0fs elapsed, ETA %.0fs, %d facts so far, %d errors)",
+                    i, total, processed, skipped, rate, elapsed, eta, total_facts + batch_facts, errors,
+                )
+            continue
+
+        if isinstance(result, dict) and result.get("skipped"):
+            skipped += 1
+            if i % progress_every == 0 or i == total:
+                elapsed = time.time() - t_start
+                rate = i / elapsed if elapsed > 0 else 0
+                eta = (total - i) / rate if rate > 0 else 0
+                logger.info(
+                    "KG facts backfill: %d/%d checked (processed=%d, skipped=%d, %.1f/s, "
+                    "%.0fs elapsed, ETA %.0fs, %d facts so far, %d errors)",
+                    i, total, processed, skipped, rate, elapsed, eta, total_facts + batch_facts, errors,
+                )
+            continue
+
+        mem_facts = int(result.get("facts", 0) or 0) if isinstance(result, dict) else 0
+        raw_triples = result.get("triples") if isinstance(result, dict) else None
+        norm_triples: list[tuple[str, str, str]] | None = None
+        triples_json: str | None = None
+        if isinstance(raw_triples, (list, tuple)):
+            norm_triples = sorted(
+                {
+                    (str(t[0]).lower(), str(t[1]), str(t[2]).lower())
+                    for t in raw_triples
+                    if isinstance(t, (list, tuple)) and len(t) == 3
+                }
+            )
+            triples_json = json.dumps(norm_triples, separators=(",", ":"))
+
+        batch_facts += mem_facts
+        batch_processed += 1
+        processed += 1
+        if has_state_table:
+            pending_watermarks.append(
+                (
+                    mem_id,
+                    chash,
+                    norm_updated_at,
+                    mem_facts,
+                    triples_json,
+                    current_mode,
+                    time.time(),
+                )
+            )
+        if mem_facts > 0:
+            batch_count_deltas.append((mem_id, mem_facts))
+        if norm_triples:
+            batch_new_triples.extend(norm_triples)
+
+        # Per-batch commit runs strictly on steps where processed advanced.
+        if processed > 0 and processed % commit_every == 0:
+            _commit_batch(f"Batch at i={i}")
+
         # Progress marker
         if i % progress_every == 0 or i == total:
             elapsed = time.time() - t_start
             rate = i / elapsed if elapsed > 0 else 0
             eta = (total - i) / rate if rate > 0 else 0
             logger.info(
-                "KG facts backfill: %d/%d memories processed (%.1f/s, "
+                "KG facts backfill: %d/%d checked (processed=%d, skipped=%d, %.1f/s, "
                 "%.0fs elapsed, ETA %.0fs, %d facts so far, %d errors)",
                 i,
                 total,
+                processed,
+                skipped,
                 rate,
                 elapsed,
                 eta,
-                total_facts,
+                total_facts + batch_facts,
                 errors,
             )
+
     # Final commit
-    try:
-        conn.commit()
-    except Exception as e:
-        logger.warning("Final commit failed: %s", e)
+    if pending_watermarks or batch_processed > 0 or batch_facts > 0:
+        _commit_batch("Final")
     logger.info(
-        "KG facts backfilled: %d facts from %d memories (%d errors, %.1fs total)",
+        "KG facts backfilled: %d facts from %d processed (%d skipped, %d total, %d errors, %.1fs total)",
         total_facts,
+        processed,
+        skipped,
         total,
         errors,
         time.time() - t_start,

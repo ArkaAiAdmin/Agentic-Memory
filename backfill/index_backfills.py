@@ -68,7 +68,14 @@ def _has_table(conn, name: str) -> bool:
 
 
 def _backfill_fts(conn, tenant_id: str | None = None):
-    """Populate memories_fts from memories for rows missing from FTS5."""
+    """Populate memories_fts from memories in a single transaction.
+
+    Uses a ``SAVEPOINT``-wrapped ``delete-all`` + filtered ``INSERT``
+    (matching ``infra/fts.py``) for external-content ``memories_fts`` tables
+    when rebuilding all tenants so soft-deleted and empty-content rows are
+    never indexed. Uses batched ``executemany`` for missing rows on
+    standalone FTS5 tables (or tenant-scoped runs).
+    """
     if not _has_table(conn, "memories_fts"):
         try:
             conn.execute(
@@ -77,25 +84,98 @@ def _backfill_fts(conn, tenant_id: str | None = None):
         except Exception as e:
             logger.warning("Cannot create memories_fts: %s", e)
             return
+
+    from infra.fts import _is_external_content_fts
+
+    is_external = _is_external_content_fts(conn)
+
+    if is_external and tenant_id is None:
+        savepoint = "fts_backfill_sp"
+        sp_active = False
+        try:
+            conn.execute(f"SAVEPOINT {savepoint}")
+            sp_active = True
+            conn.execute("INSERT INTO memories_fts(memories_fts) VALUES('delete-all')")
+            conn.execute(
+                "INSERT INTO memories_fts(rowid, id, content, tags, category) "
+                "SELECT rowid, id, content, tags, category FROM memories "
+                "WHERE deleted_at IS NULL AND content IS NOT NULL AND content != ''"
+            )
+            conn.execute(f"RELEASE SAVEPOINT {savepoint}")
+            sp_active = False
+            logger.info("FTS rebuilt via delete-all + filtered insert")
+            return
+        except Exception as e:
+            if sp_active:
+                try:
+                    conn.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
+                    conn.execute(f"RELEASE SAVEPOINT {savepoint}")
+                except Exception as rb_err:
+                    logger.debug("FTS savepoint rollback failed: %s", rb_err)
+            logger.warning("FTS external rebuild failed, falling back to batch insert: %s", e)
+
+    has_docsize = _has_table(conn, "memories_fts_docsize")
+    where_clauses = ["m.deleted_at IS NULL", "m.content IS NOT NULL", "m.content != ''"]
+    params: list[object] = []
     if tenant_id is not None:
-        rows = conn.execute(
-            "SELECT rowid, id, content, tags, category FROM memories WHERE deleted_at IS NULL AND tenant_id = ?",
-            (tenant_id,),
-        ).fetchall()
+        where_clauses.append("m.tenant_id = ?")
+        params.append(tenant_id)
+    if has_docsize:
+        where_clauses.append("m.rowid NOT IN (SELECT id FROM memories_fts_docsize)")
     else:
-        rows = conn.execute(
-            "SELECT rowid, id, content, tags, category FROM memories WHERE deleted_at IS NULL"
-        ).fetchall()
-    for rowid, mem_id, content, tags, category in rows:
-        if content:
+        where_clauses.append(
+            "NOT EXISTS (SELECT 1 FROM memories_fts f WHERE f.rowid = m.rowid)"
+        )
+    where_sql = " AND ".join(where_clauses)
+    rows = conn.execute(
+        f"SELECT m.rowid, m.id, m.content, m.tags, m.category "
+        f"FROM memories m WHERE {where_sql}",
+        params,
+    ).fetchall()
+    if not rows:
+        logger.info("FTS backfill: up to date (0 missing rows)")
+        return
+
+    batch = [
+        (rowid, mem_id, content, tags or "", category or "")
+        for rowid, mem_id, content, tags, category in rows
+        if content
+    ]
+    if not batch:
+        logger.info("FTS backfill: up to date (0 non-empty rows)")
+        return
+
+    savepoint = "fts_backfill_sp"
+    sp_active = False
+    try:
+        conn.execute(f"SAVEPOINT {savepoint}")
+        sp_active = True
+        conn.executemany(
+            "INSERT INTO memories_fts(rowid, id, content, tags, category) VALUES (?, ?, ?, ?, ?)",
+            batch,
+        )
+        conn.execute(f"RELEASE SAVEPOINT {savepoint}")
+        sp_active = False
+        logger.info("FTS backfilled: %d rows (batched)", len(batch))
+    except Exception as e:
+        if sp_active:
+            try:
+                conn.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
+                conn.execute(f"RELEASE SAVEPOINT {savepoint}")
+            except Exception as rb_err:
+                logger.debug("FTS savepoint rollback failed: %s", rb_err)
+        logger.debug("Batched FTS insert failed (%s); falling back per-row", e)
+        inserted = 0
+        for item in batch:
             try:
                 conn.execute(
                     "INSERT INTO memories_fts(rowid, id, content, tags, category) VALUES (?, ?, ?, ?, ?)",
-                    (rowid, mem_id, content, tags or "", category or ""),
+                    item,
                 )
-            except Exception as e:
-                logger.debug("FTS insert failed for rowid %s: %s", rowid, e)
-    logger.info("FTS backfilled: %d rows", len(rows))
+                inserted += 1
+            except Exception as row_err:
+                logger.debug("FTS insert failed for rowid %s: %s", item[0], row_err)
+        logger.info("FTS backfilled: %d/%d rows (fallback)", inserted, len(batch))
 
 
 def _is_mock_revision_str(rev: str | None) -> bool:
@@ -464,7 +544,7 @@ def _backfill_backlinks(conn):
     return count
 
 
-def _backfill_vec_index_raw(db_path: Path):
+def _backfill_vec_index_raw(db_path: Path, *, force: bool = False):
     """Build usearch vector index from memory_embeddings.
 
     Runs outside the connection pool to avoid lock conflicts —
@@ -473,13 +553,13 @@ def _backfill_vec_index_raw(db_path: Path):
     try:
         from rebuild_vec_index import rebuild_vec_index
 
-        stats = rebuild_vec_index(str(db_path))
+        stats = rebuild_vec_index(str(db_path), force=force)
         logger.info("Vector index rebuilt: %s", stats.get("n_indexed", 0))
     except Exception as e:
         logger.warning("Vector index rebuild failed: %s", e)
 
 
-def _backfill_chunk_vec_index_raw(db_path: Path):
+def _backfill_chunk_vec_index_raw(db_path: Path, *, force: bool = False):
     """Build chunk-level usearch vector index from memory_chunk_embeddings.
 
     Runs outside the connection pool to avoid lock conflicts —
@@ -488,7 +568,7 @@ def _backfill_chunk_vec_index_raw(db_path: Path):
     try:
         from rebuild_vec_index import rebuild_chunk_vec_index
 
-        stats = rebuild_chunk_vec_index(str(db_path))
+        stats = rebuild_chunk_vec_index(str(db_path), force=force)
         logger.info("Chunk vector index rebuilt: %s", stats.get("n_indexed", 0))
     except Exception as e:
         logger.warning("Chunk vector index rebuild failed: %s", e)
