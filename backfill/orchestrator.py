@@ -494,14 +494,25 @@ def health_check(db_path: str | Path | None = None) -> dict:
                     ).fetchone()[0]
                 )
             if "memory_chunk_vec_keys" in existing:
-                drift["chunk_vec_keys_missing"] = int(
-                    conn.execute(
-                        "SELECT COUNT(*) FROM memory_chunk_embeddings ce "
-                        "JOIN memory_chunks c ON c.id = ce.chunk_id "
-                        "LEFT JOIN memory_chunk_vec_keys vk ON vk.chunk_id = ce.chunk_id "
-                        "WHERE vk.chunk_id IS NULL"
-                    ).fetchone()[0]
-                )
+                if "memories" in existing:
+                    drift["chunk_vec_keys_missing"] = int(
+                        conn.execute(
+                            f"SELECT COUNT(*) FROM memory_chunk_embeddings ce "
+                            f"JOIN memory_chunks c ON c.id = ce.chunk_id "
+                            f"JOIN memories m ON m.id = c.parent_id "
+                            f"LEFT JOIN memory_chunk_vec_keys vk ON vk.chunk_id = ce.chunk_id "
+                            f"WHERE vk.chunk_id IS NULL {ce_mem_where}"
+                        ).fetchone()[0]
+                    )
+                else:
+                    drift["chunk_vec_keys_missing"] = int(
+                        conn.execute(
+                            "SELECT COUNT(*) FROM memory_chunk_embeddings ce "
+                            "JOIN memory_chunks c ON c.id = ce.chunk_id "
+                            "LEFT JOIN memory_chunk_vec_keys vk ON vk.chunk_id = ce.chunk_id "
+                            "WHERE vk.chunk_id IS NULL"
+                        ).fetchone()[0]
+                    )
                 drift["chunk_vec_keys_orphan"] = int(
                     conn.execute(
                         "SELECT COUNT(*) FROM memory_chunk_vec_keys vk "
@@ -690,6 +701,7 @@ def backfill_incremental(
     # 9. Vector indexes (must run strictly AFTER commit + close to avoid lock conflicts — Rule 3)
     if (
         embeddings_rebuilt
+        or drift.get("embeddings_dim_mismatch", 0) > 0
         or not h["tables"]["memory_vec_idx"]["ok"]
         or not h["tables"]["memory_vec_keys"]["ok"]
     ):
@@ -701,6 +713,7 @@ def backfill_incremental(
     if (
         chunks_rebuilt
         or chunk_emb_rebuilt
+        or drift.get("chunk_embeddings_dim_mismatch", 0) > 0
         or drift.get("chunk_vec_keys_missing", 0) > 0
         or drift.get("chunk_vec_keys_orphan", 0) > 0
         or drift.get("chunk_embeddings_orphan", 0) > 0

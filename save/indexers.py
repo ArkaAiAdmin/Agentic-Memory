@@ -116,14 +116,26 @@ def _index_splade(
 
 
 def _index_embedding(
-    db, note_id: str, content: str, category: str, tags: list, source_file: str
+    db,
+    note_id: str,
+    content: str,
+    category: str,
+    tags: list,
+    source_file: str,
+    tenant_id: str | None = None,
 ):
     """Refresh the embedding cache for a single row."""
     try:
         from infra._lazy_imports import get_embedding_search
 
         get_embedding_search().index_embedding(
-            db, note_id, content, category=category, tags=tags, source_file=source_file
+            db,
+            note_id,
+            content,
+            category=category,
+            tags=tags,
+            source_file=source_file,
+            tenant_id=tenant_id,
         )
     except Exception as ee:
         logger.debug("Embedding cache write skipped for %s: %s", note_id, ee)

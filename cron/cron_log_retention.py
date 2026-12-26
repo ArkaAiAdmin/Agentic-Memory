@@ -2,12 +2,14 @@
 """Cron: log retention — keep log files and telemetry tables under control.
 
 Archives and truncates any log > 1MB (keeping at most 2 archive generations)
-and runs rolling TTL retention + daily rollups across the 9 unbounded SQLite
-telemetry/log tables via ``infra.telemetry_retention``.
+and runs rolling TTL retention + daily rollups across the 10 unbounded SQLite
+telemetry/log tables via ``infra.telemetry_retention``, ephemeral table pruning,
+and sibling ``journal.db`` applied-row purging.
 
 Usage:
     venv/bin/python cron/cron_log_retention.py [--dry-run] [--batch-size N]
                                                [--ttl TABLE=DAYS ...]
+                                               [--allow-audit-floor-override]
                                                [--db-path PATH] [--vacuum]
 """
 
@@ -15,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import os
 import shutil
 import sqlite3
@@ -32,8 +35,11 @@ except ImportError:
 _parent = Path(__file__).resolve().parent.parent
 if str(_parent) not in sys.path:
     sys.path.insert(0, str(_parent))
+from infra.config import get_config
 from infra.infrastructure import resolve_active_memory_dir
 from infra.telemetry_retention import DEFAULT_BATCH_SIZE, DEFAULT_TTLS, run_telemetry_retention
+
+logger = logging.getLogger(__name__)
 
 MEMORY_DIR = resolve_active_memory_dir()
 ARCHIVE_DIR = MEMORY_DIR / "log-archive"
@@ -132,42 +138,196 @@ def _batched_delete_where(
     return eligible, deleted_total
 
 
+def _get_retention_config() -> Any:
+    return get_config().retention
+
+
+def _validate_positive_int(name: str, value: object) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(f"{name} must be a positive integer, got {value!r}")
+    return value
+
+
+def _wal_checkpoint_truncate(db_path: Path) -> dict[str, Any]:
+    """Run non-fatal ``PRAGMA wal_checkpoint(TRUNCATE)`` on a SQLite DB."""
+    result: dict[str, Any] = {
+        "checkpointed": False,
+        "busy": None,
+        "auto_vacuum_mode": None,
+        "auto_vacuum_warning": None,
+    }
+    if not db_path.exists():
+        return result
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = sqlite3.connect(str(db_path), timeout=10.0)
+        conn.execute("PRAGMA busy_timeout=10000")
+        av = conn.execute("PRAGMA auto_vacuum").fetchone()
+        av_mode = int(av[0]) if av and av[0] is not None else None
+        result["auto_vacuum_mode"] = av_mode
+        if av_mode == 0:
+            result["auto_vacuum_warning"] = (
+                "PRAGMA auto_vacuum=0 (NONE) — incremental vacuum reclaims 0 pages "
+                "until a one-time maintenance `PRAGMA auto_vacuum = INCREMENTAL; VACUUM;` is run."
+            )
+        row = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+        busy = int(row[0]) if row and row[0] is not None else 0
+        result["busy"] = busy
+        result["checkpointed"] = busy == 0
+        if busy != 0:
+            logger.warning("wal_checkpoint(TRUNCATE) busy on %s (busy=%s)", db_path.name, busy)
+    except sqlite3.Error as exc:
+        result["error"] = str(exc)
+        logger.warning("wal_checkpoint(TRUNCATE) failed on %s: %s", db_path.name, exc)
+    finally:
+        if conn is not None:
+            conn.close()
+    return result
+
+
+def maintain_sibling_journal(
+    db_path: Path,
+    *,
+    max_age_days: int | None = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Purge aged applied rows from sibling ``journal.db`` and checkpoint its WAL.
+
+    Strictly scoped to ``db_path.parent / "journal.db"`` inside the memory dir.
+    """
+    journal_path = Path(db_path).parent / "journal.db"
+    eff_days = (
+        max(1, int(_get_retention_config().journal_applied_days))
+        if max_age_days is None
+        else _validate_positive_int("max_age_days", max_age_days)
+    )
+    report: dict[str, Any] = {
+        "present": journal_path.exists(),
+        "path": str(journal_path),
+        "max_age_days": eff_days,
+        "eligible": 0,
+        "purged": 0,
+        "checkpointed": False,
+    }
+    if not journal_path.exists():
+        return report
+
+    if dry_run:
+        conn: sqlite3.Connection | None = None
+        try:
+            conn = sqlite3.connect(
+                f"{journal_path.resolve().as_uri()}?mode=ro",
+                uri=True,
+                timeout=10.0,
+            )
+            conn.execute("PRAGMA query_only=ON")
+            conn.execute("PRAGMA busy_timeout=10000")
+            has_table = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='write_journal'"
+            ).fetchone()
+            if has_table:
+                row = conn.execute(
+                    "SELECT COUNT(*) FROM write_journal WHERE status='applied' "
+                    "AND processed_at IS NOT NULL "
+                    "AND datetime(processed_at, ?) <= datetime('now')",
+                    (f"+{eff_days} days",),
+                ).fetchone()
+                report["eligible"] = int(row[0]) if row else 0
+        except sqlite3.Error as exc:
+            report["error"] = str(exc)
+            logger.warning("journal.db dry-run count failed: %s", exc)
+        finally:
+            if conn is not None:
+                conn.close()
+        return report
+
+    try:
+        from infra.write_journal import purge_applied
+
+        purged = int(purge_applied(journal_path, max_age_days=eff_days))
+        report["eligible"] = purged
+        report["purged"] = purged
+    except sqlite3.Error as exc:
+        report["error"] = str(exc)
+        logger.warning("journal.db purge_applied failed: %s", exc)
+        return report
+
+    if report["purged"] > 0:
+        ckpt = _wal_checkpoint_truncate(journal_path)
+        report["checkpointed"] = ckpt["checkpointed"]
+        if ckpt.get("error"):
+            report["checkpoint_error"] = ckpt["error"]
+    return report
+
+
 def prune_ephemeral_tables(
     db_path_or_conn: str | Path | sqlite3.Connection,
     *,
     dry_run: bool = False,
     batch_size: int = DEFAULT_BATCH_SIZE,
-    task_queue_hours: int = 24,
-    saga_log_hours: int = 24,
-    user_profile_days: int = 30,
+    task_queue_hours: int | None = None,
+    saga_log_hours: int | None = None,
+    user_profile_days: int | None = None,
+    include_task_queue: bool = True,
     now_ts: float | None = None,
 ) -> dict[str, dict[str, int]]:
     """Prune tables not covered by ``infra.telemetry_retention`` (F-009 / P-003).
 
-    Enforces:
+    Enforces (defaulting from ``get_config().retention``):
       * ``user_profile_access_log``: rolling ``user_profile_days`` (default 30d).
-      * ``task_queue`` (``completed``/``failed``): rolling ``task_queue_hours`` (default 24h).
+      * ``task_queue`` (``completed``/``failed``): rolling ``task_queue_hours`` (default 24h)
+        when ``include_task_queue=True``.
       * ``saga_log`` (completed sagas whose rows are all ``done``/``intent`` with at least one
         ``done`` row): rolling ``saga_log_hours`` (default 24h).
     """
+    retention_cfg = _get_retention_config()
+    eff_task_hours = (
+        max(1, int(retention_cfg.task_queue_days) * 24)
+        if task_queue_hours is None
+        else _validate_positive_int("task_queue_hours", task_queue_hours)
+    )
+    eff_saga_hours = (
+        max(1, int(retention_cfg.saga_log_days) * 24)
+        if saga_log_hours is None
+        else _validate_positive_int("saga_log_hours", saga_log_hours)
+    )
+    eff_profile_days = (
+        max(1, int(retention_cfg.user_profile_access_log_days))
+        if user_profile_days is None
+        else _validate_positive_int("user_profile_days", user_profile_days)
+    )
+
+    prev_query_only: int | None = None
     if not isinstance(db_path_or_conn, sqlite3.Connection):
         owns_conn = True
         db_path = Path(db_path_or_conn)
         if not db_path.exists():
             return {}
-        conn = sqlite3.connect(str(db_path), timeout=30.0)
-        conn.execute("PRAGMA journal_mode=WAL")
+        if dry_run:
+            conn = sqlite3.connect(
+                f"{db_path.resolve().as_uri()}?mode=ro",
+                uri=True,
+                timeout=30.0,
+            )
+            conn.execute("PRAGMA query_only=ON")
+        else:
+            conn = sqlite3.connect(str(db_path), timeout=30.0)
+            conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA busy_timeout=30000")
     else:
         owns_conn = False
         conn = db_path_or_conn
+        if dry_run:
+            qo_row = conn.execute("PRAGMA query_only").fetchone()
+            prev_query_only = int(qo_row[0]) if qo_row and qo_row[0] is not None else 0
+            conn.execute("PRAGMA query_only=ON")
 
     ref_ts = time.time() if now_ts is None else float(now_ts)
-    profile_cutoff = ref_ts - (user_profile_days * 86400.0)
+    profile_cutoff = ref_ts - (eff_profile_days * 86400.0)
     task_cutoff_iso = datetime.fromtimestamp(
-        ref_ts - (task_queue_hours * 3600.0), tz=timezone.utc
+        ref_ts - (eff_task_hours * 3600.0), tz=timezone.utc
     ).strftime("%Y-%m-%d %H:%M:%S")
-    saga_cutoff_ts = ref_ts - (saga_log_hours * 3600.0)
+    saga_cutoff_ts = ref_ts - (eff_saga_hours * 3600.0)
 
     results: dict[str, dict[str, int]] = {}
     try:
@@ -182,16 +342,17 @@ def prune_ephemeral_tables(
         )
         results["user_profile_access_log"] = {"eligible": elig, "deleted": deleted}
 
-        elig, deleted = _batched_delete_where(
-            conn,
-            "task_queue",
-            "status IN ('completed', 'failed') AND COALESCE(completed_at, started_at, created_at) < ?",
-            (task_cutoff_iso,),
-            batch_size=batch_size,
-            dry_run=dry_run,
-            owns_conn=owns_conn,
-        )
-        results["task_queue_24h"] = {"eligible": elig, "deleted": deleted}
+        if include_task_queue:
+            elig, deleted = _batched_delete_where(
+                conn,
+                "task_queue",
+                "status IN ('completed', 'failed') AND COALESCE(completed_at, started_at, created_at) < ?",
+                (task_cutoff_iso,),
+                batch_size=batch_size,
+                dry_run=dry_run,
+                owns_conn=owns_conn,
+            )
+            results["task_queue_24h"] = {"eligible": elig, "deleted": deleted}
 
         # saga_log.ts is stored as REAL Unix epoch seconds (infra/saga.py).
         # Compare numerically (converting legacy TEXT timestamps via strftime)
@@ -238,6 +399,11 @@ def prune_ephemeral_tables(
     finally:
         if owns_conn:
             conn.close()
+        elif prev_query_only is not None:
+            try:
+                conn.execute(f"PRAGMA query_only={prev_query_only}")
+            except sqlite3.Error:
+                pass
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -247,6 +413,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--dry-run", action="store_true", help="Report eligible actions without mutating files or DB.")
     parser.add_argument("--batch-size", type=int, default=DEFAULT_BATCH_SIZE, help="Rows per DELETE batch.")
     parser.add_argument("--ttl", action="append", default=[], metavar="TABLE=DAYS", help="Override TTL for a telemetry table.")
+    parser.add_argument(
+        "--allow-audit-floor-override",
+        action="store_true",
+        help="Allow memory_audit_log TTL below the 90-day compliance floor.",
+    )
     parser.add_argument("--db-path", default=None, help="Explicit path to memory.db.")
     parser.add_argument("--no-rollup", action="store_true", help="Skip daily rollup aggregation.")
     parser.add_argument("--vacuum", action="store_true", help="Run full VACUUM after pruning.")
@@ -309,21 +480,51 @@ def main(argv: list[str] | None = None) -> int:
                 except Exception:
                     pass
 
-    ephemeral_report = prune_ephemeral_tables(
-        db_path,
-        dry_run=args.dry_run,
-        batch_size=args.batch_size,
-    )
+    # Run telemetry retention FIRST so task_queue rows are rolled up into
+    # telemetry_daily_rollup and honor --ttl task_queue=N; exclude task_queue
+    # from the ephemeral pass in main() to prevent bypass and double-counting.
     retention_report = run_telemetry_retention(
         db_path,
         dry_run=args.dry_run,
         batch_size=args.batch_size,
         ttls=ttl_overrides,
+        allow_audit_floor_override=args.allow_audit_floor_override,
         rollup=not args.no_rollup,
         optimize=True,
         incremental_vacuum_pages=args.incremental_vacuum,
         vacuum=args.vacuum,
     )
+    ephemeral_report = prune_ephemeral_tables(
+        db_path,
+        dry_run=args.dry_run,
+        batch_size=args.batch_size,
+        include_task_queue=False,
+    )
+    journal_report = maintain_sibling_journal(
+        db_path,
+        dry_run=args.dry_run,
+    )
+    memory_ckpt: dict[str, Any] = {}
+    if not args.dry_run and db_path.exists() and not retention_report.get("error"):
+        memory_ckpt = _wal_checkpoint_truncate(db_path)
+        if retention_report.get("auto_vacuum_mode") is None:
+            retention_report["auto_vacuum_mode"] = memory_ckpt.get("auto_vacuum_mode")
+        if not retention_report.get("auto_vacuum_warning") and memory_ckpt.get("auto_vacuum_warning"):
+            retention_report["auto_vacuum_warning"] = memory_ckpt["auto_vacuum_warning"]
+
+    av_warning = retention_report.get("auto_vacuum_warning")
+    if av_warning:
+        print(f"WARNING: {av_warning}", file=sys.stderr)
+
+    audit_clamp = retention_report.get("audit_floor_clamped")
+    if isinstance(audit_clamp, dict):
+        print(
+            f"WARNING: memory_audit_log TTL {audit_clamp.get('requested_days')}d clamped to "
+            f"compliance floor {audit_clamp.get('effective_days')}d "
+            f"(pass --allow-audit-floor-override to override)",
+            file=sys.stderr,
+        )
+
     audit_gz_report: dict[str, Any] = {
         "compressed": [],
         "bytes_before": 0,
@@ -341,22 +542,30 @@ def main(argv: list[str] | None = None) -> int:
         f"{len(audit_gz_report['compressed'])} audit archives gzipped, "
         f"{pruned_drift} old drift snapshots pruned, "
         f"telemetry deleted={retention_report.get('total_deleted', 0)}, "
-        f"ephemeral deleted={ephemeral_deleted} "
-        f"(eligible={retention_report.get('total_eligible', 0)}, dry_run={args.dry_run})"
+        f"ephemeral deleted={ephemeral_deleted}, "
+        f"journal purged={journal_report.get('purged', 0)} "
+        f"(eligible={retention_report.get('total_eligible', 0)}, "
+        f"journal_eligible={journal_report.get('eligible', 0)}, dry_run={args.dry_run})"
     )
     if args.dry_run:
-        print(json.dumps(retention_report, indent=2))
+        combined_report = dict(retention_report)
+        combined_report["journal"] = journal_report
+        combined_report["ephemeral"] = ephemeral_report
+        print(json.dumps(combined_report, indent=2))
 
     table_errors = {
         t: info["error"]
         for t, info in (retention_report.get("tables") or {}).items()
         if isinstance(info, dict) and info.get("error")
     }
-    if retention_report.get("error") or table_errors:
+    journal_error = journal_report.get("error")
+    if retention_report.get("error") or table_errors or journal_error:
         if retention_report.get("error"):
             print(f"Retention error: {retention_report['error']}", file=sys.stderr)
         for t, err in table_errors.items():
             print(f"Retention error ({t}): {err}", file=sys.stderr)
+        if journal_error:
+            print(f"Journal retention error: {journal_error}", file=sys.stderr)
         return 1
     return 0
 

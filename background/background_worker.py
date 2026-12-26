@@ -261,15 +261,60 @@ def handle_embedding_index(
 ) -> str:
     """Compute and store embedding for a memory note (deferred from save)."""
     try:
+        import inspect
         from save.indexers import _index_embedding
 
-        memory_id = payload.get("memory_id", "")
-        content = payload.get("content", "")
-        source_file = payload.get("source_file", "")
-        if not memory_id or not content:
-            return "skipped: no memory_id or content in payload"
-        category = memory_id.split("/")[0] if "/" in memory_id else "general"
-        _index_embedding(conn, memory_id, content, category, [], source_file)
+        payload = payload or {}
+        memory_id = payload.get("memory_id") or payload.get("note_id") or ""
+        content = payload.get("content") or ""
+        source_file = payload.get("source_file") or ""
+        category = payload.get("category") or ""
+        tenant_id = payload.get("tenant_id")
+        if not memory_id:
+            return "skipped: no memory_id in payload"
+
+        if not content:
+            cols = {
+                r[1] for r in conn.execute("PRAGMA table_info(memories)").fetchall()
+            }
+            if "content" not in cols:
+                return f"skipped: memory {memory_id} not found or empty content"
+            cat_expr = "category" if "category" in cols else "NULL"
+            sf_expr = "source_file" if "source_file" in cols else "NULL"
+            t_expr = "tenant_id" if "tenant_id" in cols else "NULL"
+            where_clauses = ["id = ?"]
+            params: list = [memory_id]
+            if "deleted_at" in cols:
+                where_clauses.append("deleted_at IS NULL")
+            if tenant_id is not None and "tenant_id" in cols:
+                where_clauses.append("tenant_id = ?")
+                params.append(tenant_id)
+            row = conn.execute(
+                f"SELECT content, {cat_expr}, {sf_expr}, {t_expr} "
+                f"FROM memories WHERE {' AND '.join(where_clauses)} LIMIT 1",
+                tuple(params),
+            ).fetchone()
+            if not row or not row[0]:
+                return f"skipped: memory {memory_id} not found or empty content"
+            content = row[0]
+            if not category and row[1]:
+                category = row[1]
+            if not source_file and row[2]:
+                source_file = row[2]
+            if tenant_id is None and row[3]:
+                tenant_id = row[3]
+
+        if not category:
+            category = memory_id.split("/")[0] if "/" in memory_id else "general"
+        if (
+            tenant_id is not None
+            and "tenant_id" in inspect.signature(_index_embedding).parameters
+        ):
+            _index_embedding(
+                conn, memory_id, content, category, [], source_file, tenant_id=tenant_id
+            )
+        else:
+            _index_embedding(conn, memory_id, content, category, [], source_file)
         conn.commit()
         return f"embedding indexed for {memory_id}"
     except Exception as e:
@@ -307,10 +352,122 @@ def handle_kg_and_fact_index(
         raise RuntimeError(f"kg_and_fact_index failed: {e}") from e
 
 
+_VALID_REBUILD_SUBSYSTEMS: frozenset[str] = frozenset(
+    {"fts5", "embeddings", "kg", "backlinks", "chunks", "audit", "vec_idx", "chunk_vec_idx"}
+)
+
+
+def _has_chunk_vec_drift(conn: AnyConnection) -> bool:
+    """Return True if chunk embeddings/vec index state requires a rebuild."""
+    if conn is None or not hasattr(conn, "execute"):
+        return False
+    try:
+        tables_rows = conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'"
+        ).fetchall()
+        if not isinstance(tables_rows, (list, tuple)):
+            return False
+        existing = {
+            r[0]
+            for r in tables_rows
+            if isinstance(r, (list, tuple)) and r and isinstance(r[0], str)
+        }
+        if "memory_chunk_embeddings" not in existing:
+            return False
+
+        use_mem_filter = False
+        if "memory_chunks" in existing and "memories" in existing:
+            mem_cols = {
+                r[1] for r in conn.execute("PRAGMA table_info(memories)").fetchall()
+            }
+            use_mem_filter = "deleted_at" in mem_cols
+
+        if use_mem_filter:
+            active_ce_row = conn.execute(
+                "SELECT COUNT(*) FROM memory_chunk_embeddings ce "
+                "JOIN memory_chunks c ON c.id = ce.chunk_id "
+                "JOIN memories m ON m.id = c.parent_id "
+                "WHERE m.deleted_at IS NULL"
+            ).fetchone()
+        else:
+            active_ce_row = conn.execute(
+                "SELECT COUNT(*) FROM memory_chunk_embeddings"
+            ).fetchone()
+        active_ce_count = (
+            int(active_ce_row[0])
+            if active_ce_row and isinstance(active_ce_row[0], (int, float))
+            else 0
+        )
+
+        has_vk = "memory_chunk_vec_keys" in existing
+        has_idx = "memory_chunk_vec_idx" in existing
+        vk_count = 0
+        if has_vk:
+            vk_row = conn.execute(
+                "SELECT COUNT(*) FROM memory_chunk_vec_keys"
+            ).fetchone()
+            vk_count = (
+                int(vk_row[0])
+                if vk_row and isinstance(vk_row[0], (int, float))
+                else 0
+            )
+
+        idx_row = None
+        idx_has_cols = False
+        n_vectors = -1
+        key_count = -1
+        if has_idx:
+            cvidx_cols = {
+                r[1]
+                for r in conn.execute("PRAGMA table_info(memory_chunk_vec_idx)").fetchall()
+            }
+            idx_has_cols = "n_vectors" in cvidx_cols and "key_count" in cvidx_cols
+            if idx_has_cols:
+                idx_row = conn.execute(
+                    "SELECT n_vectors, key_count FROM memory_chunk_vec_idx WHERE id = 1"
+                ).fetchone()
+                if idx_row is not None:
+                    n_vectors = int(idx_row[0]) if idx_row[0] is not None else -1
+                    key_count = int(idx_row[1]) if idx_row[1] is not None else -1
+
+        if active_ce_count == 0:
+            return vk_count > 0 or (idx_row is not None and (n_vectors > 0 or key_count > 0))
+
+        if not has_vk or not has_idx or not idx_has_cols or idx_row is None:
+            return True
+
+        if use_mem_filter:
+            missing_keys = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM memory_chunk_embeddings ce "
+                    "JOIN memory_chunks c ON c.id = ce.chunk_id "
+                    "JOIN memories m ON m.id = c.parent_id "
+                    "LEFT JOIN memory_chunk_vec_keys vk ON vk.chunk_id = ce.chunk_id "
+                    "WHERE m.deleted_at IS NULL AND vk.chunk_id IS NULL"
+                ).fetchone()[0]
+            )
+        else:
+            missing_keys = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM memory_chunk_embeddings ce "
+                    "LEFT JOIN memory_chunk_vec_keys vk ON vk.chunk_id = ce.chunk_id "
+                    "WHERE vk.chunk_id IS NULL"
+                ).fetchone()[0]
+            )
+
+        if missing_keys > 0:
+            return True
+
+        return vk_count != active_ce_count or n_vectors != vk_count or key_count != vk_count
+    except Exception as exc:
+        logger.debug("chunk vec drift probe failed: %s", exc)
+        return False
+
+
 def handle_vec_index_rebuild(
     payload: dict, conn: AnyConnection, db_path: Path
 ) -> str:
-    """Rebuild the vector index (memory_vec_idx) from memory_embeddings.
+    """Rebuild the vector index (and chunk vector index when requested or drifted).
 
     Triggered by save_pipeline when the threshold of pending writes
     since the last rebuild is reached, or by a manual memory_rebuild
@@ -322,6 +479,8 @@ def handle_vec_index_rebuild(
         already has the right cardinality. Used by the operator-initiated
         path.
       reason: str (default "scheduled"). Free-form audit string.
+      subsystems: str | list[str]. Explicit comma-separated or list of
+        subsystems to pass to ``rebuild_vec_index.py --subsystems``.
     """
     try:
         # Locate rebuild_vec_index.py. Resolution order:
@@ -356,10 +515,30 @@ def handle_vec_index_rebuild(
         # Audit-gap fix (2026-06-22 follow-up): capture the reason
         # up front so the graceful-skip branch below can include it
         # in the result string.  ``payload`` is the task payload
-        # (a dict of "force", "reason", etc.).
-        reason = (payload or {}).get("reason", "scheduled")
+        # (a dict of "force", "reason", "subsystems", etc.).
+        payload = payload or {}
+        reason = payload.get("reason", "scheduled")
+        raw_subsystems = payload.get("subsystems")
+        if raw_subsystems:
+            if isinstance(raw_subsystems, (list, tuple, set)):
+                req_list = [str(s).strip() for s in raw_subsystems if str(s).strip()]
+            else:
+                req_list = [s.strip() for s in str(raw_subsystems).split(",") if s.strip()]
+            bad = set(req_list) - _VALID_REBUILD_SUBSYSTEMS
+            if bad:
+                raise ValueError(f"Unknown rebuild subsystems: {sorted(bad)}")
+            deduped: list[str] = []
+            for s in req_list:
+                if s not in deduped:
+                    deduped.append(s)
+            subsystems = ",".join(deduped) if deduped else "vec_idx"
+        elif _has_chunk_vec_drift(conn):
+            subsystems = "vec_idx,chunk_vec_idx"
+        else:
+            subsystems = "vec_idx"
+
         result = subprocess.run(
-            [str(venv_py), str(script), str(db_path), "--subsystems", "vec_idx"],
+            [str(venv_py), str(script), str(db_path), "--subsystems", subsystems],
             capture_output=True,
             text=True,
             timeout=300,
@@ -373,15 +552,26 @@ def handle_vec_index_rebuild(
             # treating it as a task failure (which would mark the
             # background task as failed and retry with backoff).
             combined = (result.stdout or "") + (result.stderr or "")
-            if "Another vec_index rebuild is already running" in combined:
+            combined_low = combined.lower()
+            if (
+                "Another vec_index rebuild is already running" in combined
+                or "another vec rebuild is running" in combined_low
+                or "another chunk rebuild is running" in combined_low
+            ):
                 return (
-                    f"vec_idx rebuild skipped: {reason}; another rebuild is in progress"
+                    f"{subsystems} rebuild skipped: {reason}; another rebuild is in progress"
                 )
             raise RuntimeError(
                 f"rebuild_vec_index exited {result.returncode}: {result.stderr or result.stdout}"
             )
         # Parse the final stats line for the audit log.
-        return f"vec_idx rebuilt: {reason}; output={result.stdout.strip()[:300]}"
+        if subsystems == "vec_idx":
+            label = "vec_idx rebuilt"
+        elif "vec_idx" in subsystems.split(","):
+            label = f"vec_idx rebuilt ({subsystems})"
+        else:
+            label = f"{subsystems} rebuilt"
+        return f"{label}: {reason}; output={result.stdout.strip()[:300]}"
     except subprocess.TimeoutExpired as e:
         raise RuntimeError(f"vec_index_rebuild timed out: {e}") from e
 

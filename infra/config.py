@@ -367,7 +367,7 @@ class SearchConfig:
     forgetting_curve_half_life: float = 30.0
     vec_rebuild_threshold: int = 15
     vec_rebuild_adaptive: bool = True
-    ctr_data_window_days: int = 90
+    ctr_data_window_days: int = 30
     exploration_mode: str = "off"
     search_compute_budget_ms: float = 200.0
 
@@ -581,11 +581,29 @@ class FeatureFlagsConfig:
 
 @dataclass(frozen=True)
 class UserProfileConfig:
-    ctr_data_window_days: int = 90
+    ctr_data_window_days: int = 30
     exploration_mode: str = "off"
-    window_days: int = 90
+    window_days: int = 30
     max_size: int = 50
     recency_half_life_days: int = 30
+
+
+@dataclass(frozen=True)
+class RetentionConfig:
+    cron_runs_days: int = 14
+    search_phase_stats_days: int = 14
+    memory_events_days: int = 14
+    answer_rerank_cache_days: int = 7
+    memory_ctr_feedback_days: int = 30
+    memory_search_interaction_days: int = 30
+    user_access_log_days: int = 30
+    user_profile_access_log_days: int = 30
+    task_queue_days: int = 1
+    saga_log_days: int = 1
+    journal_applied_days: int = 7
+    memory_audit_log_days: int = 90
+    audit_log_min_days: int = 90
+    memory_revision_log_days: int = 90
 
 
 @dataclass(frozen=True)
@@ -636,6 +654,7 @@ class MemoryConfig:
     semantic_kg: SemanticKGConfig = field(default_factory=SemanticKGConfig)
     rate_limits: dict | None = None
     health_check: HealthCheckConfig = field(default_factory=HealthCheckConfig)
+    retention: RetentionConfig = field(default_factory=RetentionConfig)
 
     def __init__(self, **kwargs: Any) -> None:
         """Accept legacy flat kwargs and route them to the correct nested config."""
@@ -705,6 +724,7 @@ class MemoryConfig:
             "recall": RecallConfig,
             "semantic_kg": SemanticKGConfig,
             "health_check": HealthCheckConfig,
+            "retention": RetentionConfig,
         }
         _NESTED_SECTION_NAMES = frozenset(list(_SECTION_CLS.keys()) + ["rate_limits"])
         section_overrides: dict[str, dict[str, Any]] = {}
@@ -831,7 +851,7 @@ class MemoryConfig:
             self.embedding, self.auto_save, self.sync, self.api, self.quality_gates,
             self.sharing, self.cache, self.llm, self.hybrid, self.rerank,
             self.user_profile, self.recall, self.semantic_kg,
-            self.rate_limits, self.health_check,
+            self.rate_limits, self.health_check, self.retention,
         ):
             if hasattr(sub, name):
                 return getattr(sub, name)
@@ -971,7 +991,7 @@ _CONFIG_FIELD_SPECS: tuple[tuple[str, str, str, str, type | None, Any], ...] = (
     ("search", "forgetting_curve_half_life", "MEMORY_FORGETTING_CURVE_HALF_LIFE", "search.forgetting_curve_half_life", float, 30.0),
     ("search", "vec_rebuild_threshold", "MEMORY_VEC_REBUILD_THRESHOLD", "search.vec_rebuild_threshold", int, 15),
     ("search", "vec_rebuild_adaptive", "MEMORY_VEC_REBUILD_ADAPTIVE", "search.vec_rebuild_adaptive", bool, True),
-    ("search", "ctr_data_window_days", "MEMORY_CTR_DATA_WINDOW_DAYS", "search.ctr_data_window_days", int, 90),
+    ("search", "ctr_data_window_days", "MEMORY_CTR_DATA_WINDOW_DAYS", "search.ctr_data_window_days", int, 30),
     ("search", "exploration_mode", "MEMORY_EXPLORATION_MODE", "search.exploration_mode", str, "off"),
     ("search", "search_compute_budget_ms", "MEMORY_SEARCH_COMPUTE_BUDGET_MS", "search.search_compute_budget_ms", float, 200.0),
     # kg
@@ -1061,8 +1081,8 @@ _CONFIG_FIELD_SPECS: tuple[tuple[str, str, str, str, type | None, Any], ...] = (
     ("recall", "tier1_hot_days", "MEMORY_RECALL_TIER1_DAYS", "recall.tier1_hot_days", int, 7),
     ("recall", "tier_fallback_threshold", "MEMORY_RECALL_TIER_FALLBACK_THRESHOLD", "recall.tier_fallback_threshold", int, 5),
     # user_profile
-    ("user_profile", "ctr_data_window_days", "MEMORY_CTR_DATA_WINDOW_DAYS", "search.ctr_data_window_days", int, 90),
-    ("user_profile", "window_days", "MEMORY_USER_PROFILE_WINDOW_DAYS", "user_profile.window_days", int, 90),
+    ("user_profile", "ctr_data_window_days", "MEMORY_CTR_DATA_WINDOW_DAYS", "search.ctr_data_window_days", int, 30),
+    ("user_profile", "window_days", "MEMORY_USER_PROFILE_WINDOW_DAYS", "user_profile.window_days", int, 30),
     ("user_profile", "max_size", "MEMORY_USER_PROFILE_MAX_SIZE", "user_profile.max_size", int, 50),
     ("user_profile", "recency_half_life_days", "MEMORY_USER_PROFILE_RECENCY_HALF_LIFE_DAYS", "user_profile.recency_half_life_days", int, 30),
     # quality_gates
@@ -1135,6 +1155,21 @@ _CONFIG_FIELD_SPECS: tuple[tuple[str, str, str, str, type | None, Any], ...] = (
     # health_check
     ("health_check", "vec_index_drift_threshold", "MEMORY_VEC_INDEX_DRIFT_THRESHOLD", "health_check.vec_index_drift_threshold", int, 50),
     ("health_check", "disk_pct_used_threshold", "MEMORY_DISK_PCT_USED_THRESHOLD", "health_check.disk_pct_used_threshold", int, 95),
+    # retention
+    ("retention", "cron_runs_days", "MEMORY_TTL_CRON_RUNS_DAYS", "retention.cron_runs_days", int, 14),
+    ("retention", "search_phase_stats_days", "MEMORY_TTL_SEARCH_PHASE_STATS_DAYS", "retention.search_phase_stats_days", int, 14),
+    ("retention", "memory_events_days", "MEMORY_TTL_MEMORY_EVENTS_DAYS", "retention.memory_events_days", int, 14),
+    ("retention", "answer_rerank_cache_days", "MEMORY_TTL_ANSWER_RERANK_CACHE_DAYS", "retention.answer_rerank_cache_days", int, 7),
+    ("retention", "memory_ctr_feedback_days", "MEMORY_TTL_MEMORY_CTR_FEEDBACK_DAYS", "retention.memory_ctr_feedback_days", int, 30),
+    ("retention", "memory_search_interaction_days", "MEMORY_TTL_MEMORY_SEARCH_INTERACTION_DAYS", "retention.memory_search_interaction_days", int, 30),
+    ("retention", "user_access_log_days", "MEMORY_TTL_USER_ACCESS_LOG_DAYS", "retention.user_access_log_days", int, 30),
+    ("retention", "user_profile_access_log_days", "MEMORY_TTL_USER_PROFILE_ACCESS_LOG_DAYS", "retention.user_profile_access_log_days", int, 30),
+    ("retention", "task_queue_days", "MEMORY_TTL_TASK_QUEUE_DAYS", "retention.task_queue_days", int, 1),
+    ("retention", "saga_log_days", "MEMORY_TTL_SAGA_LOG_DAYS", "retention.saga_log_days", int, 1),
+    ("retention", "journal_applied_days", "MEMORY_RETENTION_JOURNAL_APPLIED_DAYS", "retention.journal_applied_days", int, 7),
+    ("retention", "memory_audit_log_days", "MEMORY_TTL_MEMORY_AUDIT_LOG_DAYS", "retention.memory_audit_log_days", int, 90),
+    ("retention", "audit_log_min_days", "MEMORY_RETENTION_AUDIT_LOG_MIN_DAYS", "retention.audit_log_min_days", int, 90),
+    ("retention", "memory_revision_log_days", "MEMORY_TTL_MEMORY_REVISION_LOG_DAYS", "retention.memory_revision_log_days", int, 90),
 )
 
 _SECTION_CLASSES: dict[str, type] = {
@@ -1158,6 +1193,7 @@ _SECTION_CLASSES: dict[str, type] = {
     "sync": SyncConfig,
     "api": APIConfig,
     "health_check": HealthCheckConfig,
+    "retention": RetentionConfig,
 }
 
 

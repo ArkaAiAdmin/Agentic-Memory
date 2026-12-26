@@ -49,19 +49,20 @@ def _write_toml(tmp_path: Path, content: str) -> Path:
 
 
 class TestMemoryConfigDefaults:
-    """Verify MemoryConfig has all 21 nested config fields with correct defaults."""
+    """Verify MemoryConfig has all 22 nested config fields with correct defaults."""
 
     def test_field_count(self):
         """MemoryConfig should have the expected number of top-level fields."""
         import dataclasses
 
         fields = dataclasses.fields(MemoryConfig)
-        # Post-refactor: 21 nested config dataclass fields (general, search,
+        # Post-refactor: 22 nested config dataclass fields (general, search,
         # kg, graph_cache, write, embedding, auto_save, sync, api,
         # quality_gates, sharing, cache, llm, hybrid, rerank, features,
-        # user_profile, recall, semantic_kg, rate_limits, health_check).
-        assert len(fields) == 21, (
-            f"Expected 21 nested config fields, got {len(fields)}: {[f.name for f in fields]}"
+        # user_profile, recall, semantic_kg, rate_limits, health_check,
+        # retention).
+        assert len(fields) == 22, (
+            f"Expected 22 nested config fields, got {len(fields)}: {[f.name for f in fields]}"
         )
 
     def test_default_db_path(self):

@@ -76,6 +76,14 @@ def check_integrity(db_path):
                 print(f"  {row}")
         else:
             print("PRAGMA foreign_key_check: OK")
+
+        av_row = conn.execute("PRAGMA auto_vacuum").fetchone()
+        auto_vacuum = int(av_row[0]) if av_row and av_row[0] is not None else None
+        if auto_vacuum == 0:
+            print(
+                "WARNING: PRAGMA auto_vacuum=0 (NONE) — incremental vacuum reclaims 0 pages "
+                "until a one-time maintenance `PRAGMA auto_vacuum=INCREMENTAL; VACUUM;` is run."
+            )
     except Exception as e:
         print(f"integrity_check error: {e}")
     finally:
@@ -113,7 +121,7 @@ def main() -> int:
         ("cron_consolidate.py",),
         ("rebuild_index.py", [str(source_dir), str(db_path)]),
         ("backfill_all.py", ["--incremental"]),
-        ("rebuild_vec_index.py", [str(db_path)], 300),
+        ("rebuild_vec_index.py", [str(db_path), "--subsystems", "vec_idx,chunk_vec_idx"], 300),
         ("kg_dedup.py", [str(db_path), "--semantic"]),
         ("cross_session_learn.py", ["--days=3"]),
         ("cron_embedding_recompute.py", ["--once"]),

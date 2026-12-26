@@ -244,7 +244,7 @@ def _seed_telemetry(conn: sqlite3.Connection, *, old_count: int = 120, fresh_cou
         )
         conn.execute(
             "INSERT INTO task_queue(task_type, payload, status, created_at, completed_at) "
-            "VALUES ('cron_embed', '{}', 'completed', datetime('now', '-2 days'), datetime('now', '-2 days'))"
+            "VALUES ('cron_embed', '{}', 'completed', datetime('now', '-2 hours'), datetime('now', '-2 hours'))"
         )
         conn.execute(
             "INSERT INTO memory_events(event_type, note_id, payload, created_at) "
@@ -275,11 +275,13 @@ class TestTelemetryRetention(TestCase):
             conn.close()
 
             # Dry run reports exact counts and makes zero mutations.
+            seeded_tables = tuple(t for t in DEFAULT_TTLS if t != "answer_rerank_cache")
             dry = run_telemetry_retention(db_path, dry_run=True, batch_size=50)
             self.assertTrue(dry["dry_run"])
             self.assertEqual(dry["total_eligible"], 9 * 120)
             self.assertEqual(dry["total_deleted"], 0)
-            for table in DEFAULT_TTLS:
+            self.assertEqual(dry["tables"]["answer_rerank_cache"]["skipped"], "table_missing")
+            for table in seeded_tables:
                 self.assertEqual(dry["tables"][table]["eligible"], 120, table)
 
             conn = sqlite3.connect(str(db_path))
@@ -294,12 +296,12 @@ class TestTelemetryRetention(TestCase):
             self.assertEqual(res["total_deleted"], 9 * 120)
             self.assertTrue(res["optimized"])
             self.assertGreater(res["rollup_rows_upserted"], 0)
-            for table in DEFAULT_TTLS:
+            for table in seeded_tables:
                 self.assertEqual(res["tables"][table]["deleted"], 120, table)
                 self.assertEqual(res["tables"][table]["batches"], 3, table)
 
             conn = sqlite3.connect(str(db_path))
-            for table in DEFAULT_TTLS:
+            for table in seeded_tables:
                 remaining = conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
                 expected = 12 if table == "task_queue" else 10
                 self.assertEqual(remaining, expected, f"{table} remaining mismatch")

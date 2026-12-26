@@ -1,14 +1,15 @@
 """Rolling TTL retention and daily rollup for unbounded telemetry/log tables.
 
-Manages the 9 high-churn kernel telemetry/log tables:
-  * ``cron_runs`` (30d default)
+Manages the 10 high-churn kernel telemetry/log tables:
+  * ``cron_runs`` (14d default)
   * ``memory_ctr_feedback`` (30d default)
   * ``memory_search_interaction`` (30d default)
   * ``search_phase_stats`` (14d default)
   * ``user_access_log`` (30d default)
-  * ``task_queue`` — completed/failed rows only (14d default)
+  * ``task_queue`` — completed/failed rows only (1d default)
   * ``memory_events`` (14d default)
-  * ``memory_audit_log`` (90d default)
+  * ``answer_rerank_cache`` — aged or orphaned rows (7d default)
+  * ``memory_audit_log`` (90d default; compliance floor >= 90d)
   * ``memory_revision_log`` (90d default)
 
 Key properties:
@@ -17,7 +18,10 @@ Key properties:
   * Preserves daily aggregate statistics in ``telemetry_daily_rollup`` before
     deleting aged rows (disable with ``rollup=False``).
   * Supports ``dry_run=True`` (counts eligible rows without modifying the DB).
-  * Configurable per-table TTLs in days.
+  * TTL precedence: explicit ``ttls`` arg > ``MEMORY_TTL_<TABLE>_DAYS`` env
+    var > ``get_config().retention`` > ``DEFAULT_TTLS``.
+  * Hard compliance floor on ``memory_audit_log`` (>= 90d and
+    ``cfg.retention.audit_log_min_days``) unless ``allow_audit_floor_override=True``.
   * Optional ``PRAGMA incremental_vacuum(N)`` / ``VACUUM`` and ``PRAGMA optimize``.
 """
 
@@ -35,17 +39,32 @@ from typing import Any, Mapping
 logger = logging.getLogger(__name__)
 
 DEFAULT_BATCH_SIZE = 500
+AUDIT_LOG_HARD_MIN_DAYS = 90
 
 DEFAULT_TTLS: dict[str, int] = {
-    "cron_runs": 30,
+    "cron_runs": 14,
     "memory_ctr_feedback": 30,
     "memory_search_interaction": 30,
     "search_phase_stats": 14,
     "user_access_log": 30,
-    "task_queue": 14,
+    "task_queue": 1,
     "memory_events": 14,
+    "answer_rerank_cache": 7,
     "memory_audit_log": 90,
     "memory_revision_log": 90,
+}
+
+_CONFIG_RETENTION_ATTR: dict[str, str] = {
+    "cron_runs": "cron_runs_days",
+    "memory_ctr_feedback": "memory_ctr_feedback_days",
+    "memory_search_interaction": "memory_search_interaction_days",
+    "search_phase_stats": "search_phase_stats_days",
+    "user_access_log": "user_access_log_days",
+    "task_queue": "task_queue_days",
+    "memory_events": "memory_events_days",
+    "answer_rerank_cache": "answer_rerank_cache_days",
+    "memory_audit_log": "memory_audit_log_days",
+    "memory_revision_log": "memory_revision_log_days",
 }
 
 _ROLLUP_TABLE_SQL = """
@@ -89,6 +108,8 @@ class _RetentionSpec:
     is_epoch: bool
     where_sql: str
     rollup_sql: str
+    orphan_where_sql: str | None = None
+    orphan_requires_table: str | None = None
 
 
 _RETENTION_SPECS: tuple[_RetentionSpec, ...] = (
@@ -193,6 +214,23 @@ _RETENTION_SPECS: tuple[_RetentionSpec, ...] = (
         ),
     ),
     _RetentionSpec(
+        table="answer_rerank_cache",
+        is_epoch=True,
+        where_sql="created_at < ?",
+        orphan_where_sql=(
+            "created_at < ? OR NOT EXISTS ("
+            "SELECT 1 FROM memories m WHERE m.id = answer_rerank_cache.memory_id)"
+        ),
+        orphan_requires_table="memories",
+        rollup_sql=(
+            "SELECT date(created_at, 'unixepoch'), 'answer_rerank_cache', "
+            "'cache', "
+            "COUNT(*), 0, 0.0, 0, NULL "
+            "FROM answer_rerank_cache WHERE rowid IN ({placeholders}) "
+            "GROUP BY 1, 3"
+        ),
+    ),
+    _RetentionSpec(
         table="memory_audit_log",
         is_epoch=True,
         where_sql="ts < ?",
@@ -231,8 +269,40 @@ def _table_exists(conn: sqlite3.Connection, table: str) -> bool:
     return row is not None
 
 
-def _resolve_ttls(overrides: Mapping[str, int] | None = None) -> dict[str, int]:
+def _get_retention_config() -> Any | None:
+    try:
+        from infra.config import get_config
+
+        return getattr(get_config(), "retention", None)
+    except Exception:
+        return None
+
+
+def _audit_log_floor_days(retention_cfg: Any | None = None) -> int:
+    floor = AUDIT_LOG_HARD_MIN_DAYS
+    cfg = retention_cfg if retention_cfg is not None else _get_retention_config()
+    raw = getattr(cfg, "audit_log_min_days", None) if cfg is not None else None
+    if isinstance(raw, int) and not isinstance(raw, bool) and raw > floor:
+        floor = raw
+    return floor
+
+
+def _resolve_ttls_with_meta(
+    overrides: Mapping[str, int] | None = None,
+    *,
+    allow_audit_floor_override: bool = False,
+) -> tuple[dict[str, int], dict[str, int] | None]:
     resolved = dict(DEFAULT_TTLS)
+
+    # Layer 2: config.retention values (over default).
+    retention_cfg = _get_retention_config()
+    if retention_cfg is not None:
+        for table, attr in _CONFIG_RETENTION_ATTR.items():
+            cfg_val = getattr(retention_cfg, attr, None)
+            if isinstance(cfg_val, int) and not isinstance(cfg_val, bool) and cfg_val > 0:
+                resolved[table] = cfg_val
+
+    # Layer 3: MEMORY_TTL_<TABLE>_DAYS env vars (over config).
     for table in DEFAULT_TTLS:
         env_key = f"MEMORY_TTL_{table.upper()}_DAYS"
         raw = os.environ.get(env_key)
@@ -241,8 +311,12 @@ def _resolve_ttls(overrides: Mapping[str, int] | None = None) -> dict[str, int]:
                 val = int(raw)
                 if val > 0:
                     resolved[table] = val
+                else:
+                    logger.warning("Ignoring non-positive %s=%r (must be > 0)", env_key, raw)
             except ValueError:
                 logger.warning("Ignoring invalid %s=%r", env_key, raw)
+
+    # Layer 4: explicit caller overrides (highest precedence).
     if overrides:
         for table, days in overrides.items():
             if table not in resolved:
@@ -250,6 +324,35 @@ def _resolve_ttls(overrides: Mapping[str, int] | None = None) -> dict[str, int]:
             if isinstance(days, bool) or not isinstance(days, int) or days <= 0:
                 raise ValueError(f"TTL days for {table!r} must be a positive integer, got {days!r}")
             resolved[table] = days
+
+    # Hard compliance floor on memory_audit_log unless explicitly overridden.
+    audit_floor = _audit_log_floor_days(retention_cfg)
+    audit_floor_clamped: dict[str, int] | None = None
+    if not allow_audit_floor_override and resolved["memory_audit_log"] < audit_floor:
+        requested = resolved["memory_audit_log"]
+        logger.warning(
+            "telemetry_retention: clamping memory_audit_log TTL from %dd to compliance "
+            "floor %dd (pass allow_audit_floor_override=True to override)",
+            requested,
+            audit_floor,
+        )
+        audit_floor_clamped = {
+            "requested_days": requested,
+            "effective_days": audit_floor,
+        }
+        resolved["memory_audit_log"] = audit_floor
+
+    return resolved, audit_floor_clamped
+
+
+def _resolve_ttls(
+    overrides: Mapping[str, int] | None = None,
+    *,
+    allow_audit_floor_override: bool = False,
+) -> dict[str, int]:
+    resolved, _ = _resolve_ttls_with_meta(
+        overrides, allow_audit_floor_override=allow_audit_floor_override
+    )
     return resolved
 
 
@@ -294,6 +397,7 @@ def _batched_rollup_and_delete(
     cutoff: Any,
     batch_size: int,
     *,
+    where_sql: str | None = None,
     rollup: bool = True,
     commit_batches: bool = True,
 ) -> tuple[int, int, int]:
@@ -306,7 +410,8 @@ def _batched_rollup_and_delete(
     Returns ``(total_deleted, batches, total_rollup_buckets)``.
     """
     chunk_limit = min(batch_size, 900)
-    select_sql = f"SELECT rowid FROM {spec.table} WHERE {spec.where_sql} LIMIT ?"
+    eff_where = where_sql if where_sql is not None else spec.where_sql
+    select_sql = f"SELECT rowid FROM {spec.table} WHERE {eff_where} LIMIT ?"
     total_deleted = 0
     batches = 0
     total_rollup_buckets = 0
@@ -350,43 +455,62 @@ def run_telemetry_retention(
     dry_run: bool = False,
     batch_size: int = DEFAULT_BATCH_SIZE,
     ttls: Mapping[str, int] | None = None,
+    allow_audit_floor_override: bool = False,
     rollup: bool = True,
     optimize: bool = True,
     incremental_vacuum_pages: int = 0,
     vacuum: bool = False,
     now_ts: float | None = None,
 ) -> dict[str, Any]:
-    """Run rolling TTL retention and daily rollup across all 9 telemetry tables.
+    """Run rolling TTL retention and daily rollup across all 10 telemetry tables.
 
     Args:
         db_path_or_conn: Path to ``memory.db`` or an open ``sqlite3.Connection``.
         dry_run: If True, report eligible row counts without mutating the DB.
         batch_size: Max rows deleted per statement/commit (prevents long locks).
         ttls: Optional mapping overriding default per-table TTL days.
+        allow_audit_floor_override: If True, permit ``memory_audit_log`` TTL
+            below the compliance floor (>= 90d / ``cfg.retention.audit_log_min_days``).
         rollup: If True, persist daily aggregates into ``telemetry_daily_rollup``
             before deleting expired rows.
         optimize: If True, run ``PRAGMA optimize`` after pruning (skipped on dry_run).
         incremental_vacuum_pages: If > 0 and ``auto_vacuum == 2`` (INCREMENTAL),
-            run ``PRAGMA incremental_vacuum(N)``.
+            run ``PRAGMA incremental_vacuum(N)``. Warns if ``auto_vacuum == 0``.
         vacuum: If True, run full ``VACUUM`` after pruning (skipped on dry_run).
         now_ts: Optional epoch timestamp override for deterministic tests.
     """
     if batch_size < 1:
         raise ValueError("batch_size must be >= 1")
 
+    resolved_ttls, audit_floor_clamped = _resolve_ttls_with_meta(
+        ttls, allow_audit_floor_override=allow_audit_floor_override
+    )
+
+    prev_query_only: int | None = None
     if not isinstance(db_path_or_conn, sqlite3.Connection):
         owns_conn = True
         db_path = Path(db_path_or_conn)
         if not db_path.exists():
             return {"error": f"database not found: {db_path}", "tables": {}, "total_deleted": 0}
-        conn = sqlite3.connect(str(db_path), timeout=30.0)
-        conn.execute("PRAGMA journal_mode=WAL")
+        if dry_run:
+            conn = sqlite3.connect(
+                f"{db_path.resolve().as_uri()}?mode=ro",
+                uri=True,
+                timeout=30.0,
+            )
+            conn.execute("PRAGMA query_only=ON")
+        else:
+            conn = sqlite3.connect(str(db_path), timeout=30.0)
+            conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA busy_timeout=30000")
     else:
         owns_conn = False
         conn = db_path_or_conn
+        if dry_run:
+            qo_row = conn.execute("PRAGMA query_only").fetchone()
+            prev_query_only = int(qo_row[0]) if qo_row and qo_row[0] is not None else 0
+            conn.execute("PRAGMA query_only=ON")
 
-    resolved_ttls = _resolve_ttls(ttls)
     ref_ts = time.time() if now_ts is None else float(now_ts)
     report: dict[str, Any] = {
         "dry_run": dry_run,
@@ -397,6 +521,9 @@ def run_telemetry_retention(
         "rollup_rows_upserted": 0,
         "optimized": False,
         "incremental_vacuum": False,
+        "auto_vacuum_mode": None,
+        "auto_vacuum_warning": None,
+        "audit_floor_clamped": audit_floor_clamped,
         "vacuumed": False,
     }
 
@@ -413,9 +540,17 @@ def run_telemetry_retention(
 
             ttl_days = resolved_ttls[spec.table]
             cutoff = _cutoff_param(spec, ttl_days, ref_ts)
+            eff_where = spec.where_sql
+            if (
+                spec.orphan_where_sql
+                and spec.orphan_requires_table
+                and _table_exists(conn, spec.orphan_requires_table)
+            ):
+                eff_where = spec.orphan_where_sql
+
             eligible = int(
                 conn.execute(
-                    f"SELECT COUNT(*) FROM {spec.table} WHERE {spec.where_sql}",
+                    f"SELECT COUNT(*) FROM {spec.table} WHERE {eff_where}",
                     (cutoff,),
                 ).fetchone()[0]
             )
@@ -438,6 +573,7 @@ def run_telemetry_retention(
                     spec,
                     cutoff,
                     batch_size,
+                    where_sql=eff_where,
                     rollup=rollup,
                     commit_batches=owns_conn,
                 )
@@ -457,12 +593,27 @@ def run_telemetry_retention(
             # connections retain control of their transaction boundary.
             if owns_conn and conn.in_transaction:
                 conn.commit()
+            try:
+                av = conn.execute("PRAGMA auto_vacuum").fetchone()
+                av_mode = int(av[0]) if av and av[0] is not None else None
+                report["auto_vacuum_mode"] = av_mode
+            except sqlite3.Error as exc:
+                av_mode = None
+                logger.warning("telemetry_retention PRAGMA auto_vacuum check failed: %s", exc)
+
             if incremental_vacuum_pages > 0:
                 try:
-                    av = conn.execute("PRAGMA auto_vacuum").fetchone()
-                    if av and int(av[0]) == 2:
+                    if av_mode == 2:
                         conn.execute(f"PRAGMA incremental_vacuum({int(incremental_vacuum_pages)})")
                         report["incremental_vacuum"] = True
+                    elif av_mode == 0:
+                        msg = (
+                            "PRAGMA auto_vacuum=0 (NONE) — incremental vacuum reclaims 0 pages "
+                            "until a one-time maintenance `PRAGMA auto_vacuum = INCREMENTAL; VACUUM;` "
+                            "is run."
+                        )
+                        logger.warning("telemetry_retention: %s", msg)
+                        report["auto_vacuum_warning"] = msg
                 except sqlite3.Error as exc:
                     logger.warning("telemetry_retention incremental_vacuum failed: %s", exc)
 
@@ -486,9 +637,15 @@ def run_telemetry_retention(
     finally:
         if owns_conn:
             conn.close()
+        elif prev_query_only is not None:
+            try:
+                conn.execute(f"PRAGMA query_only={prev_query_only}")
+            except sqlite3.Error:
+                pass
 
 
 __all__ = [
+    "AUDIT_LOG_HARD_MIN_DAYS",
     "DEFAULT_BATCH_SIZE",
     "DEFAULT_TTLS",
     "run_telemetry_retention",

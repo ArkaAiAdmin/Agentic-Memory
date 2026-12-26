@@ -30,7 +30,7 @@ vec_rebuild_threshold = 15           # MEMORY_VEC_REBUILD_THRESHOLD — count of
 vec_rebuild_adaptive = true          # MEMORY_VEC_REBUILD_ADAPTIVE — scale threshold dynamically based on write velocity. Threshold = base * clamp(drift_rate / velocity, 0.5, 3.0).
 concept_drift_threshold = 0.15       # MEMORY_CONCEPT_DRIFT_THRESHOLD — cosine drift threshold for concept drift cron
 entity_min_occurrences = 2           # MEMORY_ENTITY_MIN_OCCURRENCES — min occurrences for regex entity extraction (tight=2, legacy=1)
-ctr_data_window_days = 90            # MEMORY_CTR_DATA_WINDOW_DAYS — CTR feedback lookback window
+ctr_data_window_days = 30            # MEMORY_CTR_DATA_WINDOW_DAYS — CTR feedback lookback window
 
 # Rerank channel weights (JSON). Override via MEMORY_RERANK_WEIGHTS env var.
 # Empty string (default) falls back to built-in weights below.
@@ -103,9 +103,26 @@ min_relevance_score = 0.1             # MEMORY_QUALITY_MIN_RELEVANCE_SCORE — m
 shared_pool_ttl_days = 30             # MEMORY_SHARED_POOL_TTL_DAYS — how long shared memories live
 
 [user_profile]
-window_days = 90                      # MEMORY_USER_PROFILE_WINDOW_DAYS — access log lookback
+window_days = 30                      # MEMORY_USER_PROFILE_WINDOW_DAYS — access log lookback
 max_size = 50                         # MEMORY_USER_PROFILE_MAX_SIZE — top-N categories/tags/notes
 recency_half_life_days = 30           # MEMORY_USER_PROFILE_RECENCY_HALF_LIFE_DAYS — exponential decay constant
+
+[retention]
+# Rolling TTL retention defaults (days) for agentic-memory DB telemetry/ephemeral tables.
+cron_runs_days = 14                   # MEMORY_TTL_CRON_RUNS_DAYS
+search_phase_stats_days = 14          # MEMORY_TTL_SEARCH_PHASE_STATS_DAYS
+memory_events_days = 14               # MEMORY_TTL_MEMORY_EVENTS_DAYS
+answer_rerank_cache_days = 7          # MEMORY_TTL_ANSWER_RERANK_CACHE_DAYS
+memory_ctr_feedback_days = 30         # MEMORY_TTL_MEMORY_CTR_FEEDBACK_DAYS
+memory_search_interaction_days = 30   # MEMORY_TTL_MEMORY_SEARCH_INTERACTION_DAYS
+user_access_log_days = 30             # MEMORY_TTL_USER_ACCESS_LOG_DAYS
+user_profile_access_log_days = 30     # MEMORY_TTL_USER_PROFILE_ACCESS_LOG_DAYS
+task_queue_days = 1                   # MEMORY_TTL_TASK_QUEUE_DAYS (completed/failed only)
+saga_log_days = 1                     # MEMORY_TTL_SAGA_LOG_DAYS (completed sagas only)
+journal_applied_days = 7              # MEMORY_RETENTION_JOURNAL_APPLIED_DAYS (sibling journal.db)
+memory_audit_log_days = 90            # MEMORY_TTL_MEMORY_AUDIT_LOG_DAYS (compliance floor applies)
+audit_log_min_days = 90               # MEMORY_RETENTION_AUDIT_LOG_MIN_DAYS (hard compliance floor >= 90)
+memory_revision_log_days = 90         # MEMORY_TTL_MEMORY_REVISION_LOG_DAYS
 
 [llm_extraction]
 # feature flag is at features.llm_extraction above — the `enabled` field here

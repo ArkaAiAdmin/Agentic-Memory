@@ -11,11 +11,28 @@ import json
 import re
 import subprocess
 import sys
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 META_PATH = REPO_ROOT / "docs" / "_meta.json"
+_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def _utc_today() -> date:
+    """Return today's calendar date in UTC."""
+    return datetime.now(timezone.utc).date()
+
+
+def _parse_iso_date(value: Any) -> date | None:
+    """Parse a strict YYYY-MM-DD ISO date string, or return None."""
+    if not isinstance(value, str) or not _ISO_DATE_RE.match(value):
+        return None
+    try:
+        return date.fromisoformat(value)
+    except ValueError:
+        return None
 
 
 def _get_pytest_test_count() -> tuple[int | None, str]:
@@ -250,17 +267,34 @@ def main() -> int:
     if failures or unavailable:
         return 1
 
-    # Staleness gate
-    from datetime import date as _date
+    # Timestamp format check & staleness gate (deterministic across midnight/local-TZ
+    # rollovers: never fails on older dates when metrics match live code).
+    last_verified = meta.get("last_verified")
+    if last_verified is not None and not args.markdown:
+        if _parse_iso_date(last_verified) is None:
+            print(
+                f"  WARN  _meta.json last_verified={last_verified!r} is not a valid YYYY-MM-DD date."
+            )
+
     provenance = meta.get("provenance", {})
+    if not isinstance(provenance, dict):
+        provenance = {}
     last_regen = provenance.get("last_meta_regenerated")
-    if last_regen and not args.markdown:
-        try:
-            days_old = (_date.today() - _date.fromisoformat(last_regen)).days
+    if last_regen is not None and not args.markdown:
+        parsed_regen = _parse_iso_date(last_regen)
+        if parsed_regen is None:
+            print(
+                f"  WARN  _meta.json provenance.last_meta_regenerated={last_regen!r} "
+                "is not a valid YYYY-MM-DD date."
+            )
+        else:
+            days_old = (_utc_today() - parsed_regen).days
             if days_old > 7:
-                print(f"  WARN  _meta.json provenance is {days_old} days stale (threshold: 7 days). Run 'make update-agents-md'.")
-        except (ValueError, TypeError):
-            pass
+                print(
+                    f"  WARN  _meta.json provenance is {days_old} days stale (threshold: 7 days). "
+                    "Metrics match live code; run 'venv/bin/python scripts/gen_doc_meta.py --touch-dates' "
+                    "to refresh timestamps."
+                )
 
     if not args.markdown:
         print(f"\nAll {len(ALL_FIELDS)} fields match live code. Meta is fresh.")

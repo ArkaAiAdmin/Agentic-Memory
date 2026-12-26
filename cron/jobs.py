@@ -234,6 +234,15 @@ JOBS: dict[str, dict] = {
         "timeout": 300,
         "description": "Daemon liveness + tier rebalance",
     },
+    "log_retention": {
+        "freq": "1d",
+        "offset_min": 195,
+        # timeout applies to enqueue insert only — see cron_task_timeouts for execution timeout
+        "script": "cron/enqueue_task.py",
+        "args": ["--task-type", "cron_log_retention"],
+        "timeout": 120,
+        "description": "Archive old logs and enforce ephemeral retention",
+    },
     "kg_backfill_monitor": {
         "freq": "1d",
         "offset_min": 240,
@@ -319,16 +328,6 @@ JOBS: dict[str, dict] = {
         "env": {"MEMORY_KNOWLEDGE_GRAPH": "1"},
         "timeout": 300,
         "description": "DB integrity + FTS5 deep check",
-    },
-    "log_retention": {
-        "freq": "1w",
-        "dow": 6,
-        "offset_min": 60,
-        # timeout applies to enqueue insert only — see cron_task_timeouts for execution timeout
-        "script": "cron/enqueue_task.py",
-        "args": ["--task-type", "cron_log_retention"],
-        "timeout": 120,
-        "description": "Archive old logs",
     },
     "tier_migration": {
         "freq": "1w",
