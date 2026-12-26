@@ -186,6 +186,228 @@ def _upsert_entity(
             raise
 
 
+_ENTITY_BATCH_CHUNK = 499
+_EDGE_PAIR_CHUNK = 240
+
+
+def _upsert_entities_batch(
+    conn: AnyConnection,
+    entities: list[tuple[str, str]],
+    now: float,
+    tenant_id: str = "default",
+) -> dict[str, int]:
+    """Batch upsert entities via chunked SELECTs (<=500 params) and executemany.
+
+    Preserves fingerprint, exact name, exact alias, and fuzzy Jaccard matching
+    semantics from :func:`_upsert_entity` while cutting ProxyConnection round-trips.
+    Returns mapping ``{normalized_name: entity_id}``.
+    """
+    if not entities:
+        return {}
+
+    from knowledge_graph.kg_crdt import _compute_fingerprint as _cfp
+
+    # Aggregate duplicates preserving first-seen order and original entity_type casing.
+    entries: dict[tuple[str, str], tuple[str, str, str, str, int]] = {}
+    for name, entity_type in entities:
+        normalized = name.lower().strip()
+        entity_type_norm = entity_type.lower().strip()
+        key = (normalized, entity_type_norm)
+        prev = entries.get(key)
+        if prev is None:
+            entries[key] = (normalized, entity_type_norm, entity_type, _cfp(name, entity_type, ""), 1)
+        else:
+            entries[key] = (prev[0], prev[1], prev[2], prev[3], prev[4] + 1)
+
+    resolved_ids: dict[tuple[str, str], int] = {}
+    fp_updates: list[tuple[int, int, str]] = []
+    backfill_updates: list[tuple[int, str, int, str]] = []
+
+    # 0. Fast path: batch fingerprint lookup (<=499 + tenant_id <= 500 params).
+    fp_to_keys: dict[str, list[tuple[str, str]]] = {}
+    for key, (_, _, _, fp, _) in entries.items():
+        fp_to_keys.setdefault(fp, []).append(key)
+    all_fps = list(fp_to_keys.keys())
+    for i in range(0, len(all_fps), _ENTITY_BATCH_CHUNK):
+        chunk = all_fps[i : i + _ENTITY_BATCH_CHUNK]
+        ph = ",".join("?" for _ in chunk)
+        rows = conn.execute(
+            f"SELECT fingerprint, id FROM kg_entities WHERE fingerprint IN ({ph}) AND tenant_id = ?",
+            [*chunk, tenant_id],
+        ).fetchall()
+        for fp, eid in rows:
+            if eid is None:
+                continue
+            eid_int = int(eid)
+            for key in fp_to_keys.get(fp, ()):
+                resolved_ids[key] = eid_int
+                fp_updates.append((entries[key][4], eid_int, tenant_id))
+
+    missing = [k for k in entries if k not in resolved_ids]
+
+    # 1. Exact match on LOWER(name) and LOWER(entity_type).
+    if missing:
+        unique_names = list(dict.fromkeys(entries[k][0] for k in missing))
+        name_type_to_id: dict[tuple[str, str], int] = {}
+        for i in range(0, len(unique_names), _ENTITY_BATCH_CHUNK):
+            chunk = unique_names[i : i + _ENTITY_BATCH_CHUNK]
+            ph = ",".join("?" for _ in chunk)
+            rows = conn.execute(
+                f"SELECT LOWER(name), LOWER(entity_type), id FROM kg_entities "
+                f"WHERE LOWER(name) IN ({ph}) AND tenant_id = ?",
+                [*chunk, tenant_id],
+            ).fetchall()
+            for r_name, r_type, eid in rows:
+                if eid is not None:
+                    name_type_to_id[(r_name, r_type)] = int(eid)
+        still_missing: list[tuple[str, str]] = []
+        for key in missing:
+            eid = name_type_to_id.get(key)
+            if eid is not None:
+                resolved_ids[key] = eid
+                _, _, _, fp, count = entries[key]
+                backfill_updates.append((count, fp, eid, tenant_id))
+            else:
+                still_missing.append(key)
+        missing = still_missing
+
+    # 2. Exact match on alias.
+    if missing:
+        unique_names = list(dict.fromkeys(entries[k][0] for k in missing))
+        alias_type_to_id: dict[tuple[str, str], int] = {}
+        for i in range(0, len(unique_names), _ENTITY_BATCH_CHUNK):
+            chunk = unique_names[i : i + _ENTITY_BATCH_CHUNK]
+            ph = ",".join("?" for _ in chunk)
+            rows = conn.execute(
+                f"SELECT a.alias, LOWER(e.entity_type), a.entity_id "
+                f"FROM kg_entity_aliases a JOIN kg_entities e ON a.entity_id = e.id "
+                f"WHERE a.alias IN ({ph}) AND e.tenant_id = ?",
+                [*chunk, tenant_id],
+            ).fetchall()
+            for r_alias, r_type, eid in rows:
+                if eid is not None:
+                    alias_type_to_id[(r_alias, r_type)] = int(eid)
+        still_missing = []
+        for key in missing:
+            eid = alias_type_to_id.get(key)
+            if eid is not None:
+                resolved_ids[key] = eid
+                _, _, _, fp, count = entries[key]
+                backfill_updates.append((count, fp, eid, tenant_id))
+            else:
+                still_missing.append(key)
+        missing = still_missing
+
+    # 3. Fuzzy Jaccard match (candidate lists cached per entity_type_norm).
+    to_insert: list[tuple[str, str]] = []
+    if missing:
+        name_cand_cache: dict[str, list[tuple[int, str]]] = {}
+        alias_cand_cache: dict[str, list[tuple[int, str]]] = {}
+        new_aliases: list[tuple[int, str]] = []
+        for key in missing:
+            normalized, entity_type_norm, _, fp, count = entries[key]
+            if entity_type_norm not in name_cand_cache:
+                name_cand_cache[entity_type_norm] = conn.execute(
+                    "SELECT id, name FROM kg_entities WHERE LOWER(entity_type) = ? "
+                    "AND tenant_id = ? ORDER BY mentions DESC LIMIT 500",
+                    (entity_type_norm, tenant_id),
+                ).fetchall()
+            best_match_id = None
+            best_similarity = 0.0
+            for cid, cname in name_cand_cache[entity_type_norm]:
+                sim = _jaccard_similarity(normalized, cname.lower())
+                if sim > best_similarity:
+                    best_similarity = sim
+                    best_match_id = cid
+            if best_similarity < 0.85:
+                if entity_type_norm not in alias_cand_cache:
+                    alias_cand_cache[entity_type_norm] = conn.execute(
+                        "SELECT a.entity_id, a.alias "
+                        "FROM kg_entity_aliases a JOIN kg_entities e ON a.entity_id = e.id "
+                        "WHERE LOWER(e.entity_type) = ? AND e.tenant_id = ? "
+                        "ORDER BY e.mentions DESC LIMIT 500",
+                        (entity_type_norm, tenant_id),
+                    ).fetchall()
+                for cid, calias in alias_cand_cache[entity_type_norm]:
+                    sim = _jaccard_similarity(normalized, calias.lower())
+                    if sim > best_similarity:
+                        best_similarity = sim
+                        best_match_id = cid
+            if best_similarity >= 0.85 and best_match_id is not None:
+                eid_int = int(best_match_id)
+                new_aliases.append((eid_int, normalized))
+                resolved_ids[key] = eid_int
+                backfill_updates.append((count, fp, eid_int, tenant_id))
+            else:
+                to_insert.append(key)
+        if new_aliases:
+            try:
+                conn.executemany(
+                    "INSERT OR IGNORE INTO kg_entity_aliases (entity_id, alias) VALUES (?, ?)",
+                    new_aliases,
+                )
+            except Exception as e:
+                logger.warning("_upsert_entities_batch alias insert failed: %s", e)
+
+    # Batch INSERT brand-new entities and fetch their IDs.
+    if to_insert:
+        insert_rows = [
+            (entries[k][0], entries[k][2], entries[k][3], tenant_id)
+            for k in to_insert
+        ]
+        conn.executemany(
+            "INSERT OR IGNORE INTO kg_entities "
+            "(name, entity_type, fingerprint, created_at, updated_at, tenant_id) "
+            "VALUES (?, ?, ?, datetime('now'), datetime('now'), ?)",
+            insert_rows,
+        )
+        ins_fps = list(dict.fromkeys(entries[k][3] for k in to_insert))
+        fp_id_map: dict[str, int] = {}
+        for i in range(0, len(ins_fps), _ENTITY_BATCH_CHUNK):
+            chunk = ins_fps[i : i + _ENTITY_BATCH_CHUNK]
+            ph = ",".join("?" for _ in chunk)
+            rows = conn.execute(
+                f"SELECT fingerprint, id FROM kg_entities WHERE fingerprint IN ({ph}) AND tenant_id = ?",
+                [*chunk, tenant_id],
+            ).fetchall()
+            for fp, eid in rows:
+                if eid is not None:
+                    fp_id_map[fp] = int(eid)
+        extra_mentions: list[tuple[int, int, str]] = []
+        unresolved_after_insert: list[tuple[str, str]] = []
+        for key in to_insert:
+            _, _, _, fp, count = entries[key]
+            eid_opt = fp_id_map.get(fp)
+            if eid_opt is not None:
+                resolved_ids[key] = eid_opt
+                if count > 1:
+                    extra_mentions.append((count - 1, eid_opt, tenant_id))
+            else:
+                unresolved_after_insert.append(key)
+        if extra_mentions:
+            fp_updates.extend(extra_mentions)
+        # Fallback for concurrent race where winning row had a NULL/different fingerprint.
+        for key in unresolved_after_insert:
+            normalized, _, entity_type, _, count = entries[key]
+            eid_int = _upsert_entity(conn, normalized, entity_type, now, tenant_id=tenant_id)
+            resolved_ids[key] = eid_int
+
+    if fp_updates:
+        conn.executemany(
+            "UPDATE kg_entities SET mentions = mentions + ?, updated_at = datetime('now') "
+            "WHERE id = ? AND tenant_id = ?",
+            fp_updates,
+        )
+    if backfill_updates:
+        conn.executemany(
+            "UPDATE kg_entities SET mentions = mentions + ?, updated_at = datetime('now'), "
+            "fingerprint = COALESCE(fingerprint, ?) WHERE id = ? AND tenant_id = ?",
+            backfill_updates,
+        )
+
+    return {entries[k][0]: eid for k, eid in resolved_ids.items()}
+
+
 def _upsert_edge(
     conn: AnyConnection,
     source_id: int,
@@ -420,13 +642,8 @@ def index_kg_for_memory(
 
     resolved_tenant = _resolve_tenant_id(conn, tenant_id)
     now = time.time()
-    entity_ids = {}
-    entity_count = 0
-    for name, etype in entities:
-        eid = _upsert_entity(conn, name, etype, now, tenant_id=resolved_tenant)
-        entity_ids[name.lower().strip()] = eid
-        entity_count += 1
-    stats["entities"] = entity_count
+    entity_ids = _upsert_entities_batch(conn, entities, now, tenant_id=resolved_tenant)
+    stats["entities"] = len(entities)
 
     relation_count = 0
 
@@ -485,18 +702,20 @@ def index_kg_for_memory(
                         seen_pairs.add(pair)
                         all_pairs.append((pair[0], pair[1], sentence[:200]))
 
-        # Batch upsert all co_occurs edges
+        # Batch upsert all co_occurs edges (chunked <=500 params per SELECT)
         if all_pairs:
-            # Check existing edges in batch scoped to tenant
-            placeholders = ",".join("(?, ?)" for _ in all_pairs)
-            flat_params = [p for pair in all_pairs for p in (pair[0], pair[1])]
-            existing = conn.execute(
-                f"SELECT source_id, target_id FROM kg_edges "
-                f"WHERE (source_id, target_id) IN ({placeholders}) "
-                f"AND relation = 'co_occurs' AND tenant_id = ?",
-                [*flat_params, resolved_tenant],
-            ).fetchall()
-            existing_pairs = {(row[0], row[1]) for row in existing}
+            existing_pairs: set[tuple[int, int]] = set()
+            for i in range(0, len(all_pairs), _EDGE_PAIR_CHUNK):
+                chunk = all_pairs[i : i + _EDGE_PAIR_CHUNK]
+                placeholders = ",".join("(?, ?)" for _ in chunk)
+                flat_params = [p for pair in chunk for p in (pair[0], pair[1])]
+                existing = conn.execute(
+                    f"SELECT source_id, target_id FROM kg_edges "
+                    f"WHERE (source_id, target_id) IN ({placeholders}) "
+                    f"AND relation = 'co_occurs' AND tenant_id = ?",
+                    [*flat_params, resolved_tenant],
+                ).fetchall()
+                existing_pairs.update((row[0], row[1]) for row in existing)
 
             new_pairs = [p for p in all_pairs if (p[0], p[1]) not in existing_pairs]
             if new_pairs:
@@ -545,38 +764,42 @@ def _write_extraction_stats(
 ) -> None:
     """Insert one row into ``kg_extraction_stats`` for the given memory.
 
-    Defensive about the table not existing yet (it is created by
-    ``ensure_kg_schema`` and by the migration system; this is just a
-    belt-and-suspenders ``CREATE IF NOT EXISTS`` so an unwary caller
-    doesn't crash the save path.
+    Avoids running ``CREATE TABLE IF NOT EXISTS`` on every save; lazily
+    creates the table only if an unwary caller hits ``no such table``.
     """
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS kg_extraction_stats (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            memory_id TEXT NOT NULL,
-            entities_extracted INTEGER DEFAULT 0,
-            regex_count INTEGER DEFAULT 0,
-            llm_count INTEGER DEFAULT 0,
-            duration_ms REAL DEFAULT 0,
-            error TEXT,
-            created_at REAL NOT NULL DEFAULT (strftime('%s', 'now'))
-        )
-        """
-    )
-    conn.execute(
+    sql = (
         "INSERT INTO kg_extraction_stats "
         "(memory_id, entities_extracted, regex_count, llm_count, "
-        " duration_ms, error) VALUES (?, ?, ?, ?, ?, ?)",
-        (
-            memory_id,
-            int(stats.get("entities", 0)),
-            int(stats.get("regex_count", 0)),
-            int(stats.get("llm_count", 0)),
-            float(stats.get("duration_ms", 0.0)),
-            stats.get("error"),
-        ),
+        " duration_ms, error) VALUES (?, ?, ?, ?, ?, ?)"
     )
+    params = (
+        memory_id,
+        int(stats.get("entities", 0)),
+        int(stats.get("regex_count", 0)),
+        int(stats.get("llm_count", 0)),
+        float(stats.get("duration_ms", 0.0)),
+        stats.get("error"),
+    )
+    try:
+        conn.execute(sql, params)
+    except sqlite3.OperationalError as exc:
+        if "no such table" not in str(exc).lower():
+            raise
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS kg_extraction_stats (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                memory_id TEXT NOT NULL,
+                entities_extracted INTEGER DEFAULT 0,
+                regex_count INTEGER DEFAULT 0,
+                llm_count INTEGER DEFAULT 0,
+                duration_ms REAL DEFAULT 0,
+                error TEXT,
+                created_at REAL NOT NULL DEFAULT (strftime('%s', 'now'))
+            )
+            """
+        )
+        conn.execute(sql, params)
 
 
 def index_kg_for_memory_batch(
@@ -628,8 +851,8 @@ def index_kg_for_memory_batch(
     # Fetch mapping for names in this batch
     all_names = list(unique_entities.keys())
     name_to_id: dict[str, int] = {}
-    for i in range(0, len(all_names), 900):
-        chunk_names = all_names[i : i + 900]
+    for i in range(0, len(all_names), _ENTITY_BATCH_CHUNK):
+        chunk_names = all_names[i : i + _ENTITY_BATCH_CHUNK]
         ph = ",".join("?" for _ in chunk_names)
         rows = conn.execute(
             f"SELECT name, id FROM kg_entities WHERE name IN ({ph}) AND tenant_id = ?",

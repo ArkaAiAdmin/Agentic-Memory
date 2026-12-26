@@ -96,24 +96,86 @@ def _get_step_timeout_pool() -> ThreadPoolExecutor:
     return _step_timeout_pool
 
 
-def ensure_saga_log_table(conn: AnyConnection) -> None:
-    """Create the saga_log table if it doesn't exist (idempotent)."""
+from knowledge_graph.kg_schema import (
+    DbKey as _DbKey,
+    _UNSET,
+    _SchemaInitGuard,
+    _UnsetType,
+    _current_schema_version,
+)
+
+_SAGA_LOG_SCHEMA_GUARD = _SchemaInitGuard(("saga_log",))
+
+
+def clear_saga_log_schema_cache() -> None:
+    """Clear the thread-safe saga_log schema-init cache."""
+    _SAGA_LOG_SCHEMA_GUARD.clear()
+
+
+def _resolve_saga_db_key_from_path(db_path: Path | str | None) -> _DbKey | None:
+    """Resolve ``(resolved_path, st_dev, st_ino, schema_version)`` directly from *db_path*."""
+    if not db_path:
+        return None
+    raw = str(db_path)
+    if raw == ":memory:":
+        return None
     try:
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS saga_log ("
-            "  id INTEGER PRIMARY KEY AUTOINCREMENT,"
-            "  saga_id TEXT NOT NULL,"
-            "  saga_name TEXT NOT NULL,"
-            "  step_idx INTEGER NOT NULL,"
-            "  step_name TEXT NOT NULL,"
-            "  status TEXT NOT NULL,"  # 'intent', 'done', 'undone'
-            "  ts REAL NOT NULL"
-            ")"
-        )
-        if not _is_saga_deferred(conn):
-            conn.commit()
+        resolved = os.path.realpath(raw)
+        st = os.stat(resolved)
+    except OSError:
+        return None
+    return (resolved, int(st.st_dev), int(st.st_ino), _current_schema_version())
+
+
+def ensure_saga_log_table(
+    conn: AnyConnection,
+    *,
+    _db_key: _DbKey | None | _UnsetType = _UNSET,
+) -> None:
+    """Create the saga_log table if it doesn't exist (idempotent and guarded)."""
+    outer_txn = bool(getattr(conn, "in_transaction", False)) or _is_saga_deferred(conn)
+
+    def _init_saga_log(target_conn: AnyConnection) -> bool:
+        try:
+            target_conn.execute(
+                "CREATE TABLE IF NOT EXISTS saga_log ("
+                "  id INTEGER PRIMARY KEY AUTOINCREMENT,"
+                "  saga_id TEXT NOT NULL,"
+                "  saga_name TEXT NOT NULL,"
+                "  step_idx INTEGER NOT NULL,"
+                "  step_name TEXT NOT NULL,"
+                "  status TEXT NOT NULL,"  # 'intent', 'done', 'undone'
+                "  ts REAL NOT NULL"
+                ")"
+            )
+            if not outer_txn:
+                target_conn.commit()
+            return True
+        except Exception as e:
+            logger.warning("ensure_saga_log_table failed (non-fatal): %s", e)
+            return False
+
+    try:
+        _SAGA_LOG_SCHEMA_GUARD.run(conn, _init_saga_log, db_key=_db_key, in_outer=outer_txn)
     except Exception as e:
         logger.warning("ensure_saga_log_table failed (non-fatal): %s", e)
+
+
+def _flush_saga_log_rows(
+    conn: AnyConnection,
+    rows: list[tuple[str, str, int, str, str, float]],
+) -> None:
+    """Batch-insert buffered saga_log lifecycle rows within the active transaction."""
+    if not rows:
+        return
+    try:
+        conn.executemany(
+            "INSERT INTO saga_log (saga_id, saga_name, step_idx, step_name, status, ts) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            rows,
+        )
+    except Exception as e:
+        logger.warning("saga batched WAL log failed (%d rows): %s", len(rows), e)
 
 
 def _log_saga_step(
@@ -422,6 +484,7 @@ class Saga:
         on_rollback: Optional[Callable[[SagaError], None]] = None,
         step_timeout_s: Optional[float] = None,
         post_commit_hooks: Optional[List[Callable[[], None]]] = None,
+        db_path: Optional[Union[str, Path]] = None,
     ) -> None:
         if not steps:
             raise ValueError(f"Saga({name!r}) requires at least one step")
@@ -441,6 +504,8 @@ class Saga:
         self._error: Optional[BaseException] = None
         self._started_transaction: bool = False
         self._post_commit_hooks: List[Callable[[], None]] = list(post_commit_hooks or [])
+        self._deferred_log_rows: list[tuple[str, str, int, str, str, float]] = []
+        self._db_path: Optional[Union[str, Path]] = db_path
 
     def add_post_commit_hook(self, hook: Callable[[], None]) -> None:
         """Register a callable to run after successful DB commit."""
@@ -465,16 +530,29 @@ class Saga:
                 self.conn.execute("SAVEPOINT saga_sp")
                 self._started_transaction = False
             _set_saga_deferred(self.conn, True)
-            # Ensure saga_log table exists for WAL entries.
-            ensure_saga_log_table(self.conn)
+            # Ensure saga_log table exists for WAL entries (zero PRAGMA IPC when db_path is known).
+            saga_db_key = (
+                _resolve_saga_db_key_from_path(self._db_path)
+                if self._db_path is not None
+                else _UNSET
+            )
+            ensure_saga_log_table(self.conn, _db_key=saga_db_key)
         try:
+            batch_logs = self.conn is not None and self.mode == SagaMode.DEFERRED
             for idx, step in enumerate(self._steps):
-                # WAL: log intent before step runs.
+                # WAL: in IMMEDIATE mode write intent immediately for crash recovery;
+                # in DEFERRED mode buffer rows and flush in one executemany within the
+                # same atomic SQLite transaction before __enter__ returns.
                 if self.conn is not None:
-                    _log_saga_step(
-                        self.conn, self._saga_id, self.name,
-                        idx, step.name, "intent",
-                    )
+                    if batch_logs:
+                        self._deferred_log_rows.append(
+                            (self._saga_id, self.name, idx, step.name, "intent", _time.time())
+                        )
+                    else:
+                        _log_saga_step(
+                            self.conn, self._saga_id, self.name,
+                            idx, step.name, "intent",
+                        )
                 t_start = _time.monotonic()
                 logger.info(
                     "saga[%s] step %d/%d %r: starting",
@@ -554,10 +632,15 @@ class Saga:
                     ) from exc
                 # WAL: log done after successful step.
                 if self.conn is not None:
-                    _log_saga_step(
-                        self.conn, self._saga_id, self.name,
-                        idx, step.name, "done",
-                    )
+                    if batch_logs:
+                        self._deferred_log_rows.append(
+                            (self._saga_id, self.name, idx, step.name, "done", _time.time())
+                        )
+                    else:
+                        _log_saga_step(
+                            self.conn, self._saga_id, self.name,
+                            idx, step.name, "done",
+                        )
                 self._records[idx].do_result = result
                 self.results[idx] = result
                 elapsed = _time.monotonic() - t_start
@@ -569,6 +652,9 @@ class Saga:
                     step.name,
                     elapsed,
                 )
+            if batch_logs and self._deferred_log_rows:
+                _flush_saga_log_rows(self.conn, self._deferred_log_rows)
+                self._deferred_log_rows.clear()
         except SagaError:
             if self.conn is not None and self.mode == SagaMode.DEFERRED:
                 _set_saga_deferred(self.conn, False)
@@ -703,6 +789,8 @@ class Saga:
         undo succeeded.
         """
         rollback_errors: List[BaseException] = []
+        batch_undo_logs = self.conn is not None and self.mode == SagaMode.DEFERRED
+        undo_log_rows: list[tuple[str, str, int, str, str, float]] = []
         for idx in range(last_completed_idx, -1, -1):
             record = self._records[idx]
             if record.rolled_back:
@@ -715,10 +803,15 @@ class Saga:
                 step.undo()
                 # WAL: log undo completion.
                 if self.conn is not None:
-                    _log_saga_step(
-                        self.conn, self._saga_id, self.name,
-                        idx, step.name, "undone",
-                    )
+                    if batch_undo_logs:
+                        undo_log_rows.append(
+                            (self._saga_id, self.name, idx, step.name, "undone", _time.time())
+                        )
+                    else:
+                        _log_saga_step(
+                            self.conn, self._saga_id, self.name,
+                            idx, step.name, "undone",
+                        )
             except Exception as undo_exc:
                 logger.error(
                     "saga[%s] rollback step %d/%d %r: FAILED with %r",
@@ -741,6 +834,8 @@ class Saga:
                 )
             finally:
                 record.rolled_back = True
+        if batch_undo_logs and undo_log_rows:
+            _flush_saga_log_rows(self.conn, undo_log_rows)
         self.rolled_back = True
 
         if rollback_errors and self.conn is not None:
@@ -1423,6 +1518,7 @@ def saga_save_memory(
             conn=conn,
             mode=SagaMode.DEFERRED,
             post_commit_hooks=_hooks,
+            db_path=db_path,
         ) as saga:
             result = saga.results[0]
             return result if result is not None else note_id
