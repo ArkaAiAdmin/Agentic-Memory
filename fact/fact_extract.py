@@ -84,6 +84,63 @@ __all__ = [
 
 
 # ---------------------------------------------------------------------------
+# Precompiled Extraction Patterns
+# ---------------------------------------------------------------------------
+
+_SECTION_SPLIT_RE = re.compile(r"(?=^##\s)", re.M)
+_SUBJ_LEADING_CONJ_RE = re.compile(
+    r"^(?:and|but|so|then|or|yet|nor|because|while|"
+    r"although|though|unless|if|except|however)\b",
+    re.I,
+)
+_OBJ_TRAILING_STOP_RE = re.compile(
+    r"\b(?:the|a|an|of|in|to|with|by|for|and|but|or|"
+    r"so|because|while|although|though|unless|if|except)\s*$",
+    re.I,
+)
+_CODE_ACTION_RE = re.compile(
+    r"(\b[\w./-]+\.(?:py|js|ts|rs|go|java|rb|php|sql|sh))\s+"
+    r"(calls|uses|requires|depends\s+on|invokes|reads|writes|"
+    r"reads\s+from|writes\s+to)\s+"
+    r"(\b[\w./-]+\.(?:py|js|ts|rs|go|java|rb|php|sql|sh))",
+    re.I,
+)
+_FUNC_DEF_RE = re.compile(r"\bdef\s+([a-z_][a-z0-9_]*)\s*\(")
+_COPULA_RE = re.compile(
+    r"\b(\w[\w\s]*?\w)\s+(?:is|are|was|were)\s+(?:a|an|the)\s+"
+    r"([A-Za-z][^.\n,;]{1,100})",
+)
+_COPULA_SUBJ_CONJ_RE = re.compile(
+    r"\b(?:and|but|or|because|so|while|although|though|"
+    r"unless|if|except|however|since|as)\b",
+    re.I,
+)
+_NUMERIC_ONLY_RE = re.compile(r"^[\d\s\-:/.,]+$")
+_COLON_DEF_RE = re.compile(
+    r"^[ \t]{0,4}([A-Z][A-Za-z][\w\s/().-]{1,40})[ \t]*:[ \t]+"
+    r"([^\n]{2,150})",
+    re.M,
+)
+_PLAIN_DASH_RE = re.compile(
+    r"(?:^|\n)[ \t]*[-*][ \t]+"
+    r"([A-Za-z][\w\s,./():;!?'-]{4,120})"
+    r"(?=\n|$)",
+)
+_SVO_RE = re.compile(
+    r"\b([A-Z][\w\s]{0,40})\s+("
+    + "|".join(
+        re.escape(v) for v in sorted(_VERB_MAP.keys(), key=len, reverse=True)
+    )
+    + r")\s+([\w][\w\s,]{1,80})",
+)
+_TRAILING_COLON_WS_RE = re.compile(r"[:\s]+$")
+_DESC_TRIVIAL_RE = re.compile(
+    r"^(?:yes|no|true|false|done|not? implemented|n/?a)\s*$", re.I
+)
+_DESC_NUMERIC_RE = re.compile(r"^(?:\d+[-:/\s]?)+$")
+
+
+# ---------------------------------------------------------------------------
 # Layer 1: Section Header + Bold Labels
 # ---------------------------------------------------------------------------
 
@@ -100,7 +157,7 @@ def _layer1_section_header_bold(
     section has no bold sub-labels, emits (header, has_description,
     first_sentence_after_header, 0.6) instead.
     """
-    sections = re.split(r"(?=^##\s)", text, flags=re.M)
+    sections = _SECTION_SPLIT_RE.split(text)
     for section in sections:
         header_m = _SECTION_HEADER.match(section)
         if not header_m:
@@ -175,19 +232,9 @@ def _layer3_classification(text: str, add_fn) -> None:
         obj = _clean(m.group(2))
         if subj.lower() in _WEAK_SUBJECTS or len(subj) < 4:
             continue
-        if re.match(
-            r"^(?:and|but|so|then|or|yet|nor|because|while|"
-            r"although|though|unless|if|except|however)\b",
-            subj,
-            re.I,
-        ):
+        if _SUBJ_LEADING_CONJ_RE.match(subj):
             continue
-        if re.search(
-            r"\b(?:the|a|an|of|in|to|with|by|for|and|but|or|"
-            r"so|because|while|although|though|unless|if|except)\s*$",
-            obj,
-            re.I,
-        ):
+        if _OBJ_TRAILING_STOP_RE.search(obj):
             continue
         subj_words = len(subj.split())
         obj_words = len(obj.split())
@@ -221,19 +268,11 @@ def _layer4_code_references(text: str, add_fn) -> None:
       b) On a line that contains both a file ref and a ``def name(``,
          → (file, defines, name, 0.6)
     """
-    code_action = re.compile(
-        r"(\b[\w./-]+\.(?:py|js|ts|rs|go|java|rb|php|sql|sh))\s+"
-        r"(calls|uses|requires|depends\s+on|invokes|reads|writes|"
-        r"reads\s+from|writes\s+to)\s+"
-        r"(\b[\w./-]+\.(?:py|js|ts|rs|go|java|rb|php|sql|sh))",
-        re.I,
-    )
-    for m in code_action.finditer(text):
+    for m in _CODE_ACTION_RE.finditer(text):
         add_fn(m.group(1), m.group(2).replace(" ", "_"), m.group(3), 0.6)
-    func_def = re.compile(r"\bdef\s+([a-z_][a-z0-9_]*)\s*\(")
     for line in text.split("\n"):
         files = _FILE_REF.findall(line)
-        defs = func_def.findall(line)
+        defs = _FUNC_DEF_RE.findall(line)
         if files and defs:
             for f in files[:3]:
                 for fn in defs[:3]:
@@ -252,11 +291,7 @@ def _layer5a_copula(text: str, add_fn) -> None:
     Broader than Layer 3 (which only matches "is a", "is an", etc.).
     Confidence 0.7.
     """
-    copula = re.compile(
-        r"\b(\w[\w\s]*?\w)\s+(?:is|are|was|were)\s+(?:a|an|the)\s+"
-        r"([A-Za-z][^.\n,;]{1,100})",
-    )
-    for m in copula.finditer(text):
+    for m in _COPULA_RE.finditer(text):
         subj_raw = m.group(1)
         subj = _clean(_strip_articles(subj_raw))
         obj = _clean(m.group(2))
@@ -269,14 +304,9 @@ def _layer5a_copula(text: str, add_fn) -> None:
             continue
         if "," in subj_raw:
             continue
-        if re.search(
-            r"\b(?:and|but|or|because|so|while|although|though|"
-            r"unless|if|except|however|since|as)\b",
-            subj_raw,
-            re.I,
-        ):
+        if _COPULA_SUBJ_CONJ_RE.search(subj_raw):
             continue
-        if re.match(r"^[\d\s\-:/.,]+$", obj):
+        if _NUMERIC_ONLY_RE.match(obj):
             continue
         if len(obj.split()) == 1 and len(obj) < 4:
             continue
@@ -297,18 +327,13 @@ def _layer5b_colon_definitions(text: str, add_fn) -> None:
 
     Predicate ``has_value``, confidence 0.6. Caps value at 80 chars.
     """
-    colon_def = re.compile(
-        r"^[ \t]{0,4}([A-Z][A-Za-z][\w\s/().-]{1,40})[ \t]*:[ \t]+"
-        r"([^\n]{2,150})",
-        re.M,
-    )
-    for m in colon_def.finditer(text):
+    for m in _COLON_DEF_RE.finditer(text):
         label = m.group(1).strip()
         value = m.group(2).strip()
         label_norm = label.lower().rstrip(":")
         if label_norm in _META_LABELS or label_norm in _LAYER5_META_LABELS:
             continue
-        if re.match(r"^[\d\s\-:/.,]+$", value):
+        if _NUMERIC_ONLY_RE.match(value):
             continue
         if value.startswith("http://") or value.startswith("https://"):
             continue
@@ -336,12 +361,7 @@ def _layer5c_plain_dash_bullets(text: str, add_fn) -> None:
     Conservative: rejects subjects whose first word is a known verb
     (prevents ``- Implements the feature`` → subject="Implements").
     """
-    plain_dash = re.compile(
-        r"(?:^|\n)[ \t]*[-*][ \t]+"
-        r"([A-Za-z][\w\s,./():;!?'-]{4,120})"
-        r"(?=\n|$)",
-    )
-    for m in plain_dash.finditer(text):
+    for m in _PLAIN_DASH_RE.finditer(text):
         text_line = m.group(1).strip()
         if (
             text_line.endswith("—")
@@ -409,21 +429,14 @@ def _layer5d_subject_verb_object(text: str, add_fn) -> None:
     Predicate is the canonical form from ``_VERB_MAP``. Confidence 0.5
     (SVO is the most error-prone layer).
     """
-    svo = re.compile(
-        r"\b([A-Z][\w\s]{0,40})\s+("
-        + "|".join(
-            re.escape(v) for v in sorted(_VERB_MAP.keys(), key=len, reverse=True)
-        )
-        + r")\s+([\w][\w\s,]{1,80})",
-    )
-    for m in svo.finditer(text):
+    for m in _SVO_RE.finditer(text):
         subj_raw = m.group(1)
         subj = _clean(_strip_articles(subj_raw))
         verb = m.group(2).lower()
         obj = _clean(m.group(3).split(",")[0].split(" and ")[0].split(" or ")[0])
         if subj.lower() in _WEAK_SUBJECTS or len(subj) < 3:
             continue
-        if len(obj) < 2 or re.match(r"^[\d\s\-:/.,]+$", obj):
+        if len(obj) < 2 or _NUMERIC_ONLY_RE.match(obj):
             continue
         if not any(c.isalpha() for c in obj):
             continue
@@ -457,8 +470,8 @@ def _dedup_facts(
         "Score:" vs "Score" and "Tag list:" vs "Tag list" collapse
         to the same fact.
         """
-        s_norm = re.sub(r"[:\s]+$", "", s.lower()).strip()
-        o_norm = re.sub(r"[:\s]+$", "", o.lower()).strip()
+        s_norm = _TRAILING_COLON_WS_RE.sub("", s.lower()).strip()
+        o_norm = _TRAILING_COLON_WS_RE.sub("", o.lower()).strip()
         return (s_norm, p, o_norm)
 
     deduped: dict[tuple[str, str, str], tuple[str, str, str, float, str | None, str]] = {}
@@ -515,11 +528,9 @@ def extract_facts(text: str) -> list[tuple[str, str, str, float, str | None, str
             return
         # Description quality filter for has_description predicate
         if pred == "has_description":
-            if re.match(
-                r"^(?:yes|no|true|false|done|not? implemented|n/?a)\s*$", obj, re.I
-            ):
+            if _DESC_TRIVIAL_RE.match(obj):
                 return
-            if re.match(r"^(?:\d+[-:/\s]?)+$", obj):
+            if _DESC_NUMERIC_RE.match(obj):
                 return
             if len(obj) <= 3 and not any(c.isalpha() for c in obj):
                 return
