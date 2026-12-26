@@ -127,6 +127,76 @@ def _get_schema_versions(conn: Any) -> tuple[int, int] | None:
         return None
 
 
+_GUARDED_TENANT_TABLES: tuple[str, ...] = (
+    "memories",
+    "kg_facts",
+    "kg_entities",
+    "kg_edges",
+    "sessions",
+    "belief_assertions",
+)
+
+# Per-connection mutable tenant cell registry for zero-DDL UDF tenant switching.
+# Maps id(conn) -> (cell, main_schema_version, temp_schema_version, expected_triggers, expected_tables).
+# Entries are ONLY inserted for pooled connections (_from_pool=True) and ALWAYS
+# evicted by _ConnectionPool._clear_view_state() / clear() / close_all() so
+# recycled Python object IDs and closed handles never retain stale state.
+_TENANT_CELL_LOCK = threading.Lock()
+_TENANT_CELLS: dict[
+    int, tuple[list[Any], int, int, frozenset[str], frozenset[str]]
+] = {}
+
+
+def _fast_tenant_switch_enabled() -> bool:
+    """Return True unless ``MEMORY_POOL_FAST_TENANT_SWITCH`` disables zero-DDL switching."""
+    raw = os.environ.get("MEMORY_POOL_FAST_TENANT_SWITCH", "1").strip().lower()
+    return raw not in ("0", "false", "no", "off")
+
+
+def _clear_tenant_cell(conn_id: int) -> None:
+    """Drop cached mutable tenant UDF cell for *conn_id*."""
+    with _TENANT_CELL_LOCK:
+        _TENANT_CELLS.pop(conn_id, None)
+
+
+def _verify_tenant_view_objects(
+    conn: Any,
+    expected_triggers: frozenset[str],
+    expected_tables: frozenset[str],
+    *,
+    check_tables: bool,
+) -> bool:
+    """Return True iff temp view, all guard triggers, and guarded table set match."""
+    try:
+        view_row = conn.execute(
+            "SELECT 1 FROM sqlite_temp_master WHERE type='view' AND name='tenant_memories'"
+        ).fetchone()
+        if view_row is None:
+            return False
+        existing_triggers = {
+            r[0]
+            for r in conn.execute(
+                "SELECT name FROM sqlite_temp_master WHERE type='trigger'"
+            ).fetchall()
+        }
+        if not expected_triggers.issubset(existing_triggers):
+            return False
+        if check_tables:
+            placeholders = ",".join("?" for _ in _GUARDED_TENANT_TABLES)
+            existing_tables = {
+                r[0]
+                for r in conn.execute(
+                    f"SELECT name FROM sqlite_master WHERE type='table' AND name IN ({placeholders})",
+                    _GUARDED_TENANT_TABLES,
+                ).fetchall()
+            }
+            if existing_tables != expected_tables:
+                return False
+        return True
+    except Exception:
+        return False
+
+
 def _setup_tenant_view(
     conn: Any,
     tenant_id: str,
@@ -140,22 +210,64 @@ def _setup_tenant_view(
     ``_crdt_bump_version`` and ``_enrich_context`` can write through
     the view transparently (SQLite views are not directly writable).
 
+    For pooled connections (``_from_pool=True``) with
+    ``MEMORY_POOL_FAST_TENANT_SWITCH`` enabled (default ``"1"``), subsequent
+    tenant switches update a per-connection mutable cell in-place with zero DDL
+    once the view and temp triggers are verified intact against
+    ``(PRAGMA schema_version, PRAGMA temp.schema_version)``. Any temp schema
+    change or missing object fails closed and runs a full DDL rebuild.
+
     The view respects thread-local ``set_include_global()``: when enabled,
     it returns the active tenant's memories plus global (``'default'``)
     memories, never another tenant's private rows.
     """
+    conn_id = id(conn)
     if not _from_pool:
+        _clear_tenant_cell(conn_id)
         _pool_ref = globals().get("connection_pool")
         if _pool_ref is not None:
             _pool_ref.invalidate_view_state(conn)
     effective_tenant = str(tenant_id or "default")
+    cur_ig = int(get_include_global())
     should_fail_closed = (
         fail_closed
         if fail_closed is not None
         else (os.environ.get("MEMORY_AUTH_MODE", "").strip().lower() == "closed")
     )
+    fast_enabled = _fast_tenant_switch_enabled()
+    if fast_enabled and _from_pool:
+        with _TENANT_CELL_LOCK:
+            entry = _TENANT_CELLS.get(conn_id)
+        if entry is not None:
+            cell, saved_main_sv, saved_temp_sv, expected_triggers, expected_tables = entry
+            cur_sv = _get_schema_versions(conn)
+            if cur_sv is not None:
+                if cur_sv == (saved_main_sv, saved_temp_sv):
+                    cell[0] = effective_tenant
+                    cell[1] = cur_ig
+                    return
+                if (
+                    cur_sv[1] == saved_temp_sv
+                    and cur_sv[0] != saved_main_sv
+                    and _verify_tenant_view_objects(
+                        conn, expected_triggers, expected_tables, check_tables=True
+                    )
+                ):
+                    cell[0] = effective_tenant
+                    cell[1] = cur_ig
+                    with _TENANT_CELL_LOCK:
+                        if _TENANT_CELLS.get(conn_id) is entry:
+                            _TENANT_CELLS[conn_id] = (
+                                cell,
+                                cur_sv[0],
+                                cur_sv[1],
+                                expected_triggers,
+                                expected_tables,
+                            )
+                    return
     try:
-        conn.create_function("tenant_id", 0, lambda: effective_tenant)
+        cell = [effective_tenant, cur_ig]
+        conn.create_function("tenant_id", 0, lambda _c=cell: _c[0])
         conn.create_function("is_global", 0, lambda: int(get_include_global()))
         conn.execute("DROP VIEW IF EXISTS tenant_memories")
         conn.execute(
@@ -176,21 +288,44 @@ def _setup_tenant_view(
         )
 
         # Engine-level defense-in-depth: BEFORE INSERT/UPDATE triggers enforcing non-empty tenant_id
-        for tbl in ("memories", "kg_facts", "kg_entities", "kg_edges", "sessions", "belief_assertions"):
+        created_tables: set[str] = set()
+        created_triggers: set[str] = {"_tenant_memories_update"}
+        for tbl in _GUARDED_TENANT_TABLES:
             if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (tbl,)).fetchone():
+                created_tables.add(tbl)
+                ins_trig = f"_guard_tenant_insert_{tbl}"
+                upd_trig = f"_guard_tenant_update_{tbl}"
                 conn.execute(
-                    f"CREATE TEMP TRIGGER IF NOT EXISTS _guard_tenant_insert_{tbl} "
+                    f"CREATE TEMP TRIGGER IF NOT EXISTS {ins_trig} "
                     f"BEFORE INSERT ON {tbl} FOR EACH ROW "
                     f"WHEN NEW.tenant_id IS NULL OR NEW.tenant_id = '' "
                     f"BEGIN SELECT RAISE(ABORT, 'tenant_id isolation violation'); END;"
                 )
                 conn.execute(
-                    f"CREATE TEMP TRIGGER IF NOT EXISTS _guard_tenant_update_{tbl} "
+                    f"CREATE TEMP TRIGGER IF NOT EXISTS {upd_trig} "
                     f"BEFORE UPDATE ON {tbl} FOR EACH ROW "
                     f"WHEN NEW.tenant_id IS NULL OR NEW.tenant_id = '' "
                     f"BEGIN SELECT RAISE(ABORT, 'tenant_id isolation violation'); END;"
                 )
+                created_triggers.add(ins_trig)
+                created_triggers.add(upd_trig)
+        if fast_enabled and _from_pool:
+            post_sv = _get_schema_versions(conn)
+            if post_sv is not None:
+                with _TENANT_CELL_LOCK:
+                    _TENANT_CELLS[conn_id] = (
+                        cell,
+                        post_sv[0],
+                        post_sv[1],
+                        frozenset(created_triggers),
+                        frozenset(created_tables),
+                    )
+            else:
+                _clear_tenant_cell(conn_id)
+        else:
+            _clear_tenant_cell(conn_id)
     except Exception as exc:
+        _clear_tenant_cell(conn_id)
         logger.warning(
             "_setup_tenant_view failed for tenant=%s on %s: %s",
             effective_tenant,
@@ -316,7 +451,7 @@ def _has_memories_table(conn: Any) -> bool:
 
 
 def _is_journal_db_path(path: str | Path) -> bool:
-    return Path(path).name == "journal.db"
+    return os.path.basename(str(path)) == "journal.db"
 
 
 class _ConnectionPool:
@@ -422,6 +557,7 @@ class _ConnectionPool:
     def _clear_view_state(self, conn_id: int) -> None:
         with self._view_lock:
             self._view_state.pop(conn_id, None)
+        _clear_tenant_cell(conn_id)
 
     def _get_view_state(self, conn_id: int) -> tuple[str, bool, int, int] | None:
         with self._view_lock:
@@ -586,8 +722,12 @@ class _ConnectionPool:
             self._ro_detached_conns.clear()
             self._ro_inodes.clear()
             with self._view_lock:
+                view_ids = list(self._view_state.keys())
                 self._view_state.clear()
+        for cid in view_ids:
+            _clear_tenant_cell(cid)
         for conn in to_close:
+            _clear_tenant_cell(id(conn))
             if optimize:
                 self._optimize_and_close(conn, "clear()")
             else:
@@ -1296,8 +1436,12 @@ class _ConnectionPool:
             self._ro_detached_conns.clear()
             self._ro_inodes.clear()
             with self._view_lock:
+                view_ids = list(self._view_state.keys())
                 self._view_state.clear()
+        for cid in view_ids:
+            _clear_tenant_cell(cid)
         for conn in to_close:
+            _clear_tenant_cell(id(conn))
             self._optimize_and_close(conn, "close_all")
         for rconn in ro_to_close:
             try:

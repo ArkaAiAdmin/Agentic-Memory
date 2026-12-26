@@ -17,7 +17,9 @@ import json
 import os
 import re
 import sqlite3
+import stat
 import threading
+import time
 
 from pathlib import Path
 logger = logging.getLogger(__name__)
@@ -35,10 +37,34 @@ _CLEAN_MIGRATION_CACHE: dict[
 ] = {}
 
 
+# Short-TTL directory-manifest memoization for _compute_migration_dir_state() keyed on
+# (resolved_dir, st_ino, st_mtime_ns, st_ctime_ns). Consecutive saves skip
+# Path.resolve(), os.scandir(), .down.sql filtering, and sorting across all 170+ SQL
+# files, while directory adds/deletes/renames/replacements invalidate immediately.
+# Per-file os.stat() still verifies active .sql fingerprints on every call so
+# OWASP A08-002 in-place tampering (same size, unchanged dir mtime) is caught with
+# zero delay.
+_MIGRATION_DIR_STATE_TTL_S = 1.0
+_MIGRATION_DIR_STATE_LOCK = threading.Lock()
+_MIGRATION_DIR_STATE_CACHE: dict[
+    str,
+    tuple[
+        int,
+        int,
+        int,
+        float,
+        tuple[tuple[str, str], ...],
+        tuple[str, int, tuple[tuple[str, int, int, int, int], ...]],
+    ],
+] = {}
+
+
 def clear_migration_check_cache() -> None:
     """Clear the memoized clean migration-check cache (used by tests and recovery)."""
     with _CLEAN_MIGRATION_CACHE_LOCK:
         _CLEAN_MIGRATION_CACHE.clear()
+    with _MIGRATION_DIR_STATE_LOCK:
+        _MIGRATION_DIR_STATE_CACHE.clear()
 
 
 def _invalidate_migration_check_cache(resolved_db_path: str | None) -> None:
@@ -56,17 +82,73 @@ def _compute_migration_dir_state() -> (
     Includes ``st_ino``, ``st_mtime_ns``, ``st_ctime_ns``, and ``st_size`` for every
     numbered (non-``.down.sql``) migration file so edits, same-tick atomic
     replacements, additions, deletions, and mtime backdating all invalidate the
-    memoized check. Returns ``None`` on any OS error (caller must fail closed).
+    memoized check immediately (OWASP A08-002). Caches the sorted active-file
+    manifest for ``_MIGRATION_DIR_STATE_TTL_S`` seconds keyed on
+    ``(resolved_dir, dir_stat.st_ino, dir_stat.st_mtime_ns, dir_stat.st_ctime_ns)``
+    to skip scanning/filtering ``.down.sql`` entries on consecutive calls.
+    Returns ``None`` on any OS error (caller must fail closed).
     """
     from infra import migration_runner as _mr
 
     try:
-        mig_dir = Path(_mr.MIGRATIONS_DIR).resolve()
-        if not mig_dir.is_dir():
+        resolved_dir = os.path.realpath(os.fspath(_mr.MIGRATIONS_DIR))
+        dir_st = os.stat(resolved_dir)
+        if not stat.S_ISDIR(dir_st.st_mode):
             return None
+        now = time.monotonic()
+        with _MIGRATION_DIR_STATE_LOCK:
+            cached = _MIGRATION_DIR_STATE_CACHE.get(resolved_dir)
+        if (
+            cached is not None
+            and cached[0] == dir_st.st_ino
+            and cached[1] == dir_st.st_mtime_ns
+            and cached[2] == dir_st.st_ctime_ns
+            and (now - cached[3]) < _MIGRATION_DIR_STATE_TTL_S
+        ):
+            file_specs = cached[4]
+            prev_result = cached[5]
+            prev_entries = prev_result[2]
+            changed = False
+            max_mtime_ns = 0
+            new_entries: list[tuple[str, int, int, int, int]] | None = None
+            for idx, (name, full_path) in enumerate(file_specs):
+                st = os.stat(full_path)
+                mtime_ns = st.st_mtime_ns
+                if mtime_ns > max_mtime_ns:
+                    max_mtime_ns = mtime_ns
+                prev_e = prev_entries[idx]
+                if (
+                    st.st_ino != prev_e[1]
+                    or mtime_ns != prev_e[2]
+                    or st.st_ctime_ns != prev_e[3]
+                    or st.st_size != prev_e[4]
+                ):
+                    if not changed:
+                        changed = True
+                        new_entries = list(prev_entries[:idx])
+                if changed:
+                    assert new_entries is not None
+                    new_entries.append(
+                        (name, st.st_ino, mtime_ns, st.st_ctime_ns, st.st_size)
+                    )
+            if not changed:
+                return prev_result
+            assert new_entries is not None
+            updated_result = (resolved_dir, max_mtime_ns, tuple(new_entries))
+            with _MIGRATION_DIR_STATE_LOCK:
+                _MIGRATION_DIR_STATE_CACHE[resolved_dir] = (
+                    dir_st.st_ino,
+                    dir_st.st_mtime_ns,
+                    dir_st.st_ctime_ns,
+                    cached[3],
+                    file_specs,
+                    updated_result,
+                )
+            return updated_result
+
         entries: list[tuple[str, int, int, int, int]] = []
         max_mtime_ns = 0
-        with os.scandir(mig_dir) as it:
+        with os.scandir(resolved_dir) as it:
             for entry in it:
                 name = entry.name
                 if not name.endswith(".sql") or name.endswith(".down.sql"):
@@ -76,7 +158,18 @@ def _compute_migration_dir_state() -> (
                     max_mtime_ns = st.st_mtime_ns
                 entries.append((name, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size))
         entries.sort()
-        return (str(mig_dir), max_mtime_ns, tuple(entries))
+        file_specs = tuple((e[0], os.path.join(resolved_dir, e[0])) for e in entries)
+        result = (resolved_dir, max_mtime_ns, tuple(entries))
+        with _MIGRATION_DIR_STATE_LOCK:
+            _MIGRATION_DIR_STATE_CACHE[resolved_dir] = (
+                dir_st.st_ino,
+                dir_st.st_mtime_ns,
+                dir_st.st_ctime_ns,
+                now,
+                file_specs,
+                result,
+            )
+        return result
     except OSError:
         return None
 
