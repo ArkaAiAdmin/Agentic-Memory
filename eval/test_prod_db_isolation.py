@@ -362,7 +362,8 @@ def test_search_full_scan_and_indexed_writeback_preserve_tenant_id(tmp_path: Pat
             distances = np.array([0.1], dtype=np.float32)
 
         class _FakeIndex:
-            def search(self, _qv, _k):
+            def search(self, _qv, _k, threads: int = 1):
+                assert threads == 1
                 return _FakeMatches()
 
         res_idx = es._search_via_index(

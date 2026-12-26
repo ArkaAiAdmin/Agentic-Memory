@@ -4,7 +4,7 @@
 .PHONY: precommit help
 
 PYTHON := ./venv/bin/python
-MACOS_TEST_ENV := KMP_DUPLICATE_LIB_OK=TRUE OMP_NUM_THREADS=1 OBJC_DISABLE_INITIALIZE_FORK_SAFETY=YES HF_HUB_OFFLINE=1
+MACOS_TEST_ENV := KMP_DUPLICATE_LIB_OK=TRUE RAYON_NUM_THREADS=1 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 NUMEXPR_NUM_THREADS=1 TOKENIZERS_PARALLELISM=false OBJC_DISABLE_INITIALIZE_FORK_SAFETY=YES HF_HUB_OFFLINE=1
 
 verify: ## Run full unified verification gate (parallel DAG, read-only docs)
 	node scripts/verify.mjs
@@ -45,7 +45,7 @@ test-safe: ## Run the full test suite subprocess-per-file (MPS/OpenMP crash-safe
 	$(MACOS_TEST_ENV) $(PYTHON) eval/run_full_suite.py
 
 test-quick: ## Run only fast unit tests across eval/ and tests/ (skips slow-marked)
-	$(MACOS_TEST_ENV) $(PYTHON) -m pytest eval/ tests/ -q -m "not slow" --tb=line -p no:cacheprovider --timeout=60
+	$(MACOS_TEST_ENV) $(PYTHON) eval/run_full_suite.py --fast
 
 test-file: ## Run a single test file: make test-file FILE=eval/test_foo.py
 	@test -n "$(FILE)" || (echo "Usage: make test-file FILE=eval/test_foo.py" && exit 1)

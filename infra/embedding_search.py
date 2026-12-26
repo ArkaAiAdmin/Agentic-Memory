@@ -1220,7 +1220,7 @@ class EmbeddingSearch:
         query_vec = self._embed_query(query, category=category, tags=tags, source_file=source_file)
 
         try:
-            matches = idx.search(query_vec, ann_k)
+            matches = idx.search(query_vec, ann_k, threads=1)
         except Exception as e:
             logger.warning("usearch search failed: %s", e)
             return None
@@ -1643,7 +1643,7 @@ class EmbeddingSearch:
             if idx is not None and meta is not None and meta.get("n_vectors", 0) > 0:
                 try:
                     ann_k = min(200, meta["n_vectors"])
-                    matches = idx.search(query_vec, ann_k)
+                    matches = idx.search(query_vec, ann_k, threads=1)
                     candidate_keys = [int(k) for k in matches.keys.tolist()]
                 except Exception:
                     logger.warning("Failed to search vec index")
@@ -2015,7 +2015,7 @@ class EmbeddingSearch:
         if query_vec is None:
             return None
         try:
-            matches = idx.search(query_vec, ann_k)
+            matches = idx.search(query_vec, ann_k, threads=1)
         except Exception as e:
             logger.warning("chunk usearch search failed: %s", e)
             return None

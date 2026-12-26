@@ -96,6 +96,12 @@ if _faulthandler_timeout:
         pass
 os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 os.environ.setdefault("OMP_NUM_THREADS", "1")
+os.environ.setdefault("RAYON_NUM_THREADS", "1")
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+os.environ.setdefault("MKL_NUM_THREADS", "1")
+os.environ.setdefault("VECLIB_MAXIMUM_THREADS", "1")
+os.environ.setdefault("NUMEXPR_NUM_THREADS", "1")
+os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 
 # ---------------------------------------------------------------------------
 # Tenant-isolation bootstrap for test connections.
@@ -119,12 +125,14 @@ os.environ.setdefault("OMP_NUM_THREADS", "1")
 # test environment.
 # ---------------------------------------------------------------------------
 import sqlite3 as _sqlite3
+from urllib.parse import parse_qs as _parse_qs, unquote as _unquote, urlparse as _urlparse
 
 _ami_original_connect = _sqlite3.connect
 _EVAL_DIR_STR = str(Path(__file__).resolve().parent)
 _TESTS_DIR_STR = str(Path(__file__).resolve().parent.parent / "tests")
 _DEFAULT_PROD_CONFIG_DIR = (Path.home() / ".config" / "agentic-memory").resolve()
 _REPO_ROOT_RESOLVED = Path(__file__).resolve().parent.parent
+_CACHED_MEMORIES_COLUMNS: tuple[str, ...] | None = None
 
 
 def _is_test_caller() -> bool:
@@ -142,7 +150,6 @@ def _parse_sqlite_db_path(db_arg) -> Path | None:
     """Extract a resolved filesystem Path from a sqlite3 path or file: URI."""
     if not db_arg:
         return None
-    from urllib.parse import parse_qs, unquote, urlparse
 
     try:
         db_str = os.fsdecode(db_arg)
@@ -152,12 +159,12 @@ def _parse_sqlite_db_path(db_arg) -> Path | None:
         return None
     path_str = db_str
     if db_str.startswith("file:"):
-        parsed = urlparse(db_str)
+        parsed = _urlparse(db_str)
         if parsed.netloc not in ("", "localhost"):
             return None
-        if "memory" in parse_qs(parsed.query).get("mode", ()):
+        if "memory" in _parse_qs(parsed.query).get("mode", ()):
             return None
-        path_str = unquote(parsed.path)
+        path_str = _unquote(parsed.path)
         if not path_str:
             return None
     try:
@@ -193,7 +200,6 @@ def _is_readonly_connect(args, kwargs) -> bool:
     uri_flag = bool(kwargs.get("uri", False) or (len(args) > 7 and args[7]))
     if not db_arg or not uri_flag:
         return False
-    from urllib.parse import parse_qs, urlparse
 
     try:
         db_str = os.fsdecode(db_arg)
@@ -201,8 +207,8 @@ def _is_readonly_connect(args, kwargs) -> bool:
         return False
     if not db_str.startswith("file:"):
         return False
-    parsed = urlparse(db_str)
-    modes = parse_qs(parsed.query).get("mode", ())
+    parsed = _urlparse(db_str)
+    modes = _parse_qs(parsed.query).get("mode", ())
     return bool(modes) and all(m == "ro" for m in modes)
 
 
@@ -252,6 +258,16 @@ def _ami_patched_connect(*args, **kwargs):
     # silently papered over.
     if not _is_test_caller() or _is_prod_db_target(db_arg):
         return conn
+    # Fast-skip exact journal DBs (never match memories DBs named e.g. journal_*.db).
+    if db_arg:
+        try:
+            _db_str = os.fsdecode(db_arg)
+            if _db_str.endswith("journal.db") or "/journal" in _db_str:
+                _base = os.path.basename(_db_str.split("?", 1)[0])
+                if _base in ("journal.db", "journal2.db"):
+                    return conn
+        except TypeError:
+            pass
     try:
         # M10 fix: make tenant_id configurable via env var
         _tid = os.environ.get("TEST_TENANT_ID", "default")
@@ -291,9 +307,12 @@ def _ami_patched_connect(*args, **kwargs):
                 }
             except Exception:
                 existing_cols = set()
-            from infra.db import _MEMORIES_COLUMNS
+            global _CACHED_MEMORIES_COLUMNS
+            if _CACHED_MEMORIES_COLUMNS is None:
+                from infra.db import _MEMORIES_COLUMNS
+                _CACHED_MEMORIES_COLUMNS = tuple(_MEMORIES_COLUMNS)
             trigger_cols = [
-                c for c in _MEMORIES_COLUMNS if c in existing_cols
+                c for c in _CACHED_MEMORIES_COLUMNS if c in existing_cols
             ]
             if trigger_cols:
                 cols = ", ".join(f"NEW.{c}" for c in trigger_cols)
@@ -359,27 +378,31 @@ import pytest
 # temp DBs and don't need the daemon; a leftover daemon from a previous
 # session can interfere with flcok-based test DB operations.
 # ---------------------------------------------------------------------------
-def _cleanup_auto_save_daemon() -> None:
+def _cleanup_auto_save_daemon() -> bool:
     """Stop a test-scoped auto-save daemon ONLY inside an explicit temp config dir.
 
     Never touches the live default ~/.config/agentic-memory daemon manifest.
+    Returns True if a daemon manifest entry or lock was observed.
     """
     cfg_dir_env = os.environ.get("MEMORY_CONFIG_DIR", "").strip()
     if not cfg_dir_env:
-        return
+        return False
     try:
         cfg_dir = Path(cfg_dir_env).expanduser().resolve()
     except Exception:
-        return
+        return False
     if cfg_dir == _DEFAULT_PROD_CONFIG_DIR or cfg_dir == _REPO_ROOT_RESOLVED:
-        return
+        return False
 
+    found_daemon = False
     killed: list[int] = []
     try:
         manifest_path = cfg_dir / ".auto_save_daemon_manifest.json"
         if manifest_path.exists():
             import json
             manifest = json.loads(manifest_path.read_text())
+            if manifest:
+                found_daemon = True
             for key, info in list(manifest.items()):
                 pid = info.get("pid", 0)
                 if pid > 0:
@@ -407,6 +430,7 @@ def _cleanup_auto_save_daemon() -> None:
                 os.kill(pid, signal.SIGKILL)
             except (OSError, ProcessLookupError):
                 pass
+    return found_daemon
 
 # Make sibling modules (eval/_fixtures.py) importable when this conftest
 # is loaded. Pytest doesn't add the conftest's directory to sys.path
@@ -450,10 +474,12 @@ _TEST_ENV_VARS = {
     # block startup. Tests intentionally override TOML flags.
     "MEMORY_FAIL_ON_INTEGRITY_DRIFT": "0",
     "OMP_NUM_THREADS": "1",
+    "RAYON_NUM_THREADS": "1",
     "OPENBLAS_NUM_THREADS": "1",
     "MKL_NUM_THREADS": "1",
     "VECLIB_MAXIMUM_THREADS": "1",
     "NUMEXPR_NUM_THREADS": "1",
+    "TOKENIZERS_PARALLELISM": "false",
     "OBJC_DISABLE_INITIALIZE_FORK_SAFETY": "YES",
 }
 
@@ -590,15 +616,14 @@ def mock_admin_principal(tmp_path):
     """
     import sqlite3
 
-    from infra.db_migrations import run_schema_setup
     from infra.rbac import seed_default_roles, grant_role
 
     db_path = tmp_path / "closed_auth.db"
+    bootstrap_temp_db(db_path)
     conn = sqlite3.connect(str(db_path), timeout=10)
     try:
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA foreign_keys=ON")
-        run_schema_setup(conn)
         seed_default_roles(conn)
         conn.commit()
     finally:
@@ -820,18 +845,76 @@ def clear_pool_between_tests():
     try:
         from infra.db import connection_pool
 
-        if connection_pool._pool:  # L7 fix: skip if pool is already empty
-            connection_pool.clear()
+        if (
+            connection_pool._pool
+            or connection_pool._ro_pool
+            or connection_pool._ro_detached_conns
+            or connection_pool._journal_conns
+        ):
+            connection_pool.clear(optimize=False)
     except Exception:
         pass
     yield
     try:
         from infra.db import connection_pool
 
-        if connection_pool._pool:
-            connection_pool.clear()
+        if (
+            connection_pool._pool
+            or connection_pool._ro_pool
+            or connection_pool._ro_detached_conns
+            or connection_pool._journal_conns
+        ):
+            connection_pool.clear(optimize=False)
     except Exception:
         pass
+
+
+_wq_ops_since_reset = 0
+_wq_hooked_obj = None
+
+
+def _ensure_write_queue_tracker() -> None:
+    """Wrap sqlite_write_queue submission methods once so teardown skips idle restarts."""
+    global _wq_hooked_obj, _wq_ops_since_reset
+    if "infra.db_write_queue" not in sys.modules:
+        return
+    q = getattr(sys.modules["infra.db_write_queue"], "sqlite_write_queue", None)
+    if q is None or q is _wq_hooked_obj:
+        return
+    for _method_name in ("start_session", "enqueue_write", "enqueue_transaction"):
+        _orig = getattr(q, _method_name, None)
+        if _orig is None:
+            continue
+
+        def _make_wrapper(orig_fn):
+            def _wrapped(*args, **kwargs):
+                global _wq_ops_since_reset
+                _wq_ops_since_reset += 1
+                return orig_fn(*args, **kwargs)
+            return _wrapped
+
+        setattr(q, _method_name, _make_wrapper(_orig))
+    _wq_hooked_obj = q
+
+
+def _has_auto_save_daemon_activity() -> bool:
+    """Return True only if an auto-save daemon lock or manifest is present."""
+    auto_save_mod = sys.modules.get("background.auto_save")
+    if auto_save_mod is not None:
+        locks = getattr(auto_save_mod, "_DAEMON_LOCKS", None)
+        if locks:
+            return True
+    cfg_dir_env = os.environ.get("MEMORY_CONFIG_DIR", "").strip()
+    if cfg_dir_env:
+        try:
+            cfg_dir = Path(cfg_dir_env).expanduser().resolve()
+            if cfg_dir != _DEFAULT_PROD_CONFIG_DIR and cfg_dir != _REPO_ROOT_RESOLVED:
+                manifest_path = cfg_dir / ".auto_save_daemon_manifest.json"
+                if manifest_path.exists():
+                    return True
+        except Exception:
+            pass
+    return False
 
 
 @pytest.fixture(autouse=True)
@@ -848,6 +931,11 @@ def reset_auto_save_state():
     same xdist worker, which can cause worker crashes when the daemon's
     background threads conflict with the test's own threads.
     """
+    global _wq_ops_since_reset
+    _wq_loaded_before = "infra.db_write_queue" in sys.modules
+    _ensure_write_queue_tracker()
+    _wq_obj_before = _wq_hooked_obj
+    _wq_ops_before = _wq_ops_since_reset
     # L7 fix: skip daemon cleanup if no daemon was ever started in this worker
     if getattr(reset_auto_save_state, "_daemon_ever_started", False):
         _cleanup_auto_save_daemon()
@@ -864,9 +952,10 @@ def reset_auto_save_state():
     try:
         from background.auto_save import _auto_save_reset_state
 
-        _cleanup_auto_save_daemon()
+        if getattr(reset_auto_save_state, "_daemon_ever_started", False) or _has_auto_save_daemon_activity():
+            if _cleanup_auto_save_daemon() or _has_auto_save_daemon_activity():
+                reset_auto_save_state._daemon_ever_started = True
         _auto_save_reset_state()
-        reset_auto_save_state._daemon_ever_started = True
     except Exception:
         pass
     # Flush pending audit rows before restarting the write queue so the
@@ -877,28 +966,42 @@ def reset_auto_save_state():
         flush_audit(timeout=2.0)
     except Exception:
         pass
-    # Drain the write-queue singleton so a background-thread session
-    # from one test does not block the next test's open_db(write=True).
-    # The write queue's daemon thread holds session connections and
-    # processes cmd_queues sequentially; a stuck or slow session can
-    # starve the main queue and cause TimeoutError in start_session().
-    try:
-        from infra import db_write_queue
-
-        q = getattr(db_write_queue, "sqlite_write_queue", None)
-        if q is not None and hasattr(q, "restart"):
-            try:
-                q.restart(timeout=5.0)
-            except Exception:
-                pass
-        elif q is not None and hasattr(q, "stop"):
-            if q._thread is not None and q._thread.is_alive():
-                try:
-                    q.stop(timeout=5.0)
-                except Exception:
-                    pass
-    except Exception:
-        pass
+    # Drain the write-queue singleton only when the test actually used it
+    # (or left active/pending work behind), avoiding thousands of unnecessary
+    # worker thread destroy/recreate cycles on pure unit tests.
+    if "infra.db_write_queue" in sys.modules:
+        try:
+            q = getattr(sys.modules["infra.db_write_queue"], "sqlite_write_queue", None)
+            _ensure_write_queue_tracker()
+            _wq_changed = (not _wq_loaded_before) or (_wq_hooked_obj is not _wq_obj_before)
+            _q_used = _wq_changed or (_wq_ops_since_reset != _wq_ops_before)
+            if q is not None and not _q_used:
+                _shutdown_ev = getattr(q, "_shutdown", None)
+                _thread = getattr(q, "_thread", None)
+                _q_used = bool(
+                    getattr(q, "_sessions", None)
+                    or getattr(q, "_session_cmd_queues", None)
+                    or getattr(q, "_dead_sessions", None)
+                    or getattr(q, "_pending_futures", None)
+                    or getattr(q, "_path_conns", None)
+                    or (hasattr(q, "_queue") and not q._queue.empty())
+                    or (_shutdown_ev is not None and _shutdown_ev.is_set())
+                    or (_thread is not None and not _thread.is_alive())
+                )
+            if q is not None and _q_used:
+                if hasattr(q, "restart"):
+                    try:
+                        q.restart(timeout=5.0)
+                    except Exception:
+                        pass
+                elif hasattr(q, "stop"):
+                    if q._thread is not None and q._thread.is_alive():
+                        try:
+                            q.stop(timeout=5.0)
+                        except Exception:
+                            pass
+        except Exception:
+            pass
 
 
 @pytest.fixture(autouse=True)

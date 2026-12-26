@@ -31,8 +31,22 @@ logger = logging.getLogger(__name__)
 
 import io
 import math
+import os
 from dataclasses import dataclass
 from typing import Protocol, runtime_checkable
+
+
+def _resolve_usearch_add_threads() -> int:
+    """Resolve bounded C++ thread count for usearch batch Index.add calls."""
+    raw = os.environ.get("MEMORY_USEARCH_THREADS", "").strip()
+    if raw:
+        try:
+            return max(1, int(raw))
+        except ValueError:
+            logger.warning("Invalid MEMORY_USEARCH_THREADS=%r; using default", raw)
+    if os.environ.get("PYTEST_CURRENT_TEST") or os.environ.get("SUITE_WORKERS"):
+        return 1
+    return min(4, max(1, (os.cpu_count() or 4) // 3))
 
 
 # ---------------------------------------------------------------------------
@@ -180,7 +194,7 @@ class USearchVectorStore:
     def add(self, key: int, vector) -> None:
         if self._idx is None:
             return  # no-op when usearch unavailable
-        self._idx.add(key, _to_list(vector, self.ndim))  # type: ignore[union-attr,arg-type]
+        self._idx.add(key, _to_list(vector, self.ndim), threads=1)  # type: ignore[union-attr,arg-type]
 
     def remove(self, key: int) -> None:
         if self._idx is None:
@@ -200,7 +214,7 @@ class USearchVectorStore:
         if k <= 0 or len(self) == 0:
             return []
         matches = self._idx.search(  # pyright: ignore[reportArgumentType]
-            _to_list(query_vector, self.ndim), k
+            _to_list(query_vector, self.ndim), k, threads=1
         )  # type: ignore[union-attr,arg-type]
         keys = [int(k) for k in matches.keys.tolist()]
         dists = [float(d) for d in matches.distances.tolist()]

@@ -28,7 +28,7 @@ _TEST_DB_DIR = tempfile.mkdtemp(prefix="api_auth_test_")
 _TEST_DB_PATH = Path(_TEST_DB_DIR) / "memory.db"
 os.environ["MEMORY_DB_PATH"] = str(_TEST_DB_PATH)
 
-from infra.db_migrations import run_schema_setup  # noqa: E402
+from eval._fixtures import bootstrap_temp_db  # noqa: E402
 from infra.api_server import APIServer  # noqa: E402
 
 
@@ -67,9 +67,10 @@ class TestApiAuthCookie(unittest.TestCase):
     def setUpClass(cls):
         import sqlite3 as _sqlite3
 
+        bootstrap_temp_db(_TEST_DB_PATH)
         conn = _sqlite3.connect(str(_TEST_DB_PATH))
+        conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA foreign_keys=ON")
-        run_schema_setup(conn)
         conn.close()
 
         # Set rate-limit env vars only for this server instance, saving the

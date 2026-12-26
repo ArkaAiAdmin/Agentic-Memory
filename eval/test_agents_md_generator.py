@@ -9,6 +9,7 @@ Verifies:
 - --check CLI flag exits non-zero when stale
 """
 
+from functools import lru_cache
 import json
 import os
 import re
@@ -30,9 +31,15 @@ from infra.agents_md_generator import (  # noqa: E402
 )
 
 
+@lru_cache(maxsize=1)
+def _cached_gather() -> dict:
+    """Cache one repo-wide gather() snapshot across read-only unit tests."""
+    return gather()
+
+
 class TestCollectData(unittest.TestCase):
     def test_returns_dict_with_expected_keys(self):
-        data = gather()
+        data = _cached_gather()
         self.assertIsInstance(data, dict)
         for key in (
             "schema_version",
@@ -49,13 +56,13 @@ class TestCollectData(unittest.TestCase):
             self.assertIn(key, data, f"Missing key in gather output: {key}")
 
     def test_schema_version_is_positive_int(self):
-        data = gather()
+        data = _cached_gather()
         v = data["schema_version"]
         self.assertIsInstance(v, int)
         self.assertGreater(v, 0)
 
     def test_tool_counts_has_core_admin_deprecated(self):
-        data = gather()
+        data = _cached_gather()
         tc = data["tool_counts"]
         for key in ("core", "admin", "deprecated"):
             self.assertIn(key, tc)
@@ -63,12 +70,12 @@ class TestCollectData(unittest.TestCase):
             self.assertGreaterEqual(tc[key], 0)
 
     def test_counts_are_self_consistent(self):
-        data = gather()
+        data = _cached_gather()
         self.assertGreaterEqual(data["test_file_count"], 1)
         self.assertGreaterEqual(data["test_function_count"], data["test_file_count"])
 
     def test_test_loc_positive(self):
-        data = gather()
+        data = _cached_gather()
         self.assertGreater(data["test_loc"], 0)
 
 
@@ -81,7 +88,7 @@ class TestSectionFunctions(unittest.TestCase):
         self.assertEqual(set(SECTION_FNS.keys()), expected)
 
     def test_sections_return_nonempty_strings(self):
-        data = gather()
+        data = _cached_gather()
         for key, fn in SECTION_FNS.items():
             with self.subTest(section=key):
                 result = fn(data)
@@ -89,12 +96,12 @@ class TestSectionFunctions(unittest.TestCase):
                 self.assertGreater(len(result), 0, f"{key} returned empty string")
 
     def test_hard_rule_4_returns_schema_version(self):
-        data = gather()
+        data = _cached_gather()
         result = SECTION_FNS["hard_rule_4"](data)
         self.assertIn(str(data["schema_version"]), result)
 
     def test_hard_rule_6_mentions_core_and_admin(self):
-        data = gather()
+        data = _cached_gather()
         result = SECTION_FNS["hard_rule_6"](data)
         self.assertIn("CORE", result)
         self.assertIn("ADMIN", result)
@@ -103,21 +110,21 @@ class TestSectionFunctions(unittest.TestCase):
 class TestUpdateMarkers(unittest.TestCase):
     def test_idempotent_on_real_agents_md(self):
         original = AGENTS_MD.read_text(encoding="utf-8")
-        data = gather()
+        data = _cached_gather()
         once = _update_markers(original, data)
         twice = _update_markers(once, data)
         self.assertEqual(once, twice, "_update_markers is not idempotent")
 
     def test_no_double_arrow_suffix(self):
         original = AGENTS_MD.read_text(encoding="utf-8")
-        data = gather()
+        data = _cached_gather()
         updated = _update_markers(original, data)
         # Should not contain the malformed "-->-->" anywhere
         self.assertNotIn("-->-->", updated)
 
     def test_preserves_all_markers(self):
         original = AGENTS_MD.read_text(encoding="utf-8")
-        data = gather()
+        data = _cached_gather()
         updated = _update_markers(original, data)
         for key in SECTION_FNS:
             start_marker = f'{MARKER_START} key="{key}"-->'
@@ -126,7 +133,7 @@ class TestUpdateMarkers(unittest.TestCase):
             self.assertIn(end_marker, updated, f"Missing END marker for {key}")
 
     def test_replaces_stale_value(self):
-        data = gather()
+        data = _cached_gather()
         marker_block = (
             f'{MARKER_START} key="hard_rule_4"-->\n'
             f"999\n"
@@ -169,14 +176,6 @@ class TestCLI(unittest.TestCase):
         self.assertIn("tool_counts", payload)
 
     def test_check_flag_exits_zero_when_current(self):
-        # First ensure AGENTS.md is current
-        subprocess.run(
-            [sys.executable, "infra/agents_md_generator.py"],
-            capture_output=True,
-            text=True,
-            cwd=os.getcwd(),
-            timeout=30,
-        )
         proc = subprocess.run(
             [sys.executable, "infra/agents_md_generator.py", "--check"],
             capture_output=True,
@@ -184,6 +183,22 @@ class TestCLI(unittest.TestCase):
             cwd=os.getcwd(),
             timeout=30,
         )
+        if proc.returncode != 0:
+            # Regenerate AGENTS.md only when stale, then re-verify --check.
+            subprocess.run(
+                [sys.executable, "infra/agents_md_generator.py"],
+                capture_output=True,
+                text=True,
+                cwd=os.getcwd(),
+                timeout=30,
+            )
+            proc = subprocess.run(
+                [sys.executable, "infra/agents_md_generator.py", "--check"],
+                capture_output=True,
+                text=True,
+                cwd=os.getcwd(),
+                timeout=30,
+            )
         self.assertEqual(proc.returncode, 0, f"AGENTS.md is stale: {proc.stdout}\n{proc.stderr}")
 
 

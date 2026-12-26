@@ -16,17 +16,17 @@ import sys
 
 sys.path.insert(0, os.getcwd())
 
-from infra.db_migrations import run_schema_setup
+from eval._fixtures import bootstrap_temp_db
 
 
 class TestVecDriftCheck(unittest.TestCase):
     def setUp(self):
         self.tmpdir = Path(tempfile.mkdtemp(prefix="worker_drift_"))
         self.db_path = self.tmpdir / "memory.db"
+        bootstrap_temp_db(self.db_path)
         conn = sqlite3.connect(str(self.db_path))
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA foreign_keys=ON")
-        run_schema_setup(conn)
         conn.commit()
         conn.close()
 
@@ -128,10 +128,10 @@ class TestDrainMode(unittest.TestCase):
     def setUp(self):
         self.tmpdir = Path(tempfile.mkdtemp(prefix="worker_drain_"))
         self.db_path = self.tmpdir / "memory.db"
+        bootstrap_temp_db(self.db_path)
         conn = sqlite3.connect(str(self.db_path))
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA foreign_keys=ON")
-        run_schema_setup(conn)
         conn.commit()
         # Add a memory so the entity_resolution task has something to do
         conn.execute(
@@ -220,10 +220,10 @@ class TestWalCheckpointHandler(unittest.TestCase):
     def setUp(self):
         self.tmpdir = Path(tempfile.mkdtemp(prefix="worker_wal_"))
         self.db_path = self.tmpdir / "memory.db"
+        bootstrap_temp_db(self.db_path)
         conn = sqlite3.connect(str(self.db_path))
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA foreign_keys=ON")
-        run_schema_setup(conn)
         conn.commit()
         conn.close()
 

@@ -28,12 +28,12 @@ def _fresh_db(name: str) -> Path:
     """Create a fresh DB with the full schema. Returns the path."""
     tmp = Path(tempfile.mkdtemp(prefix=f"p2_{name}_"))
     db = tmp / "memory.db"
+    from eval._fixtures import bootstrap_temp_db
+
+    bootstrap_temp_db(db)
     conn = sqlite3.connect(str(db))
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA foreign_keys=ON")
-    from infra.db_migrations import run_schema_setup
-
-    run_schema_setup(conn)
     conn.close()
     return db
 

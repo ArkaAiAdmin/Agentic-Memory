@@ -27,10 +27,10 @@ DIM = 128
 
 
 def _make_db(path: Path, mixed_dims: bool) -> None:
-    from infra.db_migrations import run_schema_setup
+    from eval._fixtures import bootstrap_temp_db
 
+    bootstrap_temp_db(path)
     conn = sqlite3.connect(str(path))
-    run_schema_setup(conn)
     rng = np.random.default_rng(42)
     # Majority-dim vectors (these define the centroid space).
     for i in range(4):

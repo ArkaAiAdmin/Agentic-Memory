@@ -590,9 +590,13 @@ class TestOptionalMLEncoders:
 class TestPoolWriteQueueAndWorker:
     """F-039 / P-013 / P-015 / P-019 / R3-N2."""
 
-    def test_pool_pragmas_ordered_dict_and_r3_n2(self, tmp_path: Path) -> None:
+    def test_pool_pragmas_ordered_dict_and_r3_n2(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         from infra.db import _ConnectionPool
 
+        # Isolate default PRAGMA cache_size assertion from outer runner clamp.
+        monkeypatch.delenv("MEMORY_SQLITE_CACHE_SIZE", raising=False)
         pool = _ConnectionPool(max_size=4)
         db_path = str(tmp_path / "pool.db")
         try:

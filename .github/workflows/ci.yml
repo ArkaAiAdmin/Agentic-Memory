@@ -15,7 +15,13 @@ concurrency:
 
 env:
   KMP_DUPLICATE_LIB_OK: "TRUE"
+  RAYON_NUM_THREADS: "1"
   OMP_NUM_THREADS: "1"
+  OPENBLAS_NUM_THREADS: "1"
+  MKL_NUM_THREADS: "1"
+  VECLIB_MAXIMUM_THREADS: "1"
+  NUMEXPR_NUM_THREADS: "1"
+  TOKENIZERS_PARALLELISM: "false"
   OBJC_DISABLE_INITIALIZE_FORK_SAFETY: "YES"
   HF_HUB_OFFLINE: "1"
   MEMORY_RERANKER_DISABLED: "1"
@@ -98,4 +104,4 @@ jobs:
 
       - name: Run eval/ and tests/ suites
         run: |
-          python -m pytest eval/ tests/ -q -m "not slow" --tb=short -p no:cacheprovider --timeout=60
+          python eval/run_full_suite.py --fast

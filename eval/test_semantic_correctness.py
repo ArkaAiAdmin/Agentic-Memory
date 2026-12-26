@@ -16,17 +16,17 @@ import sys
 
 sys.path.insert(0, os.getcwd())
 
-from infra.db_migrations import run_schema_setup
+from eval._fixtures import bootstrap_temp_db
 
 
 class TestSaveAndSearchRoundtrip(unittest.TestCase):
     def setUp(self):
         self.tmpdir = Path(tempfile.mkdtemp(prefix="semantic_"))
         self.db_path = self.tmpdir / "memory.db"
+        bootstrap_temp_db(self.db_path)
         conn = sqlite3.connect(str(self.db_path))
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA foreign_keys=ON")
-        run_schema_setup(conn)
         conn.commit()
         conn.close()
 

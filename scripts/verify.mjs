@@ -36,10 +36,17 @@ const MAX_CONCURRENCY = Math.max(2, Math.min(4, os.cpus().length || 2));
 
 const VERIFY_ENV = {
   ...process.env,
-  KMP_DUPLICATE_LIB_OK: "TRUE",
-  OMP_NUM_THREADS: "1",
-  OBJC_DISABLE_INITIALIZE_FORK_SAFETY: "YES",
-  HF_HUB_OFFLINE: "1",
+  KMP_DUPLICATE_LIB_OK: process.env.KMP_DUPLICATE_LIB_OK ?? "TRUE",
+  RAYON_NUM_THREADS: process.env.RAYON_NUM_THREADS ?? "1",
+  OMP_NUM_THREADS: process.env.OMP_NUM_THREADS ?? "1",
+  OPENBLAS_NUM_THREADS: process.env.OPENBLAS_NUM_THREADS ?? "1",
+  MKL_NUM_THREADS: process.env.MKL_NUM_THREADS ?? "1",
+  VECLIB_MAXIMUM_THREADS: process.env.VECLIB_MAXIMUM_THREADS ?? "1",
+  NUMEXPR_NUM_THREADS: process.env.NUMEXPR_NUM_THREADS ?? "1",
+  TOKENIZERS_PARALLELISM: process.env.TOKENIZERS_PARALLELISM ?? "false",
+  OBJC_DISABLE_INITIALIZE_FORK_SAFETY:
+    process.env.OBJC_DISABLE_INITIALIZE_FORK_SAFETY ?? "YES",
+  HF_HUB_OFFLINE: process.env.HF_HUB_OFFLINE ?? "1",
 };
 
 /**
@@ -120,19 +127,9 @@ function buildDag(includeIde) {
       name: isFast ? "Python Fast Tests (eval/ + tests/)" : "Python Tests (eval/ + tests/)",
       group: "kernel",
       cmd: "./venv/bin/python",
-      args: [
-        "-m",
-        "pytest",
-        "eval/",
-        "tests/",
-        "-q",
-        "-m",
-        "not slow",
-        "--tb=line",
-        "-p",
-        "no:cacheprovider",
-        "--timeout=60",
-      ],
+      args: isFast
+        ? ["eval/run_full_suite.py", "--fast"]
+        : ["eval/run_full_suite.py"],
       deps: ["py-ruff", "py-mypy", "verify-rules"],
     },
   ];

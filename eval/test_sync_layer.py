@@ -11,7 +11,7 @@ from pathlib import Path
 os.chdir(os.path.dirname(os.path.abspath(__file__)))
 os.chdir("..")
 sys.path.insert(0, os.getcwd())
-from infra.db_migrations import run_schema_setup
+from eval._fixtures import bootstrap_temp_db
 
 _ROW = (
     "INSERT INTO memories (id,content,source_file,tags,created_at,updated_at,observed_at) "
@@ -23,9 +23,9 @@ class TestSyncInvariant(unittest.TestCase):
     def setUp(self):
         self.tmpdir = Path(tempfile.mkdtemp(prefix="sync_"))
         self.db_path = self.tmpdir / "memory.db"
+        bootstrap_temp_db(self.db_path)
         c = sqlite3.connect(str(self.db_path))
         c.execute("PRAGMA journal_mode=WAL")
-        run_schema_setup(c)
         c.commit()
         c.close()
 
@@ -75,9 +75,9 @@ class TestConcurrentWriteSafety(unittest.TestCase):
     def setUp(self):
         self.tmpdir = Path(tempfile.mkdtemp(prefix="sync_"))
         self.db_path = self.tmpdir / "memory.db"
+        bootstrap_temp_db(self.db_path)
         c = sqlite3.connect(str(self.db_path))
         c.execute("PRAGMA journal_mode=WAL")
-        run_schema_setup(c)
         c.commit()
         c.close()
 

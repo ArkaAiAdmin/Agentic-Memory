@@ -11,6 +11,7 @@ Run with: venv/bin/python -m pytest eval/test_rule_enforcement.py -q
 from __future__ import annotations
 
 import ast
+from functools import lru_cache
 import json
 import re
 import sqlite3
@@ -178,8 +179,14 @@ _CONTENT_WRITE_RE = re.compile(
 _ALTER_TABLE_RE = re.compile(r"\balter\s+table\b", re.IGNORECASE)
 
 
+@lru_cache(maxsize=None)
 def _read(path: Path) -> str:
     return path.read_text(encoding="utf-8", errors="ignore")
+
+
+@lru_cache(maxsize=None)
+def _parse_ast(src: str, filename: str = "<unknown>") -> ast.Module:
+    return ast.parse(src, filename=filename)
 
 
 def _iter_prod_py_files():
@@ -326,7 +333,7 @@ def _module_uses_saga(src: str) -> bool:
 def _find_content_table_writes_ast(src: str) -> list[str]:
     """Return offending raw content-table SQL writes via AST (handles multi-line)."""
     try:
-        tree = ast.parse(src)
+        tree = _parse_ast(src)
     except SyntaxError:
         return []
     call_maps = _collect_call_string_maps(tree)
@@ -611,7 +618,7 @@ def test_rule3_backfill_rebuilds_last():
 
 def _find_alter_table_calls_ast(src: str) -> list[str]:
     try:
-        tree = ast.parse(src)
+        tree = _parse_ast(src)
     except SyntaxError:
         return []
     call_maps = _collect_call_string_maps(tree)
@@ -827,7 +834,7 @@ def test_rule9_save_lock_order_flock_first():
 
 def _find_safe_atomic_write_missing_expected(src: str) -> list[str]:
     try:
-        tree = ast.parse(src)
+        tree = _parse_ast(src)
     except SyntaxError:
         return []
     hits: list[str] = []
@@ -969,7 +976,7 @@ def test_rule11_detects_drift(tmp_path: Path):
 
 
 def _signals_before_flock_ast(src: str) -> tuple[bool, str]:
-    tree = ast.parse(src)
+    tree = _parse_ast(src)
     sig_lines: list[int] = []
     flock_lines: list[int] = []
     for node in ast.walk(tree):
@@ -1176,7 +1183,7 @@ def test_rule25_benchmark_env_and_indexing(script_path: str, requires_indexer: b
     """Benchmark scripts must actually call set_benchmark_env() and indexers (AST)."""
     path = REPO_ROOT / script_path
     assert path.exists(), f"Rule 25: benchmark script missing: {script_path}"
-    tree = ast.parse(_read(path), filename=script_path)
+    tree = _parse_ast(_read(path), filename=script_path)
     assert _ast_calls_func(tree, {"set_benchmark_env"}) or _ast_sets_env(
         tree, "KMP_DUPLICATE_LIB_OK"
     ), (

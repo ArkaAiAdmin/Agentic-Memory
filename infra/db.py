@@ -412,8 +412,13 @@ class _ConnectionPool:
                 pass
         self._journal_conns.clear()
 
-    def clear(self) -> None:
-        """Close all pooled connections. Used by test fixtures."""
+    def clear(self, *, optimize: bool = True) -> None:
+        """Close all pooled connections. Used by test fixtures.
+
+        When ``optimize=False``, skips best-effort ``PRAGMA optimize`` so test
+        teardown does not spend time optimizing ephemeral temp DBs about to be
+        deleted. Production callers retain the default ``optimize=True``.
+        """
         with self._lock:
             to_close = list(self._pool.values())
             ro_to_close = list(self._ro_pool.values()) + [
@@ -434,7 +439,13 @@ class _ConnectionPool:
             self._ro_detached_conns.clear()
             self._ro_inodes.clear()
         for conn in to_close:
-            self._optimize_and_close(conn, "clear()")
+            if optimize:
+                self._optimize_and_close(conn, "clear()")
+            else:
+                try:
+                    conn.close()
+                except Exception as close_exc:
+                    logger.warning("db: connection close_failed during clear(): %s", close_exc)
         for rconn in ro_to_close:
             try:
                 rconn.close()

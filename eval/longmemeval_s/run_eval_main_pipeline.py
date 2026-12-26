@@ -47,7 +47,7 @@ from _fixtures import (
     bootstrap_temp_db_clean,
     format_query_progress,
     init_benchmark_stdout,
-    populate_eval_memory_indexes,
+    populate_eval_memory_indexes_batch,
     print_stage_banner,
     print_summary_report,
     set_benchmark_env,
@@ -158,10 +158,12 @@ def _seed_sessions(db_path: Path, sessions: list[list[dict]], session_ids: list[
         # retrieve. Long sessions are split into turns; the most
         # relevant turn surfaces even when the rest of the session is noise.
         try:
+            batch_items = []
             for sid, sess in zip(session_ids, sessions):
                 content = _join_turns(sess)
                 if content.strip():
-                    populate_eval_memory_indexes(conn, sid, content, category="sessions")
+                    batch_items.append((sid, content, "sessions", None))
+            populate_eval_memory_indexes_batch(conn, batch_items, max_kg_facts=None)
             conn.commit()
         except Exception as _ck_e:
             print(f"  indexing skipped: {_ck_e}")
@@ -177,6 +179,7 @@ def run(
     output_file: str | None = None,
     resume: bool = False,
     force_reseed: bool = False,
+    embedding_model: str | None = None,
 ) -> dict:
     import gc
     from infra.cache import clear_all_caches
@@ -226,57 +229,35 @@ def run(
         cleanup = False
     os.environ["MEMORY_DB_PATH"] = str(db_path)
 
-    # Check dependency health
+    # Warm up configured embedding model (or explicit --embedding-model override, e.g. BAAI/bge-m3).
     try:
-        import sentence_transformers
-        print(f"Using sentence_transformers ({sentence_transformers.__file__})")
-    except ImportError:
-        print("\n" + "=" * 60)
-        print("WARNING: sentence-transformers is NOT installed in this Python environment.")
-        print(f"Executing binary: {sys.executable}")
-        print("Search will SILENTLY degrade to FTS-only BM25 search path.")
-        print("For full 14-phase hybrid/CE evaluation, run with venv/bin/python.")
-        print("=" * 60 + "\n")
-
-    # Warm up embedding model synchronously so it's ready before queries start
-    try:
-        from sentence_transformers import SentenceTransformer
-        _emb_model = SentenceTransformer("BAAI/bge-m3")
-        print(f"Embedding model loaded: {type(_emb_model).__name__}")
         from infra._lazy_imports import get_embedding_search
+
         es = get_embedding_search()
-        es.model = _emb_model
+        if embedding_model:
+            import numpy as np
+            from sentence_transformers import SentenceTransformer
+
+            _emb_model = SentenceTransformer(embedding_model)
+            _emb_model.dim = _emb_model.get_embedding_dimension()
+            _emb_model.model_id = embedding_model
+            es.np = np
+            es.model = _emb_model
+            es._model_id = embedding_model
+            es._model_revision = embedding_model
+            es.is_transformer = True
+            es._model_load_failed = False
+            es._model_loaded = True
+        else:
+            es._ensure_model()
+            _emb_model = es.model
+        print(
+            f"Embedding model loaded: {type(_emb_model).__name__}"
+            + (f" ({embedding_model})" if embedding_model else " (configured default)")
+        )
     except Exception as e:
         print(f"WARNING: Embedding model warm-up failed: {e}")
         _emb_model = None
-
-    def _embed_and_store_batch(conn, sessions: list[tuple[str, str]], model) -> int:
-        """Batch-compute and store embeddings for sessions."""
-        import hashlib
-        import time as _t
-        if model is None:
-            return 0
-        model_name = getattr(model, 'name', 'bge-large')
-        count = 0
-        batch_size = 100
-        for i in range(0, len(sessions), batch_size):
-            batch = sessions[i:i + batch_size]
-            contents = [c for _, c in batch]
-            try:
-                vecs = model.encode(contents, show_progress_bar=False, batch_size=batch_size)
-            except Exception as exc:
-                logger.debug("Batch encode failed, falling back to individual: %s", exc)
-                vecs = [model.encode([c])[0] for c in contents]
-            for (mid, content), vec in zip(batch, vecs):
-                chash = hashlib.sha256(content.encode()).hexdigest()[:16]
-                conn.execute(
-                    "INSERT OR REPLACE INTO memory_embeddings "
-                    "(memory_id, content_hash, embedding, model_revision, dim, updated_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?)",
-                    (mid, chash, vec.tobytes(), model_name, int(getattr(model, 'dim', vec.shape[0])), _t.time()),
-                )
-                count += 1
-        return count
 
     # Phase 2: Seeding & Pre-computing
     print_stage_banner(2, "Database Ingestion & Multi-Index Building", f"db={db_path.name}")
@@ -284,6 +265,7 @@ def run(
     conn = sqlite3.connect(str(db_path))
     expected_unique_rows = 0
     seen_ns_ids: set[str] = set()
+    batch_items: list[tuple[str, str, str, list[str] | None]] = []
     try:
         for q in evaluable:
             qid = q["question_id"]
@@ -313,12 +295,7 @@ def run(
                                ?, 0, 3, ?)""",
                     (ns_id, content, f"longmemeval/{t_id}/{sid}", observed_at, t_id),
                 )
-                try:
-                    from search.chunk_index import _qw5_ensure_schema, _qw5_index_chunks_for
-                    _qw5_ensure_schema(conn)
-                    _qw5_index_chunks_for(conn, ns_id, content, tenant_id=t_id)
-                except Exception as exc:
-                    logger.debug("Chunk index failed for %s: %s", ns_id, exc)
+                batch_items.append((ns_id, content, "sessions", None))
 
         conn.commit()
         actual_rows = conn.execute(
@@ -334,35 +311,12 @@ def run(
             conn.commit()
         except Exception as exc:
             logger.debug("FTS rebuild skipped for seeded sessions (non-fatal): %s", exc)
+        if batch_items:
+            populate_eval_memory_indexes_batch(conn, batch_items, max_kg_facts=None)
+            conn.commit()
     finally:
         conn.close()
     print(f"✓ Done seeding. DB size: {db_path.stat().st_size / 1024:.1f} KB")
-
-    # Pre-compute embeddings AFTER seeding
-    try:
-        conn = sqlite3.connect(str(db_path))
-        has_emb = conn.execute("SELECT COUNT(*) FROM memory_embeddings").fetchone()[0]
-        if has_emb == 0:
-            print("Pre-computing embeddings for all sessions...")
-            from infra._lazy_imports import get_embedding_search
-            es = get_embedding_search()
-            model = es.model
-            if model is None:
-                print("WARNING: Embedding model not loaded, skipping pre-compute")
-            else:
-                rows = conn.execute(
-                    "SELECT id, content FROM memories WHERE deleted_at IS NULL "
-                    "AND category = 'sessions' AND content IS NOT NULL AND content != ''"
-                ).fetchall()
-                sessions_to_embed = [(r[0], r[1]) for r in rows if r[1]]
-                n = _embed_and_store_batch(conn, sessions_to_embed, model)
-                conn.commit()
-                print(f"✓ Embedded {n} sessions")
-        else:
-            print(f"✓ Found {has_emb} existing embeddings, skipping pre-compute")
-        conn.close()
-    except Exception as e:
-        print(f"Embedding pre-compute failed: {e}")
 
     try:
         from rebuild_vec_index import rebuild_vec_index
@@ -570,6 +524,11 @@ def main():
     parser.add_argument("--limit", type=int, default=None)
     parser.add_argument("--resume", action="store_true", help="Resume from existing output or checkpoint file")
     parser.add_argument("--force-reseed", action="store_true", help="Force re-seeding DB")
+    parser.add_argument(
+        "--embedding-model",
+        default=None,
+        help="Optional SentenceTransformer model override (e.g. BAAI/bge-m3). Defaults to configured get_embedding_search().",
+    )
     args = parser.parse_args()
 
     print(f"\n{'='*80}", flush=True)
@@ -586,6 +545,7 @@ def main():
         output_file=args.output,
         resume=args.resume,
         force_reseed=args.force_reseed,
+        embedding_model=args.embedding_model,
     )
 
     out_p = Path(args.output)

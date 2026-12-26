@@ -49,9 +49,14 @@ _ISOLATE_PATTERN = re.compile(
 )
 _TIMING_LINE_RE = re.compile(r"^\s*([0-9]+\.[0-9]+)s\s*\|\s*(\S+)\s*\|")
 
-_SHARD_TIMEOUT_S = 75
+_SHARD_TIMEOUT_S = 150
 _ISOLATED_TIMEOUT_S = 180
 _SUITE_DEADLINE_S = 600
+
+
+def _resolve_shard_timeout(shard_size: int) -> int:
+    """Scale shard timeout proportionally with file count (150s floor)."""
+    return max(_SHARD_TIMEOUT_S, shard_size * 4)
 _HEAVY_ISOLATED_FILES = frozenset({
     "test_multiwriter_reconciler_fleet.py",
     "test_write_contention_no_spin.py",
@@ -105,6 +110,70 @@ def _get_template_db() -> Path:
         return tpl
 
 
+_LOW_CONTENTION_ENV_VARS = (
+    "T3CODE_THREAD_ID",
+    "T3_ACP_MCP_ENDPOINT",
+    "ANTIGRAVITY_APP_DATA_DIR",
+    "T3_AGENT",
+)
+
+
+def _detect_perf_cores() -> int | None:
+    """Return Apple Silicon performance-core count on macOS, else None."""
+    if sys.platform != "darwin":
+        return None
+    try:
+        out = subprocess.check_output(
+            ["sysctl", "-n", "hw.perflevel0.physicalcpu"],
+            text=True,
+            timeout=2,
+            stderr=subprocess.DEVNULL,
+        )
+        n = int(out.strip())
+        return n if n > 0 else None
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+def _resolve_default_workers(env: dict[str, str] | None = None) -> int:
+    """Right-size default shard workers for P-cores and low-contention envs."""
+    environ = os.environ if env is None else env
+    perf_cores = _detect_perf_cores()
+    base = perf_cores if perf_cores is not None else (os.cpu_count() or 6)
+    workers = min(max(base, 4), 6)
+    if any(environ.get(name) for name in _LOW_CONTENTION_ENV_VARS):
+        workers = min(workers, 4)
+    return workers
+
+
+def _resolve_num_shards(
+    shardable_count: int, max_workers: int, has_prior_timings: bool
+) -> int:
+    """Compute shard count: 2x workers with warm timings, 3x when cold."""
+    if shardable_count <= 0:
+        return 0
+    multiplier = 2 if has_prior_timings else 3
+    return min(shardable_count, max(1, max_workers) * multiplier)
+
+
+def _resolve_include_slow(argv: list[str], env: dict[str, str] | None = None) -> bool:
+    """Resolve whether slow-marked tests should run (CLI flags override env)."""
+    environ = os.environ if env is None else env
+    for idx, arg in enumerate(argv):
+        if arg == "--fast" or arg == "-m=not slow":
+            return False
+        if arg == "-m" and idx + 1 < len(argv) and argv[idx + 1].strip() == "not slow":
+            return False
+    if "--include-slow" in argv:
+        return True
+    if environ.get("INCLUDE_SLOW") == "0" or environ.get("MEMORY_TEST_INCLUDE_SLOW") == "0":
+        return False
+    return (
+        environ.get("INCLUDE_SLOW") == "1"
+        or environ.get("MEMORY_TEST_INCLUDE_SLOW") == "1"
+    )
+
+
 def _build_base_env() -> dict[str, str]:
     base = os.environ.copy()
     base["KMP_DUPLICATE_LIB_OK"] = "TRUE"
@@ -118,6 +187,8 @@ def _build_base_env() -> dict[str, str]:
     base["RAYON_NUM_THREADS"] = "1"
     base["OBJC_DISABLE_INITIALIZE_FORK_SAFETY"] = "YES"
     base["HF_HUB_OFFLINE"] = "1"
+    base.setdefault("MEMORY_SQLITE_CACHE_SIZE", "-2000")
+    base.setdefault("MEMORY_SQLITE_MMAP_SIZE", "0")
     # Keep existing test runner parity; eval/conftest.py also configures test drift policy.
     base["MEMORY_FAIL_ON_INTEGRITY_DRIFT"] = "0"
     base["PYTHONPATH"] = str(REPO_ROOT)
@@ -589,6 +660,9 @@ def main() -> int:
     results_file.parent.mkdir(parents=True, exist_ok=True)
     prior_timings = _load_prior_timings(results_file)
 
+    # Top-level glob intentionally matches pytest --collect-only (6,469 tests):
+    # the only nested test_*.py outside cache/submodule eval subtrees is
+    # eval/longmemeval_s/test_harness.py, a standalone benchmark script (0 tests).
     tests_dir = REPO_ROOT / "tests"
     test_files = [
         f for f in sorted(HERE.glob("test_*.py")) if not f.name.startswith("test_all_")
@@ -596,12 +670,8 @@ def main() -> int:
     if tests_dir.is_dir():
         test_files.extend(sorted(tests_dir.glob("test_*.py")))
 
-    include_slow = (
-        os.environ.get("INCLUDE_SLOW") == "1"
-        or os.environ.get("MEMORY_TEST_INCLUDE_SLOW") == "1"
-        or "--include-slow" in sys.argv
-    )
-    default_workers = min(max(os.cpu_count() or 6, 4), 8)
+    include_slow = _resolve_include_slow(sys.argv)
+    default_workers = _resolve_default_workers()
     max_workers = max(1, int(os.environ.get("SUITE_WORKERS") or default_workers))
     base_env = _build_base_env()
 
@@ -613,12 +683,15 @@ def main() -> int:
         else:
             shardable_files.append(f)
 
-    # Balance shardable files into smaller work-stealing micro-shards
-    # (~12-15 files/shard) so slow files cannot block an entire 69-file shard.
-    num_shards = min(len(shardable_files), max_workers * 5) if shardable_files else 0
+    # Balance shardable files into smaller work-stealing shards
+    # (2x workers when LPT timing cache is warm, 3x when cold) to cut
+    # subprocess boot overhead without creating straggler tails.
+    num_shards = _resolve_num_shards(
+        len(shardable_files), max_workers, bool(prior_timings)
+    )
     batches: list[tuple[list[Path], int]] = []
     for shard in _pack_shards(shardable_files, num_shards, prior_timings):
-        batches.append((shard, _SHARD_TIMEOUT_S))
+        batches.append((shard, _resolve_shard_timeout(len(shard))))
     for iso in isolated_files:
         batches.append(([iso], _ISOLATED_TIMEOUT_S))
 
