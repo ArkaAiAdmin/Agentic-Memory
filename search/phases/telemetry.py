@@ -51,54 +51,44 @@ _flusher_thread: threading.Thread | None = None
 _flusher_stop = threading.Event()
 
 
-_PATH_INODE_CACHE_MAX = 128
-_PATH_INODE_CACHE_TTL_S = max(
-    0.0, float(os.environ.get("MEMORY_TELEMETRY_PATH_CACHE_TTL", "5.0"))
-)
+_REALPATH_CACHE_MAX = 128
 _path_inode_lock = threading.Lock()
-_path_inode_cache: collections.OrderedDict[str, tuple[float, str, int | None]] = (
-    collections.OrderedDict()
-)
+_realpath_cache: collections.OrderedDict[str, str] = collections.OrderedDict()
 
 
 def clear_path_inode_cache() -> None:
-    """Clear the bounded TTL memo used by :func:`_resolve_path_and_inode`."""
+    """Clear the bounded ``realpath`` memo used by :func:`_resolve_path_and_inode`."""
     with _path_inode_lock:
-        _path_inode_cache.clear()
+        _realpath_cache.clear()
 
 
 def _resolve_path_and_inode(db_path: str | Path) -> tuple[str, int | None]:
-    """Resolve filesystem path and capture st_ino to detect DB replacement.
+    """Resolve filesystem path and always capture a fresh st_ino to detect DB replacement.
 
-    Uses a bounded TTL memo keyed by raw path string to eliminate ~45-50
-    ``Path.resolve()`` + ``os.stat()`` calls per search. ``flush_telemetry_buffer``
-    always re-stats the file fresh at flush time before writing.
+    Caches only ``realpath`` keyed strictly by ``os.path.abspath(str(db_path))``
+    (never caching ``inode`` or ``inode=None``) so DB replacements at the same
+    path are always detected immediately. Callers enqueueing multiple telemetry
+    records for one search hoist the returned pair once per search call.
     """
-    raw_key = str(db_path)
-    ttl = _PATH_INODE_CACHE_TTL_S
-    if ttl > 0.0:
-        now = time.monotonic()
+    abs_key = os.path.abspath(str(db_path))
+    with _path_inode_lock:
+        resolved = _realpath_cache.get(abs_key)
+        if resolved is not None:
+            _realpath_cache.move_to_end(abs_key)
+    if resolved is None:
+        try:
+            resolved = str(Path(abs_key).resolve())
+        except OSError:
+            resolved = abs_key
         with _path_inode_lock:
-            entry = _path_inode_cache.get(raw_key)
-            if entry is not None:
-                if (now - entry[0]) <= ttl:
-                    _path_inode_cache.move_to_end(raw_key)
-                    return entry[1], entry[2]
-                _path_inode_cache.pop(raw_key, None)
-    try:
-        resolved = str(Path(db_path).resolve())
-    except OSError:
-        resolved = raw_key
+            _realpath_cache[abs_key] = resolved
+            _realpath_cache.move_to_end(abs_key)
+            while len(_realpath_cache) > _REALPATH_CACHE_MAX:
+                _realpath_cache.popitem(last=False)
     try:
         inode: int | None = os.stat(resolved).st_ino
     except OSError:
         inode = None
-    if ttl > 0.0:
-        with _path_inode_lock:
-            _path_inode_cache[raw_key] = (time.monotonic(), resolved, inode)
-            _path_inode_cache.move_to_end(raw_key)
-            while len(_path_inode_cache) > _PATH_INODE_CACHE_MAX:
-                _path_inode_cache.popitem(last=False)
     return resolved, inode
 
 

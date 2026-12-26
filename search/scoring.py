@@ -531,8 +531,16 @@ def _parse_tag_tokens_cached(tags_json: str) -> frozenset[str]:
 
 
 def _parse_tag_tokens(tags_json: Any) -> frozenset[str]:
-    if not tags_json or tags_json == "[]":
+    if not tags_json or tags_json == "[]" or tags_json == b"[]":
         return _EMPTY_FROZENSET
+    if isinstance(tags_json, (bytes, bytearray)):
+        try:
+            tags_json = tags_json.decode("utf-8")
+        except Exception:
+            logger.warning("Failed to parse tags JSON for tag scoring")
+            return _EMPTY_FROZENSET
+        if not tags_json or tags_json == "[]":
+            return _EMPTY_FROZENSET
     if not isinstance(tags_json, str):
         try:
             tag_tokens: set[str] = set()

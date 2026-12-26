@@ -359,26 +359,135 @@ def test_fts_rowid_join_tenant_isolation_kill_switch_and_query_plan(
         assert [r[0] for r in strict_off] == [r[0] for r in strict_on]
         assert {r[0] for r in global_off} == {r[0] for r in global_on}
 
-        # Verify SQLite uses INTEGER PRIMARY KEY rowid seek
+        # Verify SQLite uses INTEGER PRIMARY KEY rowid seek on external-content FTS5
         plan = conn.execute(
             "EXPLAIN QUERY PLAN SELECT m.id FROM memories_fts fts "
-            "JOIN memories m ON m.rowid = fts.rowid AND m.id = fts.id "
+            "JOIN memories m ON m.rowid = fts.rowid "
             "WHERE memories_fts MATCH 'cobalt' AND m.deleted_at IS NULL AND m.tenant_id = 'tenant_a'"
         ).fetchall()
         plan_text = " ".join(str(r[-1]) for r in plan)
         assert "INTEGER PRIMARY KEY" in plan_text or "rowid=?" in plan_text
 
-        # Even if FTS rowid drifts, m.id = fts.id prevents cross-tenant leakage
-        conn.execute("DELETE FROM memories_fts WHERE rowid = 2")
-        conn.execute("INSERT INTO memories_fts (rowid, id, content) VALUES (2, 'm-b', 'driftprobe')")
+        # P1 #1(a): Content-bearing / drifted FTS5 rowids fall back to m.id = fts.id:
+        # tenant_a gets [] AND owning tenant_b still finds its row ('m-b')!
+        retrieve.clear_fts_mode_cache()
+        conn.execute("INSERT INTO memories_fts (rowid, id, content) VALUES (999, 'm-b', 'driftprobe')")
         conn.commit()
         monkeypatch.setenv("MEMORY_SEARCH_ROWID_JOIN", "1")
+        set_include_global(False)
         leaked = retrieve._fts_search(
             conn, "driftprobe", limit=10, has_fitness=True, tenant_id="tenant_a", include_global=False
         )
         assert leaked == []
+        _setup_tenant_view(conn, "tenant_b")
+        owner_on = retrieve._fts_search(
+            conn, "driftprobe", limit=10, has_fitness=True, tenant_id="tenant_b", include_global=False
+        )
+        monkeypatch.setenv("MEMORY_SEARCH_ROWID_JOIN", "0")
+        owner_off = retrieve._fts_search(
+            conn, "driftprobe", limit=10, has_fitness=True, tenant_id="tenant_b", include_global=False
+        )
+        assert [r[0] for r in owner_on] == ["m-b"]
+        assert [r[0] for r in owner_off] == ["m-b"]
+
+        # P1 #2(b): tenant_id=None, mismatched tenant_id, and include_global=True
+        # against strict tenant_a (set_include_global(False)) match KILL-SWITCH=0 exactly!
+        _setup_tenant_view(conn, "tenant_a")
+        set_include_global(False)
+        for q_tid, q_ig in [(None, True), (None, False), ("tenant_b", False), ("tenant_a", True)]:
+            monkeypatch.setenv("MEMORY_SEARCH_ROWID_JOIN", "1")
+            res_on = retrieve._fts_search(
+                conn, "cobalt", limit=10, has_fitness=True, tenant_id=q_tid, include_global=q_ig
+            )
+            monkeypatch.setenv("MEMORY_SEARCH_ROWID_JOIN", "0")
+            res_off = retrieve._fts_search(
+                conn, "cobalt", limit=10, has_fitness=True, tenant_id=q_tid, include_global=q_ig
+            )
+            assert {r[0] for r in res_on} == {r[0] for r in res_off}
+
+        # Custom cron tenant_memories view (no is_global()) is never bypassed
+        conn.execute("DROP VIEW IF EXISTS tenant_memories")
+        conn.execute(
+            "CREATE TEMP VIEW tenant_memories AS SELECT * FROM memories WHERE tenant_id = tenant_id()"
+        )
+        set_include_global(True)
+        monkeypatch.setenv("MEMORY_SEARCH_ROWID_JOIN", "1")
+        custom_on = retrieve._fts_search(
+            conn, "cobalt", limit=10, has_fitness=True, tenant_id="tenant_a", include_global=True
+        )
+        monkeypatch.setenv("MEMORY_SEARCH_ROWID_JOIN", "0")
+        custom_off = retrieve._fts_search(
+            conn, "cobalt", limit=10, has_fitness=True, tenant_id="tenant_a", include_global=True
+        )
+        assert [r[0] for r in custom_on] == ["m-a"]
+        assert [r[0] for r in custom_off] == ["m-a"]
     finally:
         set_include_global(False)
+        retrieve.clear_fts_mode_cache()
+        conn.close()
+
+
+def test_fts_external_content_uses_rowid_join(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = tmp_path / "ext_fts.db"
+    conn = sqlite3.connect(str(db_path))
+    try:
+        conn.execute(
+            "CREATE TABLE memories ("
+            "id TEXT PRIMARY KEY, content TEXT, source_file TEXT, tags TEXT, "
+            "created_at TEXT, observed_at TEXT, deleted_at TEXT, fitness_score REAL, "
+            "importance INTEGER, pinned INTEGER, last_accessed TEXT, metadata TEXT, "
+            "access_count INTEGER, score REAL, tenant_id TEXT DEFAULT 'default')"
+        )
+        conn.execute(
+            "CREATE VIRTUAL TABLE memories_fts USING fts5("
+            "id, content, content='memories', content_rowid='rowid')"
+        )
+        for mid, content, tid in [
+            ("m-def", "quartz lantern global", "default"),
+            ("m-a", "quartz lantern alpha", "tenant_a"),
+            ("m-b", "quartz lantern bravo", "tenant_b"),
+        ]:
+            conn.execute(
+                "INSERT INTO memories (id, content, source_file, tags, created_at, observed_at, tenant_id) "
+                "VALUES (?, ?, 'a.md', '[]', '2026-01-01', '2026-01-01', ?)",
+                (mid, content, tid),
+            )
+        conn.execute("INSERT INTO memories_fts(memories_fts) VALUES('rebuild')")
+        conn.commit()
+        _setup_tenant_view(conn, "tenant_a")
+        set_include_global(True)
+        retrieve.clear_fts_mode_cache()
+
+        is_ext, has_view, is_std = retrieve._inspect_fts_and_tenant_view(conn)
+        assert is_ext is True
+        assert has_view is True
+        assert is_std is True
+
+        captured_sql: list[str] = []
+        real_exec = retrieve._exec_fts_with_and_fallback
+
+        def _spy(db_arg, sql, *args, **kwargs):
+            captured_sql.append(sql)
+            return real_exec(db_arg, sql, *args, **kwargs)
+
+        monkeypatch.setenv("MEMORY_SEARCH_ROWID_JOIN", "1")
+        with patch.object(retrieve, "_exec_fts_with_and_fallback", side_effect=_spy):
+            res_on = retrieve._fts_search(
+                conn, "quartz", limit=10, has_fitness=True, tenant_id="tenant_a", include_global=True
+            )
+        assert any("m.rowid = fts.rowid" in s for s in captured_sql)
+        assert {r[0] for r in res_on} == {"m-a", "m-def"}
+
+        monkeypatch.setenv("MEMORY_SEARCH_ROWID_JOIN", "0")
+        res_off = retrieve._fts_search(
+            conn, "quartz", limit=10, has_fitness=True, tenant_id="tenant_a", include_global=True
+        )
+        assert {r[0] for r in res_off} == {r[0] for r in res_on}
+    finally:
+        set_include_global(False)
+        retrieve.clear_fts_mode_cache()
         conn.close()
 
 
@@ -404,18 +513,26 @@ def test_enrichment_centrality_filter_immutable_cache_and_pool_skip(tmp_path: Pa
 
     try:
         set_include_global(True)
-        # Only positive betweenness rows (1 and 4) are loaded; 0.0 and NULL excluded
+        # P1 #3: All non-NULL betweenness rows (incl. peripheral 0.0) are loaded; NULL excluded
         cent_ro, max_val = enrichment._load_centrality_map_ro_with_max(db_path, tenant_id="default")
         assert isinstance(cent_ro, MappingProxyType)
-        assert dict(cent_ro) == {1: 0.75, 4: 0.25}
+        assert dict(cent_ro) == {1: 0.75, 2: 0.0, 4: 0.25}
         assert max_val == 0.75
+
+        # Numeric parity check for _centrality_factor with mixed positive (0.75) + peripheral (0.0)
+        item_mixed = {"id": "n1", "metadata": {"entities": [1, 2]}}
+        with patch("infra._lazy_imports.get_config") as mock_cfg:
+            mock_cfg.return_value.graph_centrality_boost = "1"
+            factor = enrichment._centrality_factor(item_mixed, cent_ro, _max_centrality=max_val)
+        expected = 1.0 + (0.375 / 0.75) * (enrichment._CENTRALITY_BOOST_FACTOR - 1.0)
+        assert math.isclose(factor, expected, rel_tol=0.0, abs_tol=1e-12)
 
         concept_ro, concept_sig = enrichment._load_concept_map_ro_with_sig(db_path, tenant_id="default")
         assert isinstance(concept_ro, MappingProxyType)
         assert isinstance(concept_ro["concepts/c1"], frozenset)
         assert concept_sig == enrichment._compute_concept_map_sig(concept_ro)
 
-        # Warm hit with explicit tenant_id skips connection_pool.get completely
+        # Warm hit with explicit tenant_id and NO active pooled conn skips connection_pool.get
         with patch.object(connection_pool, "get", side_effect=AssertionError("pool must not be hit")):
             cent_ro2, max_val2 = enrichment._load_centrality_map_ro_with_max(db_path, tenant_id="default")
             concept_ro2, concept_sig2 = enrichment._load_concept_map_ro_with_sig(db_path, tenant_id="default")
@@ -431,6 +548,47 @@ def test_enrichment_centrality_filter_immutable_cache_and_pool_skip(tmp_path: Pa
         pub_cent = enrichment._load_centrality_map(db_path, tenant_id="default")
         pub_cent[1] = 999.0
         assert cent_ro[1] == 0.75
+
+        # P1 #4(d): Open transaction on active pooled conn MUST bypass pool-skip fast path
+        # and immediately see uncommitted inserts to memories and kg_entities.
+        tx_conn = connection_pool.get(str(db_path), timeout=5.0, tenant_id="default")
+        try:
+            tx_conn.execute("BEGIN")
+            tx_conn.execute(
+                "INSERT INTO memories (id, content, source_file, category, tags, created_at, updated_at, observed_at, metadata, deleted_at, tenant_id) "
+                "VALUES ('concepts/uncommitted', 'tmp', 'concepts/u.md', 'concepts', '[]', datetime('now'), datetime('now'), datetime('now'), ?, NULL, 'default')",
+                (json.dumps({"entities": [9]}),),
+            )
+            tx_conn.execute(
+                "INSERT INTO kg_entities (id, name, entity_type, betweenness, tenant_id) "
+                "VALUES (9, 'ent_nine', 'concept', 2.0, 'default')"
+            )
+            cent_tx, max_tx = enrichment._load_centrality_map_ro_with_max(db_path, tenant_id="default")
+            concept_tx, _ = enrichment._load_concept_map_ro_with_sig(db_path, tenant_id="default")
+            assert cent_tx[9] == 2.0
+            assert max_tx == 2.0
+            assert "concepts/uncommitted" in concept_tx
+            tx_conn.rollback()
+        finally:
+            connection_pool.put(tx_conn)
+
+        # P2 #7: _enrichment_maps_local memo caches _concept_sig and _max_centrality too
+        enrichment._enrichment_maps_local.active = True
+        enrichment._enrichment_maps_local.entry = None
+        try:
+            sample_items = [
+                {"id": "n1", "source_file": "a.md", "created": "2026-01-01", "metadata": {"entities": [1, 2]}}
+            ]
+            enrichment._apply_post_rank_metadata(sample_items, "concept one", db_path, tenant_id="default")
+            with (
+                patch.object(enrichment, "_compute_concept_map_sig", side_effect=AssertionError("must reuse sig")),
+                patch.object(enrichment, "_load_concept_map_ro_with_sig", side_effect=AssertionError("must reuse memo")),
+            ):
+                enrichment._apply_post_rank_metadata(sample_items, "concept one", db_path, tenant_id="default")
+            assert len(enrichment._enrichment_maps_local.entry[1]) == 5
+        finally:
+            enrichment._enrichment_maps_local.active = False
+            enrichment._enrichment_maps_local.entry = None
 
         # External write invalidates immediately
         w = sqlite3.connect(str(db_path))
@@ -450,19 +608,74 @@ def test_enrichment_centrality_filter_immutable_cache_and_pool_skip(tmp_path: Pa
 
 
 def test_telemetry_resolve_path_and_inode_memo_and_single_call_enqueue(tmp_path: Path) -> None:
+    import os
+
     telemetry.clear_path_inode_cache()
     db_path = tmp_path / "tel.db"
     db_path.write_bytes(b"")
 
-    with patch.object(telemetry.os, "stat", wraps=telemetry.os.stat) as mock_stat:
+    # realpath is cached across repeated calls, but os.stat runs fresh for inode safety
+    with patch.object(telemetry.Path, "resolve", wraps=telemetry.Path(db_path).resolve) as mock_res_path:
         r1 = telemetry._resolve_path_and_inode(db_path)
-        calls_first = mock_stat.call_count
-        for _ in range(49):
-            r_next = telemetry._resolve_path_and_inode(db_path)
-            assert r_next == r1
-        # Zero additional stat syscalls across all 49 warm calls
-        assert mock_stat.call_count == calls_first
-        assert calls_first <= 2
+        for _ in range(10):
+            assert telemetry._resolve_path_and_inode(db_path) == r1
+        assert mock_res_path.call_count <= 1
+
+    # P1 #5(e): DB replacement (unlink + rename) immediately stamps the NEW inode
+    # so flush_telemetry_buffer persists events into the replacement DB.
+    conn1 = sqlite3.connect(str(db_path))
+    conn1.execute(
+        "CREATE TABLE memory_ctr_feedback (query_id TEXT, id TEXT, returned_at REAL, source TEXT, ranking_params TEXT, PRIMARY KEY(query_id, id))"
+    )
+    conn1.execute(
+        "CREATE TABLE memory_search_interaction (query_id TEXT, memory_id TEXT, action TEXT, tenant_id TEXT, rank INTEGER, query_type TEXT, ts REAL DEFAULT 0, PRIMARY KEY(query_id, memory_id, action))"
+    )
+    conn1.execute(
+        "CREATE TABLE search_phase_stats (query_id TEXT, phase_name TEXT, latency_ms REAL, created_at REAL)"
+    )
+    conn1.commit()
+    conn1.close()
+    old_resolved, old_ino = telemetry._resolve_path_and_inode(db_path)
+
+    replacement = tmp_path / "tel_new.db"
+    conn2 = sqlite3.connect(str(replacement))
+    conn2.execute(
+        "CREATE TABLE memory_ctr_feedback (query_id TEXT, id TEXT, returned_at REAL, source TEXT, ranking_params TEXT, PRIMARY KEY(query_id, id))"
+    )
+    conn2.execute(
+        "CREATE TABLE memory_search_interaction (query_id TEXT, memory_id TEXT, action TEXT, tenant_id TEXT, rank INTEGER, query_type TEXT, ts REAL DEFAULT 0, PRIMARY KEY(query_id, memory_id, action))"
+    )
+    conn2.execute(
+        "CREATE TABLE search_phase_stats (query_id TEXT, phase_name TEXT, latency_ms REAL, created_at REAL)"
+    )
+    conn2.commit()
+    conn2.close()
+    os.unlink(db_path)
+    os.rename(replacement, db_path)
+
+    new_resolved, new_ino = telemetry._resolve_path_and_inode(db_path)
+    assert new_resolved == old_resolved
+    assert new_ino is not None and new_ino != old_ino
+
+    telemetry.flush_telemetry_buffer(db_path)
+    telemetry._record_search_telemetry(
+        db=None,
+        query_id="q-after-replace",
+        result_items=[{"id": "m-new"}],
+        ctr_weights=None,
+        db_path=db_path,
+        tenant_id="default",
+    )
+    flushed = telemetry.flush_telemetry_buffer(db_path)
+    assert flushed >= 2
+    verify_conn = sqlite3.connect(str(db_path))
+    try:
+        rows = verify_conn.execute(
+            "SELECT query_id, id FROM memory_ctr_feedback WHERE query_id = 'q-after-replace'"
+        ).fetchall()
+        assert rows == [("q-after-replace", "m-new")]
+    finally:
+        verify_conn.close()
 
     # _record_search_telemetry resolves once across many result items
     telemetry.clear_path_inode_cache()
@@ -481,3 +694,29 @@ def test_telemetry_resolve_path_and_inode_memo_and_single_call_enqueue(tmp_path:
             )
         assert mock_res.call_count == 1
         assert mock_enq.call_count == 45
+
+
+def test_kg_boost_long_query_caps_query_tokens_and_bytes_tags() -> None:
+    # P2 #6: 25-word query must not starve top-ranked result ID slugs/proper nouns
+    long_query = " ".join(f"queryword{i}" for i in range(25))
+    cands = [
+        ("lessons/alpha-gateway", "CustomBridgeService handles routing requests"),
+        ("lessons/beta-router", "SpecialProxyCluster forwards inbound payloads across replicas"),
+    ]
+    _seen, toks = kg_traversal._extract_kg_boost_tokens(cands, long_query)
+    assert len(toks) == kg_traversal._KG_BOOST_TOKEN_BUDGET
+    assert toks[: kg_traversal._KG_BOOST_QUERY_CAP] == [
+        f"queryword{i}" for i in range(kg_traversal._KG_BOOST_QUERY_CAP)
+    ]
+    assert "alpha-gateway" in toks
+    assert "custombridgeservice" in toks
+
+    # NIT #9: bytes and bytearray JSON tags decode identically to str
+    scoring.clear_scoring_caches()
+    assert scoring._parse_tag_tokens(b"[]") == frozenset()
+    assert scoring._parse_tag_tokens(b'["Redis", "Cache-Layer"]') == frozenset(
+        {"redis", "cache-layer"}
+    )
+    assert scoring._parse_tag_tokens(bytearray(b'["SQLite", "WAL"]')) == frozenset(
+        {"sqlite", "wal"}
+    )

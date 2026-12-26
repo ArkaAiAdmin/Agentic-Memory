@@ -546,6 +546,7 @@ def _text_multi_hop_traversal(
 
 
 _KG_BOOST_TOKEN_BUDGET = 20
+_KG_BOOST_QUERY_CAP = 8
 _SLUG_WORD_RE = re.compile(r"\b[a-z0-9]+\b")
 _PROPER_NOUN_RE = re.compile(r"\b[A-Z][a-z]+(?:\s+[A-Z][a-z]+)*\b")
 _LOWER_WORD_RE = re.compile(r"[a-z0-9]{4,}")
@@ -555,7 +556,8 @@ def _extract_kg_boost_tokens(results: list, query: str = "") -> tuple[set[str], 
     """Collect all seen result IDs and up to ``_KG_BOOST_TOKEN_BUDGET`` deterministic tokens.
 
     Priority order:
-      1. Query tokens (lowercased >=4 chars, non-stopword)
+      1. Query tokens (lowercased >=4 chars, non-stopword, capped at ``_KG_BOOST_QUERY_CAP``
+         so long queries cannot starve out top-ranked result slugs/content)
       2. Top-ranked result ID slugs and slug words (>2 chars)
       3. Top-ranked result content proper nouns and lowercase tokens (>3 chars)
 
@@ -577,9 +579,12 @@ def _extract_kg_boost_tokens(results: list, query: str = "") -> tuple[set[str], 
     if query:
         for m in _LOWER_WORD_RE.finditer(query.lower()):
             w = m.group(0)
-            if w not in _STOP_WORDS and _add(w):
-                budget_full = True
-                break
+            if w not in _STOP_WORDS:
+                if _add(w):
+                    budget_full = True
+                    break
+                if len(token_sample) >= _KG_BOOST_QUERY_CAP:
+                    break
 
     for r in results:
         if isinstance(r, dict):

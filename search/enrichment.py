@@ -47,43 +47,24 @@ def clear_enrichment_caches() -> None:
         _enrich_map_cache.clear()
 
 
-def _fast_disk_sig(
-    db_path: Any,
-) -> tuple[str, tuple[int, int, int, bytes, int, int, bytes]] | None:
-    """Compute (resolved_db, disk_sig) without checking out a pooled connection."""
-    target = str(db_path) if db_path else ""
-    if not target or target == ":memory:":
-        return None
-    try:
-        from infra.db_cache_guard import _read_file_header
+def _thread_has_active_pool_conn(pool: Any, db_path: Any, resolved_db: str) -> bool:
+    """Return True if the current thread holds an active pooled connection for *db_path*.
 
-        resolved = os.path.realpath(target)
-        st = os.stat(resolved)
-        db_change_counter = _read_file_header(resolved, 24, 4)
-        wal_path = f"{resolved}-wal"
-        try:
-            wst = os.stat(wal_path)
-            wal_mtime_ns = wst.st_mtime_ns
-            wal_size = wst.st_size
-            wal_salt = _read_file_header(wal_path, 16, 8) if wal_size >= 24 else b""
-        except OSError:
-            wal_mtime_ns = 0
-            wal_size = 0
-            wal_salt = b""
-        return (
-            resolved,
-            (
-                st.st_ino,
-                st.st_mtime_ns,
-                st.st_size,
-                db_change_counter,
-                wal_mtime_ns,
-                wal_size,
-                wal_salt,
-            ),
-        )
-    except (OSError, TypeError, ValueError):
-        return None
+    Fails closed (returns True) if the pool lacks ``_active_by_path_thread``
+    tracking so open transactions and ``ProxyConnection`` handles always route
+    through ``connection_pool.get`` + ``db_cache_guard_signature``.
+    """
+    active_map = getattr(pool, "_active_by_path_thread", None)
+    if not isinstance(active_map, dict):
+        return True
+    tid = threading.current_thread().ident or 0
+    raw = str(db_path)
+    candidates = {resolved_db, os.path.abspath(raw), raw}
+    lock = getattr(pool, "_lock", None)
+    if lock is not None:
+        with lock:
+            return any(bool(active_map.get((p, tid))) for p in candidates)
+    return any(bool(active_map.get((p, tid))) for p in candidates)
 
 # -- Imported from search.scoring to avoid duplication --------------------
 from search.scoring import _CONCEPT_BOOST, _CENTRALITY_BOOST_FACTOR
@@ -123,8 +104,9 @@ def _apply_post_rank_metadata(
     _max_centrality: Optional[float] = None
     try:
         if _cached_maps is not None and _cached_maps[0] == _maps_key:
-            concept_map, centrality_map, temporal_priors = _cached_maps[1]
-            _concept_sig = _compute_concept_map_sig(concept_map) if concept_map else ""
+            concept_map, _concept_sig, centrality_map, _max_centrality, temporal_priors = (
+                _cached_maps[1]
+            )
         else:
             if _load_concept_map is _ORIG_LOAD_CONCEPT_MAP:
                 concept_map, _concept_sig = _load_concept_map_ro_with_sig(
@@ -139,11 +121,12 @@ def _apply_post_rank_metadata(
                 )
             else:
                 centrality_map = _load_centrality_map(db_path, tenant_id=tenant_id)
+                _max_centrality = max(centrality_map.values()) if centrality_map else 0.0
             temporal_priors = _load_temporal_priors(db_path, tenant_id=tenant_id)
             if _memo_active:
                 _enrichment_maps_local.entry = (
                     _maps_key,
-                    (concept_map, centrality_map, temporal_priors),
+                    (concept_map, _concept_sig, centrality_map, _max_centrality, temporal_priors),
                 )
         jaccard_map = _load_jaccard_map(items, query)
     except Exception as exc:  # pragma: no cover - best-effort envelope
@@ -273,23 +256,28 @@ def _load_concept_map_ro_with_sig(
     """
     from infra._lazy_imports import connection_pool
     from infra.db import get_include_global
-    from infra.db_cache_guard import db_cache_guard_signature, resolve_effective_tenant
+    from infra.db_cache_guard import (
+        db_cache_guard_signature,
+        disk_change_signature,
+        resolve_effective_tenant,
+    )
 
     inc_global = bool(get_include_global())
     if tenant_id is not None and str(tenant_id).strip():
-        fast = _fast_disk_sig(db_path)
+        fast = disk_change_signature(db_path)
         if fast is not None:
             resolved_db, disk_sig = fast
-            fast_key = ("concepts", resolved_db, disk_sig[0], str(tenant_id).strip(), inc_global)
-            now = time.monotonic()
-            with _enrich_map_cache_lock:
-                entry = _enrich_map_cache.get(fast_key)
-                if entry is not None:
-                    if (now - entry[0]) > _ENRICH_MAP_TTL_S:
-                        _enrich_map_cache.pop(fast_key, None)
-                    elif entry[1] == disk_sig:
-                        _enrich_map_cache.move_to_end(fast_key)
-                        return entry[2], entry[3]
+            if not _thread_has_active_pool_conn(connection_pool, db_path, resolved_db):
+                fast_key = ("concepts", resolved_db, disk_sig[0], str(tenant_id).strip(), inc_global)
+                now = time.monotonic()
+                with _enrich_map_cache_lock:
+                    entry = _enrich_map_cache.get(fast_key)
+                    if entry is not None:
+                        if (now - entry[0]) > _ENRICH_MAP_TTL_S:
+                            _enrich_map_cache.pop(fast_key, None)
+                        elif entry[1] == disk_sig:
+                            _enrich_map_cache.move_to_end(fast_key)
+                            return entry[2], entry[3]
 
     db = connection_pool.get(str(db_path), timeout=5.0, tenant_id=tenant_id)
     guard_before = None
@@ -368,23 +356,34 @@ def _load_centrality_map_ro_with_max(
     """
     from infra._lazy_imports import connection_pool
     from infra.db import get_include_global
-    from infra.db_cache_guard import db_cache_guard_signature, resolve_effective_tenant
+    from infra.db_cache_guard import (
+        db_cache_guard_signature,
+        disk_change_signature,
+        resolve_effective_tenant,
+    )
 
     inc_global = bool(get_include_global())
     if tenant_id is not None and str(tenant_id).strip():
-        fast = _fast_disk_sig(db_path)
+        fast = disk_change_signature(db_path)
         if fast is not None:
             resolved_db, disk_sig = fast
-            fast_key = ("centrality", resolved_db, disk_sig[0], str(tenant_id).strip(), inc_global)
-            now = time.monotonic()
-            with _enrich_map_cache_lock:
-                entry = _enrich_map_cache.get(fast_key)
-                if entry is not None:
-                    if (now - entry[0]) > _ENRICH_MAP_TTL_S:
-                        _enrich_map_cache.pop(fast_key, None)
-                    elif entry[1] == disk_sig:
-                        _enrich_map_cache.move_to_end(fast_key)
-                        return entry[2], entry[3]
+            if not _thread_has_active_pool_conn(connection_pool, db_path, resolved_db):
+                fast_key = (
+                    "centrality",
+                    resolved_db,
+                    disk_sig[0],
+                    str(tenant_id).strip(),
+                    inc_global,
+                )
+                now = time.monotonic()
+                with _enrich_map_cache_lock:
+                    entry = _enrich_map_cache.get(fast_key)
+                    if entry is not None:
+                        if (now - entry[0]) > _ENRICH_MAP_TTL_S:
+                            _enrich_map_cache.pop(fast_key, None)
+                        elif entry[1] == disk_sig:
+                            _enrich_map_cache.move_to_end(fast_key)
+                            return entry[2], entry[3]
 
     db = connection_pool.get(str(db_path), timeout=5.0, tenant_id=tenant_id)
     guard_before = None
@@ -406,7 +405,7 @@ def _load_centrality_map_ro_with_max(
                         _enrich_map_cache.move_to_end(cache_key)
                         return entry[2], entry[3]
         rows = db.execute(
-            "SELECT id, betweenness FROM kg_entities WHERE betweenness > 0"
+            "SELECT id, betweenness FROM kg_entities WHERE betweenness IS NOT NULL"
         ).fetchall()
         guard_after = db_cache_guard_signature(db, db_path) if guard_before is not None else None
     finally:

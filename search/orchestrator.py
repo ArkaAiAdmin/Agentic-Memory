@@ -395,11 +395,17 @@ def _rerank_results(
     scored = []
     # BM25 normalization: rescale raw FTS5 ranks to [0, 1] before sigmoid
     # so BM25 contributes meaningful discrimination regardless of IDF magnitude.
-    from search.scoring import _resolve_temporal_decay_config, _RERANK_TOKEN_RE
+    from search.scoring import (
+        _extract_relative_time_offset_days,
+        _resolve_temporal_decay_config,
+        _RERANK_TOKEN_RE,
+    )
     _td_cfg = _resolve_temporal_decay_config()
     _pre_query_tokens = {
         t.lower() for t in _RERANK_TOKEN_RE.findall(query) if len(t) >= 3
     }
+    _pre_rel_offset = _extract_relative_time_offset_days(query)
+    _now_ts = as_of if as_of is not None else time.time()
     _rank_normalized = _normalize_bm25_ranks(results)
     for r in _rank_normalized:
         (
@@ -434,7 +440,10 @@ def _rerank_results(
                 last_accessed=last_accessed,
                 forget_score=forget_score,
                 td_config=_td_cfg,
-            )
+            ),
+            relative_offset_days=_pre_rel_offset,
+            now_ts=_now_ts,
+            query_tokens=_pre_query_tokens,
         )
         # Session-cluster boost — applied to final_score after
         # BM25 normalization so it actually influences ranking (the old
