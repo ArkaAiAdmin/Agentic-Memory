@@ -21,7 +21,7 @@ import threading
 import time
 from collections import Counter
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 from infra.memory_common import safe_close_db, connection_pool
 
@@ -433,54 +433,49 @@ def get_last_access_query(
     return result.get(note_id)
 
 
-def get_last_access_queries_batch(
+def _get_last_access_queries_batch_with_status(
     note_ids: list[str],
     db_path: str | None = None,
-) -> dict[str, Optional[str]]:
-    """Batch version of ``get_last_access_query``.
+    *,
+    conn: Any = None,
+) -> tuple[dict[str, Optional[str]], bool]:
+    """Return ``(result, cacheable)`` for ``memory_audit_log`` last-access lookups.
 
-    P1-10 fix (2026-06-24): replaces the N+1 pattern in
-    ``search/scoring.py::_apply_neural_forget_curve`` which called
-    ``_galq(note_id)`` once per result row.  Now we do a single
-    query against ``memory_audit_log`` that joins on the most recent
-    ``memory_search`` per note_id via a window function, returning
-    all results in one round trip.
-
-    Args:
-        note_ids: List of note ids to look up.  Empty list returns {}.
-        db_path: Optional explicit path to the database.
-
-    Returns:
-        ``{note_id: query_string_or_None}`` dict.  Note ids that have
-        no matching audit entry map to ``None``.
+    ``cacheable`` is ``True`` only when the query succeeded cleanly or
+    ``memory_audit_log`` genuinely does not exist yet (``no such table``).
+    Pool checkout failures, lock/busy errors, and unexpected SQLite errors
+    return ``cacheable=False`` so callers never negative-cache transient faults.
     """
     if not note_ids:
-        return {}
-
-    try:
-        from infra._lazy_imports import get_memory_paths
-
-        _, local_mem, _ = get_memory_paths()
-        actual_db = db_path or str(local_mem / "memory.db")
-        if not actual_db:
-            return {nid: None for nid in note_ids}
-    except ImportError:
-        return {nid: None for nid in note_ids}
+        return {}, True
 
     result: dict[str, Optional[str]] = {nid: None for nid in note_ids}
+    owns_conn = False
+    if conn is None:
+        try:
+            from infra._lazy_imports import get_memory_paths
 
-    try:
-        conn = connection_pool.get(actual_db)
-    except Exception as e:
-        logger.warning("get_last_access_queries_batch failed: %s", e)
-        return result
+            _, local_mem, _ = get_memory_paths()
+            actual_db = db_path or str(local_mem / "memory.db")
+            if not actual_db:
+                return result, False
+        except ImportError:
+            return result, False
 
+        try:
+            conn = connection_pool.get(actual_db)
+        except Exception as e:
+            logger.warning("get_last_access_queries_batch failed: %s", e)
+            return result, False
+        owns_conn = True
+
+    cacheable = True
     try:
         # Use a single query that picks the most recent memory_search
         # per top1_id in the given set.  Window functions (ROW_NUMBER
         # OVER) are supported in SQLite 3.25+; if the table doesn't
-        # exist or the query fails, we fall back to per-note queries
-        # (better than nothing).
+        # exist, treat missing table as cacheable while marking transient
+        # errors (locked/busy/I/O) non-cacheable.
         placeholders = ",".join("?" * len(note_ids))
         try:
             rows = conn.execute(
@@ -509,15 +504,48 @@ def get_last_access_queries_batch(
                     q = args.get("query")
                     if isinstance(q, str):
                         result[top1_id] = q
-        except sqlite3.OperationalError:
-            # Table doesn't exist yet — leave all results as None
-            pass
+        except sqlite3.OperationalError as e:
+            if "no such table" not in str(e).lower():
+                cacheable = False
+                logger.warning("get_last_access_queries_batch failed: %s", e)
     except Exception as e:
+        cacheable = False
         logger.warning("get_last_access_queries_batch failed: %s", e)
     finally:
-        safe_close_db(conn)
+        if owns_conn:
+            safe_close_db(conn)
 
+    return result, cacheable
+
+
+def get_last_access_queries_batch(
+    note_ids: list[str],
+    db_path: str | None = None,
+) -> dict[str, Optional[str]]:
+    """Batch version of ``get_last_access_query``.
+
+    P1-10 fix (2026-06-24): replaces the N+1 pattern in
+    ``search/scoring.py::_apply_neural_forget_curve`` which called
+    ``_galq(note_id)`` once per result row.  Now we do a single
+    query against ``memory_audit_log`` that joins on the most recent
+    ``memory_search`` per note_id via a window function, returning
+    all results in one round trip.
+
+    Args:
+        note_ids: List of note ids to look up.  Empty list returns {}.
+        db_path: Optional explicit path to the database.
+
+    Returns:
+        ``{note_id: query_string_or_None}`` dict.  Note ids that have
+        no matching audit entry map to ``None``.
+    """
+    result, _cacheable = _get_last_access_queries_batch_with_status(
+        note_ids, db_path=db_path
+    )
     return result
+
+
+_ORIG_GET_LAST_ACCESS_QUERIES_BATCH = get_last_access_queries_batch
 
 
 from infra.memory_common import make_lazy_getattr

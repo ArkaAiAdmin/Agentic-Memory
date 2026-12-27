@@ -1153,26 +1153,44 @@ from memory_integrity_repair import (
 # ---------------------------------------------------------------------------
 
 
-def _scan_existing_rel_paths(memory_root: Path) -> tuple[bool, set[str]]:
+def _scan_existing_rel_paths(
+    memory_root: Path,
+    *,
+    include_broken_symlinks: bool = False,
+    max_depth: int | None = None,
+) -> tuple[bool, set[str]]:
     """Collect existing relative POSIX paths under ``memory_root`` via ``os.scandir``.
 
     Returns ``(scan_ok, existing)``:
     - ``scan_ok`` is False when ``memory_root`` cannot be traversed/listed (or an
-      entry cannot be inspected), telling the caller to fall back to ``Path.exists()``.
+      entry cannot be inspected), telling the caller to fall back to ``Path.exists()``
+      or ``Path.rglob()``.
     - ``existing`` holds exact-case relative POSIX paths for every entry in
-      searchable directories and valid (non-broken) symlinks encountered directly.
-      Callers treat ``existing`` strictly as a positive fast-path and verify any
-      miss with ``Path.exists()`` to preserve full OS semantics (case/Unicode
-      normalization, symlinked directories, ``..``/``.``/trailing slashes, etc.).
+      searchable directories and symlinks encountered directly.  When
+      ``include_broken_symlinks`` is False (default), broken symlinks are omitted
+      so ``find_orphan_files`` treats them as missing; when True, broken symlinks
+      are included to match ``Path.rglob("*.md")`` parity for
+      ``find_forward_orphan_files``.
+    - ``max_depth`` bounds directory descent (``None`` for unlimited). Depth 1
+      collects direct children of ``memory_root``; depth 2 also descends into
+      immediate subdirectories (matching ``category/*.md``) without walking
+      deeper trees like ``.git/`` or ``backups/``.
+      Callers of ``find_orphan_files`` treat ``existing`` strictly as a positive
+      fast-path and verify any miss with ``Path.exists()`` to preserve full OS
+      semantics (case/Unicode normalization, symlinked directories,
+      ``..``/``.``/trailing slashes, etc.).
     """
     existing: set[str] = set()
     root_str = os.fspath(memory_root)
     if not os.access(root_str, os.X_OK):
         return False, set()
-    stack: list[tuple[str, str]] = [(root_str, "")]
+    if max_depth is not None and max_depth <= 0:
+        return True, existing
+    stack: list[tuple[str, str, int]] = [(root_str, "", 0)]
 
     while stack:
-        cur_dir, prefix = stack.pop()
+        cur_dir, prefix, depth = stack.pop()
+        can_descend = max_depth is None or depth + 1 < max_depth
         try:
             with os.scandir(cur_dir) as it:
                 for entry in it:
@@ -1182,16 +1200,18 @@ def _scan_existing_rel_paths(memory_root: Path) -> tuple[bool, set[str]]:
                     except OSError:
                         return False, set()
                     if is_link:
-                        if os.path.exists(entry.path):
+                        if include_broken_symlinks or os.path.exists(entry.path):
                             existing.add(rel)
                         continue
                     existing.add(rel)
+                    if not can_descend:
+                        continue
                     try:
                         is_dir = entry.is_dir(follow_symlinks=False)
                     except OSError:
                         continue
                     if is_dir and os.access(entry.path, os.X_OK):
-                        stack.append((entry.path, f"{rel}/"))
+                        stack.append((entry.path, f"{rel}/", depth + 1))
         except OSError:
             if not prefix:
                 return False, set()
@@ -1319,6 +1339,28 @@ def find_forward_orphan_files(
     except sqlite3.DatabaseError:
         return findings
     live_ids = {r[0] for r in rows}
+
+    scan_ok, existing = _scan_existing_rel_paths(
+        memory_root, include_broken_symlinks=True, max_depth=2
+    )
+    if scan_ok:
+        for rel in existing:
+            # Only consider entries that look like category/title_slug.md.
+            if not rel.endswith(".md"):
+                continue
+            slash = rel.find("/")
+            if slash == -1 or rel.find("/", slash + 1) != -1:
+                continue
+            name = rel[slash + 1 :]
+            # Skip the human index and conflict sidecar files.
+            if name == "MEMORY.md" or ".conflict" in name:
+                continue
+            stem = name if name == ".md" else name[:-3]
+            note_id = f"{rel[:slash]}/{stem}"
+            if note_id not in live_ids:
+                findings.append({"note_id": note_id, "md_path": str(memory_root / rel)})
+        return findings
+
     if not memory_root.exists():
         return findings
     for md_path in memory_root.rglob("*.md"):
