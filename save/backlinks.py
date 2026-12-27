@@ -471,11 +471,21 @@ def _auto_backlink_multi_part(
         ).fetchall()
 
     def _read_content(db, pid):
-        row = db.execute("SELECT content FROM tenant_memories WHERE id = ?", (pid,)).fetchone()
-        return row[0] if row else None
+        row = db.execute(
+            "SELECT content, tenant_id FROM tenant_memories WHERE id = ?", (pid,)
+        ).fetchone()
+        return (row[0], row[1]) if row else (None, None)
 
-    def _write_content(db, pid, nc):
-        db.execute("UPDATE tenant_memories SET content = ? WHERE id = ?", (nc, pid))
+    def _write_content(db, pid, nc, row_tenant):
+        if not isinstance(row_tenant, str) or not row_tenant.strip():
+            return False
+        # Direct tenant-scoped PK seek avoids tenant_memories INSTEAD OF UPDATE scan
+        cur = db.execute(
+            "UPDATE memories SET content = ? WHERE id = ? AND tenant_id = ?",
+            (nc, pid, row_tenant),
+        )
+        rc = cur.rowcount
+        return isinstance(rc, int) and not isinstance(rc, bool) and rc > 0
 
     if conn is not None:
         parts = _query(conn)
@@ -502,13 +512,14 @@ def _auto_backlink_multi_part(
     if conn is not None:
         pending_writes: list[tuple[str, str]] = []
         for _, pid, _ in siblings:
-            content = _read_content(conn, pid)
+            content, row_tenant = _read_content(conn, pid)
             if content is None:
                 continue
             stripped = _backlink_re.sub("", content)
             new_content = prefix + stripped
-            if new_content != content:
-                _write_content(conn, pid, new_content)
+            if new_content != content and _write_content(
+                conn, pid, new_content, row_tenant
+            ):
                 pending_writes.append((pid, new_content))
         # Note: caller-provided conn means the caller owns the transaction
         # boundary. We do NOT commit here — the caller is responsible for
@@ -517,13 +528,14 @@ def _auto_backlink_multi_part(
     else:
         with open_db(db_path) as db:
             for _, pid, _ in siblings:
-                content = _read_content(db, pid)
+                content, row_tenant = _read_content(db, pid)
                 if content is None:
                     continue
                 stripped = _backlink_re.sub("", content)
                 new_content = prefix + stripped
-                if new_content != content:
-                    _write_content(db, pid, new_content)
+                if new_content != content and _write_content(
+                    db, pid, new_content, row_tenant
+                ):
                     _md_path = db_path.parent / f"{pid}.md"
                     if _md_path.exists():
                         atomic_write(_md_path, new_content, encoding="utf-8")

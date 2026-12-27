@@ -107,7 +107,9 @@ def build_ui_state_inventory(db, tenant_id: str | None = None) -> int:
     from save.cleanup import delete_memories_by_id_prefix
     from save.pipeline import insert_synthesized_memories
 
-    delete_memories_by_id_prefix(db, "uistate_%", tenant_id=effective_tenant)
+    delete_memories_by_id_prefix(
+        db, "uistate\\_%", tenant_id=effective_tenant, escape="\\"
+    )
     insert_synthesized_memories(db, docs)
     db.commit()
     logger.info(
