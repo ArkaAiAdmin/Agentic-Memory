@@ -40,103 +40,6 @@ from save_pipeline import (
 )
 
 
-def _make_db(path: Path) -> AnyConnection:
-    db = sqlite3.connect(str(path))
-    db.execute("PRAGMA journal_mode=WAL;")
-    db.execute("PRAGMA foreign_keys=ON;")
-    db.execute("PRAGMA busy_timeout = 5000;")
-    return db
-
-
-def _init_schema(db: AnyConnection) -> None:
-    db.execute("""
-        CREATE TABLE IF NOT EXISTS memories (
-            id            TEXT PRIMARY KEY,
-            content       TEXT NOT NULL,
-            source_file   TEXT NOT NULL,
-            tags          TEXT DEFAULT '[]',
-            created_at    TEXT NOT NULL,
-            updated_at    TEXT NOT NULL,
-            observed_at   TEXT NOT NULL,
-            pinned        INTEGER DEFAULT 0,
-            importance    INTEGER DEFAULT 3,
-            decay         TEXT DEFAULT 'none',
-            score         REAL DEFAULT 1.0,
-            supersedes    TEXT,
-            repo_id       TEXT,
-            access_count  INTEGER DEFAULT 1,
-            success_score REAL DEFAULT 0.0,
-            fitness_score REAL DEFAULT 1.0,
-            conflict_policy TEXT DEFAULT 'supersede',
-            version_vector TEXT DEFAULT '{}',
-            logical_clock INTEGER DEFAULT 0,
-            consolidation_state TEXT DEFAULT 'working',
-            valid_from    TEXT,
-            valid_to      TEXT,
-            superseded_by TEXT,
-            last_accessed TEXT,
-            deleted_at    TEXT,
-            deleted_by    TEXT,
-            context_prefix TEXT,
-            category      TEXT,
-            tier          TEXT,
-            psi           REAL,
-            next_review   TEXT,
-            adaptive_halflife_days REAL,
-            embedding_revision TEXT,
-            metadata      TEXT DEFAULT '{}',
-            tenant_id     TEXT DEFAULT 'default'
-        )
-    """)
-    db.execute("""
-        CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
-            content, tags, tokenize='porter unicode61'
-        )
-    """)
-    db.execute("""
-        CREATE TRIGGER IF NOT EXISTS memories_ai AFTER INSERT ON memories
-        WHEN new.deleted_at IS NULL
-        BEGIN
-            INSERT INTO memories_fts(rowid, content, tags)
-            VALUES (new.rowid, new.content, new.tags);
-        END
-    """)
-    db.execute("""
-        CREATE TRIGGER IF NOT EXISTS memories_ad AFTER DELETE ON memories BEGIN
-            DELETE FROM memories_fts WHERE rowid = old.rowid;
-        END
-    """)
-    db.execute("""
-        CREATE TRIGGER IF NOT EXISTS memories_au AFTER UPDATE ON memories BEGIN
-            DELETE FROM memories_fts WHERE rowid = old.rowid;
-            INSERT INTO memories_fts(rowid, content, tags)
-            VALUES (new.rowid, new.content, new.tags);
-        END
-    """)
-    db.execute("""
-        CREATE TABLE IF NOT EXISTS backlinks (
-            source_id TEXT,
-            target_id TEXT,
-            PRIMARY KEY (source_id, target_id)
-        )
-    """)
-    db.execute("""
-        CREATE TABLE IF NOT EXISTS file_mtimes (
-            path TEXT PRIMARY KEY,
-            mtime REAL,
-            content_hash TEXT
-        )
-    """)
-    from infra.memory_common import run_db_migrations, _migrate_kg_tables
-    from fact import ensure_facts_schema
-    from adaptive_retention import ensure_adaptive_schema
-
-    run_db_migrations(db)
-    _migrate_kg_tables(db)
-    ensure_facts_schema(db)
-    ensure_adaptive_schema(db)
-
-
 def _count(db: AnyConnection, table: str, where: str = "1=1", params=()) -> int:
     row = db.execute(
         f"SELECT COUNT(*) FROM [{table}] WHERE {where}", params
@@ -857,12 +760,6 @@ class TestSaveSubsystemChunks(SavePipelineFixture, unittest.TestCase):
 class TestSaveSubsystemAdaptiveRetention(SavePipelineFixture, unittest.TestCase):
     """Adaptive retention schema and access log."""
 
-    def test_user_access_log_table_exists(self):
-        result, slug = self.save()
-        with open_db(self.db_path) as db:
-            has = _has_table(db, "user_access_log")
-        self.assertTrue(has, "ensure_adaptive_schema() creates user_access_log table")
-
     def test_user_access_log_recorded_when_enabled(self):
         result, slug = self.save()
         note_id = f"lessons/{slug}"
@@ -979,12 +876,6 @@ class TestIndexChunksDirectly(SavePipelineFixture, unittest.TestCase):
 class TestIndexKGDiverse(SavePipelineFixture, unittest.TestCase):
     """KG indexing with various inputs."""
 
-    def test_random_text_no_entities(self):
-        result, slug = self.save(content="a b c d e f g h i j k")
-        with open_db(self.db_path) as db:
-            entities = db.execute("SELECT name FROM kg_entities").fetchall()
-        self.assertGreaterEqual(len(entities), 0)
-
     def test_kg_dedup_same_entity(self):
         r1, s1 = self.save(content="Python is great.")
         r2, s2 = self.save(content="Python is also versatile.")
@@ -1099,20 +990,6 @@ class TestSaveMemoryErrors(SavePipelineFixture, unittest.TestCase):
             is_global=False,
         )
         self._cleanup_ids.append(f"lessons/{slug}")
-        self.assertIsInstance(result, str)
-
-
-class TestSaveMemorySafetyWiring(SavePipelineFixture, unittest.TestCase):
-    """Contradiction detection integration."""
-
-    def test_safety_wiring_true_by_default(self):
-        result, slug = self.save(content="Test contradiction check")
-        self.assertIsInstance(result, str)
-
-    def test_safety_wiring_false_skips_contradiction(self):
-        result, slug = self.save(
-            content="Test contradiction check", safety_wiring=False
-        )
         self.assertIsInstance(result, str)
 
 

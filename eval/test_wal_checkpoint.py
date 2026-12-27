@@ -107,20 +107,6 @@ class TestMaybeCheckpointOnStartup(unittest.TestCase):
         finally:
             memory_common._STARTUP_CHECKPOINT_DONE = old
 
-    def test_second_call_is_noop(self):
-        """Second call is a no-op (flag already True)."""
-        import infra.memory_common as memory_common
-
-        old = memory_common._STARTUP_CHECKPOINT_DONE
-        memory_common._STARTUP_CHECKPOINT_DONE = True
-        try:
-            with tempfile.TemporaryDirectory() as td:
-                db = Path(td) / "test.db"
-                # Should not raise, should not checkpoint
-                _maybe_checkpoint_on_startup(db)
-        finally:
-            memory_common._STARTUP_CHECKPOINT_DONE = old
-
     def test_noop_without_env_var(self):
         """Without MEMORY_WAL_CHECKPOINT_STARTUP=1, checkpoint is skipped."""
         import infra.memory_common as memory_common

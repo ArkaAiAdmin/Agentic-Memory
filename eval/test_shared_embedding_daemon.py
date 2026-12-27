@@ -1218,6 +1218,7 @@ def test_p2_model_id_drift_and_is_mock_propagation(monkeypatch: pytest.MonkeyPat
 
 def test_p2_toml_single_quotes_and_auth_circuit_not_reset_by_health(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """tomllib parses single-quoted TOML tokens; /health never clears an auth-tripped circuit."""
     toml_path = tmp_path / "memory.toml"
@@ -1236,9 +1237,29 @@ def test_p2_toml_single_quotes_and_auth_circuit_not_reset_by_health(
         try:
             assert edc.embed_texts(["hi"], socket_path=sock_path, token="bad_tok") is None
             assert edc._is_circuit_open(str(sock_path)) is True
+            assert edc._cb_state[str(sock_path)][1] is True
             # Unauthenticated /health returns True, but must NOT clear auth-tripped circuit.
             assert edc.health_check(socket_path=sock_path, token="bad_tok") is True
             assert edc._is_circuit_open(str(sock_path)) is True
+            assert edc._cb_state[str(sock_path)][1] is True
+
+            # Even if request() raises BrokenPipeError on an AF_UNIX 401 close race,
+            # client reads the HTTP 401 status and still sets auth_tripped=True.
+            edc.reset_circuit_breaker()
+            orig_request = edc.UnixHTTPConnection.request
+
+            def _racy_request(self, method, url, body=None, headers=None, **kw):
+                orig_request(self, method, url, body=body, headers=headers, **kw)
+                if url == edc.EMBED_ENDPOINT:
+                    raise BrokenPipeError("simulated early server close on 401")
+
+            monkeypatch.setattr(edc.UnixHTTPConnection, "request", _racy_request)
+            assert edc.embed_texts(["hi"], socket_path=sock_path, token="bad_tok") is None
+            assert edc._is_circuit_open(str(sock_path)) is True
+            assert edc._cb_state[str(sock_path)][1] is True
+            assert edc.health_check(socket_path=sock_path, token="bad_tok") is True
+            assert edc._is_circuit_open(str(sock_path)) is True
+            assert edc._cb_state[str(sock_path)][1] is True
         finally:
             srv.stop()
 

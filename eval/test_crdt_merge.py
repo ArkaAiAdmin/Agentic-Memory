@@ -258,29 +258,6 @@ class TestMergeVectorsProperties(unittest.TestCase):
         )
 
 
-class TestCrdtMergeContract(unittest.TestCase):
-    """B1 + audit follow-up: ensure crdt_save_all callers bump the local
-    clock *before* calling merge_vectors, so the merge is correctly
-    pointwise-max and the local clock advances."""
-
-    def test_callers_bump_local_clock_before_merge(self):
-        """Static-analysis contract: callers of merge_vectors should
-        mutate the incoming remote VV to bump the local agent's clock
-        before passing it in.  This is a documentation test, not a
-        runtime assertion, but it documents the contract.
-        """
-        import inspect
-
-        # merge_vectors should NOT itself bump the local clock.
-        # The callers in crdt_merge.py:crdt_sync / crdt_save should
-        # do it explicitly.  This is the B1 fix.
-        src = inspect.getsource(crdt_merge.merge_vectors)
-        self.assertNotIn("+ 1", src, "merge_vectors must not bump any clock")
-        self.assertNotIn("+= 1", src, "merge_vectors must not bump any clock")
-        # And the function should be a pure pointwise max
-        self.assertIn("max(local", src, "merge_vectors must use pointwise max")
-
-
 # ===========================================================================
 # Remediation #5 (2026-06-22): CRDT merge must write merged state to disk
 # ===========================================================================

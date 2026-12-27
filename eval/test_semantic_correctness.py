@@ -79,8 +79,9 @@ class TestSaveAndSearchRoundtrip(unittest.TestCase):
             safety_wiring=False,
         )
         result = search_memories(self.db_path, "Redis caching", limit=5)
-        self.assertIn("count", result)
-        self.assertIsInstance(result["results"], list)
+        self.assertGreaterEqual(result["count"], 1)
+        ids = [r["id"] for r in result["results"]]
+        self.assertIn("lessons/redis-caching", ids)
 
     def test_save_idempotent_does_not_duplicate(self):
         from save_pipeline import save_memory

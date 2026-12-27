@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 import pytest
 
+from eval._fixtures import bootstrap_temp_db_clean
 from infra.db import _setup_tenant_view, set_include_global
 from search import enrichment, scoring
 from search.orchestrator import ScoreContext
@@ -287,6 +288,7 @@ def test_phase_ten_kg_boost_deterministic_and_stops_scanning() -> None:
 
 
 def _seed_tenant_fts_db(db_path: Path) -> sqlite3.Connection:
+    """Seed a content-bearing (non-external) FTS5 DB for rowid-drift fallback testing."""
     conn = sqlite3.connect(str(db_path))
     conn.execute(
         """
@@ -431,19 +433,9 @@ def test_fts_external_content_uses_rowid_join(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     db_path = tmp_path / "ext_fts.db"
+    bootstrap_temp_db_clean(db_path)
     conn = sqlite3.connect(str(db_path))
     try:
-        conn.execute(
-            "CREATE TABLE memories ("
-            "id TEXT PRIMARY KEY, content TEXT, source_file TEXT, tags TEXT, "
-            "created_at TEXT, observed_at TEXT, deleted_at TEXT, fitness_score REAL, "
-            "importance INTEGER, pinned INTEGER, last_accessed TEXT, metadata TEXT, "
-            "access_count INTEGER, score REAL, tenant_id TEXT DEFAULT 'default')"
-        )
-        conn.execute(
-            "CREATE VIRTUAL TABLE memories_fts USING fts5("
-            "id, content, content='memories', content_rowid='rowid')"
-        )
         for mid, content, tid in [
             ("m-def", "quartz lantern global", "default"),
             ("m-a", "quartz lantern alpha", "tenant_a"),
@@ -501,18 +493,8 @@ def test_fts_two_connections_no_temp_view_cache_collision_and_viewless_fallback(
     - Custom views appending extra WHERE predicates must NOT be classified as standard.
     """
     db_path = tmp_path / "two_conn.db"
+    bootstrap_temp_db_clean(db_path)
     setup = sqlite3.connect(str(db_path))
-    setup.execute(
-        "CREATE TABLE memories ("
-        "id TEXT PRIMARY KEY, content TEXT, source_file TEXT, tags TEXT, "
-        "created_at TEXT, observed_at TEXT, deleted_at TEXT, fitness_score REAL, "
-        "importance INTEGER, pinned INTEGER, last_accessed TEXT, metadata TEXT, "
-        "access_count INTEGER, score REAL, tenant_id TEXT DEFAULT 'default')"
-    )
-    setup.execute(
-        "CREATE VIRTUAL TABLE memories_fts USING fts5("
-        "id, content, content='memories', content_rowid='rowid')"
-    )
     for mid, content, tid, meta in [
         ("m-def", "obsidian signal global", "default", '{"tier": "open"}'),
         ("m-a-open", "obsidian signal alpha open", "tenant_a", '{"tier": "open"}'),

@@ -182,7 +182,7 @@ class TestWriteQueueSessionTimeout:
 
 @pytest.fixture(autouse=True, scope="module")
 def _set_and_restore_write_queue_env():
-    os.environ["MEMORY_WRITE_QUEUE_IDLE_S"] = "0.35"
+    os.environ["MEMORY_WRITE_QUEUE_IDLE_S"] = "0.3"
     os.environ["MEMORY_WRITE_QUEUE_RESP_TIMEOUT_S"] = "5"
     yield
     _restore_env()

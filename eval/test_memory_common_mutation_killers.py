@@ -565,36 +565,6 @@ class TestOpenDbMutationKillers(unittest.TestCase):
         finally:
             tmp.unlink(missing_ok=True)
 
-    def test_connection_closed_after_exit(self):
-        with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as f:
-            tmp = Path(f.name)
-        try:
-            with open_db(tmp) as conn:
-                id(conn)
-            # Connection should be closed now
-        finally:
-            tmp.unlink(missing_ok=True)
-
-    def test_pooled_returns_same_connection(self):
-        with open_db(PROD_DB, pooled=True) as conn1:
-            id(conn1)
-        with open_db(PROD_DB, pooled=True) as conn2:
-            id(conn2)
-        # Pooled connections may be reused (same id)
-
-    def test_creates_wal_file(self):
-        with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as f:
-            tmp = Path(f.name)
-        try:
-            with open_db(tmp) as conn:
-                conn.execute("CREATE TABLE t(x)")
-            tmp.parent / (tmp.name + "-wal")
-            # WAL file should exist after first write
-        finally:
-            tmp.unlink(missing_ok=True)
-            (tmp.parent / (tmp.name + "-wal")).unlink(missing_ok=True)
-            (tmp.parent / (tmp.name + "-shm")).unlink(missing_ok=True)
-
 
 # ─── validate_config tests ───────────────────────────────────────────────────
 
@@ -1097,19 +1067,6 @@ class TestMaybeCheckpointOnStartupMutationKillers(unittest.TestCase):
             memory_common._STARTUP_CHECKPOINT_DONE = True
             # Should be a no-op
             _maybe_checkpoint_on_startup(PROD_DB)
-        finally:
-            memory_common._STARTUP_CHECKPOINT_DONE = old_val
-
-    def test_skips_when_env_not_set(self):
-        import infra.memory_common as memory_common
-
-        old_val = memory_common._STARTUP_CHECKPOINT_DONE
-        try:
-            memory_common._STARTUP_CHECKPOINT_DONE = False
-            with patch.dict(os.environ, {}, clear=False):
-                os.environ.pop("MEMORY_WAL_CHECKPOINT_STARTUP", None)
-                _maybe_checkpoint_on_startup(PROD_DB)
-                # Should return without checkpoint
         finally:
             memory_common._STARTUP_CHECKPOINT_DONE = old_val
 

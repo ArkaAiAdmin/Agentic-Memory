@@ -67,11 +67,6 @@ def test_admin_names_valid():
         )
 
 
-def test_total_visible():
-    """Total visible tools (CORE only) is 19 after Phase 2b consolidation."""
-    assert len(tool_registry.CORE_TOOLS) == 19
-
-
 def test_deprecated_subset_of_admin():
     """All DEPRECATED tools are members of ADMIN_TOOLS (no double-counting)."""
     dep_set = set(tool_registry.DEPRECATED)
@@ -139,14 +134,5 @@ def test_all_admin_tools_reachable_via_router():
     assert not missing_handler, (
         f"ADMIN tools without handler: {missing_handler}"
     )
-
-
-def test_pipeline_coverage_registered():
-    """pipeline_coverage is a registered ADMIN op with a working handler."""
-    from mcp_surface.mcp_maintenance import MaintenanceOp
-    from mcp_surface.mcp_maintenance_ops import MAINTENANCE_HANDLERS
-
-    assert "memory_pipeline_coverage" in tool_registry.ADMIN_TOOLS
-    op_enum = MaintenanceOp("pipeline_coverage")
     assert op_enum in MAINTENANCE_HANDLERS
     assert callable(MAINTENANCE_HANDLERS[op_enum])

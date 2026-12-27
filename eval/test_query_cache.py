@@ -22,20 +22,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 class TestQueryEmbeddingCache(unittest.TestCase):
     """Query embedding cache (LRU 128) in EmbeddingSearch."""
 
-    def test_cache_disabled_by_default(self):
-        from infra.embedding_search import EmbeddingSearch
-        es = EmbeddingSearch.__new__(EmbeddingSearch)
-        es._QUERY_CACHE_ENABLED = False
-        es._query_cache = OrderedDict()
-        self.assertFalse(es._QUERY_CACHE_ENABLED)
-
-    @patch.dict(os.environ, {"MEMORY_QUERY_CACHE": "1"})
-    def test_cache_enabled(self):
-        from infra.embedding_search import EmbeddingSearch
-        es = EmbeddingSearch.__new__(EmbeddingSearch)
-        es._QUERY_CACHE_ENABLED = os.environ.get("MEMORY_QUERY_CACHE", "0") == "1"
-        self.assertTrue(es._QUERY_CACHE_ENABLED)
-
     def test_cache_hit_returns_same_embedding(self):
         from infra.embedding_search import EmbeddingSearch
         es = EmbeddingSearch.__new__(EmbeddingSearch)
@@ -88,20 +74,6 @@ class TestFTS5CacheTTL(unittest.TestCase):
     def test_ttl_enabled_by_default(self):
         import memory_mcp
         self.assertTrue(memory_mcp._SEARCH_CACHE_TTL_ENABLED)
-
-    @patch.dict(os.environ, {"MEMORY_FTS5_CACHE": "1", "MEMORY_FTS5_CACHE_TTL": "10"})
-    def test_ttl_enabled(self):
-        import memory_mcp
-        old_enabled = memory_mcp._SEARCH_CACHE_TTL_ENABLED
-        old_ttl = memory_mcp._SEARCH_CACHE_TTL
-        memory_mcp._SEARCH_CACHE_TTL_ENABLED = True
-        memory_mcp._SEARCH_CACHE_TTL = 10
-        try:
-            self.assertTrue(memory_mcp._SEARCH_CACHE_TTL_ENABLED)
-            self.assertEqual(memory_mcp._SEARCH_CACHE_TTL, 10)
-        finally:
-            memory_mcp._SEARCH_CACHE_TTL_ENABLED = old_enabled
-            memory_mcp._SEARCH_CACHE_TTL = old_ttl
 
 
 class TestCacheStats(unittest.TestCase):

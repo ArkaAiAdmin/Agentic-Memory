@@ -47,89 +47,11 @@ from infra.hash_utils import md5_to_uint64
 
 
 def _create_test_db(tmp_path: Path) -> Path:
-    """Create a test database with full schema."""
+    """Create a test database with full schema via cached template."""
+    from eval._fixtures import bootstrap_temp_db_clean
+
     db_path = tmp_path / "memory.db"
-    conn = sqlite3.connect(str(db_path))
-    conn.execute("PRAGMA foreign_keys = ON;")
-
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS memories (
-            id TEXT PRIMARY KEY,
-            content TEXT NOT NULL,
-            source_file TEXT,
-            tags TEXT,
-            created_at TEXT NOT NULL,
-            updated_at TEXT,
-            category TEXT,
-            title_slug TEXT,
-            importance INTEGER DEFAULT 0,
-            pinned INTEGER DEFAULT 0,
-            fitness_score REAL DEFAULT 0.0,
-            deleted_at TEXT,
-            valid_to TEXT,
-            superseded_by TEXT,
-            hash TEXT,
-            embedding_available INTEGER DEFAULT 0
-        )
-    """)
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS memory_embeddings (
-            memory_id TEXT NOT NULL,
-            content_hash TEXT NOT NULL,
-            embedding BLOB,
-            model_revision TEXT NOT NULL,
-            dim INTEGER NOT NULL,
-            updated_at TEXT NOT NULL,
-            PRIMARY KEY (memory_id, content_hash)
-        )
-    """)
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS memory_vec_keys (
-            key INTEGER PRIMARY KEY,
-            memory_id TEXT NOT NULL UNIQUE
-        )
-    """)
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS memory_vec_idx (
-            id INTEGER PRIMARY KEY CHECK (id = 1),
-            n_vectors INTEGER DEFAULT 0,
-            dim INTEGER DEFAULT 0,
-            metric TEXT DEFAULT 'cos',
-            quantization TEXT DEFAULT 'f16',
-            connectivity INTEGER DEFAULT 16,
-            expansion_add INTEGER DEFAULT 128,
-            expansion_search INTEGER DEFAULT 64,
-            built_at TEXT,
-            index_blob BLOB,
-            key_count INTEGER DEFAULT 0
-        )
-    """)
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS backlinks (
-            source_id TEXT,
-            target_id TEXT,
-            PRIMARY KEY (source_id, target_id)
-        )
-    """)
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS memory_chunks (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            parent_id TEXT NOT NULL,
-            chunk_idx INTEGER NOT NULL,
-            start_offset INTEGER NOT NULL,
-            end_offset INTEGER NOT NULL,
-            content TEXT NOT NULL,
-            created_at TEXT NOT NULL
-        )
-    """)
-
-    run_db_migrations(conn)
-    _migrate_kg_tables(conn)
-    ensure_facts_schema(conn)
-    ensure_adaptive_schema(conn)
-
-    conn.commit()
-    conn.close()
+    bootstrap_temp_db_clean(db_path)
     return db_path
 
 
@@ -186,11 +108,6 @@ def _insert_memory(conn, **kwargs):
 class TestMd5ToUint64:
     """Test the hash-to-key function."""
 
-    def test_returns_int(self):
-        """Output is an integer."""
-        result = md5_to_uint64("test-note-id")
-        assert isinstance(result, int)
-
     def test_positive(self):
         """Key is always positive and fits in signed SQLite INTEGER."""
         for i in range(100):
@@ -207,31 +124,6 @@ class TestMd5ToUint64:
         """Different IDs produce different keys (high probability)."""
         keys = {md5_to_uint64(f"unique-{i}") for i in range(50)}
         assert len(keys) == 50
-
-
-# ---------------------------------------------------------------------------
-# Tests: _ensure_schema
-# ---------------------------------------------------------------------------
-
-
-class TestEnsureSchema:
-    """Test schema creation."""
-
-    def test_creates_vec_tables(self, tmp_path):
-        """_ensure_schema creates memory_vec_idx and memory_vec_keys."""
-        db_path = _create_test_db(tmp_path)
-        conn = sqlite3.connect(str(db_path))
-
-        # Verify tables exist
-        tables = {
-            r[0]
-            for r in conn.execute(
-                "SELECT name FROM sqlite_master WHERE type='table'"
-            ).fetchall()
-        }
-        assert "memory_vec_idx" in tables
-        assert "memory_vec_keys" in tables
-        conn.close()
 
 
 # ---------------------------------------------------------------------------

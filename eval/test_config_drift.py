@@ -171,27 +171,6 @@ print(f"OK: stable drift suppressed ({len(diffs)} diffs)")
         result = _run(code)
         self.assertEqual(result.returncode, 0, msg=result.stderr)
 
-    def test_drift_cleared_detected(self):
-        code = """
-import os
-from infra.config_drift import build_drift_report, diff_reports
-
-# First run with override
-os.environ["MEMORY_DB_POOL_SIZE"] = "99"
-r1 = build_drift_report()
-
-# Second run without override
-os.environ.pop("MEMORY_DB_POOL_SIZE", None)
-r2 = build_drift_report()
-
-diffs = diff_reports(r1, r2)
-cleared = [d for d in diffs if "drift cleared" in d]
-print(f"diffs={diffs}")
-print(f"OK: {len(cleared)} drift-cleared entries")
-"""
-        result = _run(code)
-        self.assertEqual(result.returncode, 0, msg=result.stderr)
-
 
 if __name__ == "__main__":
     unittest.main()

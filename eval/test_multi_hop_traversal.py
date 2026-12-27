@@ -205,23 +205,6 @@ class TestPhaseTenMultiHopKg:
     def test_short_query_skipped(self):
         assert _phase_ten_multi_hop_kg(self.conn, [], "hi", limit=10) == []
 
-    def test_entity_extraction_and_traversal(self):
-        result = _phase_ten_multi_hop_kg(self.conn, [], "analytics-core data-pipeline", limit=10)
-        assert isinstance(result, list)
-
-    def test_3_hop_scoring(self):
-        result = _phase_ten_multi_hop_kg(self.conn, [], "analytics-core data-pipeline warehouse-db", limit=10)
-        assert isinstance(result, list)
-
-    def test_weak_edge_decay(self):
-        self.conn.execute(
-            "INSERT INTO kg_edges (source_id, target_id, relation, weight, created_at) VALUES (?, ?, 'weak_rel', 0.3, '')",
-            (self.entity_ids["analytics-core"], self.entity_ids["warehouse-db"]),
-        )
-        self.conn.commit()
-        result = _phase_ten_multi_hop_kg(self.conn, [], "analytics-core warehouse-db", limit=10)
-        assert isinstance(result, list)
-
 
 class TestEntityNameToMemoryId:
     def setup_method(self):

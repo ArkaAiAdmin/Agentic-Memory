@@ -149,48 +149,6 @@ class TestRecalculateFitnessScoresWeights(unittest.TestCase):
             self.assertGreater(score, 0)
             self.assertLess(score, 10)
 
-    def test_decay_rates_dict_values(self):
-        """Verify decay_rates dictionary has correct values."""
-        decay_rates = {"none": 0.0, "standard": 0.01, "fast": 0.1}
-        self.assertEqual(decay_rates["none"], 0.0)
-        self.assertEqual(decay_rates["standard"], 0.01)
-        self.assertEqual(decay_rates["fast"], 0.1)
-
-    def test_access_count_default(self):
-        """Verify access_count defaults to 1 when None."""
-        access_count = None or 1
-        self.assertEqual(access_count, 1)
-
-    def test_success_score_default(self):
-        """Verify success_score defaults to 0.0 when None."""
-        success_score = None or 0.0
-        self.assertEqual(success_score, 0.0)
-
-
-class TestRecalculateFitnessScoreValues(unittest.TestCase):
-    """Kill: specific float/int mutations in fitness calculation."""
-
-    def test_fitness_formula准确性(self):
-        """Verify fitness = w_r * decay + w_f * log1p(access) + w_s * success."""
-        w_r, w_f, w_s = 0.4, 0.3, 0.3
-        access_count = 5
-        success_score = 0.8
-        decay_score = math.exp(-0.01 * 7)
-
-        expected = (
-            w_r * decay_score + w_f * math.log1p(access_count) + w_s * success_score
-        )
-        self.assertAlmostEqual(
-            expected,
-            w_r * decay_score + w_f * math.log1p(access_count) + w_s * success_score,
-        )
-
-    def test_log1p_behavior(self):
-        """Verify log1p(0) = 0, log1p(1) ≈ 0.693."""
-        self.assertAlmostEqual(math.log1p(0), 0.0)
-        self.assertAlmostEqual(math.log1p(1), 0.693147, places=4)
-        self.assertAlmostEqual(math.log1p(5), 1.791759, places=4)
-
 
 class TestAutoBacklinkMultiPart(unittest.TestCase):
     """Kill: _auto_backlink_multi_part not/compare/int mutations."""
@@ -378,28 +336,6 @@ class TestSaveMemoryReturnsErrorDict(unittest.TestCase):
         result = save_memory("content", "test", "note", tags=None)
         self.assertIsInstance(result, str)
         self.assertNotIn("Error", result)
-
-
-class TestSaveMemoryBooleanDefaults(unittest.TestCase):
-    """Kill: save_memory bool mutations on parameter defaults (L204)."""
-
-    def test_pinned_default_false(self):
-        import inspect
-
-        sig = inspect.signature(save_memory)
-        self.assertEqual(sig.parameters["pinned"].default, False)
-
-    def test_is_global_default_false(self):
-        import inspect
-
-        sig = inspect.signature(save_memory)
-        self.assertEqual(sig.parameters["is_global"].default, False)
-
-    def test_safety_wiring_default_true(self):
-        import inspect
-
-        sig = inspect.signature(save_memory)
-        self.assertEqual(sig.parameters["safety_wiring"].default, True)
 
 
 class TestSaveMemoryReturnValues(unittest.TestCase):

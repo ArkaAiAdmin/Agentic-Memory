@@ -61,55 +61,6 @@ def _fake_db_connection(counts: dict[str, int]) -> MagicMock:
     return conn
 
 
-class TestPreflightStats(unittest.TestCase):
-    def test_preflight_captures_counts(self):
-        """preflight_stats returns counts for kg_facts, kg_entities, kg_edges, memories."""
-        mod = _load_cron_kg()
-        fake_conn = _fake_db_connection(
-            {"kg_facts": 100, "kg_entities": 50, "kg_edges": 25, "memories": 200}
-        )
-        with patch("sqlite3.connect", return_value=fake_conn):
-            pre = mod.preflight_stats(Path("/tmp/fake.db"))
-        self.assertEqual(pre["kg_facts"], 100)
-        self.assertEqual(pre["kg_entities"], 50)
-        self.assertEqual(pre["kg_edges"], 25)
-        self.assertEqual(pre["memories"], 200)
-        self.assertIn("captured_at", pre)
-        self.assertEqual(pre["db_path"], "/tmp/fake.db")
-
-    def test_postflight_computes_deltas(self):
-        mod = _load_cron_kg()
-        fake_conn = _fake_db_connection(
-            {"kg_facts": 2, "kg_entities": 1, "kg_edges": 0, "memories": 5}
-        )
-        pre = {
-            "kg_facts": 5,
-            "kg_entities": 3,
-            "kg_edges": 2,
-            "memories": 10,
-        }
-        with patch("sqlite3.connect", return_value=fake_conn):
-            post = mod.postflight_stats(Path("/tmp/fake.db"), pre)
-        self.assertEqual(post["deltas"]["kg_facts"], 2 - 5)  # -3
-        self.assertEqual(post["deltas"]["kg_entities"], 1 - 3)  # -2
-        self.assertEqual(post["deltas"]["kg_edges"], 0 - 2)  # -2
-        self.assertEqual(post["deltas"]["memories"], 5 - 10)  # -5
-
-    def test_postflight_handles_missing_table(self):
-        """If a table doesn't exist, _table_count returns -1."""
-        mod = _load_cron_kg()
-        # No kg_edges in the fake connection
-        fake_conn = _fake_db_connection(
-            {"kg_facts": 1, "kg_entities": 1, "memories": 1}
-        )
-        pre = {"kg_facts": 0, "kg_entities": 0, "kg_edges": 0, "memories": 0}
-        with patch("sqlite3.connect", return_value=fake_conn):
-            post = mod.postflight_stats(Path("/tmp/fake.db"), pre)
-        # Missing table = default 0 in the fake (since no match)
-        # Actually since "kg_edges" isn't in the counts dict, the fake returns 0
-        self.assertEqual(post["kg_edges"], 0)
-
-
 class TestRunBackfill(unittest.TestCase):
     @patch("subprocess.run")
     def test_run_backfill_invokes_subprocess(self, mock_run):

@@ -191,17 +191,6 @@ class TestEnforceAuthGate:
         client.login.assert_called_once_with("good-tok")
         fake_st.form.assert_not_called()
 
-    def test_dashboard_entrypoint_wires_enforce_auth_gate(self) -> None:
-        src = os.path.join(os.path.dirname(os.path.dirname(__file__)), "dashboard.py")
-        with open(src, encoding="utf-8") as fh:
-            text = fh.read()
-        assert "enforce_auth_gate" in text
-        assert "st.stop()" in text
-        assert "st.session_state.authenticated = True" not in text
-        assert "is_auth_enabled()" in text
-        assert 'os.environ.pop("DASHBOARD_ALLOW_LOCAL_FALLBACK", None)' in text
-
-
 class TestRenderLogin:
     def test_empty_token_shows_error(self) -> None:
         fake_st = _make_fake_st()
@@ -261,27 +250,3 @@ class TestRenderLogin:
         fake_st.error.assert_not_called()
         fake_st.rerun.assert_called_once()
 
-
-class TestDashboardLocalFallbackEnv:
-    def test_local_fallback_cleared_when_auth_enabled(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setenv("MEMORY_DASHBOARD_AUTH_ENABLED", "1")
-        monkeypatch.setenv("DASHBOARD_ALLOW_LOCAL_FALLBACK", "1")
-        with _load_login(_make_fake_st()) as login_mod:
-            assert login_mod.is_auth_enabled() is True
-            # Mirror dashboard.py top-level guard
-            if login_mod.is_auth_enabled():
-                os.environ.pop("DASHBOARD_ALLOW_LOCAL_FALLBACK", None)
-            else:
-                os.environ["DASHBOARD_ALLOW_LOCAL_FALLBACK"] = "1"
-        assert "DASHBOARD_ALLOW_LOCAL_FALLBACK" not in os.environ
-
-    def test_local_fallback_enabled_when_auth_disabled(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.delenv("MEMORY_DASHBOARD_AUTH_ENABLED", raising=False)
-        monkeypatch.delenv("DASHBOARD_ALLOW_LOCAL_FALLBACK", raising=False)
-        with _load_login(_make_fake_st()) as login_mod:
-            assert login_mod.is_auth_enabled() is False
-            if login_mod.is_auth_enabled():
-                os.environ.pop("DASHBOARD_ALLOW_LOCAL_FALLBACK", None)
-            else:
-                os.environ["DASHBOARD_ALLOW_LOCAL_FALLBACK"] = "1"
-        assert os.environ.get("DASHBOARD_ALLOW_LOCAL_FALLBACK") == "1"

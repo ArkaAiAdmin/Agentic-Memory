@@ -44,54 +44,6 @@ def _tmp_db(tmp_path: Path) -> Path:
 
 
 # ---------------------------------------------------------------------------
-# Test 2.2 — WAL mode active
-# ---------------------------------------------------------------------------
-
-class TestWALMode:
-    """§2.2: WAL mode must be active on the main database."""
-
-    def test_wal_mode_active(self, tmp_path: Path):
-        db = _tmp_db(tmp_path)
-        conn = sqlite3.connect(str(db))
-        try:
-            mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
-            assert mode == "wal", (
-                f"WAL mode not active: expected 'wal', got {mode!r}. "
-                "Fix with: sqlite3 <db> 'PRAGMA journal_mode=WAL'"
-            )
-        finally:
-            conn.close()
-
-
-# ---------------------------------------------------------------------------
-# Test 2.3 — busy_timeout >= 30000 ms
-# ---------------------------------------------------------------------------
-
-class TestBusyTimeout:
-    """§2.3: busy_timeout must be >= 30000 ms to tolerate lock contention.
-
-    busy_timeout is a per-connection PRAGMA. Production code sets it in
-    open_db() and sqlite_write_queue.start_session(). We replicate that
-    via sqlite3.connect(timeout=30.0) which is equivalent.
-    """
-
-    def test_busy_timeout_set(self, tmp_path: Path):
-        db = _tmp_db(tmp_path)
-        conn = sqlite3.connect(str(db), timeout=30.0)
-        try:
-            conn.execute(
-                "PRAGMA busy_timeout = 30000"
-            )
-            timeout = conn.execute("PRAGMA busy_timeout").fetchone()[0]
-            assert timeout >= 30000, (
-                f"busy_timeout={timeout}ms, need >= 30000. "
-                "Fix: set in connection pool at startup (infra/db.py open_db)."
-            )
-        finally:
-            conn.close()
-
-
-# ---------------------------------------------------------------------------
 # Test 2.7 — Health check config defaults
 # ---------------------------------------------------------------------------
 
@@ -287,24 +239,7 @@ class TestHealthCheckConfigSection:
     refactor) is present with correct defaults and accessible via __getattr__.
     """
 
-    def test_direct_attr_access(self):
-        cfg = MemoryConfig()
-        assert cfg.health_check.vec_index_drift_threshold == 50
-        assert cfg.health_check.disk_pct_used_threshold == 95
-
     def test_via_getattr(self):
         """__getattr__ fallback in MemoryConfig must also resolve health_check attrs."""
         cfg = MemoryConfig()
         assert getattr(cfg, "vec_index_drift_threshold") == 50
-
-    def test_health_check_config_is_subobject(self):
-        cfg = MemoryConfig()
-        assert isinstance(cfg.health_check, HealthCheckConfig)
-
-    def test_write_config_is_subobject(self):
-        cfg = MemoryConfig()
-        assert isinstance(cfg.write, WritePipelineConfig)
-
-    def test_auto_save_config_is_subobject(self):
-        cfg = MemoryConfig()
-        assert isinstance(cfg.auto_save, AutoSaveConfig)

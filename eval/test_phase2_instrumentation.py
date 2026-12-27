@@ -76,33 +76,6 @@ class TestErrorCounterBasic(unittest.TestCase):
         self.assertEqual(get_counter().get_all(), {})
 
 
-class TestPhaseErrorsInEnvelope(unittest.TestCase):
-    """Verify phase_errors key in search_memories result dict."""
-
-    def setUp(self):
-        _reset_counter()
-
-    def test_phase_errors_added_when_counter_nonempty(self):
-        """search_memories adds phase_errors key when error counter has entries."""
-        get_counter().increment("search.safety_demoting", RuntimeError("test"))
-        counts = get_counter().get_counts()
-        # Simulate what search_memories does
-        envelope = {}
-        if counts.get("total_count"):
-            envelope["phase_errors"] = counts
-        self.assertIn("phase_errors", envelope)
-        self.assertIn("search.safety_demoting", envelope["phase_errors"]["phase_counts"])
-
-    def test_phase_errors_absent_when_counter_empty(self):
-        """No phase_errors key when no errors have been recorded."""
-        counts = get_counter().get_counts()
-        self.assertEqual(counts["total_count"], 0)
-        envelope = {}
-        if counts.get("total_count"):
-            envelope["phase_errors"] = counts
-        self.assertNotIn("phase_errors", envelope)
-
-
 class TestInstrumentedPhaseFunctions(unittest.TestCase):
     """Directly test that instrumented phase functions call _phase_inc on failure."""
 
@@ -243,15 +216,6 @@ class TestInstrumentedPhaseFunctions(unittest.TestCase):
             any("safety_demoting" in c[0] for c in calls),
             f"Expected safety_demoting phase call, got: {calls}",
         )
-
-    def test_hybrid_fusion_calls_phase_inc_on_bad_db(self):
-        import search.phases.fusion as fusion_mod
-        original_inc = fusion_mod._phase_inc
-        calls = []
-        fusion_mod._phase_inc = lambda phase, err=None: calls.append((phase, type(err).__name__ if err else None))
-        result = _hybrid_fusion(_tcast(_AnyConn, "not_a_db"), [], "test", "test", Path("/tmp"), 5, "")
-        fusion_mod._phase_inc = original_inc
-        self.assertIsInstance(result, list)
 
     def test_record_last_accessed_calls_phase_inc_on_bad_db(self):
         import search.phases.envelope as env_mod

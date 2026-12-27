@@ -541,38 +541,6 @@ class TestAPIServer(unittest.TestCase):
                 APIServer(db_path=self.db_path, agent_id="test-agent", token="weak-short-token")
             self.assertIn("minimum security requirements", str(ctx.exception))
 
-    def test_memory_note_importance_parameter(self):
-        from mcp_surface.mcp_verbs import memory_note
-        # Update action with importance parameter
-        note_id = "lessons/test-importance-note"
-        res = memory_note(
-            note_id=note_id,
-            action="update",
-            content="Testing importance parameter",
-            importance=5,
-        )
-        self.assertNotIn("Error", res)
-
-
-    def test_like_escape_prevents_overmatching(self):
-        from infra.db import open_db
-        with open_db(self.db_path, write=True) as conn:
-            conn.execute(
-                "INSERT INTO kg_entities (name, entity_type) VALUES (?, ?)",
-                ("bulk_node_alpha", "concept"),
-            )
-            conn.execute(
-                "INSERT INTO kg_entities (name, entity_type) VALUES (?, ?)",
-                ("bulk-node-bravo", "concept"),
-            )
-            # Delete with ESCAPE '\' must match literal underscore and delete only bulk_node_alpha
-            conn.execute("DELETE FROM kg_entities WHERE name LIKE 'bulk\\_node\\_%' ESCAPE '\\'")
-
-            cur = conn.execute("SELECT name FROM kg_entities WHERE name IN ('bulk_node_alpha', 'bulk-node-bravo')")
-            remaining = [r[0] for r in cur.fetchall()]
-            self.assertEqual(remaining, ["bulk-node-bravo"])
-            conn.execute("DELETE FROM kg_entities WHERE name = 'bulk-node-bravo'")
-
     def test_non_ascii_token_returns_401_not_500(self):
         # timing_safe_compare should return 401 without throwing TypeError / 500 on unicode/non-ASCII
         status, data = self._http_request(

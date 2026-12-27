@@ -33,38 +33,6 @@ def _load_backfill():
     return mod
 
 
-class TestBackfillCommitEverySignature(unittest.TestCase):
-    """The new commit_every and progress_every params must thread
-    through all backfill functions."""
-
-    def test_backfill_kg_facts_signature(self):
-        ba = _load_backfill()
-        sig = inspect.signature(ba._backfill_kg_facts)
-        self.assertIn("commit_every", sig.parameters)
-        self.assertIn("progress_every", sig.parameters)
-        # Defaults: 50 commit, 100 progress
-        self.assertEqual(sig.parameters["commit_every"].default, 50)
-        self.assertEqual(sig.parameters["progress_every"].default, 100)
-
-    def test_backfill_full_signature(self):
-        ba = _load_backfill()
-        sig = inspect.signature(ba.backfill_full)
-        self.assertIn("commit_every", sig.parameters)
-        self.assertIn("progress_every", sig.parameters)
-
-    def test_backfill_incremental_signature(self):
-        ba = _load_backfill()
-        sig = inspect.signature(ba.backfill_incremental)
-        self.assertIn("commit_every", sig.parameters)
-        self.assertIn("progress_every", sig.parameters)
-
-    def test_backfill_all_signature(self):
-        ba = _load_backfill()
-        sig = inspect.signature(ba.backfill_all)
-        self.assertIn("commit_every", sig.parameters)
-        self.assertIn("progress_every", sig.parameters)
-
-
 class TestBackfillPreservesKg(unittest.TestCase):
     """The data-loss fix: backfill_full must NOT wipe kg_* tables at start."""
 

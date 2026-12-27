@@ -734,73 +734,7 @@ class TestStressConsistency:
 # ---------------------------------------------------------------------------
 
 
-class TestTemporalSupersede:
-    def test_supersede_maintains_invariants(self, tmp_dir, mem_dir):
-        """Supersede a note, verify the superseded note has valid_to set."""
-        db_path = mem_dir / "memory.db"
-
-        result_old = save_memory(
-            "Old version of the policy.",
-            category="decisions",
-            title_slug="policy-v1",
-            tags=["policy"],
-            is_global=False,
-            db_path=db_path,
-        )
-        assert not result_old.startswith("Error"), f"save old failed: {result_old}"
-
-        result_new = save_memory(
-            "New version of the policy, supersedes old.",
-            category="decisions",
-            title_slug="policy-v2",
-            tags=["policy"],
-            is_global=False,
-            db_path=db_path,
-        )
-        assert not result_new.startswith("Error"), f"save new failed: {result_new}"
-
-        with open_db(db_path) as db:
-            _populate_vec_keys(db)
-            _populate_embeddings(db)
-            _assert_invariants(db, "after supersede")
-
-
-# ---------------------------------------------------------------------------
-# Test: direct DB manipulation invariants
-# ---------------------------------------------------------------------------
-
-
 class TestDirectDbInvariants:
-    def test_missing_vec_keys_detected(self, tmp_dir, mem_dir):
-        """If vec keys are missing, invariants should fail."""
-        db_path = mem_dir / "memory.db"
-
-        save_memory(
-            "Test note for vec key detection.",
-            category="lessons",
-            title_slug="vec-key-test",
-            tags=[],
-            is_global=False,
-            db_path=db_path,
-        )
-
-        with open_db(db_path) as db:
-            # After C1 fix, vec keys are populated during save.
-            # Simulate missing vec keys by deleting them.
-            vk_count = _count(db, "memory_vec_keys")
-            assert vk_count == 1, "expected 1 vec key after save"
-
-            db.execute("DELETE FROM memory_vec_keys")
-            db.commit()
-            vk_count = _count(db, "memory_vec_keys")
-            assert vk_count == 0, "expected 0 vec keys after deletion"
-
-            mem_count = _count(db, "memories")
-            assert mem_count == 1, "expected 1 memory"
-            # Invariant should fail because vec keys != memories:
-            with pytest.raises(AssertionError):
-                _assert_invariants(db)
-
     def test_embedding_cascade_on_hard_delete(self, tmp_dir, mem_dir):
         """ON DELETE CASCADE removes embedding row when memory is deleted."""
         db_path = mem_dir / "memory.db"

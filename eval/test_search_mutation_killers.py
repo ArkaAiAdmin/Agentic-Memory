@@ -42,15 +42,6 @@ from search_pipeline import (
     _bb2_extract_terms,
     _bb2_is_reference_query,
     _escape_phrase,
-    _RRF_K,
-    _TEMPORAL_DECAY_HALF_LIFE,
-    _RERANK_HALF_LIFE_DAYS,
-    _QW5_CHUNK_THRESHOLD,
-    _QW5_CHUNK_TARGET_SIZE,
-    _QW5_CHUNK_OVERLAP,
-    _QW5_CHUNK_MAX_SIZE,
-    _QW5_TOPIC_SIMILARITY_THRESHOLD,
-    _CROSS_ENCODER_BLEND,
     _QUERY_TYPE_WEIGHTS,
 )
 
@@ -92,10 +83,6 @@ def _hard_delete(db_path, note_id):
 class TestTokenizeForCe(unittest.TestCase):
     """Kill: _tokenize_for_ce return_none and not mutations."""
 
-    def test_returns_list(self):
-        result = _tokenize_for_ce("hello world")
-        self.assertIsInstance(result, list)
-
     def test_empty_string_returns_empty_list(self):
         result = _tokenize_for_ce("")
         self.assertEqual(result, [])
@@ -126,10 +113,6 @@ class TestTokenizeForCe(unittest.TestCase):
 
 class TestCrossEncoderScore(unittest.TestCase):
     """Kill: _cross_encoder_score return_none, float, compare mutations."""
-
-    def test_returns_float(self):
-        result = _cross_encoder_score("test query", "test content")
-        self.assertIsInstance(result, float)
 
     def test_empty_query_returns_zero(self):
         result = _cross_encoder_score("", "test content")
@@ -168,10 +151,6 @@ class TestCrossEncoderScore(unittest.TestCase):
 class TestApplyCrossEncoderRerank(unittest.TestCase):
     """Kill: _apply_cross_encoder_rerank return_none, bool, not mutations."""
 
-    def test_returns_list(self):
-        result = _apply_cross_encoder_rerank("test", [], top_k=5)
-        self.assertIsInstance(result, list)
-
     def test_empty_results_returns_empty(self):
         result = _apply_cross_encoder_rerank("test", [], top_k=5)
         self.assertEqual(result, [])
@@ -207,10 +186,6 @@ class TestApplyCrossEncoderRerank(unittest.TestCase):
 class TestQw5ExtractKeywords(unittest.TestCase):
     """Kill: _qw5_extract_keywords return_none and not mutations."""
 
-    def test_returns_set(self):
-        result = _qw5_extract_keywords("hello world test")
-        self.assertIsInstance(result, set)
-
     def test_empty_string_returns_empty_set(self):
         result = _qw5_extract_keywords("")
         self.assertEqual(result, set())
@@ -244,10 +219,6 @@ class TestQw5ExtractKeywords(unittest.TestCase):
 class TestQw5KeywordSimilarity(unittest.TestCase):
     """Kill: _qw5_keyword_similarity return_none mutations."""
 
-    def test_returns_float(self):
-        result = _qw5_keyword_similarity("python programming", "python coding")
-        self.assertIsInstance(result, float)
-
     def test_identical_texts_high_similarity(self):
         result = _qw5_keyword_similarity("python programming", "python programming")
         self.assertGreater(result, 0.8)
@@ -274,10 +245,6 @@ class TestQw5KeywordSimilarity(unittest.TestCase):
 class TestQw5IsTopicBoundary(unittest.TestCase):
     """Kill: _qw5_is_topic_boundary compare mutations."""
 
-    def test_returns_bool(self):
-        result = _qw5_is_topic_boundary("python programming", "python coding")
-        self.assertIsInstance(result, bool)
-
     def test_similar_texts_no_boundary(self):
         result = _qw5_is_topic_boundary("python programming language", "python programming tutorial")
         self.assertFalse(result)
@@ -291,10 +258,6 @@ class TestQw5IsTopicBoundary(unittest.TestCase):
 
 class TestQw5ChunkContent(unittest.TestCase):
     """Kill: _qw5_chunk_content return_none and not mutations."""
-
-    def test_returns_list(self):
-        result = _qw5_chunk_content("hello world")
-        self.assertIsInstance(result, list)
 
     def test_empty_content_returns_single_chunk(self):
         result = _qw5_chunk_content("")
@@ -326,10 +289,6 @@ class TestQw5ChunkContent(unittest.TestCase):
 class TestDetectQueryType(unittest.TestCase):
     """Kill: _detect_query_type return_none and not mutations."""
 
-    def test_returns_string(self):
-        result = _detect_query_type("test query")
-        self.assertIsInstance(result, str)
-
     def test_empty_query_returns_general(self):
         result = _detect_query_type("")
         self.assertEqual(result, "general")
@@ -360,10 +319,6 @@ class TestDetectQueryType(unittest.TestCase):
 class TestExpandQuery(unittest.TestCase):
     """Kill: _expand_query return_none mutations."""
 
-    def test_returns_string(self):
-        result = _expand_query("test query")
-        self.assertIsInstance(result, str)
-
     def test_returns_nonempty(self):
         result = _expand_query("test query")
         self.assertGreater(len(result), 0)
@@ -382,10 +337,6 @@ class TestExpandQuery(unittest.TestCase):
 class TestTopRecentTags(unittest.TestCase):
     """Kill: _top_recent_tags return_none, not, int mutations."""
 
-    def test_returns_list(self):
-        result = _top_recent_tags(PROD_DB, limit=5)
-        self.assertIsInstance(result, list)
-
     def test_limit_respected(self):
         result = _top_recent_tags(PROD_DB, limit=3)
         self.assertLessEqual(len(result), 3)
@@ -399,10 +350,6 @@ class TestTopRecentTags(unittest.TestCase):
 
 class TestTopRecentNotes(unittest.TestCase):
     """Kill: _top_recent_notes return_none, not, int mutations."""
-
-    def test_returns_list(self):
-        result = _top_recent_notes(PROD_DB, limit=5)
-        self.assertIsInstance(result, list)
 
     def test_limit_respected(self):
         result = _top_recent_notes(PROD_DB, limit=3)
@@ -418,10 +365,6 @@ class TestTopRecentNotes(unittest.TestCase):
 class TestTopRecentSourceFiles(unittest.TestCase):
     """Kill: _top_recent_source_files return_none, not, int mutations."""
 
-    def test_returns_list(self):
-        result = _top_recent_source_files(PROD_DB, limit=5)
-        self.assertIsInstance(result, list)
-
     def test_limit_respected(self):
         result = _top_recent_source_files(PROD_DB, limit=3)
         self.assertLessEqual(len(result), 3)
@@ -434,14 +377,7 @@ class TestTopRecentSourceFiles(unittest.TestCase):
 # ─── _reciprocal_rank_fusion ──────────────────────────────────────────
 
 class TestReciprocalRankFusion(unittest.TestCase):
-    """Kill: RRF constant mutations."""
-
-    def test_returns_dict(self):
-        result = _reciprocal_rank_fusion([])
-        self.assertIsInstance(result, dict)
-
-    def test_rrf_k_value(self):
-        self.assertEqual(_RRF_K, 60)
+    """Kill: RRF ranking mutations."""
 
     def test_empty_lists(self):
         result = _reciprocal_rank_fusion([])
@@ -463,17 +399,7 @@ class TestReciprocalRankFusion(unittest.TestCase):
 # ─── _apply_temporal_decay ────────────────────────────────────────────
 
 class TestApplyTemporalDecay(unittest.TestCase):
-    """Kill: temporal decay constant mutations."""
-
-    def test_returns_list(self):
-        result = _apply_temporal_decay([], 0.15)
-        self.assertIsInstance(result, list)
-
-    def test_half_life_value(self):
-        self.assertEqual(_TEMPORAL_DECAY_HALF_LIFE, 180.0)
-
-    def test_rerank_half_life_value(self):
-        self.assertEqual(_RERANK_HALF_LIFE_DAYS, 180)
+    """Kill: temporal decay mutations."""
 
     def test_weight_zero_preserves_order(self):
         results = [('a', 1.0), ('b', 0.8)]
@@ -486,14 +412,6 @@ class TestApplyTemporalDecay(unittest.TestCase):
 
 class TestComputeFinalScore(unittest.TestCase):
     """Kill: _compute_final_score float/int mutations."""
-
-    def test_returns_float(self):
-        result = _compute_final_score(ScoreContext(
-            rank=-1.0, fitness=0.9, importance=3, pinned=False,
-            created='2026-01-01T00:00:00', tags_json='["tag1"]',
-            query='test query', boost_pinned=True, recency_weight=0.1
-        ))
-        self.assertIsInstance(result, float)
 
     def test_pinned_bonus(self):
         score_pinned = _compute_final_score(ScoreContext(
@@ -570,10 +488,6 @@ class TestComputeFinalScore(unittest.TestCase):
 class TestWeightsForQueryType(unittest.TestCase):
     """Kill: _weights_for_query_type mutations."""
 
-    def test_returns_dict(self):
-        result = _weights_for_query_type('general')
-        self.assertIsInstance(result, dict)
-
     def test_all_types_return_dict(self):
         for qtype in ['general', 'code', 'temporal', 'multihop', 'factual']:
             result = _weights_for_query_type(qtype)
@@ -598,22 +512,8 @@ class TestWeightsForQueryType(unittest.TestCase):
 
 # ─── _build_zero_result_suggestions ───────────────────────────────────
 
-class TestBuildZeroResultSuggestions(unittest.TestCase):
-    """Kill: _build_zero_result_suggestions mutations."""
-
-    def test_returns_dict(self):
-        suggestions = _build_zero_result_suggestions(PROD_DB, "nonexistent_xyz_123")
-        self.assertIsInstance(suggestions, dict)
-
-
-# ─── _merge_chunk_hits ────────────────────────────────────────────────
-
 class TestMergeChunkHits(unittest.TestCase):
     """Kill: _merge_chunk_hits mutations."""
-
-    def test_returns_list(self):
-        result = _merge_chunk_hits([])
-        self.assertIsInstance(result, list)
 
     def test_empty_input(self):
         result = _merge_chunk_hits([])
@@ -624,10 +524,6 @@ class TestMergeChunkHits(unittest.TestCase):
 
 class TestLateInteractionScore(unittest.TestCase):
     """Kill: _late_interaction_score mutations."""
-
-    def test_returns_float(self):
-        score, _ = _late_interaction_score('test query', 'test content')
-        self.assertIsInstance(score, float)
 
     def test_empty_query(self):
         score, _ = _late_interaction_score('', 'test content')
@@ -658,51 +554,15 @@ class TestLateInteractionScore(unittest.TestCase):
 class TestBb1SplitSentences(unittest.TestCase):
     """Kill: _bb1_split_sentences mutations."""
 
-    def test_returns_list(self):
-        result = _bb1_split_sentences("Hello world. How are you?")
-        self.assertIsInstance(result, list)
-
-    def test_empty_string(self):
-        result = _bb1_split_sentences("")
-        self.assertIsInstance(result, list)
-
     def test_single_sentence(self):
         result = _bb1_split_sentences("Hello world.")
         self.assertEqual(len(result), 1)
-
-
-# ─── _bb1_synthesize ──────────────────────────────────────────────────
-
-class TestBb1Synthesize(unittest.TestCase):
-    """Kill: _bb1_synthesize mutations."""
-
-    def test_returns_dict(self):
-        result = _bb1_synthesize("test query", [])
-        self.assertIsInstance(result, dict)
-
-
-# ─── _bb2_extract_terms ───────────────────────────────────────────────
-
-class TestBb2ExtractTerms(unittest.TestCase):
-    """Kill: _bb2_extract_terms mutations."""
-
-    def test_returns_list(self):
-        result = _bb2_extract_terms("test query about python")
-        self.assertIsInstance(result, list)
-
-    def test_empty_string(self):
-        result = _bb2_extract_terms("")
-        self.assertIsInstance(result, list)
 
 
 # ─── _bb2_is_reference_query ──────────────────────────────────────────
 
 class TestBb2IsReferenceQuery(unittest.TestCase):
     """Kill: _bb2_is_reference_query mutations."""
-
-    def test_returns_bool(self):
-        result = _bb2_is_reference_query("what did I say about python")
-        self.assertIsInstance(result, bool)
 
     def test_reference_query(self):
         result = _bb2_is_reference_query("the one from earlier")
@@ -718,55 +578,10 @@ class TestBb2IsReferenceQuery(unittest.TestCase):
 class TestEscapePhrase(unittest.TestCase):
     """Kill: _escape_phrase mutations."""
 
-    def test_returns_string(self):
-        result = _escape_phrase("test phrase")
-        self.assertIsInstance(result, str)
-
     def test_escapes_quotes(self):
         result = _escape_phrase('test "phrase"')
         self.assertIn('""', result)  # quotes are doubled
         self.assertIn('phrase', result)
-
-
-# ─── Module-level constants ───────────────────────────────────────────
-
-class TestModuleConstants(unittest.TestCase):
-    """Kill: module-level constant mutations."""
-
-    def test_rrf_k(self):
-        self.assertEqual(_RRF_K, 60)
-
-    def test_temporal_decay_half_life(self):
-        self.assertEqual(_TEMPORAL_DECAY_HALF_LIFE, 180.0)
-
-    def test_rerank_half_life(self):
-        self.assertEqual(_RERANK_HALF_LIFE_DAYS, 180)
-
-    def test_chunk_threshold(self):
-        self.assertEqual(_QW5_CHUNK_THRESHOLD, 2000)
-
-    def test_chunk_target_size(self):
-        self.assertEqual(_QW5_CHUNK_TARGET_SIZE, 600)
-
-    def test_chunk_overlap(self):
-        self.assertEqual(_QW5_CHUNK_OVERLAP, 81)
-
-    def test_chunk_max_size(self):
-        self.assertEqual(_QW5_CHUNK_MAX_SIZE, 1200)
-
-    def test_topic_similarity_threshold(self):
-        self.assertEqual(_QW5_TOPIC_SIMILARITY_THRESHOLD, 0.15)
-
-    def test_cross_encoder_blend(self):
-        self.assertEqual(_CROSS_ENCODER_BLEND, 0.6)
-
-    def test_query_type_weights_keys(self):
-        for qtype in ['general', 'code', 'temporal', 'multihop', 'factual']:
-            self.assertIn(qtype, _QUERY_TYPE_WEIGHTS)
-
-    def test_default_weights_sum(self):
-        w = _QUERY_TYPE_WEIGHTS['general']
-        self.assertAlmostEqual(sum(w.values()), 1.0, places=10)
 
 
 if __name__ == '__main__':

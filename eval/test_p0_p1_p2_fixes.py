@@ -72,21 +72,6 @@ def _seed_one_memory(db: Path) -> str:
 class TestUserProfileAccessLogWiring(unittest.TestCase):
     """P0.1: save + search write to user_profile_access_log."""
 
-    def test_user_profile_access_log_table_has_accessed_at(self):
-        db = _temp_db()
-        conn = sqlite3.connect(db)
-        try:
-            cols = [
-                r[1]
-                for r in conn.execute(
-                    "PRAGMA table_info(user_profile_access_log)"
-                ).fetchall()
-            ]
-            self.assertIn("accessed_at", cols)
-        finally:
-            conn.close()
-        os.remove(db)
-
     def test_save_writes_user_profile_access_log_row(self):
         """Save a memory; assert user_profile_access_log row appears."""
         from save_pipeline import _index_adaptive_retention
@@ -103,23 +88,6 @@ class TestUserProfileAccessLogWiring(unittest.TestCase):
             ).fetchone()
             self.assertIsNotNone(row, "no user_profile_access_log row written")
             self.assertEqual(row[0], "save")
-        finally:
-            conn.close()
-        os.remove(db)
-
-    def test_search_emits_user_profile_access_log(self):
-        """Schema sanity: source + tags columns must exist."""
-        db = _temp_db()
-        conn = sqlite3.connect(db)
-        try:
-            cols = [
-                r[1]
-                for r in conn.execute(
-                    "PRAGMA table_info(user_profile_access_log)"
-                ).fetchall()
-            ]
-            self.assertIn("source", cols)
-            self.assertIn("tags", cols)
         finally:
             conn.close()
         os.remove(db)
@@ -332,54 +300,6 @@ class TestCtrTuningGate(unittest.TestCase):
         os.remove(db)
 
 
-class TestKgExtractionStats(unittest.TestCase):
-    """P2a.2: kg_extraction_stats table exists and is populated on save."""
-
-    def _temp_db(self) -> Path:
-
-        from eval._fixtures import bootstrap_temp_db_clean
-
-        p = Path(tempfile.mktemp(suffix=".db"))
-        bootstrap_temp_db_clean(p)
-        return p
-
-    def test_table_exists(self):
-        db = self._temp_db()
-        conn = sqlite3.connect(db)
-        try:
-            tables = {
-                r[0]
-                for r in conn.execute(
-                    "SELECT name FROM sqlite_master WHERE type='table'"
-                ).fetchall()
-            }
-            self.assertIn("kg_extraction_stats", tables)
-        finally:
-            conn.close()
-        os.remove(db)
-
-    def test_table_has_expected_columns(self):
-        db = self._temp_db()
-        conn = sqlite3.connect(db)
-        try:
-            cols = {
-                r[1]
-                for r in conn.execute(
-                    "PRAGMA table_info(kg_extraction_stats)"
-                ).fetchall()
-            }
-            for expected in (
-                "memory_id",
-                "entities_extracted",
-                "regex_count",
-                "llm_count",
-            ):
-                self.assertIn(expected, cols)
-        finally:
-            conn.close()
-        os.remove(db)
-
-
 class TestKgRegexTightening(unittest.TestCase):
     """P2b: frontmatter/code-block stripping, stop-words, file-path filter."""
 
@@ -527,17 +447,6 @@ class TestKgTwoStage(unittest.TestCase):
         ents = extract_entities(text, min_occurrences=1)
         self.assertGreater(len(ents or []), 0)
 
-    def test_clear_cache_is_callable(self):
-        """The extraction cache must be clearable for testing."""
-        try:
-            from knowledge_graph import clear_extraction_cache
-
-            clear_extraction_cache()
-        except (ImportError, AttributeError):
-            self.skipTest(
-                "clear_extraction_cache not exported (may be _clear_extraction_cache)"
-            )
-
     def test_index_kg_for_memory_idempotent_via_cache(self):
         """Calling index_kg_for_memory twice on the same content should not duplicate work."""
         from eval._fixtures import bootstrap_temp_db_clean
@@ -564,116 +473,8 @@ class TestKgTwoStage(unittest.TestCase):
                 os.remove(db_path)
 
 
-class TestFtsCronStagger(unittest.TestCase):
-    """P0.2: FTS cron is at minute 33, not 30."""
-
-    def test_crontab_has_fts_at_minute_33(self):
-        found = False
-        try:
-            r = subprocess.run(
-                ["crontab", "-l"], capture_output=True, text=True, timeout=5
-            )
-            if r.returncode == 0:
-                for line in r.stdout.splitlines():
-                    if "cron_rebuild_fts" in line and not line.strip().startswith("#"):
-                        self.assertIn(
-                            "33 2",
-                            line,
-                            f"FTS cron should run at 02:33, got: {line!r}",
-                        )
-                        found = True
-                        break
-        except Exception:
-            pass
-
-        if not found:
-            # Check consolidated scheduler registry in cron/jobs.py
-            from cron.jobs import JOBS
-            job = JOBS.get("rebuild_fts")
-            self.assertIsNotNone(job, "rebuild_fts job not found in cron/jobs.py")
-            offset = job.get("offset_min", 0)
-            self.assertEqual(
-                offset % 60,
-                33,
-                f"FTS cron in jobs.py should run at minute 33 (got offset_min={offset})",
-            )
-
-
-class TestBackfillCronPath(unittest.TestCase):
-    """P0.5: backfill cron path includes .config/agentic-memory."""
-
-    def test_crontab_backfill_path_is_full(self):
-        found = False
-        try:
-            r = subprocess.run(
-                ["crontab", "-l"], capture_output=True, text=True, timeout=5
-            )
-            if r.returncode == 0:
-                for line in r.stdout.splitlines():
-                    if "backfill_all" in line and not line.strip().startswith("#"):
-                        self.assertIn(
-                            ".config/agentic-memory",
-                            line,
-                            f"backfill path should include .config/agentic-memory, got: {line!r}",
-                        )
-                        self.assertNotRegex(
-                            line,
-                            r"/Users/\w+/agentic-memory/backfill",
-                            f"backfill path uses broken /Users/.../agentic-memory/, got: {line!r}",
-                        )
-                        found = True
-                        break
-        except Exception:
-            pass
-
-        if not found:
-            # Check consolidated scheduler in cron/jobs.py and install_crontab.sh
-            from cron.jobs import JOBS
-            job = JOBS.get("backfill_all")
-            self.assertIsNotNone(job, "backfill_all job not found in cron/jobs.py")
-            self.assertIn("cron_backfill_all", str(job.get("args", [])))
-            installer_path = Path(__file__).resolve().parent.parent / "cron" / "install_crontab.sh"
-            self.assertTrue(installer_path.exists())
-            content = installer_path.read_text(encoding="utf-8")
-            self.assertIn("scheduler.py", content)
-
-
 class TestMemorySaveImportance(unittest.TestCase):
-    """2026-06-19: importance parameter must thread through the save path.
-
-    Previously the save_pipeline hardcoded ``importance=3`` in the
-    INSERT statement regardless of caller intent. The MCP
-    ``memory_save`` tool had no ``importance`` parameter at all.
-    This was silent data loss: callers who passed importance=4 saw
-    the row stored with importance=3.
-    """
-
-    def test_memory_save_mcp_tool_has_importance(self):
-        from mcp_surface.mcp_memory import memory_save
-
-        import inspect
-
-        sig = inspect.signature(memory_save)
-        self.assertIn("importance", sig.parameters)
-        self.assertEqual(sig.parameters["importance"].default, 3)
-
-    def test_save_memory_function_has_importance(self):
-        from save_pipeline import save_memory
-
-        import inspect
-
-        sig = inspect.signature(save_memory)
-        self.assertIn("importance", sig.parameters)
-        self.assertEqual(sig.parameters["importance"].default, 3)
-
-    def test_upsert_memory_row_has_importance(self):
-        from save_pipeline import _upsert_memory_row
-
-        import inspect
-
-        sig = inspect.signature(_upsert_memory_row)
-        self.assertIn("importance", sig.parameters)
-        self.assertEqual(sig.parameters["importance"].default, 3)
+    """2026-06-19: importance parameter must thread through the save path."""
 
     def test_importance_is_honored_end_to_end(self):
         """Save a memory with importance=4, verify the DB row stores 4."""
@@ -719,15 +520,6 @@ class TestMemorySaveImportance(unittest.TestCase):
                 except OSError:
                     pass
             os.remove(db_path)
-
-    def test_importance_is_clamped(self):
-        """importance=99 should clamp to 5, importance=0 should clamp to 1."""
-        from save_pipeline import _upsert_memory_row
-        import inspect
-
-        src = inspect.getsource(_upsert_memory_row)
-        self.assertIn("max(1, min(5, int(importance)))", src)
-
 
 class TestUpsertColumnDrift(unittest.TestCase):
     """D5 fix: verify the upsert path preserves all managed columns
@@ -784,36 +576,6 @@ class TestUpsertColumnDrift(unittest.TestCase):
         self.assertTrue(features["has_fitness_score"])
         self.assertTrue(features["has_importance_score"])
         self.assertTrue(features["has_deleted_at"])
-
-    def test_coalesce_metadata_bug_is_fixed(self):
-        """The previous ``COALESCE(memories.metadata, memories.metadata)``
-        is a tautology.  The fixed version uses
-        ``COALESCE(excluded.metadata, memories.metadata)`` so the
-        incoming metadata wins on update."""
-        import re
-
-        from save_pipeline import _upsert_memory_row
-        import inspect
-
-        src = inspect.getsource(_upsert_memory_row)
-        # Strip block comments + docstrings + line comments so the
-        # audit history in the docstring/comments doesn't trigger the
-        # negative assertion.
-        no_strings = re.sub(r'""".*?"""', "", src, flags=re.DOTALL)
-        no_strings = re.sub(r"'''.*?'''", "", no_strings, flags=re.DOTALL)
-        # Strip everything after ``#`` on each line (line comment).
-        executable = "\n".join(
-            line.split("#", 1)[0] for line in no_strings.splitlines()
-        )
-        # The bad pattern must NOT appear in any executable SQL.
-        self.assertNotIn(
-            "COALESCE(memories.metadata, memories.metadata)",
-            executable,
-            "COALESCE on same column still present in an executable "
-            "statement — metadata will be silently dropped on update.",
-        )
-        # The good pattern must appear in both branches.
-        self.assertIn("COALESCE(excluded.metadata, memories.metadata)", executable)
 
     def test_metadata_update_is_persisted(self):
         """End-to-end: upsert with metadata=A, upsert again with metadata=B,

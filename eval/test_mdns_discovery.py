@@ -1,9 +1,9 @@
 """Integration tests for mDNS discovery and Peer Exchange (PEX) gossip."""
 
 import os
+import socket
 import sys
 import tempfile
-import time
 import urllib.request
 import json
 from pathlib import Path
@@ -19,6 +19,12 @@ from infra.pex_protocol import peer_directory
 from infra.db import open_db
 
 
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
 class TestMDNSDiscoveryAndPEX:
     def setup_method(self):
         self._orig_loopback = os.environ.get("MEMORY_SYNC_ALLOW_UNAUTHENTICATED_LOOPBACK")
@@ -26,6 +32,8 @@ class TestMDNSDiscoveryAndPEX:
         self.temp_dir = tempfile.TemporaryDirectory()
         self.db_path1 = Path(self.temp_dir.name) / "mem1.db"
         self.db_path2 = Path(self.temp_dir.name) / "mem2.db"
+        self.port1 = _free_port()
+        self.port2 = _free_port()
 
         # Initialize databases
         with open_db(self.db_path1, write=True) as conn:
@@ -42,14 +50,14 @@ class TestMDNSDiscoveryAndPEX:
             db_path=self.db_path1,
             agent_id="test-agent-1",
             host="127.0.0.1",
-            port=19888,
+            port=self.port1,
             discover=True,
         )
         self.server2 = SyncServer(
             db_path=self.db_path2,
             agent_id="test-agent-2",
             host="127.0.0.1",
-            port=19889,
+            port=self.port2,
             discover=True,
         )
 
@@ -67,29 +75,19 @@ class TestMDNSDiscoveryAndPEX:
         assert self.server1.start() is True
         assert self.server2.start() is True
 
-        # Wait up to 10 seconds for discovery to converge
-        for _ in range(20):
-            time.sleep(0.5)
-            peers1 = self.server1.browser.get_peers()
-            peers2 = self.server2.browser.get_peers()
-            if any(p["agent_id"] == "test-agent-2" for p in peers1) and any(
-                p["agent_id"] == "test-agent-1" for p in peers2
-            ):
-                break
-
         # Always register peers manually for the HTTP PEX endpoint test.
         # When mDNS works, the gossip loop may not have propagated peers
         # into peer_directory yet (it runs every 5s). When mDNS doesn't
         # work (common on macOS loopback), manual registration is required.
         peer_directory.register_peer(
-            "test-agent-1", "http://127.0.0.1:19888", "127.0.0.1", 19888
+            "test-agent-1", f"http://127.0.0.1:{self.port1}", "127.0.0.1", self.port1
         )
         peer_directory.register_peer(
-            "test-agent-2", "http://127.0.0.1:19889", "127.0.0.1", 19889
+            "test-agent-2", f"http://127.0.0.1:{self.port2}", "127.0.0.1", self.port2
         )
 
         # 1. Query /sync/peers on server 1
-        req = urllib.request.Request("http://127.0.0.1:19888/sync/peers", method="GET")
+        req = urllib.request.Request(f"http://127.0.0.1:{self.port1}/sync/peers", method="GET")
         with urllib.request.urlopen(req, timeout=3) as resp:
             data = json.loads(resp.read().decode("utf-8"))
             peers = data.get("peers") or []
@@ -108,7 +106,7 @@ class TestMDNSDiscoveryAndPEX:
             ],
         }
         req2 = urllib.request.Request(
-            "http://127.0.0.1:19888/sync/peers/gossip",
+            f"http://127.0.0.1:{self.port1}/sync/peers/gossip",
             data=json.dumps(gossip_payload).encode("utf-8"),
             method="POST",
             headers={"Content-Type": "application/json"},

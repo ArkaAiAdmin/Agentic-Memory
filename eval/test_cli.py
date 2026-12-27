@@ -38,13 +38,6 @@ class TestCliCommands(unittest.TestCase):
         }
         self.assertEqual(set(COMMANDS), expected)
 
-    def test_commands_callable(self):
-        from cli import COMMANDS
-
-        for name, fn in COMMANDS.items():
-            with self.subTest(name=name):
-                self.assertTrue(callable(fn), f"{name} not callable")
-
     def test_main_shows_help_for_unknown(self):
         from cli import main
 
@@ -122,41 +115,6 @@ class TestSpecificCommands(unittest.TestCase):
                 search_main()
             self.assertEqual(ctx.exception.code, 0)
         mock_run.assert_called_once()
-
-    @patch("cli._run")
-    def test_backfill(self, mock_run):
-        from cli import backfill_main
-
-        backfill_main()
-        mock_run.assert_called_once_with("backfill_all.py", ["--full"])
-
-    @patch("cli._run")
-    def test_consolidate(self, mock_run):
-        from cli import consolidate_main
-
-        consolidate_main()
-        mock_run.assert_called_once_with("cron_consolidate.py")
-
-    @patch("cli._run")
-    def test_integrity(self, mock_run):
-        from cli import integrity_main
-
-        integrity_main()
-        mock_run.assert_called_once_with("memory_integrity.py")
-
-    @patch("cli._run")
-    def test_tier(self, mock_run):
-        from cli import tier_main
-
-        tier_main()
-        mock_run.assert_called_once_with("cron_tier_migration.py", ["--once"])
-
-    @patch("cli._run")
-    def test_compact(self, mock_run):
-        from cli import compact_main
-
-        compact_main()
-        mock_run.assert_called_once_with("cron_compact.py")
 
     @patch("cli.subprocess.run")
     @patch("cli.os.path.exists", return_value=True)

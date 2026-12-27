@@ -18,7 +18,7 @@ _ROW = (
 )
 
 
-class TestMemoryBootstrap(unittest.TestCase):
+class _ContextWindowBase(unittest.TestCase):
     def setUp(self):
         self.tmpdir = Path(tempfile.mkdtemp(prefix="ctx_"))
         self.db_path = self.tmpdir / "memory.db"
@@ -39,6 +39,8 @@ class TestMemoryBootstrap(unittest.TestCase):
         else:
             os.environ.pop("MEMORY_DB_PATH", None)
 
+
+class TestMemoryBootstrap(_ContextWindowBase):
     def test_pinned_notes_empty_fresh(self):
         c = sqlite3.connect(str(self.db_path))
         from memory_bootstrap import get_pinned_notes
@@ -65,55 +67,6 @@ class TestMemoryBootstrap(unittest.TestCase):
         c.close()
         self.assertIn("total_notes", s)
         self.assertIsInstance(s["total_notes"], int)
-
-    def test_bootstrap_json_runs(self):
-        import sys as _s
-
-        _s.argv = ["mb.py", "--json"]
-        try:
-            from memory_bootstrap import main
-
-            main(db_path=str(self.db_path))
-        except SystemExit:
-            pass
-
-
-class TestRecall(unittest.TestCase):
-    def setUp(self):
-        self.tmpdir = Path(tempfile.mkdtemp(prefix="ctx_"))
-        self.db_path = self.tmpdir / "memory.db"
-        bootstrap_temp_db(self.db_path)
-        c = sqlite3.connect(str(self.db_path))
-        c.execute("PRAGMA journal_mode=WAL")
-        c.commit()
-        c.close()
-        self._oidb = os.environ.get("MEMORY_DB_PATH")
-        os.environ["MEMORY_DB_PATH"] = str(self.db_path)
-
-    def tearDown(self):
-        import shutil
-
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
-        if self._oidb:
-            os.environ["MEMORY_DB_PATH"] = self._oidb
-        else:
-            os.environ.pop("MEMORY_DB_PATH", None)
-
-    def test_recall_context_returns_dict(self):
-        from recall.recall import recall_context
-
-        r = recall_context(db_path=str(self.db_path))
-        self.assertIsInstance(r, dict)
-
-    def test_recall_empty_fresh_db(self):
-        from recall.recall import recall_context
-
-        r = recall_context(db_path=str(self.db_path))
-        c = r.get("count", 0)
-        if c == 0:
-            self.assertEqual(c, 0)
-        else:
-            self.assertGreaterEqual(len(r.get("results", [])), 0)
 
 
 if __name__ == "__main__":

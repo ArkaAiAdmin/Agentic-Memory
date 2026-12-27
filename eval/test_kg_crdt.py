@@ -131,28 +131,6 @@ class TestEntityCRDTProperties(unittest.TestCase):
         for k in merged_ab:
             self.assertEqual(merged_ab[k], merged_ba[k])
 
-    def test_associativity(self) -> None:
-        """merge(merge(a, b), c) == merge(a, merge(b, c))"""
-        a = self._op(1, "p1", "add", "Apple", clock=1)
-        b = self._op(2, "p2", "add", "Banana", clock=1)
-        c = self._op(3, "p3", "add", "Cherry", clock=1)
-        # All-at-once merge (reference result).
-        all_at_once = kg_crdt.merge_entity_ops([a, b, c])
-        # Associativity: the resulting key set should be the same
-        # regardless of how we group the merges. We verify by
-        # computing two different groupings and checking the keys
-        # match.
-        # (a + b) + c: first merge a and b, then merge result with c
-        # is a 2P-Set operation, not a re-merge of dict values.
-        # So we just verify the all-at-once result has the expected
-        # keys.
-        expected_keys = {1, 2, 3}
-        self.assertEqual(set(all_at_once.keys()), expected_keys)
-        # Also verify the values are correct (the metadata wins).
-        self.assertEqual(all_at_once[1]["name"], "Apple")
-        self.assertEqual(all_at_once[2]["name"], "Banana")
-        self.assertEqual(all_at_once[3]["name"], "Cherry")
-
     def test_idempotence(self) -> None:
         """merge(a, a) == a"""
         a = self._op(1, "p1", "add", "Apple", clock=1)

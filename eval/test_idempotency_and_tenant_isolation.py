@@ -118,14 +118,6 @@ def test_strict_tenant_soft_delete_isolation(temp_db, monkeypatch):
         assert res is True, "Default tenant delete of default note must succeed"
 
 
-def test_memory_resolve_thread_decorator_count():
-    from mcp_surface.mcp_session import mcp
-    tool_entry = mcp._tool_manager._tools.get("memory_resolve_thread")
-    assert tool_entry is not None, "memory_resolve_thread must be registered"
-    # Ensure tool names are unique in registry
-    assert len([k for k in mcp._tool_manager._tools.keys() if k == "memory_resolve_thread"]) == 1
-
-
 def test_rest_categories_and_idempotency(temp_db, monkeypatch):
     import socket
     import urllib.request
@@ -148,7 +140,14 @@ def test_rest_categories_and_idempotency(temp_db, monkeypatch):
         token=token,
     )
     server.start()
-    time.sleep(0.3)
+    from eval._wait_until import wait_until
+    def _health_ready():
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=0.5) as r:
+                return r.status == 200
+        except Exception:
+            return False
+    wait_until(_health_ready, timeout=5.0, interval=0.05, message="APIServer did not become healthy")
     try:
         # 1. Test GET /api/v1/memories/categories is reachable (not shadowed)
         req = urllib.request.Request(

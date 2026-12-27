@@ -1916,7 +1916,7 @@ def multiwriter_reconciliation_pool(
     journal_path: Path,
     target_base: Path,
     n_workers: int = 4,
-    idle_quit_after_secs: float = 30.0,
+    idle_quit_after_secs: float = 3.0,
 ) -> None:
     """Launch multi-writer journal reconciliation pool."""
     import subprocess
@@ -1933,6 +1933,7 @@ def multiwriter_reconciliation_pool(
                 str(target_base),
                 str(wid),
                 str(n_workers),
+                str(idle_quit_after_secs),
             ],
             cwd=str(journal_path.parent),
         )

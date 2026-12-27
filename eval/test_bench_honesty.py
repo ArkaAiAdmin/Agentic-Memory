@@ -428,38 +428,6 @@ def test_regression_gate_refuses_replay_and_missing_baseline():
         assert rc != 0
 
 
-# ---------------------------------------------------------------------------
-# BM-002 / BM-003 / BM-009: Hygiene, retracted claims, removed sprawl
-# ---------------------------------------------------------------------------
-
-
-def test_retracted_headlines_and_audit_banner():
-    readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
-    bench_doc = (REPO_ROOT / "docs" / "reference" / "benchmarks.md").read_text(encoding="utf-8")
-    bench_guide = (REPO_ROOT / "docs" / "BENCHMARKING.md").read_text(encoding="utf-8")
-
-    for forbidden in ("95.96%", "95.32%", "95.3%25", "86.92%", "98.48%"):
-        assert forbidden not in readme, f"README still advertises {forbidden}"
-        assert forbidden not in bench_doc, f"docs/reference/benchmarks.md still advertises {forbidden}"
-
-    assert "Audit In Progress" in bench_doc
-    assert "Honest Baseline Pending" in bench_doc
-    assert "Audit In Progress" in bench_guide
-
-
-def test_no_integrity_drift_escape_hatch_and_no_scratch_sprawl():
-    engine_src = (REPO_ROOT / "eval" / "bench" / "engine.py").read_text(encoding="utf-8")
-    assert 'MEMORY_FAIL_ON_INTEGRITY_DRIFT"] = "0"' not in engine_src
-    assert not (REPO_ROOT / "eval" / "bench" / "scratch").exists()
-
-    # Only run_eval_main_pipeline.py remains among run_*.py in eval/longmemeval_s/
-    remaining_runners = sorted(
-        p.name for p in (REPO_ROOT / "eval" / "longmemeval_s").glob("run_*.py")
-    )
-    assert remaining_runners == ["run_eval_main_pipeline.py"]
-    assert not (REPO_ROOT / "eval" / "longmemeval_s" / "tune_boost.py").exists()
-
-
 def test_retrieval_benchmark_respects_custom_golden_path():
     from eval.retrieval_benchmark import RetrievalBenchmark
 

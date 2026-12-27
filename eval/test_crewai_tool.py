@@ -41,15 +41,8 @@ def _fresh_db(name: str) -> Path:
 
 
 class TestAgenticMemorySearchTool(unittest.TestCase):
-    def test_inherits_base_tool(self):
-        assert issubclass(AgenticMemorySearchTool, BaseTool)
-
     def test_name(self):
         assert AgenticMemorySearchTool.name == "agentic_memory_search"
-
-    def test_instantiable(self):
-        t = AgenticMemorySearchTool(db_path=None)
-        assert t is not None
 
     def test_run_returns_string(self):
         db = _fresh_db("search")
@@ -75,9 +68,6 @@ class TestAgenticMemorySearchTool(unittest.TestCase):
 
 
 class TestAgenticMemorySaveTool(unittest.TestCase):
-    def test_inherits_base_tool(self):
-        assert issubclass(AgenticMemorySaveTool, BaseTool)
-
     def test_name(self):
         assert AgenticMemorySaveTool.name == "agentic_memory_save"
 

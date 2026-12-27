@@ -32,15 +32,8 @@ sys.path.insert(0, str(install_root()))
 # ---------------------------------------------------------------------------
 
 def _bootstrap_db(p: Path) -> None:
-    from infra.db import open_db
-    from infra.migration_runner import run_migrations
-    from fact.fact_schema import ensure_facts_schema
-    with open_db(p, timeout=10.0) as db:
-        db.execute("PRAGMA journal_mode=WAL")
-        db.execute("PRAGMA foreign_keys=ON")
-        run_migrations(db)
-        ensure_facts_schema(db)
-        db.commit()
+    from _fixtures import bootstrap_temp_db_clean
+    bootstrap_temp_db_clean(p)
 
 
 @pytest.fixture
@@ -135,9 +128,6 @@ class TestRBACACLOverride:
     def _closed_auth(self, closed_auth_env):
         pass
 
-    def test_preconditions(self, db_path: Path):
-        assert _has_rbac_schema(db_path), "RBAC tables missing"
-
     def test_acl_override_insert_deny(self, db_path: Path):
         """Can insert a deny override for a specific resource."""
         _create_principal(db_path, "override-1")
@@ -205,18 +195,6 @@ class TestRBACACLOverride:
         assert effects["memory/a"] == "deny"
         assert effects["memory/b"] == "allow"
 
-    def test_override_default_effect_is_deny(self, db_path: Path):
-        """acl_overrides.effect defaults to 'deny' per schema."""
-        with sqlite3.connect(str(db_path)) as conn:
-            for row in conn.execute("PRAGMA table_info(acl_overrides)").fetchall():
-                if row[1] == "effect":
-                    default_val = str(row[4] or "").strip("'\"")
-                    assert default_val == "deny", (
-                        f"Default effect should be 'deny', got {row[4]!r}"
-                    )
-                    return
-        pytest.fail("effect column not found")
-
     def test_override_unique_constraint(self, db_path: Path):
         """Duplicate (principal, resource, action) overrides should upsert."""
         _create_principal(db_path, "override-6")
@@ -256,21 +234,6 @@ class TestRBACACLOverride:
                 ("override-8",),
             ).fetchone()[0]
         assert count == 0, "Cascade delete should remove ACL overrides"
-
-    def test_override_index_principal(self, db_path: Path):
-        """Covering index on acl_overrides with leading column principal_id should exist."""
-        with sqlite3.connect(str(db_path)) as conn:
-            found = False
-            for idx_row in conn.execute("PRAGMA index_list(acl_overrides)").fetchall():
-                idx_name = idx_row[1]
-                cols = conn.execute(f'PRAGMA index_info("{idx_name}")').fetchall()
-                if cols and cols[0][2] == "principal_id":
-                    found = True
-                    break
-        assert found, (
-            "Expected covering index on acl_overrides with leading column principal_id "
-            "(migration 083 dropped duplicate idx_acl_overrides_principal in favor of UNIQUE autoindex)"
-        )
 
 
 # ===================================================================

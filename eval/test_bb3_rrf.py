@@ -112,16 +112,5 @@ class TestRRFBasics(unittest.TestCase):
         self.assertGreater(out["b"], out["d"])
 
 
-class TestSearchHybridFlag(unittest.TestCase):
-    def test_11_search_memories_accepts_hybrid_flag(self):
-        import inspect
-        sig = inspect.signature(memory_mcp.search_memories)
-        self.assertIn("hybrid", sig.parameters,
-            "search_memories should have a 'hybrid' parameter")
-        # Default should be True
-        self.assertEqual(sig.parameters["hybrid"].default, True,
-            "hybrid should default to True")
-
-
 if __name__ == "__main__":
     unittest.main()

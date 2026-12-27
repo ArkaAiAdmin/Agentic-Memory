@@ -93,6 +93,15 @@ def test_iter_repo_files_pattern_matching_and_extra_skips(tmp_path: Path) -> Non
 
 
 def test_iter_repo_files_matches_all_tracked_python_files() -> None:
+    deleted = {
+        line.strip()
+        for line in subprocess.check_output(
+            ["git", "ls-files", "--deleted", "*.py"],
+            cwd=REPO_ROOT,
+            text=True,
+        ).splitlines()
+        if line.strip()
+    }
     tracked = sorted(
         line.strip()
         for line in subprocess.check_output(
@@ -100,7 +109,7 @@ def test_iter_repo_files_matches_all_tracked_python_files() -> None:
             cwd=REPO_ROOT,
             text=True,
         ).splitlines()
-        if line.strip()
+        if line.strip() and line.strip() not in deleted
     )
     walked = {
         p.relative_to(REPO_ROOT).as_posix()

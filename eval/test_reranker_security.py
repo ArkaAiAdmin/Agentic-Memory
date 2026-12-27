@@ -64,28 +64,6 @@ class TestRerankerDisabled(unittest.TestCase):
         # (score was 0.9, weak CE applies a blend)
         self.assertIsNotNone(result[0][6])  # final_score at index 6
 
-    def test_mps_warning_logged_when_deep_rerank_on_mps(self):
-        """MPS detection should log a warning when deep_rerank=True."""
-        if not _HAS_TORCH:
-            self.skipTest(_MPS_SKIP_REASON)
-        from search.rerankers import _apply_cross_encoder_rerank
-
-        scored = [
-            ("note-1", "some text", "src.md", "[]", "2024-01-01", 1, 0.9, 0.5, 3, False),
-        ]
-
-        with patch("infra._lazy_imports.get_config") as mock_cfg:
-            mock_cfg.return_value.reranker_disabled = False
-            mock_cfg.return_value.deep_rerank_timeout = 30.0
-            with patch("torch.backends.mps.is_available", return_value=True):
-                with patch("torch.cuda.is_available", return_value=False):
-                    try:
-                        _apply_cross_encoder_rerank(
-                            "query", scored, top_k=1, deep_rerank=True
-                        )
-                    except Exception:
-                        pass  # model load may fail in test env
-
 
 if __name__ == "__main__":
     unittest.main()

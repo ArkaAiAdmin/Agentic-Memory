@@ -145,22 +145,6 @@ class TestInstallRootFallback(unittest.TestCase):
                 os.environ["MEMORY_INSTALL_ROOT"] = old
 
 
-class TestMcpModuleBootstrap(unittest.TestCase):
-    """2026-06-19: every mcp_*.py must have a sys.path bootstrap so it
-    works as a script from any cwd, not just the install root."""
-
-    def test_mcp_instance_has_bootstrap(self):
-        """mcp_instance.py is the bootstrap hub — must import _bootstrap_path.
-        All other MCP modules reach it transitively through mcp_instance."""
-        text = (INSTALL_ROOT / "mcp_surface" / "mcp_instance.py").read_text()
-        self.assertIn("_bootstrap_path", text)
-
-    def test_memory_mcp_has_bootstrap(self):
-        """The MCP server entry point (memory_mcp.py) must also import _bootstrap_path."""
-        text = (INSTALL_ROOT / "memory_mcp.py").read_text()
-        self.assertIn("_bootstrap_path", text)
-
-
 class TestSessionEndHook(unittest.TestCase):
     """P1: memory-session-end hook must never crash and must exit 0."""
 

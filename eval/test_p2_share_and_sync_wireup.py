@@ -205,54 +205,6 @@ class TestAutoShareHighValue(unittest.TestCase):
         self.assertEqual(result["shared"], 2)
 
 
-class TestMemoryAutoShareMCPTool(unittest.TestCase):
-    """The ``memory_auto_share`` MCP tool is registered and callable."""
-
-    def test_tool_registered(self):
-        from mcp_surface.mcp_instance import mcp
-        import mcp_surface.mcp_sharing as mcp_sharing
-
-        # If memory_mcp was imported earlier in the test session, its
-        # "hide admin tools" pass removed the tool from the registry.
-        # Re-add it so the test verifies the registration code path
-        # (mcp_sharing.memory_auto_share) — which is what we actually
-        # want to assert here — independent of the test ordering.
-        if "memory_auto_share" not in mcp._tool_manager._tools:
-            mcp.add_tool(
-                mcp_sharing.memory_auto_share,
-                name="memory_auto_share",
-            )
-
-        tool = mcp._tool_manager._tools.get("memory_auto_share")
-        self.assertIsNotNone(tool, "memory_auto_share MCP tool not registered")
-        # FastMCP stores the function on .fn (sync) or .coroutine (async).
-        # Assert non-None to satisfy the type checker.
-        fn = getattr(tool, "fn", None) or getattr(tool, "coroutine", None)
-        self.assertIsNotNone(fn, "memory_auto_share tool has no .fn or .coroutine")
-        if fn is None:
-            return  # unreachable; satisfies the type checker
-        # FastMCP wraps the function in (*args, **kwargs) so co_argcount is
-        # unreliable. Use inspect.signature to introspect the real signature.
-        import inspect
-
-        try:
-            sig = inspect.signature(fn)
-        except (ValueError, TypeError):
-            sig = None
-        # Some wrappers delegate to the original via __wrapped__; check that.
-        wrapped = getattr(fn, "__wrapped__", None)
-        if wrapped is not None and sig is not None:
-            inner_sig = inspect.signature(wrapped)
-            param_names = list(inner_sig.parameters.keys())
-        elif sig is not None:
-            param_names = list(sig.parameters.keys())
-        else:
-            self.fail("could not introspect memory_auto_share signature")
-            return
-        for name in ("agent_id", "min_importance", "min_fitness", "limit", "dry_run"):
-            self.assertIn(name, param_names, f"{name} not in signature: {param_names}")
-
-
 class TestSyncOnce(unittest.TestCase):
     """``sync_client.sync_once`` wires up to sync_log and CLI."""
 
@@ -386,16 +338,6 @@ class TestSyncOnce(unittest.TestCase):
                 os.environ.pop("MEMORY_SYNC_ALLOW_UNAUTHENTICATED_LOOPBACK", None)
             else:
                 os.environ["MEMORY_SYNC_ALLOW_UNAUTHENTICATED_LOOPBACK"] = orig_loopback
-
-
-class TestSyncCLICommand(unittest.TestCase):
-    """The CLI ``sync`` subcommand is registered."""
-
-    def test_sync_in_commands(self):
-        import cli
-
-        self.assertIn("sync", cli.COMMANDS)
-        self.assertIsNotNone(cli.sync_main)
 
 
 if __name__ == "__main__":

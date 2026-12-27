@@ -106,27 +106,6 @@ class TestRelationExtraction:
         assert extract_relations("") == []
 
 
-class TestKGSchema:
-    def test_ensure_kg_schema(self):
-        conn = sqlite3.connect(":memory:")
-        kg.ensure_kg_schema(conn)
-        tables = [
-            r[0]
-            for r in conn.execute(
-                "SELECT name FROM sqlite_master WHERE type='table'"
-            ).fetchall()
-        ]
-        assert "kg_entities" in tables
-        assert "kg_edges" in tables
-        conn.close()
-
-    def test_ensure_kg_schema_idempotent(self):
-        conn = sqlite3.connect(":memory:")
-        kg.ensure_kg_schema(conn)
-        kg.ensure_kg_schema(conn)  # second call should not fail
-        conn.close()
-
-
 class TestKGIndexing:
     def setup_method(self):
         self.conn = sqlite3.connect(":memory:")

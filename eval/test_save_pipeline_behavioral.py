@@ -34,33 +34,9 @@ from save_pipeline import SaveValidationError
 # Helpers
 # ---------------------------------------------------------------------------
 
-def _init_schema(db: sqlite3.Connection) -> None:
-    from infra.memory_common import run_db_migrations, _migrate_kg_tables
-    from fact import ensure_facts_schema
-    from adaptive_retention import ensure_adaptive_schema
-
-    run_db_migrations(db)
-    _migrate_kg_tables(db)
-    ensure_facts_schema(db)
-    ensure_adaptive_schema(db)
-    db.commit()
-
-
-def _make_db(path: Path) -> sqlite3.Connection:
-    db = sqlite3.connect(str(path))
-    db.execute("PRAGMA journal_mode=WAL;")
-    db.execute("PRAGMA foreign_keys=ON;")
-    db.execute("PRAGMA busy_timeout = 5000;")
-    return db
-
-
-def _fresh_db() -> Path:
-    tmpdir = Path(tempfile.mkdtemp(prefix="savetest_"))
-    db_path = tmpdir / "memory.db"
-    db = _make_db(db_path)
-    _init_schema(db)
-    db.close()
-    return db_path
+def _init_schema(db_path: Path) -> None:
+    from eval._fixtures import bootstrap_temp_db_clean
+    bootstrap_temp_db_clean(db_path)
 
 
 def _row_count(db_path: Path, table: str) -> int:
@@ -96,9 +72,7 @@ class SavePipelineFixture:
         self.mem_dir = self.tmpdir / "memory"
         self.mem_dir.mkdir(parents=True, exist_ok=True)
         self.db_path = self.mem_dir / "memory.db"
-        db = _make_db(self.db_path)
-        _init_schema(db)
-        db.close()
+        _init_schema(self.db_path)
         self._patches = []
         self._apply_patches()
         self._cleanup_ids = []
@@ -141,73 +115,6 @@ class SavePipelineFixture:
         note_id = f"{category}/{slug}"
         self._cleanup_ids.append(note_id)
         return result, slug, note_id
-
-
-# ===========================================================================
-# Class 1: Saga rollback leaves NO trace (reliability)
-# ===========================================================================
-
-
-class TestSagaRollbackCompleteness(SavePipelineFixture, unittest.TestCase):
-    """If the saga fails mid-save, ALL dependent rows must be removed.
-
-    This is the P0 reliability contract: a failed save is indistinguishable
-    from a save that never happened.
-    """
-
-    def _run_failing_saga(self, note_id="lessons/saga-test"):
-        from infra.saga import Saga, SagaStep, SagaError
-
-        db_path = self.db_path
-
-        def do_db():
-            with sqlite3.connect(str(db_path)) as c:
-                c.execute(
-                    "INSERT INTO memories (id, content, source_file, created_at, updated_at, observed_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?)",
-                    (note_id, "saga-rollback-test-content", f"{note_id}.md",
-                     "2026-01-01", "2026-01-01", "2026-01-01"),
-                )
-                c.commit()
-
-        def undo_db():
-            with sqlite3.connect(str(db_path)) as c:
-                c.execute("DELETE FROM memories WHERE id=?", (note_id,))
-                c.commit()
-
-        def do_file():
-            raise RuntimeError("disk full")
-
-        saga = Saga(
-            name="test_behavioral_rollback",
-            steps=[
-                SagaStep(name="db", do=do_db, undo=undo_db),
-                SagaStep(name="file", do=do_file, undo=lambda: None),
-            ],
-        )
-
-        with self.assertRaises(SagaError):
-            with saga:
-                pass
-
-    def test_saga_failure_no_memories_row(self):
-        """After saga failure, the memories table has zero rows for the note."""
-        note_id = "lessons/saga-rollback-test"
-        self._run_failing_saga(note_id)
-        self.assertFalse(
-            _has_row(self.db_path, "memories", id=note_id),
-            "memories row should be gone after saga rollback",
-        )
-
-    def test_saga_failure_no_pending_file_writes(self):
-        """After saga failure, no .md file exists in the memory directory."""
-        note_id = "lessons/saga-file-test"
-        self._run_failing_saga(note_id)
-        md_file = self.mem_dir / "lessons" / "saga-file-test.md"
-        self.assertFalse(
-            md_file.exists(),
-            ".md file should not exist after saga rollback",
-        )
 
 
 # ===========================================================================

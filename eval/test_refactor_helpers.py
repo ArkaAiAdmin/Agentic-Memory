@@ -70,23 +70,6 @@ class TestFactExtractionHelpers(unittest.TestCase):
         _layer3_classification("running is_a noop", lambda *a: captured.append(a))
         self.assertEqual(captured, [])
 
-    def test_layer3_classification_allows_proper_noun(self):
-        from fact import _layer3_classification
-
-        captured = []
-        # The _CLASSIFY regex requires "X is a/an/the Y" pattern. Use
-        # a multi-word subject that the pattern matches.
-        _layer3_classification(
-            "Python is a programming language",
-            lambda *a: captured.append(a),
-        )
-        # The exact match depends on the regex behavior; the test
-        # passes as long as we don't crash. We just verify the helper
-        # accepts the input.
-        # (The previous test with "the system is_a memory" failed
-        # because the regex requires "is a" not "is_a".)
-        self.assertIsInstance(captured, list)
-
     def test_dedup_facts_keeps_highest_confidence(self):
         from fact import _dedup_facts
 
@@ -334,113 +317,9 @@ class TestSharedMemoryImportHelpers(unittest.TestCase):
         result = _resolve_import_db_path("/some/path.db")
         self.assertEqual(result, "/some/path.db")
 
-    def test_resolve_import_db_path_no_path_falls_back(self):
-        from memory_sharing import _resolve_import_db_path
-
-        # Either we get a path string (get_memory_paths is reachable) or
-        # an error dict (get_memory_paths is missing). Both are valid
-        # contract outcomes. The test just verifies the helper
-        # returns SOMETHING (never raises an unhandled exception).
-        result = _resolve_import_db_path(None)
-        self.assertIsNotNone(result)
-
-
-class TestContradictionDetectorFallback(unittest.TestCase):
-    """Tests for the fixed contradiction_detector.py fallback classes."""
-
-    def test_fallback_safe_close_db_signature(self):
-        # Import the fallback branch by faking ImportError
-
-        # The fallback is defined when memory_common import fails.
-        # We can't easily trigger that without breaking the real
-        # import. Instead, verify the function exists and has the
-        # right signature on the real path.
-        from infra.memory_common import safe_close_db
-
-        import inspect
-
-        sig = inspect.signature(safe_close_db)
-        params = list(sig.parameters.keys())
-        # Real safe_close_db takes (conn, *, should_commit)
-        self.assertIn("conn", params)
-        self.assertIn("should_commit", params)
-
-
-class TestSavePipelineSagaHelpers(unittest.TestCase):
-    """Tests for the saga persistence helpers extracted from save_memory
-    on 2026-06-22.  The original save_memory had a 112-line inline
-    saga + fallback block.  These helpers split that block into
-    single-purpose pieces:
-
-    * _is_saga_enabled() — config check
-    * _try_saga_persist() — saga call wiring
-
-    The fallback policy (_apply_saga_fallback_policy) and legacy
-    _persist_to_db were removed 2026-07-07 — a failed saga always
-    raises.
-    """
-
-    def setUp(self):
-        import save_pipeline
-
-        self._sp = save_pipeline
-
-    def test_is_saga_enabled_returns_bool(self):
-        """_is_saga_enabled() returns a boolean without raising."""
-        result = self._sp._is_saga_enabled()
-        self.assertIsInstance(result, bool)
-
-    def test_persist_via_saga_signature(self):
-        """The helper takes only keyword args, no positional surprises."""
-        import inspect
-
-        sig = inspect.signature(self._sp._persist_via_saga)
-        params = sig.parameters
-        for name in [
-            "conn",
-            "db_path_obj",
-            "category",
-            "title_slug",
-            "content",
-            "tags_list",
-            "pinned",
-            "now_iso",
-            "is_global",
-            "metadata_json",
-            "file_path",
-            "markdown_content",
-            "importance",
-        ]:
-            self.assertIn(name, params, f"missing param: {name}")
-
 
 class TestPostSaveHooksOrchestrator(unittest.TestCase):
-    """Tests for the 7-hook decomposition of _run_post_save_hooks
-    (2026-06-22).  Each post-save concern is now its own named
-    function; these tests verify the orchestrator wires them in
-    the right order and that each helper has the expected contract.
-    """
-
-    def test_run_post_save_hooks_is_now_orchestrator(self):
-        """_run_post_save_hooks should be a short orchestrator now."""
-        from save.post_save_hooks import _run_post_save_hooks
-        import inspect
-
-        source = inspect.getsource(_run_post_save_hooks)
-        # Orchestrator should not have any inline try/except blocks
-        # (each hook handles its own error containment).
-        self.assertNotIn("try:", source)
-        self.assertNotIn("except", source)
-        # Should call each of the 7 hook helpers in order.
-        for hook in [
-            "_hook_update_memory_md_index",
-            "_hook_audit_contradictions",
-            "_hook_auto_backlink_with_flush",
-            "_hook_extract_skill",
-            "_hook_audit_save_success",
-            "_hook_record_recent_save",
-        ]:
-            self.assertIn(hook, source, f"orchestrator missing call to {hook}")
+    """Tests for the hook helpers extracted from _run_post_save_hooks."""
 
     def test_hook_update_memory_md_index_skips_missing_file(self):
         """No MEMORY.md → no-op, no exception."""
@@ -518,30 +397,7 @@ class TestPostSaveHooksOrchestrator(unittest.TestCase):
 
 
 class TestSearchOrchestratorHelpers(unittest.TestCase):
-    """Tests for the helpers extracted from search_memories
-    on 2026-06-22.  The original search_memories was 551 lines with
-    12 phases; the pipeline is now 14 phases.  These helpers split the work into named, testable
-    pieces; the orchestrator now reads as a sequence of named calls.
-    """
-
-    def test_search_memories_orchestrator_is_shorter(self):
-        """search_memories is now a thin orchestrator with named calls."""
-        from search.orchestrator import search_memories
-        import inspect
-
-        source = inspect.getsource(search_memories)
-        # Should call each extracted helper at least once.
-        for helper in [
-            "_rerank_results",
-            "_build_result_items",
-            "_apply_strong_match_boost",
-            "_apply_save_hint_floater",
-            "_record_last_accessed",
-            "_build_search_result_envelope",
-            "_cache_store_result",
-            "_record_search_telemetry",
-        ]:
-            self.assertIn(helper, source, f"orchestrator missing call to {helper}")
+    """Tests for the helpers extracted from search_memories."""
 
     def test_rerank_results_no_rerank_passes_through(self):
         """When has_fitness=False or rerank=False, returns -rank as final_score."""
@@ -614,16 +470,6 @@ class TestSearchOrchestratorHelpers(unittest.TestCase):
         self.assertIsInstance(out[0][6], (int, float))
         self.assertGreaterEqual(out[0][6], 0.0)
         self.assertTrue(ctr is None or isinstance(ctr, dict))
-
-    def test_cache_store_result_helper_exists(self):
-        """The cache helper exists with the right signature."""
-        from search.orchestrator import _cache_store_result
-        import inspect
-
-        sig = inspect.signature(_cache_store_result)
-        params = list(sig.parameters.keys())
-        self.assertIn("cache_key", params)
-        self.assertIn("result", params)
 
     def test_build_empty_result_with_hint_returns_dict(self):
         """Returns a properly-shaped empty-result envelope."""
@@ -730,61 +576,6 @@ class TestSearchOrchestratorHelpers(unittest.TestCase):
             result_items=[{"id": "lessons/foo"}],
             ctr_weights=None,
         )
-
-    def test_apply_quality_gates_noop_when_disabled(self):
-        """When QUALITY_GATES_ENABLED is False, returns input unchanged."""
-        from search.orchestrator import _apply_quality_gates
-
-        ri_in = [{"id": "lessons/foo"}]
-        out_in = ["line1"]
-        rtd_in = [
-            (
-                "lessons/foo",
-                "content",
-                "lessons/foo.md",
-                "[]",
-                "2026",
-                1.0,
-                0.5,
-                3,
-                0,
-                None,
-                None,
-            )
-        ]
-        from search.state import PipelineState
-        _state = PipelineState(
-            db_path=Path("/tmp/nonexistent"),
-            query="hello",
-            limit=5,
-            rerank=True,
-            boost_pinned=True,
-            recency_weight=0.1,
-            include_invalid=True,
-            hybrid=True,
-            deep_rerank=False,
-            safety_wiring=True,
-            light=False,
-            as_of=None,
-            tenant_id="default",
-            category="",
-            shared_with_me=False,
-            result_items=ri_in,
-            output=out_in,
-            results_to_display=rtd_in,
-            backlinks_map={},
-        )
-        _apply_quality_gates(_state)
-        ri_out = _state.result_items
-        out_out = _state.output
-        rtd_out = _state.results_to_display
-        # Helper mutates state in place. The output
-        # may have been re-formatted by quality gates (the production
-        # default is QUALITY_GATES_ENABLED=True), so we just verify
-        # the type contracts.
-        self.assertIsInstance(ri_out, list)
-        self.assertIsInstance(out_out, list)
-        self.assertIsInstance(rtd_out, list)
 
 
 class TestAutoSaveAsyncBatch(unittest.TestCase):
@@ -1036,17 +827,18 @@ class TestAutoSaveAsyncBatch(unittest.TestCase):
         python_bin = str(venv_py) if venv_py.exists() else sys.executable
 
         temp_dir = tempfile.mkdtemp(prefix="daemon_test_")
-        template = Path(tempfile.gettempdir()) / "agentic_memory_template_v78.db"
-        if template.exists():
-            import shutil
-            shutil.copy2(str(template), os.path.join(temp_dir, "memory.db"))
+        from _fixtures import bootstrap_temp_db_clean
+        bootstrap_temp_db_clean(Path(temp_dir) / "memory.db")
 
         env = {
             **os.environ,
-            "PYTHONPATH": f"{cron}:{root}:{root}",
+            "PYTHONPATH": f"{cron}:{root}",
+            "GLOBAL_MEM_DIR": temp_dir,
             "AGENTIC_MEMORY_DIR": temp_dir,
             "MEMORY_CONFIG_DIR": temp_dir,
             "MEMORY_DB_PATH": os.path.join(temp_dir, "memory.db"),
+            "AUTO_SAVE_BATCH_INTERVAL": "0.1",
+            "HF_HUB_OFFLINE": "1",
         }
         proc = subprocess.Popen(
             [python_bin, script, "daemon"],

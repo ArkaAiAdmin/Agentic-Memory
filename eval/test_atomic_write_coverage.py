@@ -130,45 +130,6 @@ class TestTierMigrationBundleUsesAtomicWrite(unittest.TestCase):
         self.assertEqual(stats["archived"], 1)
 
 
-class TestRebuildIndexKeepsOsReplace(unittest.TestCase):
-    """Sprint 2 Task 2: rebuild_index.py's DB swap intentionally uses
-    os.replace, not atomic_write. This is a regression guard so a
-    future contributor does not 'fix' it by reading the whole DB into
-    memory just to call atomic_write.
-
-    atomic_write expects content (str or bytes). For a swap of an
-    already-built temp DB, the atomic step is the rename itself.
-    """
-
-    def test_rebuild_index_rebuild_db_calls_os_replace(self):
-        import rebuild_index
-
-        # We do not need to actually run the full rebuild; we just
-        # need to confirm the source still calls os.replace, not
-        # atomic_write, at the swap site.
-        with open(rebuild_index.__file__, "r") as f:
-            src = f.read()
-        # The swap block: os.replace(str(tmp_db_path), str(db_path))
-        # appears once, surrounded by a comment explaining why.
-        self.assertIn(
-            "os.replace(str(tmp_db_path), str(db_path))",
-            src,
-            "rebuild_index.py no longer uses os.replace for the DB swap "
-            "— that was an intentional L4 / Sprint 2 decision, not a TODO.",
-        )
-        # And the explanatory comment must still be there.
-        self.assertIn(
-            "intentionally uses os.replace",
-            src,
-            "rebuild_index.py lost the Sprint 2 Task 2 comment "
-            "explaining why os.replace is used here.",
-        )
-        # atomic_write must not be called for the DB swap site.
-        # (atomic_write is used elsewhere in rebuild_index for the
-        # mem_md index file; that's fine. We just need to make sure
-        # nobody has tried to use it for the DB swap.)
-
-
 # ===========================================================================
 # Scenario 4 (2026-06-22): safe_atomic_write conflict detection
 # ===========================================================================

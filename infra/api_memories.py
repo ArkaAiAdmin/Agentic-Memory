@@ -2318,6 +2318,56 @@ class MemoriesMixin:
         except (BrokenPipeError, ConnectionResetError):
             pass
 
+    def _drain_unread_request_body(self) -> None:
+        """Drain bounded unread request body to avoid AF_UNIX RST on 4xx/5xx responses."""
+        hdrs = getattr(self, "headers", None)
+        if hdrs is None:
+            return
+        if hdrs.get("Transfer-Encoding") or hdrs.get("Expect"):
+            self.close_connection = True
+            return
+        raw_cl = hdrs.get("Content-Length")
+        if raw_cl is None:
+            return
+        try:
+            cl = int(raw_cl)
+        except (ValueError, TypeError):
+            self.close_connection = True
+            return
+        if cl < 0 or cl > 65536:
+            self.close_connection = True
+            return
+        if cl <= 0:
+            return
+        # RFC 9112 §9.6: drain bounded unread request body even when
+        # close_connection is True so AF_UNIX clients do not hit
+        # BrokenPipeError/RST before reading a 4xx/5xx response.
+        conn = getattr(self, "connection", None)
+        orig_timeout = None
+        has_timeout = False
+        try:
+            if conn is not None and hasattr(conn, "gettimeout") and hasattr(conn, "settimeout"):
+                orig_timeout = conn.gettimeout()
+                has_timeout = True
+                conn.settimeout(0.5 if orig_timeout is None else min(orig_timeout, 0.5))
+            remaining = cl
+            while remaining > 0:
+                chunk = self.rfile.read(remaining)
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+            self._body_consumed = remaining == 0
+            if remaining != 0:
+                self.close_connection = True
+        except Exception:
+            self.close_connection = True
+        finally:
+            if has_timeout and conn is not None:
+                try:
+                    conn.settimeout(orig_timeout)
+                except Exception:
+                    pass
+
     def _read_raw_body(self, max_bytes: int | None = None) -> bytes:
         if max_bytes is None:
             max_bytes = _srv()._MAX_REQUEST_BODY_BYTES

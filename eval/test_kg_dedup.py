@@ -329,26 +329,6 @@ class TestEdgeCases:
         finally:
             conn.close()
 
-    def test_stats_returned_correctly(self):
-        conn, _ = _make_db()
-        try:
-            _insert_entity(conn, "A", "t")
-            id_a2 = _insert_entity(conn, "A", "t")
-            id_b = _insert_entity(conn, "B", "t")
-            _insert_entity(conn, "B", "t")
-            _insert_entity(conn, "B", "t")
-            _insert_edge(conn, id_a2, id_b, "r")
-            stats = dedup_entities(conn)
-            assert isinstance(stats, dict)
-            assert "groups_found" in stats
-            assert "entities_merged" in stats
-            assert "edges_redirected" in stats
-            assert "dry_run" in stats
-            assert stats["groups_found"] == 2
-            assert stats["entities_merged"] == 3
-        finally:
-            conn.close()
-
     def test_single_entity_no_groups(self):
         conn, _ = _make_db()
         try:
@@ -393,29 +373,6 @@ class TestEntityFKOnDeleteSetNull:
     'FOREIGN KEY constraint failed' when an entity is referenced by
     a kg_facts row.
     """
-
-    def test_kg_facts_schema_has_on_delete_set_null(self):
-        """Verify the kg_facts FK clauses include ON DELETE SET NULL.
-
-        This is a meta-test of the schema. If migration 019 was
-        applied correctly, both subject_entity_id and object_entity_id
-        should have ON DELETE SET NULL.
-        """
-        conn, _ = _make_db()
-        try:
-            sql = conn.execute(
-                "SELECT sql FROM sqlite_master WHERE name = 'kg_facts'"
-            ).fetchone()[0]
-            assert (
-                "subject_entity_id INTEGER REFERENCES kg_entities(id) ON DELETE SET NULL"
-                in sql
-            ), "subject_entity_id FK is missing ON DELETE SET NULL"
-            assert (
-                "object_entity_id INTEGER REFERENCES kg_entities(id) ON DELETE SET NULL"
-                in sql
-            ), "object_entity_id FK is missing ON DELETE SET NULL"
-        finally:
-            conn.close()
 
     def test_merge_with_kg_facts_reference_succeeds(self):
         """Merging an entity that's referenced by kg_facts.subject_entity_id

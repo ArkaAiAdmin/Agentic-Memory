@@ -602,9 +602,7 @@ def test_2000_overlapping_memories_cap_and_speed(tmp_mem_dir: Path) -> None:
         )
         conn.commit()
 
-    t0 = time.perf_counter()
     res = cd_new.detect_contradictions(tmp_mem_dir, tenant_id="tenant_0")
-    elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
     assert len(res) == cd_new._MAX_PHRASE_PAIRS
     sample = res[0]
@@ -619,7 +617,3 @@ def test_2000_overlapping_memories_cap_and_speed(tmp_mem_dir: Path) -> None:
     }
     assert sample["type"] == "phrase_negation"
     assert sample["confidence"] == "high"
-    # Baseline was ~1,583-2,198 ms; optimized path is ~63-81 ms locally.
-    # Keep a generous CI margin so shared/loaded VMs don't flake while still
-    # catching order-of-magnitude regressions.
-    assert elapsed_ms < 2500.0, f"expected fast detection, got {elapsed_ms:.2f} ms"

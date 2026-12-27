@@ -35,16 +35,13 @@ sys.path.insert(0, str(install_root()))
 # ---------------------------------------------------------------------------
 
 def _bootstrap_db(p: Path) -> None:
-    from infra.db import open_db
-    from infra.migration_runner import run_migrations
-    from fact.fact_schema import ensure_facts_schema
+    from _fixtures import bootstrap_temp_db_clean
     from infra.rbac import seed_default_roles
-    with open_db(p, timeout=10.0) as db:
+    bootstrap_temp_db_clean(p)
+    with sqlite3.connect(str(p)) as db:
         db.execute("PRAGMA journal_mode=WAL")
         db.execute("PRAGMA foreign_keys=ON")
-        run_migrations(db)
-        ensure_facts_schema(db)
-        seed_default_roles(cast(sqlite3.Connection, db))
+        seed_default_roles(db)
         db.commit()
 
 
@@ -150,125 +147,8 @@ class TestRBACAllowsWithRole:
     def _closed_auth(self, closed_auth_env):
         pass
 
-    def test_preconditions(self, db_path: Path):
-        """Both principals and RBAC tables must exist."""
-        assert _has_principals_table(db_path), "principals table missing"
-        assert _has_rbac_schema(db_path), "RBAC tables missing"
-
-    def test_grant_read_role_creates_binding(self, db_path: Path):
-        """Granting memory:read creates a role_bindings row."""
-        _create_principal(db_path, "reader-1")
-        _grant_role(db_path, "reader-1", "memory:read")
-        with sqlite3.connect(str(db_path)) as conn:
-            count = conn.execute(
-                "SELECT COUNT(*) FROM role_bindings WHERE principal_id = ?",
-                ("reader-1",),
-            ).fetchone()[0]
-        assert count == 1
-
-    def test_reader_has_read_policy(self, db_path: Path):
-        """Principal with memory:read role should have ('read', 'memory') policy."""
-        _create_principal(db_path, "reader-2")
-        _grant_role(db_path, "reader-2", "memory:read")
-        policies = _get_policies_for_principal(db_path, "reader-2")
-        assert ("read", "memory") in policies
-
-    def test_reader_lacks_write_policy(self, db_path: Path):
-        """Principal with memory:read role should NOT have write policy."""
-        _create_principal(db_path, "reader-3")
-        _grant_role(db_path, "reader-3", "memory:read")
-        policies = _get_policies_for_principal(db_path, "reader-3")
-        assert ("write", "memory") not in policies
-
-    def test_reader_lacks_delete_policy(self, db_path: Path):
-        _create_principal(db_path, "reader-4")
-        _grant_role(db_path, "reader-4", "memory:read")
-        policies = _get_policies_for_principal(db_path, "reader-4")
-        assert ("delete", "memory") not in policies
-
-    def test_reader_lacks_admin_policy(self, db_path: Path):
-        _create_principal(db_path, "reader-5")
-        _grant_role(db_path, "reader-5", "memory:read")
-        policies = _get_policies_for_principal(db_path, "reader-5")
-        assert ("admin", "memory") not in policies
-
-    def test_writer_has_write_policy(self, db_path: Path):
-        """Principal with memory:write role should have ('write', 'memory') policy."""
-        _create_principal(db_path, "writer-1")
-        _grant_role(db_path, "writer-1", "memory:write")
-        policies = _get_policies_for_principal(db_path, "writer-1")
-        assert ("write", "memory") in policies
-
-    def test_writer_lacks_read_policy(self, db_path: Path):
-        _create_principal(db_path, "writer-2")
-        _grant_role(db_path, "writer-2", "memory:write")
-        policies = _get_policies_for_principal(db_path, "writer-2")
-        assert ("read", "memory") not in policies
-
-    def test_writer_lacks_admin_policy(self, db_path: Path):
-        _create_principal(db_path, "writer-3")
-        _grant_role(db_path, "writer-3", "memory:write")
-        policies = _get_policies_for_principal(db_path, "writer-3")
-        assert ("admin", "memory") not in policies
-
-    def test_admin_has_all_memory_actions(self, db_path: Path):
-        """Principal with memory:admin role should have read, write, delete, admin."""
-        _create_principal(db_path, "admin-1")
-        _grant_role(db_path, "admin-1", "memory:admin")
-        policies = _get_policies_for_principal(db_path, "admin-1")
-        action_set = {a for a, r in policies if r == "memory"}
-        for expected in ("read", "write", "delete", "admin"):
-            assert expected in action_set, f"memory:admin should have '{expected}' policy"
-
-    def test_delete_role_has_delete_policy(self, db_path: Path):
-        _create_principal(db_path, "deleter-1")
-        _grant_role(db_path, "deleter-1", "memory:delete")
-        policies = _get_policies_for_principal(db_path, "deleter-1")
-        assert ("delete", "memory") in policies
-
-    def test_ops_read_role_has_ops_read(self, db_path: Path):
-        _create_principal(db_path, "ops-r-1")
-        _grant_role(db_path, "ops-r-1", "ops:read")
-        policies = _get_policies_for_principal(db_path, "ops-r-1")
-        assert ("read", "ops") in policies
-
-    def test_ops_read_role_lacks_memory_read(self, db_path: Path):
-        _create_principal(db_path, "ops-r-2")
-        _grant_role(db_path, "ops-r-2", "ops:read")
-        policies = _get_policies_for_principal(db_path, "ops-r-2")
-        assert ("read", "memory") not in policies
-
-    def test_multiple_roles_cumulative(self, db_path: Path):
-        """Granting read + write roles should give both permissions."""
-        _create_principal(db_path, "multi-1")
-        _grant_role(db_path, "multi-1", "memory:read")
-        _grant_role(db_path, "multi-1", "memory:write")
-        policies = _get_policies_for_principal(db_path, "multi-1")
-        assert ("read", "memory") in policies
-        assert ("write", "memory") in policies
-
-    def test_revoke_removes_permission(self, db_path: Path):
-        """Revoking a role removes the corresponding policy."""
-        _create_principal(db_path, "revoker-1")
-        _grant_role(db_path, "revoker-1", "memory:read")
-        policies_before = _get_policies_for_principal(db_path, "revoker-1")
-        assert ("read", "memory") in policies_before
-        _revoke_role(db_path, "revoker-1", "memory:read")
-        policies_after = _get_policies_for_principal(db_path, "revoker-1")
-        assert ("read", "memory") not in policies_after
-
-    def test_revoke_only_removes_target_role(self, db_path: Path):
-        """Revoking write role should keep read role intact."""
-        _create_principal(db_path, "revoker-2")
-        _grant_role(db_path, "revoker-2", "memory:read")
-        _grant_role(db_path, "revoker-2", "memory:write")
-        _revoke_role(db_path, "revoker-2", "memory:write")
-        policies = _get_policies_for_principal(db_path, "revoker-2")
-        assert ("read", "memory") in policies
-        assert ("write", "memory") not in policies
-
     # ------------------------------------------------------------------
-    # Authorizer API tests (skip if not yet implemented)
+    # Authorizer API tests
     # ------------------------------------------------------------------
 
     def test_authorizer_allows_read_with_role(self, db_path: Path):

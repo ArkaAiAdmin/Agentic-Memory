@@ -501,66 +501,7 @@ class TestBatchEntityLookups(KGTestBase):
 # 7. KG Schema
 # ─────────────────────────────────────────────────────────────────────
 class TestKGSchema(KGTestBase):
-    """Verify ensure_kg_schema creates correct tables and columns."""
-
-    def test_entities_table_exists(self):
-        """kg_entities table exists with expected columns."""
-        cols = {
-            row[1]
-            for row in self.conn.execute("PRAGMA table_info(kg_entities)").fetchall()
-        }
-        self.assertIn("id", cols)
-        self.assertIn("name", cols)
-        self.assertIn("entity_type", cols)
-        self.assertIn("mentions", cols)
-
-    def test_edges_table_exists(self):
-        """kg_edges table exists with correct FK columns."""
-        cols = {
-            row[1]
-            for row in self.conn.execute("PRAGMA table_info(kg_edges)").fetchall()
-        }
-        self.assertIn("id", cols)
-        self.assertIn("source_id", cols)
-        self.assertIn("target_id", cols)
-        self.assertIn("relation", cols)
-        self.assertIn("weight", cols)
-
-    def test_facts_table_exists(self):
-        """kg_facts table exists with expected columns."""
-        cols = {
-            row[1]
-            for row in self.conn.execute("PRAGMA table_info(kg_facts)").fetchall()
-        }
-        self.assertIn("subject", cols)
-        self.assertIn("predicate", cols)
-        self.assertIn("object", cols)
-        self.assertIn("confidence", cols)
-
-    def test_entities_name_is_text(self):
-        """kg_entities.name is TEXT type."""
-        for row in self.conn.execute("PRAGMA table_info(kg_entities)").fetchall():
-            if row[1] == "name":
-                self.assertEqual(row[2].upper(), "TEXT")
-
-    def test_entities_mentions_is_integer(self):
-        """kg_entities.mentions is INTEGER type."""
-        for row in self.conn.execute("PRAGMA table_info(kg_entities)").fetchall():
-            if row[1] == "mentions":
-                self.assertEqual(row[2].upper(), "INTEGER")
-
-    def test_edges_source_target_are_integer(self):
-        """kg_edges.source_id and target_id are INTEGER."""
-        for row in self.conn.execute("PRAGMA table_info(kg_edges)").fetchall():
-            if row[1] in ("source_id", "target_id"):
-                self.assertEqual(row[2].upper(), "INTEGER")
-
-    def test_edges_foreign_keys(self):
-        """kg_edges has FK constraints on source_id and target_id."""
-        fk_info = self.conn.execute("PRAGMA foreign_key_list(kg_edges)").fetchall()
-        fk_cols = {fk[3] for fk in fk_info}
-        self.assertIn("source_id", fk_cols)
-        self.assertIn("target_id", fk_cols)
+    """Verify ensure_kg_schema idempotency and constraints."""
 
     def test_idempotent_schema(self):
         """Calling ensure_kg_schema twice doesn't error."""

@@ -117,34 +117,6 @@ def no_embedding(monkeypatch):
     )
 
 
-def _ensure_fts5(conn):
-    conn.execute("""
-        CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
-            content, tags, tokenize='porter unicode61'
-        )
-    """)
-    for trig in ("memories_ai", "memories_ad", "memories_au"):
-        conn.execute(f"DROP TRIGGER IF EXISTS {trig}")
-    conn.execute("""
-        CREATE TRIGGER memories_ai AFTER INSERT ON memories
-        WHEN new.deleted_at IS NULL
-        BEGIN
-            INSERT INTO memories_fts(rowid, content, tags)
-            VALUES (new.rowid, new.content, new.tags);
-        END
-    """)
-    conn.execute("""
-        CREATE TRIGGER memories_ad AFTER DELETE ON memories BEGIN
-            DELETE FROM memories_fts WHERE rowid = old.rowid;
-        END
-    """)
-    conn.execute("""
-        CREATE TRIGGER memories_au AFTER UPDATE ON memories BEGIN
-            DELETE FROM memories_fts WHERE rowid = old.rowid;
-            INSERT INTO memories_fts(rowid, content, tags)
-            VALUES (new.rowid, new.content, new.tags);
-        END
-    """)
 try:
     from eval._fixtures import bootstrap_temp_db_clean
 except ImportError:
@@ -229,18 +201,6 @@ class TestBasicFTS:
     def test_no_match(self, tmp_db, no_embedding):
         result = search_memories(tmp_db, "zzzthisdoesnotexist999", safety_wiring=False)
         assert result["count"] == 0
-
-    def test_results_structure(self, tmp_db):
-        result = search_memories(tmp_db, "test", safety_wiring=False)
-        assert isinstance(result, dict)
-        assert "results" in result
-        assert "count" in result
-        assert "output" in result
-        assert result["count"] == len(result["results"])
-        if result["results"]:
-            r = result["results"][0]
-            assert "id" in r
-            assert "final_score" in r
 
 
 # ── Test 2: Phrase Search ──────────────────────────────────────────────
@@ -517,25 +477,6 @@ class TestPinnedBoost:
             assert pinned_rank < unpinned_rank, (
                 f"pinned note (rank {pinned_rank}) should rank above unpinned (rank {unpinned_rank})"
             )
-
-    def test_pinned_boost_false_no_bonus(self, tmp_db):
-        slug = f"test-pin-{int(time.time())}"
-        note_id = f"lessons/{slug}"
-        save_memory(
-            "pinned content query text",
-            "lessons",
-            slug,
-            tags=["test"],
-            pinned=True,
-            safety_wiring=False,
-            db_path=tmp_db,
-        )
-        result = search_memories(
-            tmp_db, "pinned content query", boost_pinned=False, safety_wiring=False
-        )
-        ids = [r["id"] for r in result["results"]]
-        assert note_id in ids
-
 
 # ── Test 10: Zero-Result Suggestions ────────────────────────────────────
 
@@ -895,12 +836,6 @@ class TestUtilityFunctions:
             )
         )
         assert isinstance(score, float)
-
-    def test_build_zero_result_suggestions_structure(self, tmp_db):
-        suggestions = _build_zero_result_suggestions(tmp_db, "nonexistent_xyz_123")
-        assert isinstance(suggestions, dict)
-        for key in ("did_you_mean", "by_tag", "by_recency", "by_source_file"):
-            assert key in suggestions
 
 
 if __name__ == "__main__":

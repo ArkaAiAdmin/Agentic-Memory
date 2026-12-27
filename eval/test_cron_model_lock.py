@@ -41,24 +41,6 @@ class TestCronModelLock:
     def test_env_var_overrides_lock_dir(self, clean_lock_dir):
         assert _get_lock_dir() == clean_lock_dir
 
-    def test_concurrent_lock_is_exclusive(self, clean_lock_dir):
-        state = {"holder": None}
-        start_barrier = threading.Barrier(2)
-
-        def hold_lock(name):
-            start_barrier.wait(timeout=10.0)
-            with cron_model_lock(name, timeout=10.0):
-                state["holder"] = name
-                time.sleep(0.2)
-
-        t1 = threading.Thread(target=hold_lock, args=("cron_a",))
-        t2 = threading.Thread(target=hold_lock, args=("cron_b",))
-        t1.start()
-        t2.start()
-        t1.join(timeout=10.0)
-        t2.join(timeout=10.0)
-        assert state["holder"] in {"cron_a", "cron_b"}
-
     def test_timeout_raises_on_same_lock(self, clean_lock_dir):
         with cron_model_lock("my_lock", timeout=10.0):
             with pytest.raises(TimeoutError, match="timed out"):

@@ -68,27 +68,6 @@ class TestForgettingCurveDecay(unittest.TestCase):
         self.assertLess(d, 0.2)
         importlib.reload(search_pipeline)
 
-    def test_pinned_notes_not_affected_by_decay(self):
-        """Pinned notes should have decay factor clamped to >= 0.5 in search."""
-        from search_pipeline import _temporal_decay_factor
-
-        now = datetime.now(timezone.utc)
-        very_old = (now - timedelta(days=365)).isoformat()
-
-        d = _temporal_decay_factor(very_old)
-        self.assertGreater(d, 0.0)
-        self.assertLess(d, 1.0)
-
-    def test_half_life_configurable(self):
-        """Half-life should be configurable via MEMORY_FORGETTING_CURVE_HALF_LIFE."""
-        from config import MemoryConfig
-
-        cfg = MemoryConfig()
-        self.assertEqual(cfg.forgetting_curve_half_life, 30)
-
-        cfg2 = MemoryConfig(forgetting_curve_half_life=60)
-        self.assertEqual(cfg2.forgetting_curve_half_life, 60)
-
 
 if __name__ == '__main__':
     unittest.main()

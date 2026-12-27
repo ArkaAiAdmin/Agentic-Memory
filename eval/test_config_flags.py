@@ -36,24 +36,6 @@ def test_repo_toml_preserves_model2vec_embedding_config() -> None:
     assert emb.get("model_id") == "minishlab/potion-base-8M"
 
 
-def test_dead_keys_removed_from_repo_toml() -> None:
-    """All 8 genuinely dead keys from DC-013/BS-013 are removed from memory.toml."""
-    data = _load_repo_toml()
-    present = []
-    for path in DEAD_TOML_KEYS:
-        cur = data
-        found = True
-        for part in path:
-            if isinstance(cur, dict) and part in cur:
-                cur = cur[part]
-            else:
-                found = False
-                break
-        if found:
-            present.append(".".join(path))
-    assert not present, f"Dead keys still present in memory.toml: {present}"
-
-
 def test_auto_save_async_enabled_wired_from_toml_and_env(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -88,13 +70,6 @@ def test_hybrid_chunk_fts_weight_wired_from_toml_and_env(
     cfg_env = cfg_mod._build_config_from_toml(toml_data)
     assert cfg_env.hybrid.chunk_fts_weight == pytest.approx(0.4)
     assert cfg_env.hybrid_chunk_fts_weight == pytest.approx(0.4)
-
-
-def test_log_llm_extraction_resolution_reuses_read_toml_cache() -> None:
-    """_log_llm_extraction_resolution uses _read_toml instead of re-opening TOML directly."""
-    with patch.object(cfg_mod, "_read_toml", return_value={"features": {"llm_extraction": True}}) as mock_read:
-        cfg_mod._log_llm_extraction_resolution()
-    mock_read.assert_called_once_with(cfg_mod._TOML_PATH)
 
 
 def test_feature_flags_include_toml_path() -> None:
@@ -165,9 +140,3 @@ def test_temporal_kg_llm_tier_and_reconciled_keys_in_repo_toml() -> None:
     assert flags["llm_allow_remote_code"]["toml_path"] == "features.llm_allow_remote_code"
     assert acf._validate_flags(flags, toml_data) == []
 
-
-def test_infra_config_uses_stdlib_tomllib_without_tomli_fallback() -> None:
-    """S2-P2-2: infra/config.py imports stdlib tomllib directly (no tomli fallback)."""
-    src = (REPO_ROOT / "infra" / "config.py").read_text(encoding="utf-8")
-    assert "import tomli" not in src
-    assert "import tomllib\n" in src

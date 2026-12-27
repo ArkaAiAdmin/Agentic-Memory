@@ -19,146 +19,6 @@ def _fresh_db() -> Path:
     return p
 
 
-# ── P1a: exceptions ───────────────────────────────────────────────
-
-
-class TestExceptions(unittest.TestCase):
-    def test_can_import_all(self):
-        from agentic_memory.exceptions import (
-            AgenticMemoryError,
-            AgenticConnectionError,
-            NotFoundError,
-        )
-
-        self.assertIsNotNone(AgenticMemoryError)
-        self.assertIsNotNone(AgenticConnectionError)
-        self.assertIsNotNone(NotFoundError)
-
-    def test_hierarchy(self):
-        from agentic_memory.exceptions import (
-            AgenticMemoryError,
-            AgenticConnectionError,
-            ValidationError,
-            NotFoundError,
-        )
-
-        self.assertTrue(issubclass(AgenticConnectionError, AgenticMemoryError))
-        self.assertTrue(issubclass(ValidationError, AgenticMemoryError))
-        self.assertTrue(issubclass(NotFoundError, AgenticMemoryError))
-
-    def test_can_raise_and_catch_base(self):
-        from agentic_memory.exceptions import AgenticMemoryError, ValidationError
-
-        with self.assertRaises(AgenticMemoryError):
-            raise ValidationError("bad input")
-        try:
-            raise ValidationError("test")
-        except AgenticMemoryError as e:
-            self.assertIn("test", str(e))
-
-    def test_all_exceptions_distinct(self):
-        from agentic_memory.exceptions import (
-            AgenticConnectionError,
-            NotFoundError,
-            ValidationError,
-            AgenticIntegrityError,
-            MaintenanceError,
-            SyncError,
-            AgenticPermissionError,
-            CircuitBreakerOpen,
-            ConfigError,
-        )
-
-        names = {
-            e.__name__
-            for e in (
-                AgenticConnectionError,
-                NotFoundError,
-                ValidationError,
-                AgenticIntegrityError,
-                MaintenanceError,
-                SyncError,
-                AgenticPermissionError,
-                CircuitBreakerOpen,
-                ConfigError,
-            )
-        }
-        self.assertEqual(len(names), 9)
-
-
-# ── P1b: models ───────────────────────────────────────────────────
-
-
-class TestModels(unittest.TestCase):
-    def test_memory_result_defaults(self):
-        from agentic_memory.models import MemoryResult
-
-        r = MemoryResult(id="n1", content="hello")
-        self.assertEqual(r.id, "n1")
-        self.assertEqual(r.content, "hello")
-        self.assertEqual(r.score, 0.0)
-        self.assertEqual(r.tags, [])
-        self.assertEqual(r.importance, 3)
-        self.assertFalse(r.pinned)
-
-    def test_search_results_empty(self):
-        from agentic_memory.models import SearchResults
-
-        sr = SearchResults()
-        self.assertEqual(sr.results, [])
-        self.assertEqual(sr.total, 0)
-        self.assertEqual(sr.synthesis, "")
-
-    def test_entity(self):
-        from agentic_memory.models import Entity
-
-        e = Entity(id="e1", name="Python", entity_type="language")
-        self.assertEqual(e.name, "Python")
-        self.assertEqual(e.description, "")
-
-    def test_relation(self):
-        from agentic_memory.models import Relation
-
-        r = Relation(id="r1", source="e1", target="e2", relation_type="uses")
-        self.assertEqual(r.weight, 1.0)
-
-    def test_fact(self):
-        from agentic_memory.models import Fact
-
-        f = Fact(id="f1", subject="Alice", predicate="likes", obj="Python")
-        self.assertEqual(f.confidence, 1.0)
-        self.assertFalse(f.locked)
-
-    def test_stats(self):
-        from agentic_memory.models import Stats
-
-        s = Stats(memories=10, vector_keys=5, chunks=3)
-        self.assertEqual(s.memories, 10)
-        self.assertEqual(s.facts, 0)
-        self.assertEqual(s.entities, 0)
-
-    def test_integrity_report(self):
-        from agentic_memory.models import IntegrityReport
-
-        r = IntegrityReport(passed=False, errors=["corrupt index"])
-        self.assertFalse(r.passed)
-        self.assertIn("corrupt", r.errors[0])
-
-    def test_maintenance_result(self):
-        from agentic_memory.models import MaintenanceResult
-
-        mr = MaintenanceResult(operation="rebuild", success=True, message="ok")
-        self.assertEqual(mr.operation, "rebuild")
-        self.assertTrue(mr.success)
-
-    def test_agent_info(self):
-        from agentic_memory.models import AgentInfo
-
-        ai = AgentInfo(agent_id="bot-1", display_name="Bot 1")
-        self.assertEqual(ai.agent_id, "bot-1")
-        self.assertEqual(ai.parent_agent, "")
-
-
 # ── P1c: utils ────────────────────────────────────────────────────
 
 
@@ -377,49 +237,6 @@ class TestClientCRUD(unittest.TestCase):
 
 
 class TestInitReexports(unittest.TestCase):
-    def test_memory_client_importable(self):
-        from agentic_memory import MemoryClient
-
-        self.assertIsNotNone(MemoryClient)
-
-    def test_all_models_importable(self):
-        from agentic_memory import (
-            MemoryResult,
-            SearchResults,
-            Entity,
-            Relation,
-            Fact,
-            Stats,
-            IntegrityReport,
-        )
-
-        self.assertIsNotNone(MemoryResult)
-        self.assertIsNotNone(SearchResults)
-        self.assertIsNotNone(Entity)
-        self.assertIsNotNone(Relation)
-        self.assertIsNotNone(Fact)
-        self.assertIsNotNone(Stats)
-        self.assertIsNotNone(IntegrityReport)
-
-    def test_all_exceptions_importable(self):
-        from agentic_memory import (
-            AgenticMemoryError,
-            ConnectionError,
-            NotFoundError,
-            ValidationError,
-        )
-
-        self.assertIsNotNone(AgenticMemoryError)
-        self.assertIsNotNone(ConnectionError)
-        self.assertIsNotNone(NotFoundError)
-        self.assertTrue(issubclass(ValidationError, AgenticMemoryError))
-
-    def test_legacy_backward_compat(self):
-        from agentic_memory import Memory, AgentMemory
-
-        self.assertIsNotNone(Memory)
-        self.assertIsNotNone(AgentMemory)
-
     def test_legacy_memory_works(self):
         from agentic_memory import Memory
 
@@ -429,11 +246,6 @@ class TestInitReexports(unittest.TestCase):
         self.assertIsInstance(note_id, str)
         results = m.search("legacy")
         self.assertIsInstance(results, list)
-
-    def test_main_importable(self):
-        from agentic_memory import main
-
-        self.assertIsNotNone(main)
 
 
 if __name__ == "__main__":

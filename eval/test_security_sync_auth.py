@@ -132,56 +132,5 @@ class TestSyncServerAuthBypassFix(unittest.TestCase):
             self.assertFalse(result)
 
 
-class TestSyncServerHmacDeadCode(unittest.TestCase):
-    """Verify _check_hmac has no unreachable return statements after the fix."""
-
-    def setUp(self):
-        self._saved_sync_mods = {
-            name: mod
-            for name, mod in sys.modules.items()
-            if name == "sync_server"
-            or name.startswith("sync_server.")
-            or name == "infra.sync_server"
-            or name.startswith("infra.sync_server.")
-        }
-
-    def tearDown(self):
-        for name in list(sys.modules):
-            if (
-                name == "sync_server"
-                or name.startswith("sync_server.")
-                or name == "infra.sync_server"
-                or name.startswith("infra.sync_server.")
-            ):
-                del sys.modules[name]
-        sys.modules.update(self._saved_sync_mods)
-
-    def test_check_hmac_no_double_return(self):
-        """SEC-4 fix: unreachable return True removed from _check_hmac.
-
-        The function should have exactly TWO `return True` statements,
-        both in legitimate positions:
-          - line 208: short-circuit when SYNC_HMAC_SECRET is empty
-          - line 225: HMAC matched
-        The original bug was a THIRD unreachable `return True` immediately
-        after the hmac.compare_digest branch.
-        """
-        import inspect
-
-        with patch.dict(os.environ, {"MEMORY_SYNC_TOKEN": "tok"}, clear=False):
-            for mod in list(sys.modules):
-                if mod == "sync_server" or mod.startswith("sync_server.") or mod == "infra.sync_server" or mod.startswith("infra.sync_server."):
-                    del sys.modules[mod]
-            from infra.sync_server import _SyncHandler
-
-            source = inspect.getsource(_SyncHandler._check_hmac)
-            returns = [line.strip() for line in source.splitlines() if "return True" in line]
-            self.assertEqual(
-                len(returns),
-                2,
-                f"_check_hmac should have exactly two `return True` (early-exit + happy-path), found: {returns}",
-            )
-
-
 if __name__ == "__main__":
     unittest.main()

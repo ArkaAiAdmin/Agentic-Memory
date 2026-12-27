@@ -29,21 +29,6 @@ sys.path.insert(0, str(INSTALL_DIR))
 sys.path.insert(0, str(INSTALL_DIR / "eval"))
 
 
-class TestMaintenanceHandlersProxy(unittest.TestCase):
-    """The proxy class itself: just dict-method forwarding."""
-
-    def test_proxy_class_exists(self):
-        from mcp_surface.mcp_maintenance_ops import _MaintenanceHandlersProxy
-
-        self.assertTrue(callable(_MaintenanceHandlersProxy))
-
-    def test_module_exports_maintenance_handlers(self):
-        from mcp_surface.mcp_maintenance_ops import MAINTENANCE_HANDLERS
-
-        # Module-level constant must exist and be a proxy instance.
-        self.assertIsNotNone(MAINTENANCE_HANDLERS)
-
-
 class TestLazyInitMemoizes(unittest.TestCase):
     """Each lazy initializer must return the same object on
     subsequent calls (avoids re-importing the heavy mcp_* modules)."""

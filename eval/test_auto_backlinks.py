@@ -900,13 +900,6 @@ class TestAutoFtsBacklinksTenantIsolation(unittest.TestCase):
         finally:
             conn.close()
 
-    def test_save_pipeline_reexport_matches_save_backlinks(self):
-        """save_pipeline._auto_fts_backlinks re-exports save.backlinks._auto_fts_backlinks."""
-        from save.backlinks import _auto_fts_backlinks as direct_fn
-        from save_pipeline import _auto_fts_backlinks as reexport_fn
-
-        self.assertIs(reexport_fn, direct_fn)
-
 
 if __name__ == '__main__':
     # Ensure unittest.mock is available

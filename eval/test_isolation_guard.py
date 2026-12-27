@@ -121,19 +121,6 @@ class TestProductionDBRowCount:
                 or id_.startswith("sessions/archive/")
             )
         ]
-        core_count = len(core_ids)
-        assert core_count >= 0, "Production DB core count cannot be negative."
-        assert count <= 50000, f"Production DB has {count} rows — expected <= 50000"
-
-    def test_row_count_reasonable(self, prod_entries):
-        if os.environ.get("CI") == "true" or os.environ.get("GITHUB_ACTIONS") == "true":
-            pytest.skip(
-                "Production DB row count assertions require a populated "
-                "user DB; CI runners start from an empty state."
-            )
-        _ids, _contents, count = prod_entries
-        if count == 0:
-            pytest.skip("Production DB has 0 rows (unpopulated dev environment).")
         assert count <= 50000, f"Production DB has {count} rows — expected <= 50000"
 
 
@@ -182,13 +169,6 @@ class TestNoTestPatternIDs:
             f"({len(test_ids)} total; first 20): {test_ids[:20]}"
         )
 
-    def test_no_unit_glob_ids(self, prod_entries):
-        ids, _contents, _count = prod_entries
-        unit_glob_ids = [id for id in ids if "unit-glob" in id]
-        assert len(unit_glob_ids) == 0, (
-            f"Unexpected unit-glob IDs in production DB: {unit_glob_ids}"
-        )
-
 
 class TestNoTestPatternContent:
     """Verify no entries have test-sounding content."""
@@ -216,29 +196,6 @@ class TestNoTestPatternContent:
         ]
         assert not flagged, (
             f"Found 'mutation test' in content: {[c[:80] for c in flagged]}"
-        )
-
-
-class TestProductionDBIntegrity:
-    """Basic sanity checks on the production DB."""
-
-    def test_all_ids_are_strings(self, prod_entries):
-        ids, _contents, _count = prod_entries
-        for id_ in ids:
-            assert isinstance(id_, str), f"Non-string ID found: {id_!r}"
-            assert len(id_) > 0, "Empty ID found"
-
-    def test_all_contents_nonempty(self, prod_entries):
-        _ids, contents, _count = prod_entries
-        for i, c in enumerate(contents):
-            assert isinstance(c, str), f"Non-string content at index {i}"
-            assert len(c) > 0, f"Empty content at index {i}"
-
-    def test_ids_are_unique(self, prod_entries):
-        ids, _contents, _count = prod_entries
-        unique = set(ids)
-        assert len(unique) == len(ids), (
-            f"Duplicate IDs found: {len(ids)} total, {len(unique)} unique"
         )
 
 

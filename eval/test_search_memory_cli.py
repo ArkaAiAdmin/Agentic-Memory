@@ -94,22 +94,6 @@ class TestTag(unittest.TestCase):
 class TestResolveDbPaths(unittest.TestCase):
     """Tests for _resolve_db_paths."""
 
-    def test_default_paths(self):
-        """Without custom_db_path, local = project_root/memory/memory.db, global = GLOBAL_MEM_DIR/memory.db."""
-        fake_project = Path("/some/project")
-        with (
-            patch.object(search_memory, "os") as mock_os,
-            patch("search_memory.find_project_root", return_value=fake_project),
-        ):
-            mock_os.getcwd.return_value = "/some/project"
-            Path("/global/dir")
-            with patch("search_memory.Path"):
-                # Need to reconstruct properly; simpler: patch GLOBAL_MEM_DIR
-                # and the is_symlink check
-                local_db, global_db = search_memory._resolve_db_paths()
-            # Local should be fake_project / 'memory' / 'memory.db'
-            # We check via the real function with a real cwd instead
-
     def test_custom_db_path_overrides_local(self):
         """custom_db_path replaces the default local path."""
         custom = Path("/custom/db.sqlite")
@@ -122,28 +106,6 @@ class TestResolveDbPaths(unittest.TestCase):
                 custom_db_path=str(custom)
             )
             self.assertEqual(local_db, custom)
-
-    def test_returns_two_paths(self):
-        """Always returns a 2-tuple."""
-        fake_mem = Path("/some/project/memory")
-        with patch(
-            "search_memory.get_memory_paths",
-            return_value=(Path("/some/project"), fake_mem, Path("/global")),
-        ):
-            result = search_memory._resolve_db_paths()
-            self.assertIsInstance(result, tuple)
-            self.assertEqual(len(result), 2)
-
-    def test_local_path_type_is_path(self):
-        """Both return values are Path instances."""
-        fake_mem = Path("/some/project/memory")
-        with patch(
-            "search_memory.get_memory_paths",
-            return_value=(Path("/some/project"), fake_mem, Path("/global")),
-        ):
-            local_db, global_db = search_memory._resolve_db_paths()
-            self.assertIsInstance(local_db, Path)
-            self.assertIsInstance(global_db, Path)
 
     def test_fallback_to_cwd_when_project_root_none(self):
         """When get_memory_paths returns cwd as local_mem, that path is used."""

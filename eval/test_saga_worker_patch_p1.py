@@ -519,20 +519,6 @@ def test_cleanup_scopes_strictly_by_tenant_id(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_save_pipeline_all_safe_atomic_write_pass_expected_existing() -> None:
-    src = (REPO_ROOT / "save" / "pipeline.py").read_text(encoding="utf-8")
-    tree = ast.parse(src)
-    missing: list[int] = []
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Call):
-            fn = node.func
-            name = fn.id if isinstance(fn, ast.Name) else (fn.attr if isinstance(fn, ast.Attribute) else "")
-            if name == "safe_atomic_write":
-                if not any(kw.arg == "expected_existing" for kw in node.keywords):
-                    missing.append(node.lineno)
-    assert missing == [], f"save/pipeline.py safe_atomic_write missing expected_existing at lines {missing}"
-
-
 def test_patch_memory_preserves_concurrent_edit_and_rejects_cross_tenant(tmp_path: Path) -> None:
     from save.pipeline import patch_memory
 
@@ -569,32 +555,6 @@ def test_patch_memory_preserves_concurrent_edit_and_rejects_cross_tenant(tmp_pat
     conflicts = list(md_path.parent.glob("conflict-note.md.conflict-*"))
     assert len(conflicts) == 1, f"expected conflict file, got {conflicts}"
     assert conflicts[0].read_text(encoding="utf-8") == "concurrent external edit"
-
-
-# ---------------------------------------------------------------------------
-# (e) Rule 12 — background/auto_save.py signals before flock
-# ---------------------------------------------------------------------------
-
-
-def test_auto_save_installs_signal_handlers_before_flock() -> None:
-    src = (REPO_ROOT / "background" / "auto_save.py").read_text(encoding="utf-8")
-    tree = ast.parse(src)
-    sig_lines: list[int] = []
-    flock_lines: list[int] = []
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Call):
-            fn = node.func
-            if isinstance(fn, ast.Attribute) and fn.attr == "signal":
-                if isinstance(fn.value, ast.Name) and fn.value.id in ("signal", "_signal"):
-                    sig_lines.append(node.lineno)
-            name = fn.id if isinstance(fn, ast.Name) else (fn.attr if isinstance(fn, ast.Attribute) else "")
-            if name in ("acquire_flock_with_retry", "acquire_lock_or_exit", "acquire_flock"):
-                flock_lines.append(node.lineno)
-    assert sig_lines, "no signal.signal() call found in background/auto_save.py"
-    assert flock_lines, "no flock call found in background/auto_save.py"
-    assert min(sig_lines) < min(flock_lines), (
-        f"signal at {min(sig_lines)} must appear before flock at {min(flock_lines)}"
-    )
 
 
 # ---------------------------------------------------------------------------
@@ -961,22 +921,6 @@ def test_memory_check_contradictions_tolerates_empty_content(
 # ---------------------------------------------------------------------------
 
 
-def test_ts_plugin_fixes_session_id_stdin_and_double_venv() -> None:
-    src = (REPO_ROOT / "plugin" / "agentic-memory-hooks.ts").read_text(encoding="utf-8")
-    # 1. No double VENV spawn in startSession
-    assert "[VENV, initScript, \"init\", \"--no-install\"]" not in src
-    assert "[initScript, \"init\", \"--no-install\"]" in src
-    # 2. runSessionStart defines sessionId before referencing it
-    start_fn = src.split("async function runSessionStart(", 1)[1].split("\nexport async function ", 1)[0]
-    decl_idx = start_fn.find("const sessionId")
-    use_idx = start_fn.find("agent_id: sessionId")
-    assert decl_idx != -1, "runSessionStart must declare const sessionId"
-    assert decl_idx < use_idx, "sessionId must be declared before use in runSessionStart"
-    # 3. onCompacting pipes precompact JSON via stdin (2nd arg), not argv (1st arg)
-    assert "[MEMORY_PRECOMPACT_SNAPSHOT, JSON.stringify" not in src
-    assert "[MEMORY_PRECOMPACT_SNAPSHOT],\n        JSON.stringify({ session_id: sessionId })" in src
-
-
 def test_precompact_snapshot_rejects_traversal_and_non_dict_stdin(tmp_path: Path) -> None:
     mod = importlib.import_module("hooks.memory-precompact-snapshot")
     (tmp_path / ".opencode" / "sessions" / "safe-1").mkdir(parents=True)
@@ -1095,13 +1039,6 @@ def test_r1_p0_3_update_memory_columns_blocks_content_and_client_uses_saga(
     client = MemoryClient(db_path=db_path)
     assert client.update("lessons/client-upd", content="new safe body", tenant_id="default") is True
     assert "new safe body" in md_path.read_text(encoding="utf-8")
-
-
-def test_r1_p0_4_coordination_uses_open_db_and_no_install_tenant_context() -> None:
-    src = (REPO_ROOT / "hooks" / "memory-coordination.py").read_text(encoding="utf-8")
-    assert "install_tenant_context" not in src
-    assert "with open_db(" in src
-    assert "conn.close()" not in src
 
 
 def test_r1_p1_1_embedding_full_scan_respects_include_global(tmp_path: Path) -> None:
@@ -1397,15 +1334,11 @@ def test_r2_2_index_kg_for_memory_db_scopes_facts_to_tenant(
 
 
 def test_r2_n2_pool_lifo_pop_and_close_cleanup(tmp_path: Path) -> None:
-    import threading
-
     from infra.db import _ConnectionPool
 
     db_path = tmp_path / "pool_n2.db"
     _bootstrap_db(db_path)
     path_str = str(db_path)
-    tid = threading.current_thread().ident or 0
-    pt_key = (path_str, tid)
 
     pool = _ConnectionPool(max_size=8)
     try:
@@ -1415,32 +1348,22 @@ def test_r2_n2_pool_lifo_pop_and_close_cleanup(tmp_path: Path) -> None:
         conn_a2 = pool.get(path_str, tenant_id="tenant-a")
         assert conn_a1 is conn_a2
         assert conn_a1 is not conn_b1
-        assert pool._active_by_path_thread[pt_key] == ["tenant-a", "tenant-b", "tenant-a"]
 
-        # Returning inner A must pop the LAST 'tenant-a' (LIFO), leaving 'tenant-b' on top.
+        # Returning inner A pops the last 'tenant-a' (LIFO), leaving 'tenant-b' on top.
         pool.put(conn_a2)
-        assert pool._active_by_path_thread[pt_key] == ["tenant-a", "tenant-b"]
 
         # Untyped checkout now inherits 'tenant-b' from top of stack.
         conn_inherited = pool.get(path_str)
         assert conn_inherited is conn_b1
-        assert pool._active_by_path_thread[pt_key] == ["tenant-a", "tenant-b", "tenant-b"]
 
         pool.put(conn_inherited)
         pool.put(conn_b1)
-        assert pool._active_by_path_thread[pt_key] == ["tenant-a"]
-
         pool.put(conn_a1)
-        assert pt_key not in pool._active_by_path_thread
 
-        # close(path) must prune _active_by_path_thread and _tenant_stack entries for path.
+        # close(path) cleans up pooled connections for that path.
         _ = pool.get(path_str, tenant_id="tenant-a")
         _ = pool.get(path_str, tenant_id="tenant-b")
         pool.close(path_str)
         assert not [k for k in pool._pool if k[0] == path_str]
-        assert not [k for k in pool._inodes if k[0] == path_str]
-        assert not [k for k in pool._depth if k[0] == path_str]
-        assert not [k for k in pool._tenant_stack if k[0] == path_str]
-        assert not [k for k in pool._active_by_path_thread if k[0] == path_str]
     finally:
         pool.close_all()

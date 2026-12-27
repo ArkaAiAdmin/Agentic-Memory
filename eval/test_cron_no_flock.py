@@ -37,7 +37,16 @@ def _holder_script(lock_name: str, hold_s: float) -> str:
     )
 
 
-def _spawn_holder(lock_name: str, hold_s: float = 15.0):
+def _iso_env(tmp_path: Path, env_extra: dict[str, str] | None = None) -> dict[str, str]:
+    env = os.environ.copy()
+    env["GLOBAL_MEM_DIR"] = str(tmp_path)
+    env["MEMORY_DB_PATH"] = str(tmp_path / "memory.db")
+    if env_extra:
+        env.update(env_extra)
+    return env
+
+
+def _spawn_holder(lock_name: str, tmp_path: Path, hold_s: float = 15.0):
     holder = _holder_script(lock_name, hold_s)
     p = subprocess.Popen(
         [sys.executable, "-c", holder, str(REPO_ROOT), lock_name, str(hold_s)],
@@ -45,6 +54,7 @@ def _spawn_holder(lock_name: str, hold_s: float = 15.0):
         stderr=subprocess.DEVNULL,
         text=True,
         cwd=str(REPO_ROOT),
+        env=_iso_env(tmp_path),
     )
     assert p.stdout is not None
     ready = p.stdout.readline().strip()
@@ -55,31 +65,25 @@ def _spawn_holder(lock_name: str, hold_s: float = 15.0):
     return p
 
 
-def _run_scheduler(args, env_extra=None, timeout=20.0):
-    env = os.environ.copy()
-    if env_extra:
-        env.update(env_extra)
+def _run_scheduler(args, tmp_path: Path, env_extra=None, timeout=20.0):
     return subprocess.run(
         [sys.executable, "cron/scheduler.py", *args],
         capture_output=True,
         text=True,
         timeout=timeout,
         cwd=str(REPO_ROOT),
-        env=env,
+        env=_iso_env(tmp_path, env_extra),
     )
 
 
-def _run_worker(args, env_extra=None, timeout=30.0):
-    env = os.environ.copy()
-    if env_extra:
-        env.update(env_extra)
+def _run_worker(args, tmp_path: Path, env_extra=None, timeout=30.0):
     return subprocess.run(
         [sys.executable, "background/background_worker.py", *args],
         capture_output=True,
         text=True,
         timeout=timeout,
         cwd=str(REPO_ROOT),
-        env=env,
+        env=_iso_env(tmp_path, env_extra),
     )
 
 
@@ -91,11 +95,11 @@ def _skipped(out: str) -> bool:
 # Scheduler
 # --------------------------------------------------------------------------
 
-def test_scheduler_default_respects_external_lock() -> None:
+def test_scheduler_default_respects_external_lock(tmp_path: Path) -> None:
     """With a held scheduler lock, a default scheduler run is skipped."""
-    holder = _spawn_holder(SCHED_LOCK)
+    holder = _spawn_holder(SCHED_LOCK, tmp_path)
     try:
-        res = _run_scheduler(["--dry-run"])
+        res = _run_scheduler(["--dry-run"], tmp_path)
         assert res.returncode == 0
         assert _skipped(res.stdout + res.stderr), (
             f"expected scheduler to skip while lock held: {res.stdout}{res.stderr}"
@@ -105,11 +109,11 @@ def test_scheduler_default_respects_external_lock() -> None:
         holder.wait()
 
 
-def test_scheduler_no_flock_flag_ignores_external_lock() -> None:
+def test_scheduler_no_flock_flag_ignores_external_lock(tmp_path: Path) -> None:
     """With --no-flock, the scheduler runs even while the lock is held."""
-    holder = _spawn_holder(SCHED_LOCK)
+    holder = _spawn_holder(SCHED_LOCK, tmp_path)
     try:
-        res = _run_scheduler(["--no-flock", "--list"])
+        res = _run_scheduler(["--no-flock", "--list"], tmp_path)
         assert res.returncode == 0
         assert not _skipped(res.stdout + res.stderr), (
             f"--no-flock must ignore the held lock: {res.stdout}{res.stderr}"
@@ -119,11 +123,11 @@ def test_scheduler_no_flock_flag_ignores_external_lock() -> None:
         holder.wait()
 
 
-def test_scheduler_env_no_flock_ignores_external_lock() -> None:
+def test_scheduler_env_no_flock_ignores_external_lock(tmp_path: Path) -> None:
     """With MEMORY_CRON_NO_FLOCK=1, the scheduler runs despite a held lock."""
-    holder = _spawn_holder(SCHED_LOCK)
+    holder = _spawn_holder(SCHED_LOCK, tmp_path)
     try:
-        res = _run_scheduler(["--list"], {"MEMORY_CRON_NO_FLOCK": "1"})
+        res = _run_scheduler(["--list"], tmp_path, {"MEMORY_CRON_NO_FLOCK": "1"})
         assert res.returncode == 0
         assert not _skipped(res.stdout + res.stderr), (
             f"MEMORY_CRON_NO_FLOCK=1 must ignore the held lock: "
@@ -134,11 +138,11 @@ def test_scheduler_env_no_flock_ignores_external_lock() -> None:
         holder.wait()
 
 
-def test_scheduler_env_no_flock_disabled_keeps_lock() -> None:
+def test_scheduler_env_no_flock_disabled_keeps_lock(tmp_path: Path) -> None:
     """MEMORY_CRON_NO_FLOCK=0 keeps the default lock behaviour."""
-    holder = _spawn_holder(SCHED_LOCK)
+    holder = _spawn_holder(SCHED_LOCK, tmp_path)
     try:
-        res = _run_scheduler(["--dry-run"], {"MEMORY_CRON_NO_FLOCK": "0"})
+        res = _run_scheduler(["--dry-run"], tmp_path, {"MEMORY_CRON_NO_FLOCK": "0"})
         assert res.returncode == 0
         assert _skipped(res.stdout + res.stderr), (
             f"MEMORY_CRON_NO_FLOCK=0 must keep the lock: {res.stdout}{res.stderr}"
@@ -152,11 +156,11 @@ def test_scheduler_env_no_flock_disabled_keeps_lock() -> None:
 # Worker
 # --------------------------------------------------------------------------
 
-def test_worker_default_respects_external_lock() -> None:
+def test_worker_default_respects_external_lock(tmp_path: Path) -> None:
     """With a held worker lock, a default worker run is skipped."""
-    holder = _spawn_holder(WORKER_LOCK)
+    holder = _spawn_holder(WORKER_LOCK, tmp_path)
     try:
-        res = _run_worker(["--once", "--type", "cron_pipeline_sentinel"])
+        res = _run_worker(["--once", "--type", "cron_pipeline_sentinel"], tmp_path)
         assert _skipped(res.stdout + res.stderr), (
             f"expected worker to skip while lock held: rc={res.returncode} "
             f"{res.stdout}{res.stderr}"
@@ -166,12 +170,13 @@ def test_worker_default_respects_external_lock() -> None:
         holder.wait()
 
 
-def test_worker_env_no_flock_ignores_external_lock() -> None:
+def test_worker_env_no_flock_ignores_external_lock(tmp_path: Path) -> None:
     """With MEMORY_CRON_NO_FLOCK=1, the worker runs despite a held lock."""
-    holder = _spawn_holder(WORKER_LOCK)
+    holder = _spawn_holder(WORKER_LOCK, tmp_path)
     try:
         res = _run_worker(
             ["--once", "--type", "cron_pipeline_sentinel"],
+            tmp_path,
             {"MEMORY_CRON_NO_FLOCK": "1"},
         )
         assert not _skipped(res.stdout + res.stderr), (
@@ -183,17 +188,18 @@ def test_worker_env_no_flock_ignores_external_lock() -> None:
         holder.wait()
 
 
-def test_jobs_background_worker_coexists_with_launchd_daemon() -> None:
+def test_jobs_background_worker_coexists_with_launchd_daemon(tmp_path: Path) -> None:
     """The cron/jobs.py entry point (--drain --max-tasks=50) must exit 0 as a
     clean no-op when the launchd daemon already holds the background_worker
     flock. This is the two-mode singleton-cron + launchd coexistence path:
     an install that skips launchd relies on this cron job, while an install
     that runs launchd must see this tick skip without double-draining.
     """
-    holder = _spawn_holder(WORKER_LOCK)
+    holder = _spawn_holder(WORKER_LOCK, tmp_path)
     try:
         res = _run_worker(
             ["--drain", "--max-tasks=50"],
+            tmp_path,
             {"MEMORY_LLM_EXTRACTION": "0"},
             timeout=40.0,
         )

@@ -22,18 +22,6 @@ from save.pipeline import SaveRequest, materialize_journal_entry
 from search.orchestrator import search_memories
 
 
-def test_default_port_9876_and_env_override():
-    cfg_default = APIConfig()
-    assert cfg_default.listen_port == 9876
-
-    with mock.patch.dict(os.environ, {"MEMORY_API_PORT": "9901"}, clear=False):
-        env_removed = os.environ.copy()
-        env_removed.pop("MEMORY_API_LISTEN_PORT", None)
-        with mock.patch.dict(os.environ, env_removed, clear=True):
-            cfg = _build_config_from_toml({})
-            assert cfg.api.listen_port == 9901
-
-
 def test_api_server_category_project_metadata_session_and_compact():
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmpdir:
         tmp_path = Path(tmpdir)

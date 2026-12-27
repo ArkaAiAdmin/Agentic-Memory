@@ -106,22 +106,6 @@ class TestVecDriftCheck(unittest.TestCase):
         conn.close()
 
 
-class TestHandlerRegistry(unittest.TestCase):
-    def test_all_handlers_registered(self):
-        from background_worker import HANDLERS
-
-        self.assertIn("entity_resolution", HANDLERS)
-        self.assertIn("fact_consolidation", HANDLERS)
-        self.assertIn("vec_index_rebuild", HANDLERS)
-        self.assertIn("wal_checkpoint", HANDLERS)
-
-    def test_all_handlers_are_callable(self):
-        from background_worker import HANDLERS
-
-        for task_type, handler in HANDLERS.items():
-            self.assertTrue(callable(handler), f"{task_type} handler not callable")
-
-
 class TestDrainMode(unittest.TestCase):
     """Test the --drain flag: process all pending tasks until empty."""
 
@@ -383,21 +367,6 @@ class TestMmapSizeConfig(unittest.TestCase):
                 connection_pool._lru.remove(key)
             except ValueError:
                 pass
-
-
-class TestWorkerLivenessMonitor(unittest.TestCase):
-    def test_instantiate_liveness_monitor(self):
-        from background.background_worker import WorkerLivenessMonitor, start_worker_liveness_monitor
-        tmpdir = Path(tempfile.mkdtemp(prefix="worker_mon_"))
-        db_path = tmpdir / "memory.db"
-        try:
-            mon = start_worker_liveness_monitor(db_path, n_workers=2)
-            self.assertIsInstance(mon, WorkerLivenessMonitor)
-            self.assertEqual(mon._n_workers, 2)
-            self.assertEqual(mon._max_failures, 3)
-        finally:
-            import shutil
-            shutil.rmtree(tmpdir, ignore_errors=True)
 
 
 if __name__ == "__main__":

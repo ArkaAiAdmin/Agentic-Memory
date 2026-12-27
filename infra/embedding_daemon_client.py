@@ -448,7 +448,27 @@ def embed_texts(
     conn: UnixHTTPConnection | None = None
     try:
         conn = UnixHTTPConnection(path, timeout=connect_timeout, read_timeout=read_timeout)
-        conn.request("POST", EMBED_ENDPOINT, body=payload, headers=headers)
+        try:
+            conn.request("POST", EMBED_ENDPOINT, body=payload, headers=headers)
+        except (BrokenPipeError, ConnectionResetError) as req_exc:
+            # RFC 9112 §9.6 race: server may reject with 401/403 and close
+            # before client finishes writing body. Attempt to read the status
+            # so auth errors still trip auth_tripped=True instead of a generic
+            # circuit trip that /health could clear.
+            try:
+                err_resp = conn.getresponse()
+                err_resp.read(_MAX_EMBED_RESPONSE_BYTES + 1)
+                if err_resp.status in (401, 403):
+                    _trip_circuit(sock_key, auth_tripped=True)
+                else:
+                    _trip_circuit(sock_key)
+                logger.debug(
+                    "embedding daemon closed during request with HTTP %d (fail-open fallback)",
+                    err_resp.status,
+                )
+                return None
+            except (OSError, http.client.HTTPException, ValueError):
+                raise req_exc
         resp = conn.getresponse()
         body = resp.read(_MAX_EMBED_RESPONSE_BYTES + 1)
         if len(body) > _MAX_EMBED_RESPONSE_BYTES:

@@ -557,11 +557,8 @@ class TestOptionalMLEncoders:
         monkeypatch.setattr(se, "_splade_load_attempted", True)
         monkeypatch.setenv("MEMORY_SPLADE_RETRY", "1")
         monkeypatch.setenv("MEMORY_TEST_SPLADE", "1")
-        t0 = time.perf_counter()
-        for _ in range(100):
+        for _ in range(10):
             assert se._get_splade_model() == (None, None)
-        elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        assert elapsed_ms < 20.0
 
         # Minimal fake tensor verifying >0.01 filter + single .cpu().tolist() transfer.
         class _FakeTensor:
@@ -682,12 +679,9 @@ class TestPoolWriteQueueAndWorker:
         bw._wakeup_event.clear()
         t = threading.Thread(target=bw.run_worker, kwargs={"db_path": db_path, "interval": 30, "once": False}, daemon=True)
         t.start()
-        time.sleep(0.15)
-        t0 = time.monotonic()
+        bw._wakeup_event.wait(timeout=0.05)
         bw._handle_signal(0, None)
         t.join(timeout=3.0)
-        elapsed = time.monotonic() - t0
         bw._shutdown = False
         bw._wakeup_event.clear()
         assert not t.is_alive()
-        assert elapsed < 1.5

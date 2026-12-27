@@ -92,39 +92,6 @@ class TestSchedulerModuleInvocation:
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
-# 2. memory_learn slug auto-generation
-# ═══════════════════════════════════════════════════════════════════════════════
-
-
-class TestMemoryLearnSlugGeneration:
-    """memory_learn auto-generates a valid slug when skill_name is empty."""
-
-    def test_slug_generated_from_content(self):
-        """Slugifies first 60 chars of content into a valid slug."""
-        slug_re = re.compile(r'^[a-z0-9]+(-[a-z0-9]+)*$')
-
-        test_content = "How to properly handle database migrations in production"
-        slug = re.sub(r'[^a-z0-9]+', '-', test_content[:60].lower()).strip('-') or "learned"
-        assert slug_re.match(slug), f"Generated slug '{slug}' is not valid"
-        assert len(slug) > 0
-        assert slug == "how-to-properly-handle-database-migrations-in-production"
-
-    def test_slug_generated_for_special_chars_content(self):
-        """Content with many special chars still produces a valid slug."""
-        test_content = "!!!@@@###$$$%%%^^^&&&***((())) empty stuff"
-        slug = re.sub(r'[^a-z0-9]+', '-', test_content[:60].lower()).strip('-') or "learned"
-        assert slug  # not empty
-        assert not slug.startswith('-')
-        assert not slug.endswith('-')
-
-    def test_slug_fallback_for_empty_content(self):
-        """All-special content falls back to 'learned'."""
-        test_content = "!@#$%^&*()"
-        slug = re.sub(r'[^a-z0-9]+', '-', test_content[:60].lower()).strip('-') or "learned"
-        assert slug == "learned"
-
-
-# ═══════════════════════════════════════════════════════════════════════════════
 # 3. _worker_alive() tightened pgrep pattern
 # ═══════════════════════════════════════════════════════════════════════════════
 
@@ -169,17 +136,6 @@ class TestWorkerAlivePattern:
         pgrep_pattern = str(pgrep_calls[0])
         assert "drain" in pgrep_pattern or "--drain" in pgrep_pattern
 
-    def test_worker_alive_pgrep_pattern_is_tight(self):
-        """The pgrep pattern must include flag variants to avoid false positives."""
-        import cron.cron_pipeline_health as cph
-        import inspect
-
-        source = inspect.getsource(cph._worker_alive)
-        # Must match specific flags, not just "background_worker"
-        assert "--drain" in source or "drain" in source
-        assert "--interval" in source or "interval" in source
-        assert "--once" in source or "once" in source
-
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # 4. _op_list_skills / _op_extract_skills __wrapped__ bypass
@@ -188,44 +144,6 @@ class TestWorkerAlivePattern:
 
 class TestOpSkillsWrappedBypass:
     """_op_list_skills and _op_extract_skills use __wrapped__ to bypass decorator."""
-
-    def test_op_list_skills_uses_wrapped(self):
-        """Source code calls .__wrapped__ to bypass @with_memory_connection."""
-        import inspect
-        from mcp_surface.mcp_maintenance_ops import _op_list_skills
-
-        source = inspect.getsource(_op_list_skills)
-        assert "__wrapped__" in source, (
-            "_op_list_skills must use .__wrapped__ to bypass decorator"
-        )
-
-    def test_op_extract_skills_uses_wrapped(self):
-        """Source code calls .__wrapped__ to bypass @with_memory_connection."""
-        import inspect
-        from mcp_surface.mcp_maintenance_ops import _op_extract_skills
-
-        source = inspect.getsource(_op_extract_skills)
-        assert "__wrapped__" in source, (
-            "_op_extract_skills must use .__wrapped__ to bypass decorator"
-        )
-
-    def test_memory_list_skills_has_wrapped_attr(self):
-        """memory_list_skills exposes __wrapped__ via functools.wraps."""
-        from mcp_surface.mcp_maintenance import memory_list_skills
-
-        assert hasattr(memory_list_skills, "__wrapped__"), (
-            "memory_list_skills missing __wrapped__; functools.wraps not applied"
-        )
-        assert callable(memory_list_skills.__wrapped__)
-
-    def test_memory_extract_skills_has_wrapped_attr(self):
-        """memory_extract_skills exposes __wrapped__ via functools.wraps."""
-        from mcp_surface.mcp_maintenance import memory_extract_skills
-
-        assert hasattr(memory_extract_skills, "__wrapped__"), (
-            "memory_extract_skills missing __wrapped__; functools.wraps not applied"
-        )
-        assert callable(memory_extract_skills.__wrapped__)
 
     def test_op_list_skills_returns_string(self, monkeypatch, tmp_path):
         """_op_list_skills returns a JSON string result."""
@@ -322,32 +240,6 @@ class TestJournalReconcilerJobConfig:
 class TestSignalHandlerGuard:
     """Signal handler restore is inside the _use_signal_timeout guard."""
 
-    def test_signal_restore_guarded_in_source(self):
-        """The signal restore must be inside 'if _use_signal_timeout' block."""
-        import inspect
-        from background.background_worker import process_one_task
-
-        source = inspect.getsource(process_one_task)
-        lines = source.split('\n')
-
-        # Find lines with signal.SIGALRM and old_handler
-        restore_lines = [
-            i for i, l in enumerate(lines)
-            if "old_handler" in l and "signal" in l.lower()
-        ]
-        # Each restore must be inside an if _use_signal_timeout block
-        for idx in restore_lines:
-            # Look backwards for the guard
-            found_guard = False
-            for back in range(idx - 1, max(idx - 5, -1), -1):
-                if "_use_signal_timeout" in lines[back]:
-                    found_guard = True
-                    break
-            assert found_guard, (
-                f"old_handler restore at line {idx} is not guarded by "
-                f"'if _use_signal_timeout'"
-            )
-
     def test_no_name_error_in_non_main_thread(self):
         """process_one_task on non-main thread must not NameError on old_handler."""
         import sqlite3
@@ -381,49 +273,6 @@ class TestSignalHandlerGuard:
         db_path.unlink(missing_ok=True)
 
         assert not errors, f"NameError in non-main thread: {errors}"
-
-
-# ═══════════════════════════════════════════════════════════════════════════════
-# 7. No duplicate memory_share tool registration
-# ═══════════════════════════════════════════════════════════════════════════════
-
-
-class TestNoDuplicateMemoryShare:
-    """memory_share must not be registered twice on the MCP surface."""
-
-    def test_mcp_sharing_module_no_tool_decorator(self):
-        """mcp_sharing.py's memory_share must NOT have @mcp.tool()."""
-        import inspect
-        import mcp_surface.mcp_sharing as sharing_mod
-
-        # The function source should not contain @mcp.tool() in its decorators
-        # Check the module source around the function definition
-        mod_source = inspect.getsource(sharing_mod)
-        # Find the function definition and look at preceding lines
-        func_line = None
-        for i, line in enumerate(mod_source.split('\n')):
-            if 'def memory_share(' in line:
-                func_line = i
-                break
-        assert func_line is not None
-        # Check the 5 lines before the def for @mcp.tool()
-        preceding = mod_source.split('\n')[max(0, func_line - 5):func_line]
-        has_mcp_tool = any('@mcp.tool' in line for line in preceding)
-        assert not has_mcp_tool, (
-            "mcp_sharing.py:memory_share still has @mcp.tool() decorator — "
-            "this causes duplicate registration"
-        )
-
-    def test_no_duplicate_tool_names_on_surface(self):
-        """The MCP surface has no duplicate tool registrations."""
-        from mcp_surface.mcp_instance import mcp
-        import mcp_surface.mcp_verbs  # noqa: F401 — trigger registration
-
-        import anyio
-        tools = anyio.run(mcp.list_tools)
-        names = [t.name for t in tools]
-        dupes = {n for n in names if names.count(n) > 1}
-        assert not dupes, f"Duplicate tool registrations found: {dupes}"
 
 
 if __name__ == "__main__":

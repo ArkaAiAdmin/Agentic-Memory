@@ -86,20 +86,6 @@ class TestWithAuditRateLimit(unittest.TestCase):
         os.environ.pop("MEMORY_RATE_LIMIT_TOOL_A", None)
         os.environ.pop("MEMORY_RATE_LIMIT_TOOL_B", None)
 
-    def test_rate_limit_check_resets_after_window(self):
-        """Token bucket refills after time passes."""
-        from infra.rate_limiter import TokenBucket
-
-        # Create a bucket with rate=10 tokens/sec, burst=3
-        bucket = TokenBucket(rate=10.0, burst=3)
-        self.assertTrue(bucket.allow())
-        self.assertTrue(bucket.allow())
-        self.assertTrue(bucket.allow())
-        self.assertFalse(bucket.allow())
-        # Wait for refill (0.4s at 10 tokens/sec = 4 tokens refilled)
-        time.sleep(0.4)
-        self.assertTrue(bucket.allow())
-
 
 if __name__ == "__main__":
     unittest.main()

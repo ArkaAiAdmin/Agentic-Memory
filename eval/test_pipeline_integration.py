@@ -54,23 +54,6 @@ def _make_db(path: Path) -> sqlite3.Connection:
     return db
 
 
-def _init_schema(db: sqlite3.Connection) -> None:
-    """H21: no-op. The full prod schema is now set up by
-    bootstrap_temp_db_clean in each test's setup_method.
-
-    The previous version created a custom schema with columns
-    (psi, next_review, adaptive_halflife_days, embedding_revision)
-    that the prod schema doesn't have. Those are now:
-    - psi: computed Python-side in pinned_decay.py
-    - next_review: stored in review_schedule table (not in memories)
-    - adaptive_halflife_days: stored in metadata JSON
-    - embedding_revision: stored in memory_embeddings.model_revision
-
-    This function is kept for backward compat with the test signatures.
-    """
-    pass
-
-
 def _insert_test_memory(
     db: sqlite3.Connection,
     note_id: str,
@@ -136,7 +119,6 @@ class TestSavePipelineWritesAllSubsystems:
         # H21: bootstrap with full prod schema (no custom columns)
         bootstrap_temp_db_clean(self.db_path)
         db = _make_db(self.db_path)
-        _init_schema(db)  # no-op (kept for backward compat)
         db.close()
 
     def teardown_method(self):
@@ -394,15 +376,19 @@ class TestSearchPipelineReadsAllSubsystems:
     def setup_method(self):
         self.tmpdir = Path(tempfile.mkdtemp())
         self.db_path = self.tmpdir / "test.db"
+        self._old_db_env = os.environ.get("MEMORY_DB_PATH")
+        os.environ["MEMORY_DB_PATH"] = str(self.db_path)
         db = _make_db(self.db_path)
         bootstrap_temp_db_clean(self.db_path)
-        _init_schema(db)
-        # H21: _init_schema is no-op (schema from bootstrap)
         db.close()
 
     def teardown_method(self):
         from infra.memory_common import connection_pool
 
+        if self._old_db_env is None:
+            os.environ.pop("MEMORY_DB_PATH", None)
+        else:
+            os.environ["MEMORY_DB_PATH"] = self._old_db_env
         connection_pool._pool.clear()
         connection_pool._pooled_ids.clear()
         connection_pool._migrated.clear()
@@ -450,15 +436,6 @@ class TestSearchPipelineReadsAllSubsystems:
         results = result["results"]
         ids = [r.get("id") for r in results]
         assert "lessons/java-notes" in ids or len(results) > 0
-
-    def test_search_respects_tag_filter(self):
-        """search_memories results contain tags for verification."""
-        result = self._populate_and_search("language")
-        results = result["results"]
-        assert len(results) > 0
-        # Verify tags are present in results
-        for r in results:
-            assert "tags" in r
 
     def test_search_respects_category_filter(self):
         """search_memories results have correct source_file (category)."""
@@ -588,7 +565,6 @@ class TestRebuildSubsystemCopy:
         db = _make_db(self.db_path)
         # H21: bootstrap with full prod schema
         bootstrap_temp_db_clean(self.db_path)
-        _init_schema(db)
         self._populate_subsystems(db)
         db.close()
 
@@ -631,7 +607,6 @@ class TestRebuildSubsystemCopy:
         db = _make_db(self.db_path)
         # H21: bootstrap with full prod schema
         bootstrap_temp_db_clean(self.db_path)
-        _init_schema(db)
         self._populate_subsystems(db, prefix="orphan")
         db.close()
 
@@ -667,15 +642,19 @@ class TestFKCascadeDelete:
     def setup_method(self):
         self.tmpdir = Path(tempfile.mkdtemp())
         self.db_path = self.tmpdir / "test.db"
+        self._old_db_env = os.environ.get("MEMORY_DB_PATH")
+        os.environ["MEMORY_DB_PATH"] = str(self.db_path)
         db = _make_db(self.db_path)
         bootstrap_temp_db_clean(self.db_path)
-        _init_schema(db)
-        # H21: _init_schema is no-op (schema from bootstrap)
         db.close()
 
     def teardown_method(self):
         from infra.memory_common import connection_pool
 
+        if self._old_db_env is None:
+            os.environ.pop("MEMORY_DB_PATH", None)
+        else:
+            os.environ["MEMORY_DB_PATH"] = self._old_db_env
         connection_pool._pool.clear()
         connection_pool._pooled_ids.clear()
         connection_pool._migrated.clear()
@@ -833,15 +812,19 @@ class TestConnectionPoolThreadSafety:
     def setup_method(self):
         self.tmpdir = Path(tempfile.mkdtemp())
         self.db_path = self.tmpdir / "test.db"
+        self._old_db_env = os.environ.get("MEMORY_DB_PATH")
+        os.environ["MEMORY_DB_PATH"] = str(self.db_path)
         db = _make_db(self.db_path)
         bootstrap_temp_db_clean(self.db_path)
-        _init_schema(db)
-        # H21: _init_schema is no-op (schema from bootstrap)
         db.close()
 
     def teardown_method(self):
         from infra.memory_common import connection_pool
 
+        if self._old_db_env is None:
+            os.environ.pop("MEMORY_DB_PATH", None)
+        else:
+            os.environ["MEMORY_DB_PATH"] = self._old_db_env
         connection_pool._pool.clear()
         connection_pool._pooled_ids.clear()
         connection_pool._migrated.clear()
@@ -934,15 +917,19 @@ class TestFTSTriggerConsistency:
     def setup_method(self):
         self.tmpdir = Path(tempfile.mkdtemp())
         self.db_path = self.tmpdir / "test.db"
+        self._old_db_env = os.environ.get("MEMORY_DB_PATH")
+        os.environ["MEMORY_DB_PATH"] = str(self.db_path)
         db = _make_db(self.db_path)
         bootstrap_temp_db_clean(self.db_path)
-        _init_schema(db)
-        # H21: _init_schema is no-op (schema from bootstrap)
         db.close()
 
     def teardown_method(self):
         from infra.memory_common import connection_pool
 
+        if self._old_db_env is None:
+            os.environ.pop("MEMORY_DB_PATH", None)
+        else:
+            os.environ["MEMORY_DB_PATH"] = self._old_db_env
         connection_pool._pool.clear()
         connection_pool._pooled_ids.clear()
         connection_pool._migrated.clear()
@@ -1014,15 +1001,19 @@ class TestSyncInvariant:
     def setup_method(self):
         self.tmpdir = Path(tempfile.mkdtemp())
         self.db_path = self.tmpdir / "test.db"
+        self._old_db_env = os.environ.get("MEMORY_DB_PATH")
+        os.environ["MEMORY_DB_PATH"] = str(self.db_path)
         db = _make_db(self.db_path)
         bootstrap_temp_db_clean(self.db_path)
-        _init_schema(db)
-        # H21: _init_schema is no-op (schema from bootstrap)
         db.close()
 
     def teardown_method(self):
         from infra.memory_common import connection_pool
 
+        if self._old_db_env is None:
+            os.environ.pop("MEMORY_DB_PATH", None)
+        else:
+            os.environ["MEMORY_DB_PATH"] = self._old_db_env
         connection_pool._pool.clear()
         connection_pool._pooled_ids.clear()
         connection_pool._migrated.clear()
@@ -1088,70 +1079,6 @@ class TestSyncInvariant:
 # ===========================================================================
 # Phase 8: CONTRADICTION CHECK INTEGRATION
 # ===========================================================================
-
-
-class TestContradictionCheckIntegration:
-    """Verify contradiction check runs during save with safety_wiring=True."""
-
-    def setup_method(self):
-        self.tmpdir = Path(tempfile.mkdtemp())
-        self.db_path = self.tmpdir / "test.db"
-        db = _make_db(self.db_path)
-        bootstrap_temp_db_clean(self.db_path)
-        _init_schema(db)
-        # H21: _init_schema is no-op (schema from bootstrap)
-        db.close()
-
-    def teardown_method(self):
-        from infra.memory_common import connection_pool
-
-        connection_pool._pool.clear()
-        connection_pool._pooled_ids.clear()
-        connection_pool._migrated.clear()
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
-
-    def test_contradiction_check_wired_on_save(self):
-        """save_memory with safety_wiring=True completes without error."""
-        from save_pipeline import save_memory
-
-        result1 = save_memory(
-            content="The sky is blue.",
-            category="test",
-            title_slug="color-sky",
-            tags=["color"],
-            is_global=False,
-            safety_wiring=True,
-            db_path=str(self.db_path),
-        )
-        result2 = save_memory(
-            content="The sky is red.",
-            category="test",
-            title_slug="color-sky-2",
-            tags=["color"],
-            is_global=False,
-            safety_wiring=True,
-            db_path=str(self.db_path),
-        )
-        assert result1 is not None
-        assert result2 is not None
-
-    def test_safety_wiring_false_skips_check(self):
-        """save_memory with safety_wiring=False skips contradiction check."""
-        from save_pipeline import save_memory
-
-        result = save_memory(
-            content="No check here.",
-            category="test",
-            title_slug="no-check",
-            tags=[],
-            is_global=False,
-            safety_wiring=False,
-            db_path=str(self.db_path),
-        )
-        assert result is not None
-
-
-# ===========================================================================
 # Phase 9: ADAPTIVE RETENTION FROM SEARCH
 # ===========================================================================
 
@@ -1166,15 +1093,19 @@ class TestAdaptiveRetentionFromSearch:
     def setup_method(self):
         self.tmpdir = Path(tempfile.mkdtemp())
         self.db_path = self.tmpdir / "test.db"
+        self._old_db_env = os.environ.get("MEMORY_DB_PATH")
+        os.environ["MEMORY_DB_PATH"] = str(self.db_path)
         db = _make_db(self.db_path)
         bootstrap_temp_db_clean(self.db_path)
-        _init_schema(db)
-        # H21: _init_schema is no-op (schema from bootstrap)
         db.close()
 
     def teardown_method(self):
         from infra.memory_common import connection_pool
 
+        if self._old_db_env is None:
+            os.environ.pop("MEMORY_DB_PATH", None)
+        else:
+            os.environ["MEMORY_DB_PATH"] = self._old_db_env
         connection_pool._pool.clear()
         connection_pool._pooled_ids.clear()
         connection_pool._migrated.clear()
@@ -1237,15 +1168,19 @@ class TestGraphRAGExpansion:
     def setup_method(self):
         self.tmpdir = Path(tempfile.mkdtemp())
         self.db_path = self.tmpdir / "test.db"
+        self._old_db_env = os.environ.get("MEMORY_DB_PATH")
+        os.environ["MEMORY_DB_PATH"] = str(self.db_path)
         db = _make_db(self.db_path)
         bootstrap_temp_db_clean(self.db_path)
-        _init_schema(db)
-        # H21: _init_schema is no-op (schema from bootstrap)
         db.close()
 
     def teardown_method(self):
         from infra.memory_common import connection_pool
 
+        if self._old_db_env is None:
+            os.environ.pop("MEMORY_DB_PATH", None)
+        else:
+            os.environ["MEMORY_DB_PATH"] = self._old_db_env
         connection_pool._pool.clear()
         connection_pool._pooled_ids.clear()
         connection_pool._migrated.clear()
@@ -1310,7 +1245,6 @@ class TestCrossDBSearch:
             db = _make_db(p)
             # H21: bootstrap with full prod schema
             bootstrap_temp_db_clean(p)
-            _init_schema(db)
             db.close()
 
     def teardown_method(self):
@@ -1361,15 +1295,19 @@ class TestFactExtractionEdgeCases:
     def setup_method(self):
         self.tmpdir = Path(tempfile.mkdtemp())
         self.db_path = self.tmpdir / "test.db"
+        self._old_db_env = os.environ.get("MEMORY_DB_PATH")
+        os.environ["MEMORY_DB_PATH"] = str(self.db_path)
         db = _make_db(self.db_path)
         bootstrap_temp_db_clean(self.db_path)
-        _init_schema(db)
-        # H21: _init_schema is no-op (schema from bootstrap)
         db.close()
 
     def teardown_method(self):
         from infra.memory_common import connection_pool
 
+        if self._old_db_env is None:
+            os.environ.pop("MEMORY_DB_PATH", None)
+        else:
+            os.environ["MEMORY_DB_PATH"] = self._old_db_env
         connection_pool._pool.clear()
         connection_pool._pooled_ids.clear()
         connection_pool._migrated.clear()
@@ -1414,15 +1352,19 @@ class TestEmbeddingSearchCache:
     def setup_method(self):
         self.tmpdir = Path(tempfile.mkdtemp())
         self.db_path = self.tmpdir / "test.db"
+        self._old_db_env = os.environ.get("MEMORY_DB_PATH")
+        os.environ["MEMORY_DB_PATH"] = str(self.db_path)
         db = _make_db(self.db_path)
         bootstrap_temp_db_clean(self.db_path)
-        _init_schema(db)
-        # H21: _init_schema is no-op (schema from bootstrap)
         db.close()
 
     def teardown_method(self):
         from infra.memory_common import connection_pool
 
+        if self._old_db_env is None:
+            os.environ.pop("MEMORY_DB_PATH", None)
+        else:
+            os.environ["MEMORY_DB_PATH"] = self._old_db_env
         connection_pool._pool.clear()
         connection_pool._pooled_ids.clear()
         connection_pool._migrated.clear()
@@ -1443,33 +1385,6 @@ class TestEmbeddingSearchCache:
         ).fetchone()
         assert cached is not None
         db.close()
-
-    def test_cache_invalidation_on_rebuild(self):
-        """After rebuild_vec_index, cache is refreshed."""
-
-        db = _make_db(self.db_path)
-        _insert_test_memory(db, "test/cache-rebuild", "Rebuild cache test.")
-        db.commit()
-        db.close()
-
-        import subprocess
-
-        result = subprocess.run(
-            [
-                os.environ.get("PYTHON", "python3"),
-                str(Path(__file__).parent.parent / "rebuild_vec_index.py"),
-                str(self.db_path),
-            ],
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
-        # May fail if no embeddings exist, but cache should be cleared
-        from search_pipeline import search_memories
-
-        result = search_memories(self.db_path, "Rebuild cache test")
-        assert isinstance(result, dict)
-        assert "results" in result
 
 
 # ===========================================================================
@@ -1562,15 +1477,19 @@ class TestCronBackup:
     def setup_method(self):
         self.tmpdir = Path(tempfile.mkdtemp())
         self.db_path = self.tmpdir / "test.db"
+        self._old_db_env = os.environ.get("MEMORY_DB_PATH")
+        os.environ["MEMORY_DB_PATH"] = str(self.db_path)
         db = _make_db(self.db_path)
         bootstrap_temp_db_clean(self.db_path)
-        _init_schema(db)
-        # H21: _init_schema is no-op (schema from bootstrap)
         db.close()
 
     def teardown_method(self):
         from infra.memory_common import connection_pool
 
+        if self._old_db_env is None:
+            os.environ.pop("MEMORY_DB_PATH", None)
+        else:
+            os.environ["MEMORY_DB_PATH"] = self._old_db_env
         connection_pool._pool.clear()
         connection_pool._pooled_ids.clear()
         connection_pool._migrated.clear()

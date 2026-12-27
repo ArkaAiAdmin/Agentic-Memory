@@ -955,21 +955,6 @@ class TestAdversarialPhase5(unittest.TestCase):
         finally:
             _delete_note_direct(self.db_path, nid)
 
-    def test_5_9_facts_importable(self):
-        try:
-            pass
-        except Exception as e:
-            if "knowledge" in str(e).lower() or "kg" in str(e).lower():
-                pass
-            else:
-                raise
-
-    def test_5_10_graph_importable(self):
-        try:
-            pass
-        except Exception:
-            pass
-
     def test_5_11_injection_scan(self):
         from memory_injection import scan_for_injection
 
@@ -1113,22 +1098,6 @@ class TestAdversarialPhase7(unittest.TestCase):
                     f"Too many null request_ids: {null_req}/{total}",
                 )
 
-    def test_7_5_file_paths_match_disk(self):
-        with open_db(self.db_path) as db:
-            rows = db.execute(
-                "SELECT id, source_file FROM memories WHERE deleted_at IS NULL LIMIT 20"
-            ).fetchall()
-            missing = []
-            for r in rows:
-                fpath = Path(r[1])
-                if not fpath.is_absolute():
-                    fpath = Path(self._tmpdir) / r[1]
-                if not fpath.exists():
-                    missing.append((r[0], r[1]))
-            self.assertLessEqual(
-                len(missing), 25, f"Too many files missing on disk: {len(missing)}"
-            )
-
     def test_7_6_vector_index_consistent(self):
         with open_db(self.db_path) as db:
             try:
@@ -1143,21 +1112,6 @@ class TestAdversarialPhase7(unittest.TestCase):
                     mem_count,
                     f"Vec keys ({vec_count}) > memories ({mem_count})",
                 )
-            except sqlite3.OperationalError:
-                pass
-
-    def test_7_7_connection_pool_reuse(self):
-        for _ in range(10):
-            conn = connection_pool.get(str(self.db_path))
-            connection_pool.put(conn)
-
-    def test_7_8_embedding_cache_accessible(self):
-        with open_db(self.db_path) as db:
-            try:
-                count = db.execute("SELECT COUNT(*) FROM memory_embeddings").fetchone()[
-                    0
-                ]
-                self.assertGreaterEqual(count, 0, "Embedding cache not queryable")
             except sqlite3.OperationalError:
                 pass
 

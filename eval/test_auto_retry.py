@@ -214,20 +214,6 @@ def test_retry_wait_jitter_bounds() -> None:
     assert max(samples) - min(samples) > base * 0.1
 
 
-def test_retry_jitter_never_shortens_base_window() -> None:
-    """Jitter only lengthens (or equals) the base wait; retries never
-    fire earlier than auto_retry_after_s would on its own."""
-    import cron.cron_retry_dead_tasks as rt
-
-    # Pin jitter to the minimum factor so the wait is shortest.
-    rt.JITTER_MIN = 0.5
-    rt.JITTER_MAX = 0.5
-    assert rt._retry_wait_s(900) == 450.0
-    # Jitter can never drop below base * JITTER_MIN, so a caller using
-    # the returned value as a floor is safe.
-    assert rt._retry_wait_s(900) >= 900 * 0.5
-
-
 def test_auto_retry_too_soon(tmp_path: Path) -> None:
     """A recently failed task is not re-enqueued before auto_retry_after_s."""
     db_path = tmp_path / "test_soon.db"

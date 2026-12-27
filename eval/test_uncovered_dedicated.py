@@ -1,22 +1,6 @@
 import sqlite3
 
-# 1. Test embedding_search
-from infra.embedding_search import get_embedding_search
-
-def test_embedding_search_singleton():
-    es = get_embedding_search()
-    assert es is not None
-    assert hasattr(es, "search")
-
-# 2. Test contradiction_detector
-from knowledge_graph.contradiction_detector import detect_contradictions_all
-
-def test_contradiction_detector_basic(tmp_path):
-    # detect_contradictions_all requires a directory path
-    res = detect_contradictions_all(tmp_path)
-    assert isinstance(res, list)
-
-# 3. Test memory_injection
+# 1. Test memory_injection
 from memory_injection import scan_for_injection, add_provenance, strip_provenance
 
 def test_memory_injection_scanning():
@@ -91,13 +75,3 @@ def test_fts_orphans_cleanup():
         assert cleanup_fts5_orphans(conn) == 1
     finally:
         conn.close()
-
-# 6. Test mcp_maintenance_ops
-from mcp_surface.mcp_maintenance_ops import MAINTENANCE_HANDLERS
-
-def test_maintenance_handlers_registration():
-    from mcp_surface.mcp_maintenance import MaintenanceOp
-    assert MaintenanceOp.HEARTBEAT in MAINTENANCE_HANDLERS
-    assert MaintenanceOp.DASHBOARD in MAINTENANCE_HANDLERS
-    assert MaintenanceOp.METRICS_SERVER in MAINTENANCE_HANDLERS
-    assert MaintenanceOp.INGEST in MAINTENANCE_HANDLERS

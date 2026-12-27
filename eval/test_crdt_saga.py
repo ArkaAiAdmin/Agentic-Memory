@@ -149,18 +149,6 @@ class TestCrdtSaveSagaRollback(unittest.TestCase):
             ).fetchone()
         self.assertIsNotNone(row)
 
-    def test_crdt_save_uses_saga_module(self):
-        """The crdt_save function imports the Saga class.
-
-        If this test fails, the saga refactor was reverted or never landed.
-        """
-
-        # crdt_merge is now a shim — the real code moved to crdt/crdt_merge.py
-        src = (Path(INSTALL_DIR) / "crdt" / "crdt_merge.py").read_text()
-        self.assertIn("from infra.saga import Saga", src)
-        self.assertIn("SagaStep", src)
-        self.assertIn("_capture_pre_state_main", src)
-
 
 if __name__ == "__main__":
     unittest.main()

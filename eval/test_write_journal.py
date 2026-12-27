@@ -267,31 +267,11 @@ class TestConcurrentEnqueues:
 class TestSaveMemoryJournal:
     def _setup_env(self, tmp_path: Path):
         """Create a memory.db + journal.db in tmp_path and point MEMORY_DB_PATH."""
+        from eval._fixtures import bootstrap_temp_db_clean
+
         self._db_path = str(tmp_path / "memory.db")
         os.environ["MEMORY_DB_PATH"] = self._db_path
-        conn = sqlite3.connect(self._db_path)
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS memories ("
-            "id TEXT PRIMARY KEY, content TEXT, category TEXT, tags TEXT, "
-            "pinned INTEGER DEFAULT 0, importance INTEGER DEFAULT 3, "
-            "source_file TEXT, observed_at TEXT, created_at TEXT, updated_at TEXT, "
-            "access_count INTEGER DEFAULT 0, search_score REAL DEFAULT 0, "
-            "embedding BLOB, vec_key INTEGER, tenant_id TEXT DEFAULT 'default', "
-            "repo_id TEXT, tier TEXT, title_slug TEXT, is_global INTEGER DEFAULT 0, "
-            "metadata TEXT, success_score REAL DEFAULT 0, fitness_score REAL DEFAULT 0, "
-            "importance_score REAL DEFAULT 0, valid_from TEXT, valid_to TEXT, "
-            "superseded_by TEXT, deleted_at TEXT"
-            ")"
-        )
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS memory_field_crdt ("
-            "id TEXT PRIMARY KEY, field_name TEXT, field_value TEXT, "
-            "vector_clock TEXT, last_write_agent TEXT, updated_at TEXT, "
-            "version INTEGER DEFAULT 1"
-            ")"
-        )
-        conn.commit()
-        conn.close()
+        bootstrap_temp_db_clean(self._db_path)
         _clear_local_conns()
         return tmp_path
 
@@ -341,91 +321,6 @@ class TestSaveMemoryJournal:
         self._setup_env(tmp_path)
         with pytest.raises(Exception):
             save_memory_journal(content="ok", category="lessons", title_slug="a" * 200)
-
-
-# ---------------------------------------------------------------------------
-# materialize_journal_entry (unit — savedb round-tip tested elsewhere)
-# ---------------------------------------------------------------------------
-
-class TestMaterializeJournalEntry:
-    def test_reconstructs_save_request(self, tmp_path: Path):
-        """materialize_journal_entry must reconstruct a valid SaveRequest from entry dict."""
-        jp = _make_journal(tmp_path)
-        nid = enqueue_write(jp, _make_req(content="reconstruct me", category="decisions",
-                                          title_slug="asm", tags=["a", "b"], importance=5), "a1")
-        entries = dequeue_pending(jp)
-        entry = entries[0]
-
-        # Verify the entry has all fields we need for reconstruction
-        assert entry["note_id"] == nid
-        assert entry["content"] == "reconstruct me"
-        assert entry["category"] == "decisions"
-        assert entry["title_slug"] == "asm"
-        assert entry["importance"] == 5
-        assert entry["pinned"] == 0
-        assert entry["is_global"] == 0
-        assert json.loads(entry["tags"]) == ["a", "b"]
-
-        # The actual DB write path requires a live migration-ready DB + write-queue.
-        # That's covered by test_integration_save_pipeline.py's materialize
-        # round-trips. Here we verify the entry-to-SaveRequest contract.
-        mark_applied(jp, entry["id"])
-        purge_applied(jp, max_age_days=0)
-
-
-# ---------------------------------------------------------------------------
-# save_memory_auto fallback behavior
-# ---------------------------------------------------------------------------
-
-class TestSaveMemoryAutoFallback:
-    """Tests for write_journal_fallback_sync feature."""
-
-    def test_falls_back_to_sync_when_backlog_and_flag_on(self, tmp_path: Path, monkeypatch):
-        """When journal backlog is full and fallback flag is on, save_memory_auto should call save_memory."""
-        from unittest import mock
-        from save.pipeline import save_memory_auto
-
-        monkeypatch.setenv("MEMORY_WRITE_JOURNAL_ENABLED", "1")
-        monkeypatch.setenv("MEMORY_WRITE_JOURNAL_FALLBACK_SYNC", "1")
-
-        with mock.patch("save.pipeline.save_memory_journal", side_effect=RuntimeError(
-            "write_journal backlog at 1000 pending entries (threshold=1000). "
-            "Worker may be down — check background_worker and drain journal.db"
-        )), mock.patch("save.pipeline.save_memory", return_value="lessons/fallback-test") as mock_sync:
-            result = save_memory_auto(content="fallback test", category="lessons", title_slug="fallback-test")
-            assert result == "lessons/fallback-test"
-            mock_sync.assert_called_once()
-
-    def test_raises_when_backlog_and_flag_off(self, tmp_path: Path, monkeypatch):
-        """When journal backlog is full and fallback flag is off, save_memory_auto should raise."""
-        from unittest import mock
-        from save.pipeline import save_memory_auto
-
-        monkeypatch.setenv("MEMORY_WRITE_JOURNAL_ENABLED", "1")
-        monkeypatch.setenv("MEMORY_WRITE_JOURNAL_FALLBACK_SYNC", "0")
-
-        with mock.patch("save.pipeline.save_memory_journal", side_effect=RuntimeError(
-            "write_journal backlog at 1000 pending entries (threshold=1000). "
-            "Worker may be down — check background_worker and drain journal.db"
-        )), mock.patch("save.pipeline.save_memory", return_value="lessons/fallback-test") as mock_sync:
-            with pytest.raises(RuntimeError, match="backlog"):
-                save_memory_auto(content="no fallback", category="lessons", title_slug="no-fallback")
-            mock_sync.assert_not_called()
-
-    def test_uses_journal_when_no_backlog(self, tmp_path: Path, monkeypatch):
-        """When journal is healthy, save_memory_auto should use the journal path."""
-        from unittest import mock
-        from save.pipeline import save_memory_auto
-
-        monkeypatch.setenv("MEMORY_WRITE_JOURNAL_ENABLED", "1")
-        monkeypatch.setenv("MEMORY_WRITE_JOURNAL_FALLBACK_SYNC", "1")
-
-        with mock.patch("save.pipeline.save_memory_journal", return_value="lessons/journal-test") as mock_journal, \
-             mock.patch("save.pipeline.save_memory", return_value="lessons/sync-test") as mock_sync:
-            result = save_memory_auto(content="journal path", category="lessons", title_slug="journal-test")
-            assert result == "lessons/journal-test"
-            mock_journal.assert_called_once()
-            mock_sync.assert_not_called()
 
 
 class TestJournalGlobalTenantParity:

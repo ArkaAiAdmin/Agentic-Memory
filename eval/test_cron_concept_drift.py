@@ -65,23 +65,5 @@ class TestComputeCentroid(unittest.TestCase):
         conn.close()
 
 
-class TestConceptDriftTable(unittest.TestCase):
-    def test_concept_drift_table_exists(self):
-        tmpdir = Path(tempfile.mkdtemp())
-        db_path = tmpdir / "test.db"
-        from _fixtures import bootstrap_temp_db_clean
-
-        bootstrap_temp_db_clean(db_path)
-        conn = sqlite3.connect(str(db_path))
-        tables = set(
-            r[0]
-            for r in conn.execute(
-                "SELECT name FROM sqlite_master WHERE type='table'"
-            ).fetchall()
-        )
-        conn.close()
-        self.assertIn("concept_drift", tables)
-
-
 if __name__ == "__main__":
     unittest.main(verbosity=2)

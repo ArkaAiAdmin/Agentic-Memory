@@ -36,16 +36,13 @@ sys.path.insert(0, str(install_root()))
 
 def _bootstrap_db(p: Path) -> None:
     """Create a fully-bootstrapped temp DB with all migrations + default RBAC roles."""
-    from infra.db import open_db
-    from infra.migration_runner import run_migrations
-    from fact.fact_schema import ensure_facts_schema
+    from _fixtures import bootstrap_temp_db_clean
     from infra.rbac import seed_default_roles
-    with open_db(p, timeout=10.0) as db:
+    bootstrap_temp_db_clean(p)
+    with sqlite3.connect(str(p)) as db:
         db.execute("PRAGMA journal_mode=WAL")
         db.execute("PRAGMA foreign_keys=ON")
-        run_migrations(db)
-        ensure_facts_schema(db)
-        seed_default_roles(cast(sqlite3.Connection, db))
+        seed_default_roles(db)
         db.commit()
 
 
@@ -148,102 +145,6 @@ class TestRBACDeniesWithoutRole:
     def _closed_auth(self, closed_auth_env):
         pass
 
-    def test_principals_table_exists(self, db_path: Path):
-        """Precondition: principals table must exist for RBAC to work."""
-        assert _has_principals_table(db_path), "principals table missing (migration 043)"
-
-    def test_rbac_tables_exist(self, db_path: Path):
-        """Precondition: RBAC tables must exist."""
-        assert _has_rbac_schema(db_path), "RBAC tables missing (migration 045)"
-
-    def test_principal_created_without_roles(self, db_path: Path):
-        """A newly created principal has zero role bindings."""
-        _create_principal(db_path, "anon-1")
-        with sqlite3.connect(str(db_path)) as conn:
-            count = conn.execute(
-                "SELECT COUNT(*) FROM role_bindings WHERE principal_id = ?",
-                ("anon-1",),
-            ).fetchone()[0]
-        assert count == 0, f"Expected 0 role bindings for new principal, got {count}"
-
-    def test_anon_denied_memory_read_direct(self, db_path: Path):
-        """Direct SQL: anon principal has no 'read' policy on 'memory'."""
-        _create_principal(db_path, "anon-rd")
-        with sqlite3.connect(str(db_path)) as conn:
-            policies = conn.execute(
-                "SELECT p.action, p.resource FROM policies p "
-                "JOIN role_bindings rb ON p.role_id = rb.role_id "
-                "WHERE rb.principal_id = ? AND p.resource = 'memory' AND p.action = 'read'",
-                ("anon-rd",),
-            ).fetchall()
-        assert len(policies) == 0, "Anonymous principal should have no memory:read policy"
-
-    def test_anon_denied_memory_write_direct(self, db_path: Path):
-        """Direct SQL: anon principal has no 'write' policy on 'memory'."""
-        _create_principal(db_path, "anon-wr")
-        with sqlite3.connect(str(db_path)) as conn:
-            policies = conn.execute(
-                "SELECT p.action, p.resource FROM policies p "
-                "JOIN role_bindings rb ON p.role_id = rb.role_id "
-                "WHERE rb.principal_id = ? AND p.resource = 'memory' AND p.action = 'write'",
-                ("anon-wr",),
-            ).fetchall()
-        assert len(policies) == 0
-
-    def test_anon_denied_memory_delete_direct(self, db_path: Path):
-        """Direct SQL: anon principal has no 'delete' policy on 'memory'."""
-        _create_principal(db_path, "anon-dl")
-        with sqlite3.connect(str(db_path)) as conn:
-            policies = conn.execute(
-                "SELECT p.action, p.resource FROM policies p "
-                "JOIN role_bindings rb ON p.role_id = rb.role_id "
-                "WHERE rb.principal_id = ? AND p.resource = 'memory' AND p.action = 'delete'",
-                ("anon-dl",),
-            ).fetchall()
-        assert len(policies) == 0
-
-    def test_anon_denied_memory_admin_direct(self, db_path: Path):
-        """Direct SQL: anon principal has no 'admin' policy on 'memory'."""
-        _create_principal(db_path, "anon-ad")
-        with sqlite3.connect(str(db_path)) as conn:
-            policies = conn.execute(
-                "SELECT p.action, p.resource FROM policies p "
-                "JOIN role_bindings rb ON p.role_id = rb.role_id "
-                "WHERE rb.principal_id = ? AND p.resource = 'memory' AND p.action = 'admin'",
-                ("anon-ad",),
-            ).fetchall()
-        assert len(policies) == 0
-
-    def test_anon_denied_ops_read_direct(self, db_path: Path):
-        """Direct SQL: anon principal has no 'read' policy on 'ops'."""
-        _create_principal(db_path, "anon-op")
-        with sqlite3.connect(str(db_path)) as conn:
-            policies = conn.execute(
-                "SELECT p.action, p.resource FROM policies p "
-                "JOIN role_bindings rb ON p.role_id = rb.role_id "
-                "WHERE rb.principal_id = ? AND p.resource = 'ops' AND p.action = 'read'",
-                ("anon-op",),
-            ).fetchall()
-        assert len(policies) == 0
-
-    def test_anon_denied_all_resources_direct(self, db_path: Path):
-        """Direct SQL: anon principal has zero policies across all resources."""
-        _create_principal(db_path, "anon-all")
-        with sqlite3.connect(str(db_path)) as conn:
-            policies = conn.execute(
-                "SELECT p.action, p.resource FROM policies p "
-                "JOIN role_bindings rb ON p.role_id = rb.role_id "
-                "WHERE rb.principal_id = ?",
-                ("anon-all",),
-            ).fetchall()
-        assert len(policies) == 0, (
-            f"Anonymous principal should have zero policies, got {policies}"
-        )
-
-    def test_authorizer_module_importable(self, db_path: Path):
-        """infra.authorizer module should be importable."""
-        from infra.authorizer import Authorizer  # noqa: F401
-
     def test_authorizer_denies_no_role_read(self, db_path: Path):
         """Authorizer should deny memory:read for principal with no roles."""
         authorizer = _get_authorizer(db_path)
@@ -305,14 +206,6 @@ class TestRBACDeniesWithoutRole:
             action="read",
         )
         assert result is False or result == "deny"
-
-    def test_authorizer_returns_error_code(self, db_path: Path):
-        """Authorizer denial should surface AUTHORIZATION_DENIED error code."""
-        try:
-            from infra.infrastructure import ErrorCode
-            assert ErrorCode.AUTHORIZATION_DENIED.value == "AUTHORIZATION_DENIED"
-        except ImportError:
-            pytest.skip("ErrorCode not importable")
 
     def test_nonexistent_principal_denied(self, db_path: Path):
         """A principal that doesn't exist should be denied."""

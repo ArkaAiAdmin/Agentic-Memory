@@ -187,37 +187,5 @@ class TestMainOnce(unittest.TestCase):
         self.assertNotIn("disabled_script.py", called_names)
 
 
-class TestMainLoop(unittest.TestCase):
-    def test_loop_calls_run_once_when_due(self):
-        """Simulate the loop body once via the helpers, no infinite loop.
-
-        We exercise the same primitives the loop uses
-        (next_due, run_once, time.sleep) without actually entering
-        the while True in main(). This is the right shape for a
-        unit test — the loop itself is a 7-line wrapper around
-        these primitives.
-        """
-        from time import time as real_time
-
-        last_run = 0.0
-        now = 1000.0
-        entry = {
-            "name": "x.py",
-            "interval_minutes": 1,
-            "args": [],
-            "enabled": True,
-        }
-        with patch("cron_runner.run_once") as mock_run:
-            due = cron_runner.next_due(entry, now_ts=now, last_run=last_run)
-            self.assertLessEqual(due, now)
-            cron_runner.run_once(entry, Path("/scripts"))
-        mock_run.assert_called_once_with(entry, Path("/scripts"))
-
-        # After running, last_run should advance.
-        new_last = real_time()
-        due2 = cron_runner.next_due(entry, now_ts=new_last + 1, last_run=new_last)
-        self.assertGreater(due2, new_last)
-
-
 if __name__ == "__main__":
     unittest.main()

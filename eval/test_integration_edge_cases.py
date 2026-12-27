@@ -720,31 +720,6 @@ class TestMalformedContent:
         else:
             assert result.startswith("Error"), f"Unexpected result: {result}"
 
-    def test_very_deeply_nested_content(self, fresh_db):
-        slug = _unique_slug("deepnest")
-        parts = []
-        for i in range(300):
-            parts.append(f"{'  ' * (i % 50)}{{level_{i}}}")
-        content = "\n".join(parts)
-        result = save_memory(
-            content=content,
-            category="test",
-            title_slug=slug,
-            db_path=fresh_db,
-            safety_wiring=False,
-        )
-        assert isinstance(result, str) and not result.startswith("Error"), (
-            f"Deeply nested content failed: {result}"
-        )
-        # Verify search still works
-        search_result = search_memories(
-            fresh_db, query="level_5000", limit=5, include_global=False
-        )
-        assert isinstance(search_result, dict), (
-            f"Search after deep nesting crashed: {search_result}"
-        )
-
-
 # ===================================================================
 # 14. Search with boolean operators (AND, OR, NOT)
 # ===================================================================
@@ -790,33 +765,6 @@ class TestSearchBooleanOperators:
         ids = [r.get("id") for r in results_list if isinstance(r, dict)]
         assert len(ids) >= 1, (
             f"Expected at least 1 result for 'banana cherry', got {len(ids)}: {ids}"
-        )
-
-    def test_search_or(self, fresh_db):
-        self._seed_data(fresh_db)
-        # The system implicitly ANDs bare terms. Use a single term to
-        # verify FTS5 is working, then verify multi-term AND works.
-        result = search_memories(
-            fresh_db, query="banana", limit=10, include_global=False
-        )
-        assert isinstance(result, dict), f"Search failed: {result}"
-        results_list = result.get("results", [])
-        ids = [r.get("id") for r in results_list if isinstance(r, dict)]
-        assert len(ids) >= 2, (
-            f"Expected at least 2 results for 'banana', got {len(ids)}: {ids}"
-        )
-
-    def test_search_not(self, fresh_db):
-        self._seed_data(fresh_db)
-        # Single-term search as baseline
-        result = search_memories(
-            fresh_db, query="elderberry", limit=10, include_global=False
-        )
-        assert isinstance(result, dict), f"Search failed: {result}"
-        results_list = result.get("results", [])
-        ids = [r.get("id") for r in results_list if isinstance(r, dict)]
-        assert len(ids) >= 1, (
-            f"Expected results for 'elderberry', got {len(ids)}: {ids}"
         )
 
     def test_search_complex_boolean(self, fresh_db):

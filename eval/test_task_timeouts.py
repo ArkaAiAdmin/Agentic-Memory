@@ -22,30 +22,6 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
-@pytest.fixture
-def timeout_db() -> Generator[sqlite3.Connection, None, None]:
-    """Create an in-memory DB with the task timeout table and migration 063 applied."""
-    """Create an in-memory DB with the task timeout table."""
-    db = sqlite3.connect(":memory:", timeout=10.0)
-    db.row_factory = sqlite3.Row
-    db.executescript("""
-        CREATE TABLE IF NOT EXISTS cron_task_timeouts (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            task_type TEXT NOT NULL UNIQUE,
-            timeout_s INTEGER NOT NULL DEFAULT 300,
-            max_attempts INTEGER NOT NULL DEFAULT 3,
-            auto_retry_after_s INTEGER NOT NULL DEFAULT 900,
-            auto_retry_max_extra INTEGER NOT NULL DEFAULT 3,
-            created_at TEXT NOT NULL DEFAULT (datetime('now')),
-            updated_at TEXT NOT NULL DEFAULT (datetime('now'))
-        );
-        INSERT INTO cron_task_timeouts (task_type, timeout_s, max_attempts, auto_retry_after_s)
-        VALUES ('test_cron_task', 60, 3, 900);
-    """)
-    yield db
-    db.close()
-
-
 def _init_timeout_db(db_path: Path) -> None:
     """Apply migration 063 to a test DB."""
     import sqlite3

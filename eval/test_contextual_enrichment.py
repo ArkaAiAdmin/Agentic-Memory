@@ -96,27 +96,6 @@ def enrichment_db(tmp_path):
 class TestContextualEnrichment:
     """Test contextual enrichment feature."""
 
-    def test_enrichment_disabled_by_default(self, enrichment_db):
-        """Enrichment should not run when the flag is cleared."""
-        conn, db_path = enrichment_db
-        # Reset the lazy cache so the pop below actually takes effect
-        reset_all_lazy_config_attrs()
-        os.environ.pop("MEMORY_CONTEXTUAL_ENRICHMENT", None)
-        importlib.reload(sys.modules.get("save.post_save_hooks", __import__("save.post_save_hooks")))
-
-        from save_pipeline import _enrich_context
-
-        _enrich_context(
-            conn, "test/note1", "Some content about Python", "test", ["python"]
-        )
-
-        row = conn.execute(
-            "SELECT metadata FROM memories WHERE id = 'test/note1'"
-        ).fetchone()
-        if row:
-            metadata = json.loads(row[0])
-            assert "contextual_related" not in metadata
-
     def test_enrichment_adds_related_notes(self, enrichment_db):
         """Enrichment should add related notes to metadata when enabled."""
         conn, db_path = enrichment_db
@@ -212,10 +191,10 @@ class TestContextualEnrichment:
         row = conn.execute(
             "SELECT metadata FROM memories WHERE id = 'test/python1'"
         ).fetchone()
-        if row:
-            metadata = json.loads(row[0])
-            if "contextual_related" in metadata:
-                assert "test/python1" not in metadata["contextual_related"]
+        assert row is not None
+        metadata = json.loads(row[0])
+        if "contextual_related" in metadata:
+            assert "test/python1" not in metadata["contextual_related"]
 
     def test_enrichment_limits_related_count(self, enrichment_db):
         """Enrichment should limit related notes to 5 maximum."""

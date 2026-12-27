@@ -47,25 +47,38 @@ import pytest
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
+_EVAL_DIR = Path(__file__).resolve().parent
+if str(_EVAL_DIR) not in sys.path:
+    sys.path.insert(0, str(_EVAL_DIR))
 
 from infra.db_write_queue import sqlite_write_queue  # noqa: E402
 from infra.write_journal import init_journal_db  # noqa: E402
 from save.pipeline import save_memory_journal  # noqa: E402
 
 
-def _start_journal_reconciler(journal_path: Path, target_base: Path) -> threading.Thread:
+def _start_journal_reconciler(
+    journal_path: Path,
+    target_base: Path,
+    stop: threading.Event,
+    start_barrier: threading.Barrier | None = None,
+) -> threading.Thread:
     """Start the new write-journal reconciler in a background thread."""
-    stop = threading.Event()
 
     def _reconciler_loop():
         from background.journal_reconciler import _drain_once
+
+        if start_barrier is not None:
+            try:
+                start_barrier.wait(timeout=5.0)
+            except threading.BrokenBarrierError:
+                return
         while not stop.is_set():
             try:
                 n = _drain_once(target_base, journal_path, batch_size=10)
                 if n == 0:
-                    stop.wait(0.5)
+                    stop.wait(0.05)
             except Exception:
-                stop.wait(0.5)
+                stop.wait(0.05)
 
     t = threading.Thread(target=_reconciler_loop, daemon=True)
     t.start()
@@ -78,21 +91,16 @@ _N_CONTENDING_WRITERS = 4
 
 @pytest.fixture
 def _mem_dir(tmp_path: Path) -> Path:
-    from adaptive_retention import ensure_adaptive_schema
-    from fact import ensure_facts_schema
-    from infra.memory_common import _migrate_kg_tables, run_db_migrations
+    from _fixtures import bootstrap_temp_db_clean
 
     mem_dir = tmp_path / "mem"
     mem_dir.mkdir(parents=True, exist_ok=True)
     db_path = mem_dir / "memory.db"
+    bootstrap_temp_db_clean(db_path)
     db = sqlite3.connect(str(db_path))
     db.execute("PRAGMA journal_mode=WAL;")
     db.execute("PRAGMA foreign_keys=ON;")
     db.execute("PRAGMA busy_timeout=5000;")
-    run_db_migrations(db)
-    _migrate_kg_tables(db)
-    ensure_facts_schema(db)
-    ensure_adaptive_schema(db)
     db.execute(
         "CREATE TABLE IF NOT EXISTS _contention_probe (id INTEGER PRIMARY KEY, payload TEXT)"
     )
@@ -104,7 +112,16 @@ def _mem_dir(tmp_path: Path) -> Path:
 _counter = _count(1)
 
 
-def _contending_writer(db_path: Path, stop: threading.Event, errors: list[str]) -> None:
+def _contending_writer(
+    db_path: Path,
+    stop: threading.Event,
+    errors: list[str],
+    start_barrier: threading.Barrier,
+) -> None:
+    try:
+        start_barrier.wait(timeout=5.0)
+    except threading.BrokenBarrierError:
+        return
     while not stop.is_set():
         try:
             _id = next(_counter)
@@ -156,14 +173,18 @@ def test_concurrent_writers_no_database_locked(
             assert nid
             note_ids.append(nid)
 
-        reconciler = _start_journal_reconciler(journal_path, _mem_dir)
+        reconciler_stop = threading.Event()
+        start_barrier = threading.Barrier(_N_CONTENDING_WRITERS + 1)
+        reconciler = _start_journal_reconciler(
+            journal_path, _mem_dir, stop=reconciler_stop, start_barrier=start_barrier
+        )
         errors: list[str] = []
         stop = threading.Event()
         all_materialized = threading.Event()
         writers = [
             threading.Thread(
                 target=_contending_writer,
-                args=(mem_db, stop, errors),
+                args=(mem_db, stop, errors, start_barrier),
                 name=f"writer-{j}",
             )
             for j in range(_N_CONTENDING_WRITERS)
@@ -185,7 +206,7 @@ def test_concurrent_writers_no_database_locked(
                 finally:
                     conn.close()
                 if materialized < len(note_ids):
-                    all_materialized.wait(0.25)
+                    all_materialized.wait(0.05)
 
             assert materialized == len(note_ids), (
                 f"only {materialized}/{len(note_ids)} journal entries materialised "
@@ -198,6 +219,7 @@ def test_concurrent_writers_no_database_locked(
             )
         finally:
             stop.set()
+            reconciler_stop.set()
             for w in writers:
                 w.join(timeout=5)
             reconciler.join(timeout=5)

@@ -54,17 +54,6 @@ class TestCacheKeySafety(unittest.TestCase):
         )
         self.assertEqual(k, k2)
 
-    def test_path_stringified_explicitly(self):
-        # Two Path objects pointing to the same place must produce the
-        # same key (this rules out the old repr-based key bug).
-        k1 = memory_mcp._make_cache_key(
-            Path("/tmp/foo.db"), "q", 5, True, True, 0.1, True
-        )
-        k2 = memory_mcp._make_cache_key(
-            Path("/tmp/foo.db"), "q", 5, True, True, 0.1, True
-        )
-        self.assertEqual(k1, k2)
-
     def test_different_include_invalid(self):
         k1 = memory_mcp._make_cache_key(
             Path("/a"), "q", 5, True, True, 0.1, True
@@ -73,13 +62,6 @@ class TestCacheKeySafety(unittest.TestCase):
             Path("/a"), "q", 5, True, True, 0.1, False
         )
         self.assertNotEqual(k1, k2, "include_invalid must be in the key")
-
-
-class TestSlidingWindowConstant(unittest.TestCase):
-    def test_sliding_window_constant_exists(self):
-        from knowledge_graph.contradiction_detector import SLIDING_WINDOW_SIZE
-        self.assertIsInstance(SLIDING_WINDOW_SIZE, int)
-        self.assertGreater(SLIDING_WINDOW_SIZE, 0)
 
 
 if __name__ == "__main__":

@@ -23,6 +23,7 @@ from unittest.mock import patch
 INSTALL = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(INSTALL))
 
+from eval._fixtures import make_temp_memory_db
 from skill_extractor import (
     ensure_skill_schema,
     extract_skill_from_memory,
@@ -445,23 +446,18 @@ class TestExtractSkillForMemoryWriteGate(unittest.TestCase):
 
     def setUp(self):
         self.tmpdir = Path(tempfile.mkdtemp(prefix="skill_gate_test_"))
-        self.db_path = self.tmpdir / "memory.db"
+        self.db_path = make_temp_memory_db(
+            self.tmpdir,
+            [
+                {
+                    "id": "lessons/install-ubuntu",
+                    "content": _PROCEDURAL_CONTENT,
+                    "source_file": "lessons/install-ubuntu.md",
+                }
+            ],
+        )
         conn = sqlite3.connect(str(self.db_path))
         conn.row_factory = sqlite3.Row
-        conn.executescript("""
-            CREATE TABLE memories (
-                id TEXT PRIMARY KEY, content TEXT NOT NULL,
-                source_file TEXT NOT NULL, tags TEXT DEFAULT '[]',
-                created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
-                observed_at TEXT NOT NULL
-            );
-        """)
-        conn.execute(
-            "INSERT INTO memories (id, content, source_file, tags, created_at, updated_at, observed_at) "
-            "VALUES (?, ?, ?, '[]', datetime('now'), datetime('now'), datetime('now'))",
-            ("lessons/install-ubuntu", _PROCEDURAL_CONTENT, "lessons/install-ubuntu.md"),
-        )
-        conn.commit()
         ensure_skill_schema(conn)
         self.conn = conn
 
@@ -661,34 +657,18 @@ class TestIntegrationWithMemoryDB(unittest.TestCase):
         self.tmpdir = Path(tempfile.mkdtemp(prefix="skill_test_"))
         self.db_path = self.tmpdir / "memory.db"
 
-        # Manually create a basic memories table for this test
-        import sqlite3
-
+        self.db_path = make_temp_memory_db(
+            self.tmpdir,
+            [
+                {
+                    "id": "lessons/install-ubuntu",
+                    "content": _PROCEDURAL_CONTENT,
+                    "source_file": "lessons/install-ubuntu.md",
+                }
+            ],
+        )
         self.conn = sqlite3.connect(str(self.db_path))
         self.conn.row_factory = sqlite3.Row
-        # Minimal memories schema (just enough for the skill test)
-        self.conn.executescript("""
-            CREATE TABLE IF NOT EXISTS memories (
-                id TEXT PRIMARY KEY,
-                content TEXT NOT NULL,
-                source_file TEXT NOT NULL,
-                tags TEXT DEFAULT '[]',
-                created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL,
-                observed_at TEXT NOT NULL
-            );
-        """)
-        # Insert a skill-worthy memory
-        self.conn.execute(
-            "INSERT INTO memories (id, content, source_file, tags, created_at, updated_at, observed_at) "
-            "VALUES (?, ?, ?, '[]', datetime('now'), datetime('now'), datetime('now'))",
-            (
-                "lessons/install-ubuntu",
-                _PROCEDURAL_CONTENT,
-                "lessons/install-ubuntu.md",
-            ),
-        )
-        self.conn.commit()
         # Now ensure the skill schema is in place
         ensure_skill_schema(self.conn)
 

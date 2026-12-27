@@ -186,11 +186,11 @@ class TestAdaptiveRetention(unittest.TestCase):
         if not ADAPTIVE_RETENTION_ENABLED:
             self.assertEqual(hl, 180.0)
 
-    def test_halflife_bounds(self):
-        if ADAPTIVE_RETENTION_ENABLED:
-            hl = compute_adaptive_halflife("test:note", 180.0)
-            self.assertGreaterEqual(hl, 30)
-            self.assertLessEqual(hl, 730)
+
+def _bootstrap_phase9_db(db_path: str) -> None:
+    from eval._fixtures import bootstrap_temp_db_clean
+
+    bootstrap_temp_db_clean(db_path)
 
 
 class TestMultiAgent(unittest.TestCase):
@@ -222,39 +222,7 @@ class TestUserProfileIntegration(unittest.TestCase):
     def setUp(self):
         self.tmpdir = tempfile.mkdtemp()
         self.db_path = os.path.join(self.tmpdir, "memory.db")
-        self.conn = sqlite3.connect(self.db_path)
-        self.conn.execute("""
-            CREATE TABLE memories (
-                id TEXT PRIMARY KEY,
-                content TEXT NOT NULL,
-                source_file TEXT NOT NULL,
-                tags TEXT DEFAULT '[]',
-                created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL,
-                observed_at TEXT NOT NULL,
-                pinned INTEGER DEFAULT 0,
-                importance INTEGER DEFAULT 3,
-                score REAL DEFAULT 1.0,
-                access_count INTEGER DEFAULT 1,
-                fitness_score REAL DEFAULT 1.0,
-                valid_to TEXT,
-                superseded_by TEXT,
-                last_accessed TEXT,
-                deleted_at TEXT
-            )
-        """)
-        self.conn.execute("""
-            CREATE TABLE IF NOT EXISTS user_profile_access_log (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                note_id TEXT NOT NULL,
-                source TEXT DEFAULT 'search',
-                category TEXT,
-                tags TEXT,
-                accessed_at REAL NOT NULL
-            )
-        """)
-        self.conn.commit()
-        self.conn.close()
+        _bootstrap_phase9_db(self.db_path)
         # Enable feature for testing and reload module
         os.environ["MEMORY_USER_PROFILE"] = "1"
         import user_profile
@@ -290,38 +258,7 @@ class TestMultiAgentIntegration(unittest.TestCase):
     def setUp(self):
         self.tmpdir = tempfile.mkdtemp()
         self.db_path = os.path.join(self.tmpdir, "memory.db")
-        self.conn = sqlite3.connect(self.db_path)
-        self.conn.execute("""
-            CREATE TABLE memories (
-                id TEXT PRIMARY KEY,
-                content TEXT NOT NULL,
-                source_file TEXT NOT NULL,
-                tags TEXT DEFAULT '[]',
-                created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL,
-                observed_at TEXT NOT NULL,
-                pinned INTEGER DEFAULT 0,
-                importance INTEGER DEFAULT 3,
-                score REAL DEFAULT 1.0,
-                access_count INTEGER DEFAULT 1,
-                fitness_score REAL DEFAULT 1.0,
-                valid_to TEXT,
-                valid_from TEXT,
-                superseded_by TEXT,
-                last_accessed TEXT,
-                deleted_at TEXT,
-                category TEXT,
-                tier TEXT DEFAULT 'warm',
-                importance_score REAL DEFAULT 0.5,
-                metadata TEXT,
-                repo_id TEXT,
-                hash TEXT,
-                tenant_id TEXT DEFAULT 'default'
-            )
-        """)
-        _ensure_shared_table(self.conn)
-        self.conn.commit()
-        self.conn.close()
+        _bootstrap_phase9_db(self.db_path)
         # Enable feature for testing and reload module
         os.environ["MEMORY_MULTI_AGENT"] = "1"
         import memory_sharing
@@ -402,29 +339,7 @@ class TestSummarizeIntegration(unittest.TestCase):
     def setUp(self):
         self.tmpdir = tempfile.mkdtemp()
         self.db_path = os.path.join(self.tmpdir, "memory.db")
-        self.conn = sqlite3.connect(self.db_path)
-        self.conn.execute("""
-            CREATE TABLE memories (
-                id TEXT PRIMARY KEY,
-                content TEXT NOT NULL,
-                source_file TEXT NOT NULL,
-                tags TEXT DEFAULT '[]',
-                created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL,
-                observed_at TEXT NOT NULL,
-                pinned INTEGER DEFAULT 0,
-                importance INTEGER DEFAULT 3,
-                score REAL DEFAULT 1.0,
-                access_count INTEGER DEFAULT 1,
-                fitness_score REAL DEFAULT 1.0,
-                valid_to TEXT,
-                superseded_by TEXT,
-                last_accessed TEXT,
-                deleted_at TEXT
-            )
-        """)
-        self.conn.commit()
-        self.conn.close()
+        _bootstrap_phase9_db(self.db_path)
         # Enable feature for testing and reload module
         os.environ["MEMORY_SUMMARIZATION"] = "1"
         import summarization
@@ -483,29 +398,7 @@ class TestAdaptiveRetentionIntegration(unittest.TestCase):
     def setUp(self):
         self.tmpdir = tempfile.mkdtemp()
         self.db_path = os.path.join(self.tmpdir, "memory.db")
-        self.conn = sqlite3.connect(self.db_path)
-        self.conn.execute("""
-            CREATE TABLE memories (
-                id TEXT PRIMARY KEY,
-                content TEXT NOT NULL,
-                source_file TEXT NOT NULL,
-                tags TEXT DEFAULT '[]',
-                created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL,
-                observed_at TEXT NOT NULL,
-                pinned INTEGER DEFAULT 0,
-                importance INTEGER DEFAULT 3,
-                score REAL DEFAULT 1.0,
-                access_count INTEGER DEFAULT 1,
-                fitness_score REAL DEFAULT 1.0,
-                valid_to TEXT,
-                superseded_by TEXT,
-                last_accessed TEXT,
-                deleted_at TEXT
-            )
-        """)
-        self.conn.commit()
-        self.conn.close()
+        _bootstrap_phase9_db(self.db_path)
         # Enable feature for testing and reload module
         self._old_adaptive = os.environ.get("MEMORY_ADAPTIVE_RETENTION")
         os.environ["MEMORY_ADAPTIVE_RETENTION"] = "1"

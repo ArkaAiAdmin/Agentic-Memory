@@ -24,6 +24,8 @@ from pathlib import Path
 
 import pytest
 
+from eval._fixtures import bootstrap_temp_db_clean
+
 _THIS_DIR = Path(__file__).resolve().parent
 _REPO_ROOT = _THIS_DIR.parent
 if str(_REPO_ROOT) not in sys.path:
@@ -88,6 +90,25 @@ def _count_journal_status(journal_path: Path) -> dict:
     return {r["status"]: r["cnt"] for r in rows}
 
 
+def _count_journal_failed(journal_path: Path) -> list[tuple[str, int]]:
+    """Return (error, count) pairs from journal_failed for failure diagnostics."""
+    conn = sqlite3.connect(str(journal_path))
+    try:
+        exists = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='journal_failed'"
+        ).fetchone()
+        if not exists:
+            return []
+        return [
+            (str(r[0]), int(r[1]))
+            for r in conn.execute(
+                "SELECT error, COUNT(*) FROM journal_failed GROUP BY error"
+            ).fetchall()
+        ]
+    finally:
+        conn.close()
+
+
 # ---------------------------------------------------------------------------
 # Subprocess fleet runner
 # ---------------------------------------------------------------------------
@@ -99,9 +120,15 @@ def _run_fleet_from_config(config_path: Path) -> None:
     journal_path = Path(cfg["journal_path"])
     target_base = Path(cfg["target_base"])
     n_workers = int(cfg["n_workers"])
+    idle_quit_secs = float(cfg.get("idle_quit_secs", 0.3))
 
     from background.background_worker import multiwriter_reconciliation_pool
-    multiwriter_reconciliation_pool(journal_path, target_base, n_workers=n_workers)
+    multiwriter_reconciliation_pool(
+        journal_path,
+        target_base,
+        n_workers=n_workers,
+        idle_quit_after_secs=idle_quit_secs,
+    )
 
 
 def _launch_fleet(
@@ -109,6 +136,7 @@ def _launch_fleet(
     target_base: Path,
     n_workers: int,
     timeout_s: float = 90.0,
+    idle_quit_secs: float = 0.3,
 ) -> subprocess.Popen:
     env = os.environ.copy()
     env["MEMORY_WRITE_JOURNAL_ENABLED"] = "1"
@@ -125,6 +153,7 @@ def _launch_fleet(
             str(journal_path),
             str(target_base),
             str(n_workers),
+            str(idle_quit_secs),
         ],
         cwd=str(_REPO_ROOT),
         env=env,
@@ -201,11 +230,11 @@ class TestMultiwriterFleet:
         journal_path = tmp_path / "journal.db"
         target_base = tmp_path / "mem"
         (target_base / "lessons").mkdir(parents=True, exist_ok=True)
-        (target_base / "memory.db").touch()
+        bootstrap_temp_db_clean(target_base / "memory.db")
 
         _prepopulate_journal(journal_path, n=n_entries)
 
-        popen = _launch_fleet(journal_path, target_base, n_workers, timeout_s=60)
+        popen = _launch_fleet(journal_path, target_base, n_workers, timeout_s=60, idle_quit_secs=0.3)
         self._fleet_popens.append(popen)
         try:
             stdout, stderr = popen.communicate(timeout=60)
@@ -225,7 +254,8 @@ class TestMultiwriterFleet:
 
         status = _count_journal_status(journal_path)
         assert status.get("applied", 0) == n_entries, (
-            f"Expected {n_entries} applied, got {status}"
+            f"Expected {n_entries} applied, got {status}, "
+            f"journal_failed={_count_journal_failed(journal_path)}"
         )
         assert status.get("pending", 0) == 0
         assert status.get("processing", 0) == 0
@@ -249,11 +279,11 @@ class TestMultiwriterFleet:
         journal_path = tmp_path / "journal2.db"
         target_base = tmp_path / "mem2"
         (target_base / "lessons").mkdir(parents=True, exist_ok=True)
-        (target_base / "memory.db").touch()
+        bootstrap_temp_db_clean(target_base / "memory.db")
 
         _prepopulate_journal(journal_path, n=n_entries)
 
-        popen = _launch_fleet(journal_path, target_base, n_workers, timeout_s=20)
+        popen = _launch_fleet(journal_path, target_base, n_workers, timeout_s=20, idle_quit_secs=0.3)
         self._fleet_popens.append(popen)
         def _processing_started_or_exited() -> bool:
             if popen.poll() is not None:
@@ -286,7 +316,7 @@ class TestMultiwriterFleet:
         )
         assert reclaimed, "Stuck processing entries were not reclaimed within timeout"
 
-        popen2 = _launch_fleet(journal_path, target_base, n_workers, timeout_s=180)
+        popen2 = _launch_fleet(journal_path, target_base, n_workers, timeout_s=180, idle_quit_secs=0.3)
         self._fleet_popens.append(popen2)
         try:
             stdout, stderr = popen2.communicate(timeout=180)
@@ -297,7 +327,8 @@ class TestMultiwriterFleet:
 
         status = _count_journal_status(journal_path)
         assert status.get("applied", 0) == n_entries, (
-            f"After restart: expected {n_entries} applied, got {status}"
+            f"After restart: expected {n_entries} applied, got {status}, "
+            f"journal_failed={_count_journal_failed(journal_path)}"
         )
 
 

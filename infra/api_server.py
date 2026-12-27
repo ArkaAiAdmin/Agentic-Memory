@@ -186,28 +186,8 @@ class APIRequestHandler(
         self._ws_subprotocol: Optional[str] = None
         self._pending_cookies: list[str] = []
         super().handle_one_request()
-        if not getattr(self, "close_connection", True) and not getattr(self, "_body_consumed", False):
-            hdrs = getattr(self, "headers", None)
-            if hdrs is not None:
-                if hdrs.get("Transfer-Encoding") or hdrs.get("Expect"):
-                    self.close_connection = True
-                    return
-                raw_cl = hdrs.get("Content-Length")
-                if raw_cl is not None:
-                    try:
-                        cl = int(raw_cl)
-                    except (ValueError, TypeError):
-                        self.close_connection = True
-                        return
-                    if cl < 0 or cl > 65536:
-                        self.close_connection = True
-                        return
-                    if cl > 0:
-                        try:
-                            self.rfile.read(cl)
-                            self._body_consumed = True
-                        except Exception:
-                            self.close_connection = True
+        if not getattr(self, "_body_consumed", False):
+            self._drain_unread_request_body()
 
     def _finalize_connection_policy(self, status_code: int = 200) -> None:
         """Set close_connection before sending headers on framing anomalies or unread error bodies."""

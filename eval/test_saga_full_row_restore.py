@@ -219,10 +219,6 @@ class TestTenantScopedUndo(unittest.TestCase):
         db = _fresh_db()
         with sqlite3.connect(str(db)) as conn:
             conn.execute(
-                "CREATE TABLE IF NOT EXISTS memories ("
-                "  id TEXT PRIMARY KEY, content TEXT, tenant_id TEXT DEFAULT 'default')"
-            )
-            conn.execute(
                 "INSERT INTO memories (id, content, tenant_id) VALUES (?, ?, ?)",
                 ("test/note_a", "tenant-a content", "tenant-a"),
             )
@@ -261,10 +257,6 @@ class TestTenantScopedUndo(unittest.TestCase):
 
         db = _fresh_db()
         with sqlite3.connect(str(db)) as conn:
-            conn.execute(
-                "CREATE TABLE IF NOT EXISTS memories ("
-                "  id TEXT PRIMARY KEY, content TEXT, tenant_id TEXT DEFAULT 'default')"
-            )
             conn.execute(
                 "INSERT INTO memories (id, content, tenant_id) VALUES (?, ?, ?)",
                 ("undotest/a", "keep-tenant-a", "tenant-a"),

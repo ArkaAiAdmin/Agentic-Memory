@@ -54,25 +54,5 @@ class TestParseEtime(unittest.TestCase):
         self.assertIsNone(cron_watchdog.parse_etime_to_seconds(""))
 
 
-class TestFindHungProcesses(unittest.TestCase):
-    """The watchdog finds cron processes that exceed the age threshold."""
-
-    def test_no_processes_no_crash(self):
-        """With no matching processes, returns empty list."""
-        result = cron_watchdog.find_hung_processes(max_age_seconds=99999)
-        self.assertIsInstance(result, list)
-
-
-class TestScriptDiscovery(unittest.TestCase):
-    """The watchdog discovers the cron_*.py scripts in the cron/ dir."""
-
-    def test_finds_real_cron_scripts(self):
-        """cron_heartbeat.py and similar are present and picked up."""
-        cron_dir = REPO / "cron"
-        scripts = {p.name for p in cron_dir.glob("cron_*.py")}
-        # sanity check — if this fails the test infra is broken
-        self.assertGreater(len(scripts), 0)
-
-
 if __name__ == "__main__":
     unittest.main()

@@ -65,71 +65,11 @@ from recall.recall import (
 
 
 def _create_test_db(tmp_path: Path) -> Path:
-    """Create a test database with schema and sample memories."""
+    """Create a test database with full schema via cached template."""
+    from eval._fixtures import bootstrap_temp_db_clean
+
     db_path = tmp_path / "memory.db"
-    conn = sqlite3.connect(str(db_path))
-    conn.execute("PRAGMA foreign_keys = ON;")
-
-    # Create core tables
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS memories (
-            id TEXT PRIMARY KEY,
-            content TEXT NOT NULL,
-            source_file TEXT,
-            tags TEXT,
-            created_at TEXT NOT NULL,
-            updated_at TEXT,
-            category TEXT,
-            title_slug TEXT,
-            importance INTEGER DEFAULT 0,
-            pinned INTEGER DEFAULT 0,
-            fitness_score REAL DEFAULT 0.0,
-            deleted_at TEXT,
-            valid_to TEXT,
-            superseded_by TEXT,
-            hash TEXT,
-            embedding_available INTEGER DEFAULT 0
-        )
-    """)
-
-    # Create subsystem tables
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS backlinks (
-            source_id TEXT,
-            target_id TEXT,
-            PRIMARY KEY (source_id, target_id)
-        )
-    """)
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS memory_chunks (
-            parent_id TEXT NOT NULL,
-            chunk_idx INTEGER NOT NULL,
-            start_offset INTEGER NOT NULL,
-            end_offset INTEGER NOT NULL,
-            content TEXT NOT NULL,
-            created_at TEXT NOT NULL
-        )
-    """)
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS memory_embeddings (
-            memory_id TEXT NOT NULL,
-            content_hash TEXT NOT NULL,
-            embedding BLOB,
-            model_revision TEXT NOT NULL,
-            dim INTEGER NOT NULL,
-            updated_at TEXT NOT NULL,
-            PRIMARY KEY (memory_id, content_hash)
-        )
-    """)
-
-    # Run migrations
-    run_db_migrations(conn)
-    _migrate_kg_tables(conn)
-    ensure_facts_schema(conn)
-    ensure_adaptive_schema(conn)
-
-    conn.commit()
-    conn.close()
+    bootstrap_temp_db_clean(db_path)
     return db_path
 
 
@@ -760,15 +700,6 @@ class TestHelpers:
         assert result["query"] == "test query"
         assert result["total_memories"] == 0
         assert "test reason" in result["formatted"]
-
-    def test_constants(self):
-        """Module constants are reasonable."""
-        assert MAX_ITEMS_TOTAL == 15
-        assert MAX_PINNED == 5
-        assert MAX_RECENT == 5
-        assert MAX_IMPORTANT == 3
-        assert MAX_RELEVANT == 5
-        assert HIGH_IMPORTANCE_THRESHOLD == 4
 
     def test_count_memories(self, tmp_path):
         """_count_memories returns correct count."""

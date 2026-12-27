@@ -344,13 +344,6 @@ class TestWorkerRunScriptHandler(TestCase):
         assert row[0] == "failed"
         assert "not found" in (row[1] or "")
 
-    def test_cron_script_map_resolution(self) -> None:
-        """task_type not in HANDLERS but in CRON_SCRIPT_MAP routes to run_script."""
-        from background.background_worker import CRON_SCRIPT_MAP
-
-        assert "cron_consolidate" in CRON_SCRIPT_MAP
-        assert CRON_SCRIPT_MAP["cron_consolidate"] == "cron/cron_consolidate.py"
-
     def test_worker_completes_enqueued_cron_task(self) -> None:
         """End-to-end: enqueue and process via worker in-process."""
         from background.background_queue import init_task_queue, enqueue_task

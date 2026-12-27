@@ -475,15 +475,6 @@ class TestBulkFunctionLLMSafe(unittest.TestCase):
 
         shutil.rmtree(self.tmpdir, ignore_errors=True)
 
-    def test_bulk_function_exists(self):
-        """index_facts_for_memory_bulk must exist as a separate function."""
-        fe = _load_module("fact_extraction")
-        self.assertTrue(
-            hasattr(fe, "index_facts_for_memory_bulk"),
-            "index_facts_for_memory_bulk must exist as a public function",
-        )
-        self.assertTrue(callable(fe.index_facts_for_memory_bulk))
-
     def test_per_save_function_no_force_regex_param(self):
         """The per-save index_facts_for_memory must NOT have a force_regex param.
 

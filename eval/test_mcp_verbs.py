@@ -54,20 +54,6 @@ from mcp_surface.mcp_verbs import (
 )
 
 
-class TestVerbImport:
-    """Each verb is importable and callable."""
-
-    def test_all_verbs_importable(self):
-        for fn in [
-            memory_search, memory_save, memory_note,
-            memory_audit, memory_organize, memory_share,
-            memory_graph, memory_profile,
-            memory_session_start, memory_advanced,
-            memory_skills,
-        ]:
-            assert callable(fn)
-
-
 class TestVerbRegistration:
     """Each verb is registered on the MCP instance."""
 

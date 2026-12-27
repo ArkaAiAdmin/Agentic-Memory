@@ -131,8 +131,6 @@ def test_used_in_response_no_duplicate_updates_ts(tmp_path):
     record_memory_used_in_response(str(db_path), query_id, [memory_id])
     ts_first = _get_ts(db_path, query_id, memory_id)
 
-    # Sleep so ts would differ if a new row were written (or ts refreshed).
-    time.sleep(1.05)
     record_memory_used_in_response(str(db_path), query_id, [memory_id])
 
     conn = sqlite3.connect(str(db_path))

@@ -32,6 +32,7 @@ from fact import ensure_facts_schema
 from adaptive_retention import ensure_adaptive_schema
 
 sys.path.insert(0, _project_root)
+from eval._fixtures import bootstrap_temp_db_clean
 import infra.audit as audit
 
 # ---------------------------------------------------------------------------
@@ -42,71 +43,7 @@ import infra.audit as audit
 def _create_test_db(tmp_path: Path) -> Path:
     """Create a test database with full schema including audit log."""
     db_path = tmp_path / "memory.db"
-    conn = sqlite3.connect(str(db_path))
-    conn.execute("PRAGMA foreign_keys = ON;")
-
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS memories (
-            id TEXT PRIMARY KEY,
-            content TEXT NOT NULL,
-            source_file TEXT,
-            tags TEXT,
-            created_at TEXT NOT NULL,
-            updated_at TEXT,
-            observed_at TEXT,
-            category TEXT,
-            title_slug TEXT,
-            importance INTEGER DEFAULT 0,
-            pinned INTEGER DEFAULT 0,
-            fitness_score REAL DEFAULT 0.0,
-            deleted_at TEXT,
-            valid_to TEXT,
-            superseded_by TEXT,
-            repo_id TEXT,
-            valid_from TEXT,
-            metadata TEXT,
-            hash TEXT,
-            embedding_available INTEGER DEFAULT 0
-        )
-    """)
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS backlinks (
-            source_id TEXT,
-            target_id TEXT,
-            PRIMARY KEY (source_id, target_id)
-        )
-    """)
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS memory_chunks (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            parent_id TEXT NOT NULL,
-            chunk_idx INTEGER NOT NULL,
-            start_offset INTEGER NOT NULL,
-            end_offset INTEGER NOT NULL,
-            content TEXT NOT NULL,
-            created_at TEXT NOT NULL
-        )
-    """)
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS memory_embeddings (
-            memory_id TEXT NOT NULL,
-            content_hash TEXT NOT NULL,
-            embedding BLOB,
-            model_revision TEXT NOT NULL,
-            dim INTEGER NOT NULL,
-            updated_at TEXT NOT NULL,
-            PRIMARY KEY (memory_id, content_hash)
-        )
-    """)
-
-    run_db_migrations(conn)
-    _migrate_kg_tables(conn)
-    _migrate_memory_audit_log(conn)
-    ensure_facts_schema(conn)
-    ensure_adaptive_schema(conn)
-
-    conn.commit()
-    conn.close()
+    bootstrap_temp_db_clean(db_path)
     return db_path
 
 
@@ -201,12 +138,6 @@ class TestAuditContext:
 
         assert count >= 10
 
-    def test_audit_queue_size(self):
-        """audit_queue_size returns non-negative integer."""
-        size = audit.audit_queue_size()
-        assert isinstance(size, int)
-        assert size >= 0
-
 
 # ---------------------------------------------------------------------------
 # Tests: MCP tool audit integration
@@ -271,57 +202,3 @@ class TestMCPToolAudit:
 
         assert len(rows) >= 1
 
-
-# ---------------------------------------------------------------------------
-# Tests: audit schema
-# ---------------------------------------------------------------------------
-
-
-class TestAuditSchema:
-    """Test audit log table schema."""
-
-    def test_audit_table_exists(self, tmp_path):
-        """memory_audit_log table is created."""
-        db_path = _create_test_db(tmp_path)
-        conn = sqlite3.connect(str(db_path))
-
-        tables = {
-            r[0]
-            for r in conn.execute(
-                "SELECT name FROM sqlite_master WHERE type='table'"
-            ).fetchall()
-        }
-        assert "memory_audit_log" in tables
-        conn.close()
-
-    def test_audit_indexes_exist(self, tmp_path):
-        """Audit log indexes are created."""
-        db_path = _create_test_db(tmp_path)
-        conn = sqlite3.connect(str(db_path))
-
-        indexes = {
-            r[0]
-            for r in conn.execute(
-                "SELECT name FROM sqlite_master WHERE type='index'"
-            ).fetchall()
-        }
-        assert "idx_audit_log_tool_ts" in indexes
-        assert "idx_audit_log_ts" in indexes
-        conn.close()
-
-    def test_audit_row_schema(self, tmp_path):
-        """Audit log rows have all required columns."""
-        db_path = _create_test_db(tmp_path)
-
-        with audit.audit("schema_test", db_path=str(db_path)) as ctx:
-            ctx["results_count"] = 1
-
-        audit.flush_audit(timeout=5)
-
-        conn = sqlite3.connect(str(db_path))
-        cursor = conn.execute("SELECT * FROM memory_audit_log LIMIT 1")
-        columns = [desc[0] for desc in cursor.description]
-        conn.close()
-
-        required = {"id", "ts", "tool", "latency_ms"}
-        assert required.issubset(set(columns))

@@ -48,17 +48,23 @@ def _restore_env(saved: dict[str, str | None]) -> None:
             os.environ.pop(key, None)
 
 
-class TestMcpOkfWrapper(unittest.TestCase):
+class _McpWrapperBase(unittest.TestCase):
+    _prefix = "mcp_wrapper_test_"
+
     def setUp(self):
         self._saved_env = _save_env()
         self.addCleanup(_restore_env, self._saved_env)
-        self.tmpdir = tempfile.mkdtemp(prefix="mcp_okf_test_")
+        self.tmpdir = tempfile.mkdtemp(prefix=self._prefix)
         _setup_test_env(self.tmpdir)
 
     def tearDown(self):
         import shutil
 
         shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+
+class TestMcpOkfWrapper(_McpWrapperBase):
+    _prefix = "mcp_okf_test_"
 
     def test_memory_okf_export_db_not_found(self):
         """When DB doesn't exist, returns an error string."""
@@ -91,23 +97,12 @@ class TestMcpOkfWrapper(unittest.TestCase):
         output_dir = os.path.join(self.tmpdir, "okf_out")
         result_str = memory_okf_export(output_dir=output_dir)
         result = json.loads(result_str)
-        # Result is a dict with stats; either "error" key or success fields
-        if "error" not in result:
-            # Successful export — check that output dir has files
-            self.assertTrue(Path(output_dir).exists())
+        self.assertNotIn("error", result, f"OKF export failed: {result}")
+        self.assertTrue(Path(output_dir).exists())
 
 
-class TestMcpProfileWrapper(unittest.TestCase):
-    def setUp(self):
-        self._saved_env = _save_env()
-        self.addCleanup(_restore_env, self._saved_env)
-        self.tmpdir = tempfile.mkdtemp(prefix="mcp_profile_test_")
-        _setup_test_env(self.tmpdir)
-
-    def tearDown(self):
-        import shutil
-
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
+class TestMcpProfileWrapper(_McpWrapperBase):
+    _prefix = "mcp_profile_test_"
 
     def test_memory_profile_stats(self):
         """memory_profile_stats returns a JSON-serializable dict."""
@@ -122,17 +117,8 @@ class TestMcpProfileWrapper(unittest.TestCase):
         self.assertIsInstance(data, dict)
 
 
-class TestMcpQualityWrapper(unittest.TestCase):
-    def setUp(self):
-        self._saved_env = _save_env()
-        self.addCleanup(_restore_env, self._saved_env)
-        self.tmpdir = tempfile.mkdtemp(prefix="mcp_quality_test_")
-        _setup_test_env(self.tmpdir)
-
-    def tearDown(self):
-        import shutil
-
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
+class TestMcpQualityWrapper(_McpWrapperBase):
+    _prefix = "mcp_quality_test_"
 
     def test_memory_quality_stats(self):
         """memory_quality_stats returns a JSON-serializable dict."""
@@ -146,17 +132,8 @@ class TestMcpQualityWrapper(unittest.TestCase):
         self.assertIsInstance(data, dict)
 
 
-class TestMcpSafetyWrapper(unittest.TestCase):
-    def setUp(self):
-        self._saved_env = _save_env()
-        self.addCleanup(_restore_env, self._saved_env)
-        self.tmpdir = tempfile.mkdtemp(prefix="mcp_safety_test_")
-        _setup_test_env(self.tmpdir)
-
-    def tearDown(self):
-        import shutil
-
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
+class TestMcpSafetyWrapper(_McpWrapperBase):
+    _prefix = "mcp_safety_test_"
 
     def test_memory_scan_injection_clean(self):
         """memory_scan_injection on clean text returns safe result."""
@@ -175,17 +152,8 @@ class TestMcpSafetyWrapper(unittest.TestCase):
             self.assertFalse(data["is_suspicious"])
 
 
-class TestMcpCtrDriftWrapper(unittest.TestCase):
-    def setUp(self):
-        self._saved_env = _save_env()
-        self.addCleanup(_restore_env, self._saved_env)
-        self.tmpdir = tempfile.mkdtemp(prefix="mcp_drift_test_")
-        _setup_test_env(self.tmpdir)
-
-    def tearDown(self):
-        import shutil
-
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
+class TestMcpCtrDriftWrapper(_McpWrapperBase):
+    _prefix = "mcp_drift_test_"
 
     def test_memory_check_concept_drift(self):
         """memory_check_concept_drift returns a dict."""
@@ -199,17 +167,8 @@ class TestMcpCtrDriftWrapper(unittest.TestCase):
         self.assertIsInstance(data, dict)
 
 
-class TestMcpRetentionWrapper(unittest.TestCase):
-    def setUp(self):
-        self._saved_env = _save_env()
-        self.addCleanup(_restore_env, self._saved_env)
-        self.tmpdir = tempfile.mkdtemp(prefix="mcp_retention_test_")
-        _setup_test_env(self.tmpdir)
-
-    def tearDown(self):
-        import shutil
-
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
+class TestMcpRetentionWrapper(_McpWrapperBase):
+    _prefix = "mcp_retention_test_"
 
     def test_memory_retention_stats(self):
         """memory_retention_stats returns a dict."""

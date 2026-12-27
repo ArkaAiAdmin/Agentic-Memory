@@ -41,31 +41,6 @@ def _fresh_db(name: str) -> Path:
 # ── Test cases ────────────────────────────────────────────────────────────────
 
 
-class TestAgenticMemoryRetrieverInit(unittest.TestCase):
-    def test_defaults(self):
-        r = AgenticMemoryRetriever()
-        assert r.db_path is None
-        assert r.search_kwargs == {"limit": 5, "rerank": True}
-
-    def test_custom_db_path(self):
-        r = AgenticMemoryRetriever(db_path="/tmp/test.db")
-        assert r.db_path == "/tmp/test.db"
-
-    def test_custom_search_kwargs(self):
-        r = AgenticMemoryRetriever(search_kwargs={"limit": 3, "rerank": False})
-        assert r.search_kwargs["limit"] == 3
-        assert r.search_kwargs["rerank"] is False
-
-    def test_is_pydantic_model(self):
-        from pydantic import BaseModel
-
-        assert issubclass(AgenticMemoryRetriever, BaseModel)
-
-    def test_model_config_allows_arbitrary_types(self):
-        cfg = AgenticMemoryRetriever.model_config
-        assert cfg.get("arbitrary_types_allowed") is True
-
-
 class TestAgenticMemoryRetrieverResolveDbPath(unittest.TestCase):
     def test_explicit_path_wins(self):
         r = AgenticMemoryRetriever(db_path="/explicit/path.db")

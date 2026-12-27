@@ -71,42 +71,5 @@ class TestSyncInvariant(unittest.TestCase):
         self.assertIsInstance(r, dict)  # check runs without error
 
 
-class TestConcurrentWriteSafety(unittest.TestCase):
-    def setUp(self):
-        self.tmpdir = Path(tempfile.mkdtemp(prefix="sync_"))
-        self.db_path = self.tmpdir / "memory.db"
-        bootstrap_temp_db(self.db_path)
-        c = sqlite3.connect(str(self.db_path))
-        c.execute("PRAGMA journal_mode=WAL")
-        c.commit()
-        c.close()
-
-    def tearDown(self):
-        import shutil
-
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
-
-    def test_wal_mode_enabled(self):
-        c = sqlite3.connect(str(self.db_path))
-        self.assertEqual(c.execute("PRAGMA journal_mode").fetchone()[0].lower(), "wal")
-        c.close()
-
-    def test_concurrent_readers(self):
-        results = []
-
-        def read_db():
-            c = sqlite3.connect(str(self.db_path))
-            c.execute("PRAGMA journal_mode=WAL")
-            results.append(c.execute("SELECT COUNT(*) FROM memories").fetchone()[0])
-            c.close()
-
-        t1, t2 = threading.Thread(target=read_db), threading.Thread(target=read_db)
-        t1.start()
-        t2.start()
-        t1.join()
-        t2.join()
-        self.assertEqual(len(results), 2)
-
-
 if __name__ == "__main__":
     unittest.main()

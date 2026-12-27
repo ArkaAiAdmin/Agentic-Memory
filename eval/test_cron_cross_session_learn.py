@@ -17,11 +17,6 @@ sys.path.insert(0, str(INSTALL_DIR))
 
 
 class TestCronCrossSessionLearn(unittest.TestCase):
-    def test_main_module_importable(self):
-        import cron_cross_session_learn
-
-        self.assertTrue(hasattr(cron_cross_session_learn, "main"))
-
     def test_main_returns_nonzero_when_script_missing(self):
         import importlib
         import cron_cross_session_learn
@@ -39,9 +34,6 @@ class TestCronCrossSessionLearn(unittest.TestCase):
                 del os.environ["MEMORY_PYTHON"]
             else:
                 os.environ["MEMORY_PYTHON"] = old_python
-
-    def test_env_var_default(self):
-        self.assertEqual(os.environ.get("MEMORY_CROSS_SESSION_DAYS", "3"), "3")
 
 
 if __name__ == "__main__":

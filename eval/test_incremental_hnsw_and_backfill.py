@@ -787,27 +787,14 @@ def test_backfill_fts_batched_partial_tenant_and_search_parity(tmp_path: Path):
 
 
 def test_backfill_fts_external_content_rebuild(tmp_path: Path):
-    from infra.fts import _create_fts5_table
-
     db_path = tmp_path / "fts_ext.db"
+    bootstrap_temp_db_clean(db_path)
     conn = sqlite3.connect(str(db_path))
     try:
-        conn.executescript(
-            """
-            CREATE TABLE memories (
-                id TEXT PRIMARY KEY,
-                content TEXT NOT NULL,
-                tags TEXT,
-                category TEXT,
-                tenant_id TEXT DEFAULT 'default',
-                deleted_at TEXT
-            );
-            """
-        )
-        _create_fts5_table(conn)
         with conn:
             conn.executemany(
-                "INSERT INTO memories VALUES (?, ?, ?, ?, ?, ?)",
+                "INSERT INTO memories (id, content, tags, category, tenant_id, deleted_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
                 [
                     ("lessons/live", "external content live token alpha", "[]", "lessons", "default", None),
                     ("lessons/soft", "softdeleted ghost token beta", "[]", "lessons", "default", "2026-01-01T00:00:00Z"),
@@ -835,7 +822,8 @@ def test_backfill_fts_external_content_rebuild(tmp_path: Path):
         # 3. Insert another soft-deleted row, re-run backfill, then restore it cleanly
         with conn:
             conn.execute(
-                "INSERT INTO memories VALUES ('lessons/restored', 'restored delta token gamma', '[]', 'lessons', 'default', '2026-01-02T00:00:00Z')"
+                "INSERT INTO memories (id, content, tags, category, tenant_id, deleted_at) "
+                "VALUES ('lessons/restored', 'restored delta token gamma', '[]', 'lessons', 'default', '2026-01-02T00:00:00Z')"
             )
         _backfill_fts(conn)
         assert conn.execute(
@@ -853,33 +841,19 @@ def test_backfill_fts_external_content_rebuild(tmp_path: Path):
 
 def test_backfill_fts_external_content_quoted_and_multiline(tmp_path: Path):
     db_path = tmp_path / "fts_ext_quoted.db"
+    bootstrap_temp_db_clean(db_path)
     conn = sqlite3.connect(str(db_path))
     try:
-        conn.executescript(
-            """
-            CREATE TABLE memories (
-                id TEXT PRIMARY KEY,
-                content TEXT NOT NULL,
-                tags TEXT,
-                category TEXT,
-                tenant_id TEXT DEFAULT 'default',
-                deleted_at TEXT
-            );
-            CREATE VIRTUAL TABLE memories_fts USING fts5(
-                id, content, tags, category,
-                content="memories",\tcontent_rowid="rowid",
-                tokenize='unicode61'
-            );
-            """
-        )
         with conn:
             conn.executemany(
-                "INSERT INTO memories VALUES (?, ?, ?, ?, ?, ?)",
+                "INSERT INTO memories (id, content, tags, category, tenant_id, deleted_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
                 [
                     ("lessons/q1", "quoted external active token", "[]", "lessons", "default", None),
                     ("lessons/q2", "quoted external deleted token", "[]", "lessons", "default", "2026-01-01"),
                 ],
             )
+            conn.execute("INSERT INTO memories_fts(memories_fts) VALUES('delete-all')")
         _backfill_fts(conn)
         assert conn.execute(
             "SELECT id FROM memories_fts WHERE memories_fts MATCH 'active'"

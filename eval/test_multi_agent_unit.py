@@ -21,7 +21,9 @@ sys.path.insert(0, os.getcwd())
 from infra.db_migrations import run_schema_setup
 
 
-class TestShareMemory(unittest.TestCase):
+class _MultiAgentDBBase(unittest.TestCase):
+    _seed_row: tuple[str, str, str, str] | None = None
+
     def setUp(self):
         self.tmpdir = Path(tempfile.mkdtemp(prefix="multi_agent_"))
         self.db_path = self.tmpdir / "memory.db"
@@ -29,19 +31,21 @@ class TestShareMemory(unittest.TestCase):
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA foreign_keys=ON")
         run_schema_setup(conn)
-        conn.execute(
-            "INSERT INTO memories (id, content, source_file, tags, created_at, updated_at, observed_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (
-                "lessons/test-note",
-                "shared content",
-                "lessons/test-note.md",
-                '["multi-agent","test"]',
-                "2026-01-01T00:00:00",
-                "2026-01-01T00:00:00",
-                "2026-01-01T00:00:00",
-            ),
-        )
+        if self._seed_row is not None:
+            note_id, content, source_file, tags = self._seed_row
+            conn.execute(
+                "INSERT INTO memories (id, content, source_file, tags, created_at, updated_at, observed_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (
+                    note_id,
+                    content,
+                    source_file,
+                    tags,
+                    "2026-01-01T00:00:00",
+                    "2026-01-01T00:00:00",
+                    "2026-01-01T00:00:00",
+                ),
+            )
         conn.commit()
         conn.close()
 
@@ -56,6 +60,15 @@ class TestShareMemory(unittest.TestCase):
             os.environ["MEMORY_DB_PATH"] = self._orig_db
         else:
             os.environ.pop("MEMORY_DB_PATH", None)
+
+
+class TestShareMemory(_MultiAgentDBBase):
+    _seed_row = (
+        "lessons/test-note",
+        "shared content",
+        "lessons/test-note.md",
+        '["multi-agent","test"]',
+    )
 
     def test_share_memory_adds_to_shared_pool(self):
         from memory_sharing import share_memory
@@ -82,41 +95,13 @@ class TestShareMemory(unittest.TestCase):
         self.assertIn("error", result)
 
 
-class TestListAndImport(unittest.TestCase):
-    def setUp(self):
-        self.tmpdir = Path(tempfile.mkdtemp(prefix="multi_agent_"))
-        self.db_path = self.tmpdir / "memory.db"
-        conn = sqlite3.connect(str(self.db_path))
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA foreign_keys=ON")
-        run_schema_setup(conn)
-        conn.execute(
-            "INSERT INTO memories (id, content, source_file, tags, created_at, updated_at, observed_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (
-                "lessons/shared-note",
-                "imported content",
-                "lessons/shared-note.md",
-                '["import"]',
-                "2026-01-01T00:00:00",
-                "2026-01-01T00:00:00",
-                "2026-01-01T00:00:00",
-            ),
-        )
-        conn.commit()
-        conn.close()
-
-        self._orig_db = os.environ.get("MEMORY_DB_PATH")
-        os.environ["MEMORY_DB_PATH"] = str(self.db_path)
-
-    def tearDown(self):
-        import shutil
-
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
-        if self._orig_db:
-            os.environ["MEMORY_DB_PATH"] = self._orig_db
-        else:
-            os.environ.pop("MEMORY_DB_PATH", None)
+class TestListAndImport(_MultiAgentDBBase):
+    _seed_row = (
+        "lessons/shared-note",
+        "imported content",
+        "lessons/shared-note.md",
+        '["import"]',
+    )
 
     def test_list_shared_memories_returns_list(self):
         from memory_sharing import share_memory, list_shared_memories
@@ -136,28 +121,7 @@ class TestListAndImport(unittest.TestCase):
         self.assertIsInstance(result, dict)
 
 
-class TestSharedPoolStats(unittest.TestCase):
-    def setUp(self):
-        self.tmpdir = Path(tempfile.mkdtemp(prefix="multi_agent_"))
-        self.db_path = self.tmpdir / "memory.db"
-        conn = sqlite3.connect(str(self.db_path))
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA foreign_keys=ON")
-        run_schema_setup(conn)
-        conn.commit()
-        conn.close()
-        self._orig_db = os.environ.get("MEMORY_DB_PATH")
-        os.environ["MEMORY_DB_PATH"] = str(self.db_path)
-
-    def tearDown(self):
-        import shutil
-
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
-        if self._orig_db:
-            os.environ["MEMORY_DB_PATH"] = self._orig_db
-        else:
-            os.environ.pop("MEMORY_DB_PATH", None)
-
+class TestSharedPoolStats(_MultiAgentDBBase):
     def test_shared_pool_stats_returns_valid_dict(self):
         from memory_sharing import shared_pool_stats
 

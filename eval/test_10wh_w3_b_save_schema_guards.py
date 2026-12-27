@@ -165,10 +165,29 @@ def _reset_caches():
 
 def test_proxy_save_zero_executescript_and_zero_repeated_ddl(tmp_path, monkeypatch):
     """Save #1, #2, #3+ emit 0 executescript() calls; save #2+ emit 0 guarded DDL."""
+    from infra.db_write_queue import sqlite_write_queue
+
     monkeypatch.setenv("AGENTIC_MEMORY_DISABLE_EMBED_DAEMON", "1")
     monkeypatch.setenv("AGENTIC_MEMORY_EMBEDDING_ENABLED", "0")
+    _clear_all_caches()
 
     db_path = tmp_path / "proxy_saves.db"
+    target_db = os.path.realpath(str(db_path))
+    test_tid = threading.get_ident()
+    target_sessions: set[int] = set()
+    target_sessions_lock = threading.Lock()
+
+    orig_start_session = sqlite_write_queue.start_session
+
+    def _tracking_start_session(session_db_path, timeout=None):
+        conn = orig_start_session(session_db_path, timeout=timeout)
+        if os.path.realpath(str(session_db_path)) == target_db and conn._session_id is not None:
+            with target_sessions_lock:
+                target_sessions.add(conn._session_id)
+        return conn
+
+    monkeypatch.setattr(sqlite_write_queue, "start_session", _tracking_start_session)
+
     with open_db(db_path) as conn:
         conn.commit()
 
@@ -179,6 +198,14 @@ def test_proxy_save_zero_executescript_and_zero_repeated_ddl(tmp_path, monkeypat
     per_save_guarded_ddl: list[int] = []
     per_save_db_list_calls: list[int] = []
 
+    def _is_target_call(conn: ProxyConnection) -> bool:
+        if threading.get_ident() != test_tid:
+            return False
+        if conn._session_id is None:
+            return False
+        with target_sessions_lock:
+            return conn._session_id in target_sessions
+
     for i in range(4):
         scripts = 0
         guarded_ddl = 0
@@ -186,23 +213,25 @@ def test_proxy_save_zero_executescript_and_zero_repeated_ddl(tmp_path, monkeypat
 
         def spy_exec(self, sql, *args, **kwargs):
             nonlocal guarded_ddl, db_list_from_guard
-            stack = traceback.extract_stack()[:-1]
-            caller_file = Path(stack[-1].filename).name
-            upper = sql.lstrip().upper()
-            if caller_file in GUARDED_MODULES:
-                if (
-                    upper.startswith("CREATE ")
-                    or upper.startswith("PRAGMA TABLE_INFO")
-                    or upper.startswith("SELECT COUNT(*) FROM KG_ENTITIES")
-                ):
-                    guarded_ddl += 1
-                elif upper.startswith("PRAGMA DATABASE_LIST"):
-                    db_list_from_guard += 1
+            if _is_target_call(self):
+                stack = traceback.extract_stack()[:-1]
+                caller_file = Path(stack[-1].filename).name
+                upper = sql.lstrip().upper()
+                if caller_file in GUARDED_MODULES:
+                    if (
+                        upper.startswith("CREATE ")
+                        or upper.startswith("PRAGMA TABLE_INFO")
+                        or upper.startswith("SELECT COUNT(*) FROM KG_ENTITIES")
+                    ):
+                        guarded_ddl += 1
+                    elif upper.startswith("PRAGMA DATABASE_LIST"):
+                        db_list_from_guard += 1
             return orig_exec(self, sql, *args, **kwargs)
 
         def spy_script(self, sql_script):
             nonlocal scripts
-            scripts += 1
+            if _is_target_call(self):
+                scripts += 1
             return orig_script(self, sql_script)
 
         monkeypatch.setattr(ProxyConnection, "execute", spy_exec)
@@ -640,17 +669,25 @@ def test_clear_generation_prevents_stale_reinsert():
 def test_concurrent_ensure_thread_safety(tmp_path):
     """8 threads calling all schema ensure helpers concurrently succeed cleanly."""
     db_path = tmp_path / "concurrent.db"
+    # Enable WAL once before spawning workers so concurrent PRAGMA journal_mode=WAL
+    # cannot fail on one thread before barrier.wait() and deadlock the rest.
+    init_conn = sqlite3.connect(str(db_path), timeout=30.0)
+    try:
+        init_conn.execute("PRAGMA journal_mode=WAL")
+    finally:
+        init_conn.close()
+
     errors: list[Exception] = []
-    barrier = threading.Barrier(8)
+    barrier = threading.Barrier(8, timeout=10.0)
 
     def worker() -> None:
         conn = sqlite3.connect(str(db_path), timeout=30.0)
         try:
-            conn.execute("PRAGMA journal_mode=WAL")
             barrier.wait()
             for _ in range(5):
                 _ensure_all(conn)
         except Exception as exc:
+            barrier.abort()
             errors.append(exc)
         finally:
             conn.close()
@@ -659,7 +696,8 @@ def test_concurrent_ensure_thread_safety(tmp_path):
     for t in threads:
         t.start()
     for t in threads:
-        t.join()
+        t.join(timeout=30.0)
+        assert not t.is_alive(), "concurrent ensure worker thread hung"
 
     assert not errors, f"concurrent errors: {errors}"
     check = sqlite3.connect(str(db_path))

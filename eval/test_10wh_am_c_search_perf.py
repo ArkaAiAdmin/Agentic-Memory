@@ -7,6 +7,7 @@ import sqlite3
 from pathlib import Path
 from unittest.mock import patch
 
+from eval._fixtures import bootstrap_temp_db_clean, make_temp_memory_db
 from infra import embedding_search as es_mod
 from infra import reranker as reranker_mod
 from infra.db import set_include_global
@@ -41,29 +42,9 @@ def test_build_and_fts_query_gates_phrases_and_boolean_ops() -> None:
 
 def test_and_first_fts_search_skips_or_when_satisfied_and_falls_back(tmp_path: Path) -> None:
     db_path = tmp_path / "fts.db"
+    bootstrap_temp_db_clean(db_path)
     conn = sqlite3.connect(str(db_path))
-    conn.execute(
-        """
-        CREATE TABLE memories (
-            id TEXT PRIMARY KEY,
-            content TEXT,
-            source_file TEXT,
-            tags TEXT,
-            created_at TEXT,
-            observed_at TEXT,
-            deleted_at TEXT,
-            fitness_score REAL,
-            importance INTEGER,
-            pinned INTEGER,
-            last_accessed TEXT,
-            metadata TEXT,
-            access_count INTEGER,
-            score REAL,
-            tenant_id TEXT DEFAULT 'default'
-        )
-        """
-    )
-    conn.execute("CREATE VIRTUAL TABLE memories_fts USING fts5(id UNINDEXED, content)")
+    conn.execute("DROP VIEW IF EXISTS tenant_memories")
     rows = [
         ("m1", "redis caching latency spike doc one", "default"),
         ("m2", "redis caching latency spike doc two", "default"),
@@ -76,7 +57,6 @@ def test_and_first_fts_search_skips_or_when_satisfied_and_falls_back(tmp_path: P
             "VALUES (?, ?, 'notes/a.md', '[]', '2026-01-01', '2026-01-01', ?)",
             (mid, content, tid),
         )
-        conn.execute("INSERT INTO memories_fts (id, content) VALUES (?, ?)", (mid, content))
     conn.commit()
 
     # AND probe satisfies min_and_hits=2 with include_global=True -> m1, m2, m3 returned
@@ -219,11 +199,10 @@ def test_chunks_full_scan_short_circuits_empty_table(tmp_path: Path) -> None:
 def test_unindexed_cache_invalidates_on_same_and_cross_connection_write(tmp_path: Path) -> None:
     es_mod.clear_unindexed_check_cache()
     db_path = tmp_path / "unidx.db"
+    bootstrap_temp_db_clean(db_path)
     conn = sqlite3.connect(str(db_path))
-    conn.execute("CREATE TABLE memories (id TEXT PRIMARY KEY, deleted_at TEXT)")
-    conn.execute("CREATE TABLE memory_vec_keys (key INTEGER PRIMARY KEY, memory_id TEXT UNIQUE)")
-    conn.execute("INSERT INTO memories VALUES ('m1', NULL)")
-    conn.execute("INSERT INTO memory_vec_keys VALUES (1, 'm1')")
+    conn.execute("INSERT INTO memories (id, deleted_at) VALUES ('m1', NULL)")
+    conn.execute("INSERT INTO memory_vec_keys (key, memory_id) VALUES (1, 'm1')")
     conn.commit()
 
     meta = {"built_at": 1.0, "blob_len": 100, "n_vectors": 1}
@@ -233,13 +212,13 @@ def test_unindexed_cache_invalidates_on_same_and_cross_connection_write(tmp_path
 
     # Cross-connection write invalidates via PRAGMA data_version
     writer = sqlite3.connect(str(db_path))
-    writer.execute("INSERT INTO memories VALUES ('m2', NULL)")
+    writer.execute("INSERT INTO memories (id, deleted_at) VALUES ('m2', NULL)")
     writer.commit()
     writer.close()
     assert es_mod._has_unindexed_memories(conn, meta, db_path=db_path) is True
 
     # Index m2 on same connection -> total_changes invalidates back to False
-    conn.execute("INSERT INTO memory_vec_keys VALUES (2, 'm2')")
+    conn.execute("INSERT INTO memory_vec_keys (key, memory_id) VALUES (2, 'm2')")
     conn.commit()
     assert es_mod._has_unindexed_memories(conn, meta, db_path=db_path) is False
     conn.close()
@@ -291,22 +270,23 @@ def test_scoring_hoist_answer_rerank_cap_and_reranker_memoize() -> None:
 def test_concept_map_and_suggestion_caches_invalidate_on_write(tmp_path: Path) -> None:
     enrichment.clear_enrichment_caches()
     clear_query_parser_caches()
-    db_path = tmp_path / "cache.db"
-    conn = sqlite3.connect(str(db_path))
-    conn.execute(
-        "CREATE TABLE memories (id TEXT PRIMARY KEY, content TEXT, source_file TEXT, tags TEXT, "
-        "category TEXT, observed_at TEXT, metadata TEXT, deleted_at TEXT, tenant_id TEXT DEFAULT 'default')"
+    db_path = make_temp_memory_db(
+        tmp_path,
+        [
+            {
+                "id": "c1",
+                "content": "concept 1",
+                "source_file": "concepts/c1.md",
+                "tags": '["alpha"]',
+                "category": "concepts",
+                "observed_at": "2026-01-01",
+                "metadata": json.dumps({"entities": [1, 2]}),
+                "deleted_at": None,
+                "tenant_id": "default",
+            }
+        ],
+        name="cache.db",
     )
-    conn.execute(
-        "INSERT INTO memories VALUES ('c1', 'concept 1', 'concepts/c1.md', '[\"alpha\"]', "
-        "'concepts', '2026-01-01', ?, NULL, 'default')",
-        (json.dumps({"entities": [1, 2]}),),
-    )
-    conn.execute(
-        "CREATE VIEW IF NOT EXISTS tenant_memories AS SELECT * FROM memories"
-    )
-    conn.commit()
-    conn.close()
 
     try:
         cm1 = enrichment._load_concept_map(db_path)
@@ -357,11 +337,10 @@ def test_r2_proxy_and_rollback_bypass_caches(tmp_path: Path) -> None:
 
     es_mod.clear_unindexed_check_cache()
     db_path = tmp_path / "proxy_txn.db"
+    bootstrap_temp_db_clean(db_path)
     conn = sqlite3.connect(str(db_path))
-    conn.execute("CREATE TABLE memories (id TEXT PRIMARY KEY, deleted_at TEXT)")
-    conn.execute("CREATE TABLE memory_vec_keys (key INTEGER PRIMARY KEY, memory_id TEXT UNIQUE)")
-    conn.execute("INSERT INTO memories VALUES ('m1', NULL)")
-    conn.execute("INSERT INTO memory_vec_keys VALUES (1, 'm1')")
+    conn.execute("INSERT INTO memories (id, deleted_at) VALUES ('m1', NULL)")
+    conn.execute("INSERT INTO memory_vec_keys (key, memory_id) VALUES (1, 'm1')")
     conn.commit()
 
     meta = {"built_at": 1.0, "blob_len": 100, "n_vectors": 1}
@@ -370,7 +349,7 @@ def test_r2_proxy_and_rollback_bypass_caches(tmp_path: Path) -> None:
     # Open transaction: uncommitted unindexed row must be seen and never cached
     conn.execute("BEGIN")
     assert db_cache_guard_signature(conn, db_path) is None
-    conn.execute("INSERT INTO memories VALUES ('m_uncommitted', NULL)")
+    conn.execute("INSERT INTO memories (id, deleted_at) VALUES ('m_uncommitted', NULL)")
     assert es_mod._has_unindexed_memories(conn, meta, db_path=db_path) is True
     conn.execute("ROLLBACK")
     assert es_mod._has_unindexed_memories(conn, meta, db_path=db_path) is False
@@ -385,7 +364,7 @@ def test_r2_proxy_and_rollback_bypass_caches(tmp_path: Path) -> None:
     fake_proxy = _FakeProxy()
     assert db_cache_guard_signature(fake_proxy, db_path) is None
     w = sqlite3.connect(str(db_path))
-    w.execute("INSERT INTO memories VALUES ('m2', NULL)")
+    w.execute("INSERT INTO memories (id, deleted_at) VALUES ('m2', NULL)")
     w.commit()
     w.close()
     assert es_mod._has_unindexed_memories(fake_proxy, meta, db_path=db_path) is True
@@ -397,11 +376,10 @@ def test_r2_reopened_connection_invalidates_after_external_write(tmp_path: Path)
     """Finding #2: Reopened connections (even at reused id(conn)) see external writes."""
     es_mod.clear_unindexed_check_cache()
     db_path = tmp_path / "reopen.db"
+    bootstrap_temp_db_clean(db_path)
     c1 = sqlite3.connect(str(db_path))
-    c1.execute("CREATE TABLE memories (id TEXT PRIMARY KEY, deleted_at TEXT)")
-    c1.execute("CREATE TABLE memory_vec_keys (key INTEGER PRIMARY KEY, memory_id TEXT UNIQUE)")
-    c1.execute("INSERT INTO memories VALUES ('m1', NULL)")
-    c1.execute("INSERT INTO memory_vec_keys VALUES (1, 'm1')")
+    c1.execute("INSERT INTO memories (id, deleted_at) VALUES ('m1', NULL)")
+    c1.execute("INSERT INTO memory_vec_keys (key, memory_id) VALUES (1, 'm1')")
     c1.commit()
 
     meta = {"built_at": 1.0, "blob_len": 100, "n_vectors": 1}
@@ -409,7 +387,7 @@ def test_r2_reopened_connection_invalidates_after_external_write(tmp_path: Path)
     c1.close()
 
     w = sqlite3.connect(str(db_path))
-    w.execute("INSERT INTO memories VALUES ('m2', NULL)")
+    w.execute("INSERT INTO memories (id, deleted_at) VALUES ('m2', NULL)")
     w.commit()
     w.close()
 
@@ -486,14 +464,9 @@ def test_r2_answer_rerank_no_tail_leapfrog_in_orchestrator(tmp_path: Path) -> No
 def test_r2_recency_order_and_bm25_scale_consistency(tmp_path: Path) -> None:
     """Finding #4: recency_order disables AND-first; OR fallback uses or_rows rank."""
     db_path = tmp_path / "recency.db"
+    bootstrap_temp_db_clean(db_path)
     conn = sqlite3.connect(str(db_path))
-    conn.execute(
-        "CREATE TABLE memories (id TEXT PRIMARY KEY, content TEXT, source_file TEXT, tags TEXT, "
-        "created_at TEXT, observed_at TEXT, deleted_at TEXT, fitness_score REAL, importance INTEGER, "
-        "pinned INTEGER, last_accessed TEXT, metadata TEXT, access_count INTEGER, score REAL, "
-        "tenant_id TEXT DEFAULT 'default')"
-    )
-    conn.execute("CREATE VIRTUAL TABLE memories_fts USING fts5(id UNINDEXED, content)")
+    conn.execute("DROP VIEW IF EXISTS tenant_memories")
     rows = [
         ("old_all", "redis caching latency spike", "2025-01-01T00:00:00"),
         ("new_partial", "redis updated config today", "2026-06-01T00:00:00"),
@@ -504,7 +477,6 @@ def test_r2_recency_order_and_bm25_scale_consistency(tmp_path: Path) -> None:
             "VALUES (?, ?, 'a.md', '[]', ?, ?, 'default')",
             (mid, content, obs, obs),
         )
-        conn.execute("INSERT INTO memories_fts (id, content) VALUES (?, ?)", (mid, content))
     conn.commit()
 
     got = _fts_search(
@@ -565,22 +537,35 @@ def test_r2_memory_db_and_cross_tenant_cache_isolation(tmp_path: Path) -> None:
     assert db_cache_guard_signature(mem_conn, ":memory:") is None
     mem_conn.close()
 
-    db_path = tmp_path / "tenants.db"
+    db_path = make_temp_memory_db(
+        tmp_path,
+        [
+            {
+                "id": "g1",
+                "content": "global",
+                "source_file": "g.md",
+                "tags": '["global"]',
+                "category": "concepts",
+                "observed_at": "2026-01-01",
+                "metadata": json.dumps({"entities": [1]}),
+                "deleted_at": None,
+                "tenant_id": "default",
+            },
+            {
+                "id": "a1",
+                "content": "tenant a",
+                "source_file": "a.md",
+                "tags": '["ta"]',
+                "category": "concepts",
+                "observed_at": "2026-02-01",
+                "metadata": json.dumps({"entities": [2]}),
+                "deleted_at": None,
+                "tenant_id": "tenant_a",
+            },
+        ],
+        name="tenants.db",
+    )
     conn = sqlite3.connect(str(db_path))
-    conn.execute(
-        "CREATE TABLE memories (id TEXT PRIMARY KEY, content TEXT, source_file TEXT, tags TEXT, "
-        "category TEXT, observed_at TEXT, metadata TEXT, deleted_at TEXT, tenant_id TEXT DEFAULT 'default')"
-    )
-    conn.execute(
-        "INSERT INTO memories VALUES ('g1', 'global', 'g.md', '[\"global\"]', 'concepts', "
-        "'2026-01-01', ?, NULL, 'default')",
-        (json.dumps({"entities": [1]}),),
-    )
-    conn.execute(
-        "INSERT INTO memories VALUES ('a1', 'tenant a', 'a.md', '[\"ta\"]', 'concepts', "
-        "'2026-02-01', ?, NULL, 'tenant_a')",
-        (json.dumps({"entities": [2]}),),
-    )
     _setup_tenant_view(conn, "tenant_a")
     conn.commit()
     conn.close()
@@ -694,24 +679,26 @@ def test_r2_search_via_index_backfills_and_filters_deleted_misses(tmp_path: Path
     import numpy as np
 
     db_path = tmp_path / "idx_backfill.db"
+    bootstrap_temp_db_clean(db_path)
     conn = sqlite3.connect(str(db_path))
     conn.execute(
-        "CREATE TABLE memories (id TEXT PRIMARY KEY, content TEXT, source_file TEXT, "
-        "tags TEXT, deleted_at TEXT, tenant_id TEXT DEFAULT 'default')"
+        "INSERT INTO memories (id, content, source_file, tags, deleted_at, tenant_id) "
+        "VALUES ('m1', 'first', 'a.md', '[]', NULL, 'default')"
     )
-    conn.execute("CREATE TABLE memory_vec_keys (key INTEGER PRIMARY KEY, memory_id TEXT UNIQUE)")
     conn.execute(
-        "CREATE TABLE memory_embeddings (memory_id TEXT PRIMARY KEY, content_hash TEXT, "
-        "embedding BLOB, model_revision TEXT, tenant_id TEXT DEFAULT 'default')"
+        "INSERT INTO memories (id, content, source_file, tags, deleted_at, tenant_id) "
+        "VALUES ('m2', 'second', 'b.md', '[]', NULL, 'default')"
     )
-    conn.execute("INSERT INTO memories VALUES ('m1', 'first', 'a.md', '[]', NULL, 'default')")
-    conn.execute("INSERT INTO memories VALUES ('m2', 'second', 'b.md', '[]', NULL, 'default')")
-    conn.execute("INSERT INTO memories VALUES ('m3', 'deleted', 'c.md', '[]', '2026-01-01', 'default')")
-    conn.execute("INSERT INTO memory_vec_keys VALUES (1, 'm1'), (2, 'm2'), (3, 'm3')")
+    conn.execute(
+        "INSERT INTO memories (id, content, source_file, tags, deleted_at, tenant_id) "
+        "VALUES ('m3', 'deleted', 'c.md', '[]', '2026-01-01', 'default')"
+    )
+    conn.execute("INSERT INTO memory_vec_keys (key, memory_id) VALUES (1, 'm1'), (2, 'm2'), (3, 'm3')")
     vec = np.array([1.0, 0.0], dtype=np.float32)
     for mid in ("m1", "m2", "m3"):
         conn.execute(
-            "INSERT INTO memory_embeddings VALUES (?, 'h', ?, 'r1', 'default')",
+            "INSERT INTO memory_embeddings (memory_id, content_hash, embedding, model_revision, dim, updated_at, tenant_id) "
+            "VALUES (?, 'h', ?, 'r1', 2, 1.0, 'default')",
             (mid, vec.tobytes()),
         )
     conn.commit()

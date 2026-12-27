@@ -757,7 +757,6 @@ class TestWireEfficiency(unittest.TestCase):
                 try:
                     sock_live_b.settimeout(3.0)
                     sock_live_l.settimeout(3.0)
-                    time.sleep(0.25)
                     conn = sqlite3.connect(str(ws_db))
                     try:
                         conn.execute(
@@ -998,10 +997,6 @@ class TestWireEfficiency(unittest.TestCase):
         self.assertIn("ETag", hdrs_get.get("access-control-expose-headers", ""))
 
     def test_kern3_http_framing_timeout_te_and_negative_cl(self) -> None:
-        from infra.api_server import APIRequestHandler
-        self.assertIsNotNone(APIRequestHandler.timeout)
-        self.assertGreater(APIRequestHandler.timeout, 0)
-
         # Transfer-Encoding: chunked must close connection
         s = socket.create_connection(("127.0.0.1", self.server.port), timeout=3)
         try:

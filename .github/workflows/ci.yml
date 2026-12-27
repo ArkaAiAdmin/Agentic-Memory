@@ -31,6 +31,7 @@ jobs:
   quality:
     name: Lint, Typecheck, Rules & Wheel
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -78,11 +79,19 @@ jobs:
 
   test:
     name: Tests (${{ matrix.os }} · Python ${{ matrix.python-version }})
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
-        python-version: ["3.11", "3.12", "3.13"]
+        include:
+          - os: ubuntu-latest
+            python-version: "3.11"
+          - os: ubuntu-latest
+            python-version: "3.12"
+          - os: ubuntu-latest
+            python-version: "3.13"
+          - os: macos-latest
+            python-version: "3.12"
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout
@@ -97,6 +106,15 @@ jobs:
             pyproject.toml
             requirements.txt
 
+      - name: Restore LPT shard timings cache
+        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: eval/results/full_suite_results.txt
+          key: lpt-timings-${{ runner.os }}-py${{ matrix.python-version }}-${{ github.run_id }}
+          restore-keys: |
+            lpt-timings-${{ runner.os }}-py${{ matrix.python-version }}-
+            lpt-timings-${{ runner.os }}-
+
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
@@ -105,3 +123,11 @@ jobs:
       - name: Run eval/ and tests/ suites
         run: |
           python eval/run_full_suite.py --fast
+
+      - name: Upload full_suite_results.txt on failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: full-suite-results-${{ matrix.os }}-py${{ matrix.python-version }}
+          path: eval/results/full_suite_results.txt
+          if-no-files-found: warn

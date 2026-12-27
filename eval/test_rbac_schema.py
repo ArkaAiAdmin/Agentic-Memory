@@ -284,6 +284,15 @@ class TestRBACSchema:
         idxs = _index_names(db_path)
         assert any("principal_roles_audit" in i and "principal" in i for i in idxs)
 
+    def test_audit_no_fk_principal(self, db_path: Path):
+        """principal_roles_audit has no FK on principal_id so audit rows survive pruning."""
+        with sqlite3.connect(str(db_path)) as conn:
+            fks = conn.execute("PRAGMA foreign_key_list(principal_roles_audit)").fetchall()
+        fk_cols = {row[3] for row in fks}
+        assert "principal_id" not in fk_cols and "principal" not in fk_cols, (
+            f"principal_roles_audit must not declare FK on principal so audit rows survive pruning; got {fks}"
+        )
+
     # ------------------------------------------------------------------
     # Built-in roles (migration 046)
     # ------------------------------------------------------------------

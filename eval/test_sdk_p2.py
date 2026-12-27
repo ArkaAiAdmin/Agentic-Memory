@@ -23,21 +23,6 @@ def _fresh_db() -> Path:
 # ── P2a: KnowledgeGraph ───────────────────────────────────────────
 
 
-class TestKnowledgeGraphInit(unittest.TestCase):
-    def test_default_db_path(self):
-        from agentic_memory import KnowledgeGraph
-
-        kg = KnowledgeGraph()
-        self.assertIsInstance(kg._db_path, Path)
-        self.assertTrue(str(kg._db_path).endswith(".db"))
-
-    def test_explicit_db_path(self):
-        from agentic_memory import KnowledgeGraph
-
-        kg = KnowledgeGraph(db_path="/tmp/test_kg.db")
-        self.assertEqual(str(kg._db_path), "/tmp/test_kg.db")
-
-
 class TestKnowledgeGraphSearch(unittest.TestCase):
     def setUp(self):
         self.db = _fresh_db()
@@ -201,58 +186,7 @@ class TestKnowledgeGraphTraverse(unittest.TestCase):
         self.assertEqual(relations, [])
 
 
-class TestKnowledgeGraphListFacts(unittest.TestCase):
-    def setUp(self):
-        self.db = _fresh_db()
-
-    @patch("agentic_memory.kg.get_db_connection")
-    @patch("agentic_memory.kg.safe_close_db")
-    def test_list_facts_empty(self, mock_close, mock_conn):
-        from agentic_memory import KnowledgeGraph
-
-        mock_cursor = MagicMock()
-        mock_cursor.fetchall.return_value = []
-        mock_conn.return_value.execute.return_value = mock_cursor
-
-        kg = KnowledgeGraph(db_path=str(self.db))
-        facts = kg.list_facts()
-        self.assertEqual(facts, [])
-
-
-class TestKnowledgeGraphStats(unittest.TestCase):
-    def setUp(self):
-        self.db = _fresh_db()
-
-    @patch("knowledge_graph.graph_stats_db")
-    def test_stats(self, mock_stats):
-        from agentic_memory import KnowledgeGraph
-
-        mock_stats.return_value = {
-            "enabled": True,
-            "entity_count": 42,
-            "edge_count": 100,
-        }
-        kg = KnowledgeGraph(db_path=str(self.db))
-        stats = kg.stats()
-        self.assertEqual(stats["entity_count"], 42)
-        self.assertTrue(stats["enabled"])
-
-
 # ── P2b: TemporalKG ───────────────────────────────────────────────
-
-
-class TestTemporalKGInit(unittest.TestCase):
-    def test_default_db_path(self):
-        from agentic_memory import TemporalKG
-
-        tk = TemporalKG()
-        self.assertIsInstance(tk._db_path, Path)
-
-    def test_explicit_db_path(self):
-        from agentic_memory import TemporalKG
-
-        tk = TemporalKG(db_path="/tmp/test_temporal.db")
-        self.assertEqual(str(tk._db_path), "/tmp/test_temporal.db")
 
 
 class TestTemporalKGSearch(unittest.TestCase):
@@ -289,40 +223,6 @@ class TestTemporalKGSearch(unittest.TestCase):
         tk = TemporalKG(db_path=str(self.db))
         results = tk.search("nothing")
         self.assertEqual(results, [])
-
-
-class TestTemporalKGContradictions(unittest.TestCase):
-    def setUp(self):
-        self.db = _fresh_db()
-
-    @patch("mcp_surface.mcp_audit.memory_temporal_contradictions")
-    def test_contradictions(self, mock_contra):
-        from agentic_memory import TemporalKG
-
-        mock_contra.return_value = {
-            "rows": [
-                {
-                    "old": "fact_1",
-                    "new": "fact_2",
-                    "reason": "contradicted",
-                    "contradiction_score": 0.95,
-                    "transaction_time": "2026-06-23T12:00:00",
-                }
-            ]
-        }
-        tk = TemporalKG(db_path=str(self.db))
-        events = tk.contradictions()
-        self.assertEqual(len(events), 1)
-        self.assertEqual(events[0]["reason"], "contradicted")
-
-    @patch("mcp_surface.mcp_audit.memory_temporal_contradictions")
-    def test_contradictions_empty(self, mock_contra):
-        from agentic_memory import TemporalKG
-
-        mock_contra.return_value = {}
-        tk = TemporalKG(db_path=str(self.db))
-        events = tk.contradictions()
-        self.assertEqual(events, [])
 
 
 class TestTemporalKGQueryAtTime(unittest.TestCase):
@@ -409,26 +309,6 @@ class TestTemporalKGSupersessionChain(unittest.TestCase):
         self.assertEqual(len(chain), 2)
         self.assertEqual(chain[0].obj, "light")
         self.assertEqual(chain[1].obj, "dark")
-
-
-class TestTemporalKGInvalidate(unittest.TestCase):
-    def setUp(self):
-        self.db = _fresh_db()
-
-    @patch("fact.fact_temporal.invalidate_fact")
-    def test_invalidate_fact(self, mock_invalidate):
-        from agentic_memory import TemporalKG
-
-        mock_invalidate.return_value = True
-        db_path = str(self.db)
-
-        with patch("agentic_memory.temporal.sqlite_write_queue.start_session") as mock_conn:
-            mock_conn.return_value.__enter__ = lambda s: mock_conn.return_value
-            mock_conn.return_value.__exit__ = lambda *a: None
-            mock_conn.return_value.execute.return_value.fetchone.return_value = None
-            tk = TemporalKG(db_path=db_path)
-            result = tk.invalidate_fact(1)
-            self.assertTrue(result)
 
 
 class TestTemporalKGHelpers(unittest.TestCase):

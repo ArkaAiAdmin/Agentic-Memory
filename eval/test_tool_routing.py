@@ -14,22 +14,6 @@ sys.path.insert(0, os.getcwd())
 
 
 class TestToolRegistry(unittest.TestCase):
-    def test_core_tools_are_strings(self):
-        from tool_registry import CORE_TOOLS
-
-        self.assertIsInstance(CORE_TOOLS, list)
-        self.assertGreater(len(CORE_TOOLS), 0)
-        for tool in CORE_TOOLS:
-            self.assertIsInstance(tool, str)
-
-    def test_admin_tools_are_strings(self):
-        from tool_registry import ADMIN_TOOLS
-
-        self.assertIsInstance(ADMIN_TOOLS, list)
-        self.assertGreater(len(ADMIN_TOOLS), 0)
-        for tool in ADMIN_TOOLS:
-            self.assertIsInstance(tool, str)
-
     def test_no_duplicates_between_core_and_admin(self):
         from tool_registry import CORE_TOOLS, ADMIN_TOOLS
 

@@ -46,13 +46,17 @@ _TEMP_DB_PATHS: list[Path] = []
 # by chdir-ing to a temp dir with its own memory/memory.db structure and
 # rebinding PROD_DB.
 _SAVED_CWD: str | None = None
+_SAVED_DB_ENV: str | None = None
+_SAVED_JOURNAL_ENV: str | None = None
 _MODULE_TMPDIR: Path | None = None
 _MODULE_DB: Path | None = None
 _ORIGINAL_PROD_DB: Path = PROD_DB
 
 
 def setUpModule():
-    global _MODULE_TMPDIR, _MODULE_DB, _SAVED_CWD
+    global _MODULE_TMPDIR, _MODULE_DB, _SAVED_CWD, _SAVED_DB_ENV, _SAVED_JOURNAL_ENV
+    _SAVED_DB_ENV = os.environ.get("MEMORY_DB_PATH")
+    _SAVED_JOURNAL_ENV = os.environ.get("MEMORY_WRITE_JOURNAL_ENABLED")
     _MODULE_TMPDIR = Path(tempfile.mkdtemp())
     _MODULE_DB = _MODULE_TMPDIR / "test.db"
     _fixtures.bootstrap_temp_db_clean(_MODULE_DB)
@@ -68,11 +72,17 @@ def setUpModule():
 
 
 def tearDownModule():
-    global _MODULE_TMPDIR, _MODULE_DB, _SAVED_CWD
-    if "MEMORY_DB_PATH" in os.environ:
-        del os.environ["MEMORY_DB_PATH"]
-    if "MEMORY_WRITE_JOURNAL_ENABLED" in os.environ:
-        del os.environ["MEMORY_WRITE_JOURNAL_ENABLED"]
+    global _MODULE_TMPDIR, _MODULE_DB, _SAVED_CWD, _SAVED_DB_ENV, _SAVED_JOURNAL_ENV
+    if _SAVED_DB_ENV is None:
+        os.environ.pop("MEMORY_DB_PATH", None)
+    else:
+        os.environ["MEMORY_DB_PATH"] = _SAVED_DB_ENV
+    if _SAVED_JOURNAL_ENV is None:
+        os.environ.pop("MEMORY_WRITE_JOURNAL_ENABLED", None)
+    else:
+        os.environ["MEMORY_WRITE_JOURNAL_ENABLED"] = _SAVED_JOURNAL_ENV
+    _SAVED_DB_ENV = None
+    _SAVED_JOURNAL_ENV = None
     import sys as _sys
 
     setattr(_sys.modules[__name__], "PROD_DB", _ORIGINAL_PROD_DB)
@@ -1071,128 +1081,6 @@ class TestRecalculateFitnessScoresEdge(_TempDbTestMixin, unittest.TestCase):
                 self.assertGreaterEqual(row[0], 0.0)
 
 
-class TestReciprocalRankFusion(unittest.TestCase):
-    """Kill L38 not/compare, L51 int, L53 int, L55 int."""
-
-    def test_rrf_basic(self):
-        from search_pipeline import _reciprocal_rank_fusion
-
-        lists = [["a", "b", "c"], ["b", "c", "d"]]
-        result = _reciprocal_rank_fusion(lists)
-        self.assertIsInstance(result, dict)
-        self.assertIn("b", result)
-        self.assertIn("c", result)
-
-    def test_rrf_empty_list(self):
-        from search_pipeline import _reciprocal_rank_fusion
-
-        result = _reciprocal_rank_fusion([])
-        self.assertIsInstance(result, dict)
-        self.assertEqual(len(result), 0)
-
-    def test_rrf_single_list(self):
-        from search_pipeline import _reciprocal_rank_fusion
-
-        result = _reciprocal_rank_fusion([["x", "y"]])
-        self.assertIsInstance(result, dict)
-        self.assertIn("x", result)
-
-
-class TestExpandQuery(unittest.TestCase):
-    """Kill L66 int, L78 int, L86 float."""
-
-    def test_expand_query_returns_list(self):
-        from search_pipeline import _expand_query
-
-        result = _expand_query("test query")
-        self.assertTrue(isinstance(result, (str, list)))
-
-    def test_expand_query_empty(self):
-        from search_pipeline import _expand_query
-
-        result = _expand_query("")
-        # May return empty string or empty list
-        self.assertTrue(result == "" or result == [] or len(result) == 0)
-
-
-class TestDetectQueryType(unittest.TestCase):
-    """Kill L94 float, L97 int."""
-
-    def test_detects_empty(self):
-        from search_pipeline import _detect_query_type
-
-        qt = _detect_query_type("")
-        self.assertIn(qt, ("empty", "general"))
-
-    def test_detects_wildcard(self):
-        from search_pipeline import _detect_query_type
-
-        qt = _detect_query_type("test*")
-        self.assertIn(qt, ("code", "general"))
-
-    def test_detects_semantic(self):
-        from search_pipeline import _detect_query_type
-
-        qt = _detect_query_type("what is the meaning of life")
-        self.assertIn(qt, ("semantic", "keyword", "empty", "factual", "general"))
-
-
-class TestLateInteractionScore(unittest.TestCase):
-    """Kill L123 float, L132 int, L135 float, L136 float."""
-
-    def test_scores_similar_higher(self):
-        from search_pipeline import _late_interaction_score
-
-        score, _ = _late_interaction_score("hello world", "hello world")
-        self.assertGreater(score, 0.0)
-
-    def test_scores_different_lower(self):
-        from search_pipeline import _late_interaction_score
-
-        s1, _ = _late_interaction_score("hello world", "hello world")
-        s2, _ = _late_interaction_score("hello world", "completely different text")
-        self.assertGreater(s1, s2)
-
-
-class TestApplyTemporalDecay(unittest.TestCase):
-    """Kill L195 not, L197 int, L200 compare."""
-
-    def test_decay_applied(self):
-        from search_pipeline import _apply_temporal_decay
-
-        # _apply_temporal_decay expects DB row tuples, not dicts
-        # Use a mock to avoid needing actual DB rows
-        import datetime
-
-        now = datetime.datetime.now(datetime.timezone.utc)
-        row = ("id1", "content", "source", "[]", now.isoformat(), 1, 0.5, 3, 0, None)
-        results = [row]
-        decayed = _apply_temporal_decay(results)
-        self.assertIsInstance(decayed, list)
-
-
-class TestComputeFinalScore(unittest.TestCase):
-    """Kill L318 float, L321 int, L327 int/float, L333 int/float."""
-
-    def test_score_basic(self):
-        from search_pipeline import _compute_final_score, ScoreContext
-
-        score = _compute_final_score(
-            ScoreContext(
-                rank=1,
-                fitness=0.5,
-                importance=3,
-                pinned=False,
-                created="2025-01-01T00:00:00",
-                tags_json="[]",
-                query="test",
-                boost_pinned=True,
-                recency_weight=0.1,
-            )
-        )
-        self.assertIsInstance(score, float)
-
-
 class TestCountRows(_TempDbTestMixin, unittest.TestCase):
     """Kill L38 int on count_rows."""
 
@@ -1505,171 +1393,6 @@ class TestSaveMemoryFullFlow(unittest.TestCase):
                 )
             except Exception:
                 pass
-
-
-class TestReciprocalRankFusionFull(unittest.TestCase):
-    """Kill L38 not/compare, L51 int, L53 int, L55 int — full coverage."""
-
-    def test_rrf_empty_input(self):
-        from search_pipeline import _reciprocal_rank_fusion
-
-        result = _reciprocal_rank_fusion([])
-        self.assertEqual(result, {})
-
-    def test_rrf_single_list(self):
-        from search_pipeline import _reciprocal_rank_fusion
-
-        result = _reciprocal_rank_fusion([["x", "y", "z"]])
-        self.assertIn("x", result)
-        self.assertIn("y", result)
-        self.assertIn("z", result)
-        # First item should have highest score
-        self.assertGreater(result["x"], result["y"])
-
-    def test_rrf_two_lists(self):
-        from search_pipeline import _reciprocal_rank_fusion
-
-        result = _reciprocal_rank_fusion([["a", "b"], ["b", "a"]])
-        self.assertIn("a", result)
-        self.assertIn("b", result)
-        # Both appear in both lists, scores should be equal
-        self.assertAlmostEqual(result["a"], result["b"], places=5)
-
-    def test_rrf_custom_k(self):
-        from search_pipeline import _reciprocal_rank_fusion
-
-        result = _reciprocal_rank_fusion([["a", "b"]], k=10)
-        self.assertIn("a", result)
-
-
-class TestExpandQueryFull(unittest.TestCase):
-    """Kill L66 int, L78 int, L86 float — full coverage."""
-
-    def test_expand_simple(self):
-        from search_pipeline import _expand_query
-
-        result = _expand_query("hello world")
-        self.assertTrue(len(result) > 0 if isinstance(result, (str, list)) else True)
-
-    def test_expand_single_word(self):
-        from search_pipeline import _expand_query
-
-        result = _expand_query("test")
-        self.assertTrue(len(result) > 0 if isinstance(result, (str, list)) else True)
-
-    def test_expand_empty(self):
-        from search_pipeline import _expand_query
-
-        result = _expand_query("")
-        # Should return empty string or empty list
-        self.assertTrue(result == "" or result == [] or len(result) == 0)
-
-
-class TestDetectQueryTypeFull(unittest.TestCase):
-    """Kill L94 float, L97 int — full coverage."""
-
-    def test_empty_query(self):
-        from search_pipeline import _detect_query_type
-
-        qt = _detect_query_type("")
-        self.assertIn(qt, ("empty", "general"))
-
-    def test_wildcard_query(self):
-        from search_pipeline import _detect_query_type
-
-        qt = _detect_query_type("test*")
-        self.assertIn(qt, ("code", "general"))
-
-    def test_semantic_query(self):
-        from search_pipeline import _detect_query_type
-
-        qt = _detect_query_type("what is the meaning of life")
-        self.assertIn(qt, ("semantic", "keyword", "factual", "general"))
-
-    def test_keyword_query(self):
-        from search_pipeline import _detect_query_type
-
-        qt = _detect_query_type("python decorator pattern")
-        self.assertIn(qt, ("keyword", "semantic", "factual", "general", "code"))
-
-
-class TestLateInteractionScoreFull(unittest.TestCase):
-    """Kill L123 float, L132 int, L135 float, L136 float — full coverage."""
-
-    def test_identical_high(self):
-        from search_pipeline import _late_interaction_score
-
-        score, _ = _late_interaction_score("hello world test", "hello world test")
-        self.assertGreater(score, 0.5)
-
-    def test_similar_medium(self):
-        from search_pipeline import _late_interaction_score
-
-        score, _ = _late_interaction_score("hello world", "hello world test")
-        self.assertGreater(score, 0.0)
-
-    def test_different_low(self):
-        from search_pipeline import _late_interaction_score
-
-        s_similar, _ = _late_interaction_score("hello world", "hello world")
-        s_different, _ = _late_interaction_score("hello world", "xyz abc def")
-        self.assertGreater(s_similar, s_different)
-
-
-class TestApplyTemporalDecayFull(unittest.TestCase):
-    """Kill L195 not, L197 int, L200 compare — full coverage."""
-
-    def test_recent_vs_old(self):
-        from search_pipeline import _apply_temporal_decay
-        import datetime
-
-        now = datetime.datetime.now(datetime.timezone.utc)
-        old = (now - datetime.timedelta(days=365)).isoformat()
-        recent = now.isoformat()
-        row_recent = ("id1", "content", "src", "[]", recent, 1, 0.5, 3, 0, None)
-        row_old = ("id2", "content", "src", "[]", old, 1, 0.5, 3, 0, None)
-        result = _apply_temporal_decay([row_recent, row_old])
-        self.assertEqual(len(result), 2)
-
-
-class TestComputeFinalScoreFull(unittest.TestCase):
-    """Kill L318 float, L321 int, L327 int/float, L333 int/float — full coverage."""
-
-    def test_high_rank_high_score(self):
-        from search_pipeline import _compute_final_score, ScoreContext
-
-        score = _compute_final_score(
-            ScoreContext(
-                rank=1,
-                fitness=1.0,
-                importance=5,
-                pinned=True,
-                created="2025-06-09T00:00:00",
-                tags_json='["important"]',
-                query="important",
-                boost_pinned=True,
-                recency_weight=1.0,
-            )
-        )
-        self.assertIsInstance(score, float)
-
-    def test_low_rank_low_score(self):
-        from search_pipeline import _compute_final_score, ScoreContext
-
-        score = _compute_final_score(
-            ScoreContext(
-                rank=100,
-                fitness=0.0,
-                importance=0,
-                pinned=False,
-                created="2020-01-01T00:00:00",
-                tags_json="[]",
-                query="unrelated",
-                boost_pinned=False,
-                recency_weight=0.0,
-            )
-        )
-        self.assertIsInstance(score, float)
 
 
 class TestUpsertRowMetadataGuard(unittest.TestCase):

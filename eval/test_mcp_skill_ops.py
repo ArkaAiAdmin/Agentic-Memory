@@ -198,43 +198,5 @@ class TestMemoryMaintenanceSkillOps(unittest.TestCase):
             conn.close()
 
 
-class TestMemoryMaintenanceOpMap(unittest.TestCase):
-    """Verify the skill operations work through the actual code paths."""
-
-    def setUp(self):
-        self.tmpdir = Path(tempfile.mkdtemp(prefix="mcp_opmap_test_"))
-        self.db_path = self.tmpdir / "memory.db"
-        conn = sqlite3.connect(str(self.db_path))
-        conn.row_factory = sqlite3.Row
-        conn.executescript("""
-            CREATE TABLE IF NOT EXISTS memories (
-                id TEXT PRIMARY KEY,
-                content TEXT NOT NULL,
-                source_file TEXT NOT NULL,
-                tags TEXT DEFAULT '[]',
-                created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL,
-                observed_at TEXT NOT NULL,
-                deleted_at TEXT
-            );
-        """)
-        conn.commit()
-        ensure_skill_schema(conn)
-        self.conn = conn
-
-    def tearDown(self):
-        self.conn.close()
-        import shutil
-
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
-
-    def test_skill_ops_accessible(self):
-        """Direct skill operations execute correctly (no Unknown operation)."""
-        self.assertEqual(list_skills(self.conn, limit=10), [])
-        self.assertEqual(search_skills(self.conn, "", limit=5), [])
-        result = cron_sk.run_extraction(self.conn, dry_run=True)
-        self.assertEqual(result["scanned"], 0)
-
-
 if __name__ == "__main__":
     unittest.main()

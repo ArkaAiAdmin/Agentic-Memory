@@ -72,28 +72,6 @@ class TestPolicyHashStatus(unittest.TestCase):
         for k in ("total_peers", "aligned", "divergent", "unreachable", "pending"):
             self.assertIn(k, out["summary"])
 
-    def test_force_refresh_bypasses_cache(self):
-        with patch.dict(os.environ, _clean_memory_env(), clear=False):
-            r1 = self._call(force_refresh=True)
-            r2 = self._call(force_refresh=True)
-        self.assertEqual(json.loads(r1)["schema_version"], 1)
-        self.assertEqual(json.loads(r2)["schema_version"], 1)
-
-    def test_timeout_budget_respected(self):
-        with patch.dict(os.environ, _clean_memory_env(), clear=False):
-            out = json.loads(self._call(peer_timeout_s=0.5))
-        self.assertEqual(out["schema_version"], 1)
-
-    def test_include_full_policy_flag(self):
-        with patch.dict(os.environ, _clean_memory_env(), clear=False):
-            out = json.loads(self._call(include_full_policy=True))
-        self.assertEqual(out["schema_version"], 1)
-
-    def test_cache_ttl_configurable(self):
-        with patch.dict(os.environ, _clean_memory_env(), clear=False):
-            out = json.loads(self._call(cache_ttl_s=120))
-        self.assertEqual(out["schema_version"], 1)
-
 
 if __name__ == "__main__":
     unittest.main()

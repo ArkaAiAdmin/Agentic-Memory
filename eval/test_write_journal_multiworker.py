@@ -124,22 +124,17 @@ class TestShardedDequeue:
 
         from infra.write_journal import reset_stuck_processing
 
-        # Wait until the claimed entries exceed the stuck threshold (2s).
-        # We pass max_age_seconds=2 directly so we bypass the module-level
-        # constant (which is cached at import time from the env var).
+        # Backdate started_at directly so entries exceed the 2s stuck threshold
+        # without sleeping wall-clock time.
         conn_check = sqlite3.connect(str(jp), timeout=5)
-        row = conn_check.execute(
-            "SELECT MIN(started_at) FROM write_journal WHERE status='processing'"
-        ).fetchone()
-        conn_check.close()
-        import datetime
-        if row and row[0]:
-            started_dt = datetime.datetime.fromisoformat(row[0])
-            now_dt = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
-            already_stuck = max((now_dt - started_dt).total_seconds(), 0)
-            if already_stuck < 2.0:
-                import time as _time
-                _time.sleep(2.0 - already_stuck + 0.5)
+        try:
+            conn_check.execute(
+                "UPDATE write_journal SET started_at = datetime('now', '-10 seconds') "
+                "WHERE status = 'processing'"
+            )
+            conn_check.commit()
+        finally:
+            conn_check.close()
 
         n_reset = reset_stuck_processing(jp, max_age_seconds=2)
         assert n_reset == 3, f"Expected 3 stuck entries reset, got {n_reset}"

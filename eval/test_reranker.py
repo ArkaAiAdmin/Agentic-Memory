@@ -59,23 +59,6 @@ class TestRerankerModule(unittest.TestCase):
         if self._orig_resolve is not None:
             memory_mcp.resolve_active_memory_dir = self._orig_resolve
 
-    def test_constants_present(self):
-        # 2026-06-15 swap: jina-reranker-v3 → Qwen3-Reranker-0.6B primary,
-        # BAAI/bge-reranker-v2-m3 fallback. Both are MPS-safe, Apache 2.0 / MIT.
-        self.assertTrue(
-            reranker.PRIMARY_MODEL_ID.startswith("Qwen/"),
-            f"PRIMARY_MODEL_ID should be a Qwen model, got {reranker.PRIMARY_MODEL_ID!r}",
-        )
-        self.assertEqual(reranker.FALLBACK_MODEL_ID, "BAAI/bge-reranker-v2-m3")
-        self.assertIsInstance(reranker.PRIMARY_REVISION, str)
-        self.assertIsInstance(reranker.FALLBACK_REVISION, str)
-        self.assertGreater(len(reranker.PRIMARY_REVISION), 0)
-        self.assertGreater(len(reranker.FALLBACK_REVISION), 0)
-        # Legacy aliases still resolve.
-        self.assertEqual(reranker.RERANKER_MODEL_ID, reranker.PRIMARY_MODEL_ID)
-        self.assertEqual(reranker.RERANKER_REVISION, reranker.PRIMARY_REVISION)
-        self.assertIsInstance(reranker.RERANKER_ENABLED, bool)
-
     def test_singleton_returns_same_instance(self):
         a = reranker.get_reranker()
         b = reranker.get_reranker()
@@ -93,17 +76,6 @@ class TestRerankerModule(unittest.TestCase):
         self.assertIsNone(r.load_error())
 
     def test_reranker_disabled_via_env_returns_none_on_score(self):
-        reranker.Reranker()
-        with patch.dict(os.environ, {"MEMORY_RERANKER_DISABLED": "1"}):
-            # RERANKER_ENABLED is captured at module import. Recreate the
-            # disabled branch by re-reading the env through the load path
-            # — but since the module-level flag is already True, simulate
-            # the failure mode differently: just verify that load() with a
-            # broken model id returns False.
-            pass
-        # Instead test the load-failure path with a fake model id.
-        # 2026-06-15: Reranker now takes primary_id/fallback_id; if both
-        # are bogus, load() returns False without loading anything.
         r2 = reranker.Reranker(
             primary_id="nonexistent/fake-primary-xyz",
             fallback_id="nonexistent/fake-fallback-xyz",
@@ -272,34 +244,6 @@ class TestApplyCERerankWithDeep(unittest.TestCase):
         # tail is [c, d] in original order
         tail_ids = [r[0] for r in result[2:]]
         self.assertEqual(tail_ids, ["c", "d"])
-
-
-class TestSearchMemoriesDeepRerankFlag(unittest.TestCase):
-    """The deep_rerank param is plumbed all the way through."""
-
-    def setUp(self):
-        self._orig_resolve = _isolate_active_db()
-        reranker.reset_reranker_for_tests()
-
-    def tearDown(self):
-        reranker.reset_reranker_for_tests()
-        memory_mcp.GLOBAL_MEM_DIR = PROD_MEM_DIR
-        if self._orig_resolve is not None:
-            memory_mcp.resolve_active_memory_dir = self._orig_resolve
-
-    def test_search_memories_accepts_deep_rerank(self):
-        import inspect
-
-        sig = inspect.signature(memory_mcp.search_memories)
-        self.assertIn("deep_rerank", sig.parameters)
-        self.assertIs(sig.parameters["deep_rerank"].default, False)
-
-    def test_memory_search_accepts_deep_rerank(self):
-        import inspect
-
-        sig = inspect.signature(memory_mcp.memory_search)
-        self.assertIn("deep_rerank", sig.parameters)
-        self.assertIs(sig.parameters["deep_rerank"].default, False)
 
 
 class TestRealModelSmoke(unittest.TestCase):

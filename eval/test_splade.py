@@ -15,64 +15,6 @@ import sqlite3
 
 
 # ---------------------------------------------------------------------------
-# Migration
-# ---------------------------------------------------------------------------
-
-
-class TestSpladeMigration:
-    def test_splade_tokens_table_exists(self, tmp_path):
-        db = tmp_path / "test.db"
-        conn = sqlite3.connect(str(db))
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS splade_tokens (
-                id          INTEGER PRIMARY KEY,
-                memory_id   TEXT NOT NULL,
-                vocab_id    INTEGER NOT NULL,
-                weight      REAL NOT NULL,
-                created_at  REAL NOT NULL DEFAULT (unixepoch())
-            )
-            """
-        )
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_st_memory ON splade_tokens(memory_id)")
-        row = conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='splade_tokens'").fetchone()
-        assert row is not None
-        conn.close()
-
-
-# ---------------------------------------------------------------------------
-# Encoder
-# ---------------------------------------------------------------------------
-
-
-class TestSpladeEncoder:
-    def test_encode_sparse_returns_list(self):
-        from infra.splade_encoder import encode_sparse
-        result = encode_sparse("test query about python")
-        if result is not None:
-            assert isinstance(result, list)
-            assert len(result) > 0
-            vid, weight = result[0]
-            assert isinstance(vid, int)
-            assert isinstance(weight, float)
-            assert weight > 0
-
-    def test_encode_sparse_sorted_by_weight(self):
-        from infra.splade_encoder import encode_sparse
-        result = encode_sparse("machine learning deep neural network")
-        if result is not None:
-            weights = [w for _, w in result]
-            assert weights == sorted(weights, reverse=True)
-
-    def test_encode_sparse_empty_query(self):
-        from infra.splade_encoder import encode_sparse
-        result = encode_sparse("")
-        # Empty query may return None or empty list
-        if result is not None:
-            assert isinstance(result, list)
-
-
-# ---------------------------------------------------------------------------
 # Index
 # ---------------------------------------------------------------------------
 

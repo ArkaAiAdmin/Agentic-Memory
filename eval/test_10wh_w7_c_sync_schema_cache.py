@@ -390,12 +390,9 @@ class TestSyncSchemaProbeCache(unittest.TestCase):
 
     def test_wal_mode_uncheckpointed_ddl_invalidates_and_dml_hits_cache(self) -> None:
         db = self.tmp_dir / "wal_ddl.db"
+        _init_db(db, with_tenant_id=True, extra_tables=("sessions",))
         wconn = sqlite3.connect(str(db), timeout=10)
         wconn.execute("PRAGMA journal_mode=WAL")
-        wconn.execute(
-            "CREATE TABLE memories (id TEXT PRIMARY KEY, content TEXT, tenant_id TEXT NOT NULL)"
-        )
-        wconn.execute("CREATE TABLE sessions (id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL)")
         wconn.commit()
 
         orig_probe = sync_server._probe_query_tenant_tables
@@ -704,10 +701,8 @@ class TestSyncSchemaProbeCache(unittest.TestCase):
 
     def test_http_query_multi_tenant_isolation_and_fail_closed_across_cache_hits(self) -> None:
         db = self.tmp_dir / "server.db"
+        _init_db(db, with_tenant_id=True)
         conn = sqlite3.connect(str(db))
-        conn.execute(
-            "CREATE TABLE memories (id TEXT PRIMARY KEY, content TEXT, tenant_id TEXT NOT NULL)"
-        )
         conn.execute(
             "CREATE TABLE sessions (id TEXT PRIMARY KEY, label TEXT)"  # intentionally missing tenant_id
         )

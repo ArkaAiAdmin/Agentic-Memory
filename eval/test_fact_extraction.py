@@ -67,11 +67,6 @@ class TestFactIndexing:
     def teardown_method(self):
         self.conn.close()
 
-    def test_index_facts(self):
-        content = "Alice is a engineer. Bob created the API. Charlie manages the team."
-        result = fe.index_facts_for_memory(self.conn, "test/m1", content)
-        assert result["facts"] >= 0  # may be 0 if patterns don't match
-
     def test_index_facts_disabled(self):
         old = os.environ.get("MEMORY_KNOWLEDGE_GRAPH")
         os.environ["MEMORY_KNOWLEDGE_GRAPH"] = "0"
@@ -126,10 +121,6 @@ class TestFactSearch:
 
     def teardown_method(self):
         self.conn.close()
-
-    def test_search(self):
-        results = fe.facts_search(self.conn, "Alice")
-        assert len(results) >= 0  # depends on patterns
 
     def test_search_empty(self):
         results = fe.facts_search(self.conn, "zzzznonexistent")

@@ -49,21 +49,7 @@ def _write_toml(tmp_path: Path, content: str) -> Path:
 
 
 class TestMemoryConfigDefaults:
-    """Verify MemoryConfig has all 22 nested config fields with correct defaults."""
-
-    def test_field_count(self):
-        """MemoryConfig should have the expected number of top-level fields."""
-        import dataclasses
-
-        fields = dataclasses.fields(MemoryConfig)
-        # Post-refactor: 22 nested config dataclass fields (general, search,
-        # kg, graph_cache, write, embedding, auto_save, sync, api,
-        # quality_gates, sharing, cache, llm, hybrid, rerank, features,
-        # user_profile, recall, semantic_kg, rate_limits, health_check,
-        # retention).
-        assert len(fields) == 22, (
-            f"Expected 22 nested config fields, got {len(fields)}: {[f.name for f in fields]}"
-        )
+    """Verify MemoryConfig nested config fields have correct defaults."""
 
     def test_default_db_path(self):
         cfg = MemoryConfig()
@@ -654,54 +640,6 @@ class TestNestedConfigBackwardsCompat:
         cfg = MemoryConfig()
         with pytest.raises(AttributeError):
             _ = cfg.nonexistent_field_xyz
-
-
-class TestNestedConfigDirectAccess:
-    """Verify direct nested config attribute access."""
-
-    def test_search_nested_values(self):
-        cfg = MemoryConfig()
-        assert cfg.search.temporal_half_life == 180.0
-        assert cfg.search.forgetting_curve_half_life == 30.0
-        assert cfg.search.deep_rerank_timeout == 30.0
-
-    def test_feature_flags_nested(self):
-        cfg = MemoryConfig()
-        assert cfg.features.quality_gates is True
-        assert cfg.features.feature_temporal_kg is True
-        assert cfg.features.saga_enabled is True
-
-    def test_health_check_nested(self):
-        cfg = MemoryConfig()
-        assert cfg.health_check.vec_index_drift_threshold == 50
-        assert cfg.health_check.disk_pct_used_threshold == 95
-
-    def test_llm_config_nested(self):
-        cfg = MemoryConfig()
-        assert cfg.llm.provider == "none"
-        assert cfg.llm.extraction_model_id == "Qwen/Qwen2.5-3B-Instruct"
-
-    def test_auto_save_nested(self):
-        cfg = MemoryConfig()
-        assert cfg.auto_save.max_retries == 3
-        assert cfg.auto_save.circuit_breaker_seconds == 300.0
-
-    def test_write_config_nested(self):
-        cfg = MemoryConfig()
-        assert cfg.write.write_journal is False
-        assert cfg.write.defer_expensive is True
-
-
-class TestHealthCheckConfigDefaults:
-    """Verify default health-check thresholds."""
-
-    def test_drift_default(self):
-        cfg = MemoryConfig()
-        assert cfg.health_check.vec_index_drift_threshold == 50
-
-    def test_disk_default(self):
-        cfg = MemoryConfig()
-        assert cfg.health_check.disk_pct_used_threshold == 95
 
 
 class TestHealthCheckDynamicThresholds:

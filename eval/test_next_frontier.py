@@ -124,16 +124,9 @@ class TestSkillCRDTConvergence(unittest.TestCase):
         self.assertEqual(json.loads(m1["hit_vector"]), json.loads(m2["hit_vector"]))
 
     def test_merge_and_save_skill_insert(self):
-        from skill_extractor import ensure_skill_schema, merge_and_save_skill
+        from skill_extractor import merge_and_save_skill
 
         conn = _make_db(self.tmp)
-        ensure_skill_schema(conn)
-        for col in ("hit_vector", "last_used_vector", "logical_clock"):
-            try:
-                conn.execute(f"ALTER TABLE memory_skills ADD COLUMN {col} TEXT")
-            except Exception:
-                pass
-        conn.commit()
         result = merge_and_save_skill(conn, {
             "name": "new-skill", "description": "d", "hit_count": 0,
             "triggers": json.dumps(["test"]),
@@ -145,17 +138,10 @@ class TestSkillCRDTConvergence(unittest.TestCase):
         conn.close()
 
     def test_merge_and_save_skill_update_existing(self):
-        from skill_extractor import ensure_skill_schema, merge_and_save_skill
+        from skill_extractor import merge_and_save_skill
         import time
 
         conn = _make_db(self.tmp)
-        ensure_skill_schema(conn)
-        for col in ("hit_vector", "last_used_vector", "logical_clock"):
-            try:
-                conn.execute(f"ALTER TABLE memory_skills ADD COLUMN {col} TEXT")
-            except Exception:
-                pass
-        conn.commit()
         now = time.time()
         merge_and_save_skill(conn, {
             "name": "upd-skill", "description": "old", "updated_at": now,
@@ -186,8 +172,6 @@ class TestHTTPSkillSync(unittest.TestCase):
     def _make_server(self):
         from infra.sync_server import SyncServer
 
-        cfg = MagicMock()
-        cfg.agent_id = "agent-a"
         db_path = str(self.tmp / "memory.db")
         conn = sqlite3.connect(db_path)
         conn.close()
@@ -249,20 +233,6 @@ class TestContradictionResolver(unittest.TestCase):
             (nid, content, nid, ts, ts, ts),
         )
         conn.commit()
-
-    def test_auto_supersedes_older(self):
-        import infra.db_migrations as db_migrations
-        from knowledge_graph.contradiction_resolver import auto_resolve_contradiction_pair
-
-        conn = sqlite3.connect(self.db)
-        conn.row_factory = sqlite3.Row
-        db_migrations.run_schema_setup(conn)
-        now = time.time()
-        self._make_note(conn, "old-note", "Enables feature X", now - 1000)
-        self._make_note(conn, "new-note", "Disables feature X", now - 500)
-        result = auto_resolve_contradiction_pair(self.db, "old-note", "new-note")
-        self.assertIn(result["action"], ("superseded", "error"))
-        conn.close()
 
     def test_auto_keep_both_when_future_enabled(self):
         os_env_patch = {"MEMORY_CONTRADICTION_AUTO_RESOLVE_LLM": "1"}

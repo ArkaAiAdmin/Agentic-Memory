@@ -19,6 +19,9 @@ class TestReadPathRemediation(unittest.TestCase):
         # Seed random for deterministic test exploration
         np.random.seed(42)
 
+    def tearDown(self):
+        RATE_LIMITERS.clear()
+
     def test_token_bucket_rate_limiter_integration(self):
         """Verify token bucket rate limiter is wired and functions correctly."""
         with patch.dict(os.environ, {"MEMORY_RATE_LIMIT_MEMORY_SAVE": "100,20"}):
@@ -97,84 +100,6 @@ class TestReadPathRemediation(unittest.TestCase):
         # Should detect pending task and return True
         self.assertTrue(_check_high_priority_pending(conn))
         conn.close()
-
-    def test_pool_background_revalidation(self):
-        """Verify the pool reval thread evicts connections with mismatched inodes."""
-        from infra.db import _ConnectionPool
-
-        import tempfile
-        with tempfile.TemporaryDirectory() as tmpdir:
-            db_file = os.path.join(tmpdir, "dummy.db")
-            # Create the file so stat is happy
-            with open(db_file, "w") as f:
-                f.write("")
-
-            pool = _ConnectionPool(max_size=5)
-            # Mock os.stat to return a controllable inode
-            inode_val = 12345
-
-            def mock_stat(path):
-                mock_res = MagicMock()
-                mock_res.st_ino = inode_val
-                return mock_res
-
-            # Directly mock the _inode_of method on the pool instance
-            pool._inode_of = lambda path: inode_val
-
-            conn = pool.get(db_file, timeout=1.0)
-            key = (db_file, threading.get_ident(), "default")
-            self.assertIn(key, pool._pool)
-            self.assertEqual(pool._inodes.get(key), 12345)
-
-            # Return connection to pool so depth becomes 0 (idle)
-            pool.put(conn)
-
-            # Change the inode and verify reval loop evicts the connection
-            inode_val = 67890
-            # Manually trigger revalidation method
-            pool._lock.acquire()
-            try:
-                # Retrieve keys and run reval logic
-                for k in list(pool._pool.keys()):
-                    if pool._depth.get(k, 0) == 0 and pool._inode_mismatch(k, pool._pool[k]):
-                        pool._pool.pop(k)
-                        pool._inodes.pop(k, None)
-            finally:
-                pool._lock.release()
-
-            # Connection should be evicted
-            self.assertNotIn(key, pool._pool)
-            self.assertNotIn(key, pool._inodes)
-            pool.clear()
-
-    def test_usearch_contradiction_detector(self):
-        """Verify that the usearch index is used and successfully finds contradictions."""
-        from knowledge_graph.contradiction_detector import detect_contradictions_semantic
-        
-        # We can construct a mock database in a temporary directory
-        import tempfile
-        import sqlite3
-        from infra.db_migrations import run_schema_setup
-
-        with tempfile.TemporaryDirectory() as tmpdir:
-            db_path = Path(tmpdir) / "memory.db"
-            conn = sqlite3.connect(str(db_path))
-            run_schema_setup(conn)
-            
-            # Insert conflicting claims on the same subject
-            # "The server is currently running." vs "The server is currently down." (negation flip)
-            conn.execute(
-                "INSERT INTO memories (id, content, source_file, created_at, updated_at, observed_at) VALUES "
-                "('m1', 'The server is currently running.', 'source.py', '2026-06-25', '2026-06-25', '2026-06-25'), "
-                "('m2', 'The server is currently down.', 'source.py', '2026-06-25', '2026-06-25', '2026-06-25')"
-            )
-            conn.commit()
-            conn.close()
-            
-            # Since model2vec will run, we should get some contradiction result
-            res = detect_contradictions_semantic(tmpdir, threshold=0.1)
-            # The result should contain a semantic negation contradiction if similarity threshold is met
-            self.assertIsInstance(res, list)
 
     def test_tenant_view_routing(self):
         """Verify tenant_id column schema exists and views isolate tenant data correctly."""

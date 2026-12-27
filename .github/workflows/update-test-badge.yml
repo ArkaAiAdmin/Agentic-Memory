@@ -18,6 +18,7 @@ env:
 jobs:
   update-badge:
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     permissions:
       contents: write
     steps:
@@ -38,21 +39,21 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install -e ".[dev,auth]"
 
-      - name: Run eval/ and tests/ and record real passed count
+      - name: Run eval/ and tests/ via sharded runner and record real passed count
         id: count
         run: |
-          python -m pytest eval/ tests/ -q -m "not slow" --tb=no -p no:cacheprovider --timeout=60 --junitxml=/tmp/pytest-badge.xml
+          python eval/run_full_suite.py --fast
           passed="$(python -c '
-          import sys, xml.etree.ElementTree as ET
-          root = ET.parse("/tmp/pytest-badge.xml").getroot()
-          suites = [root] if root.tag == "testsuite" else list(root.findall("testsuite"))
-          total = sum(int(s.attrib.get("tests", 0)) for s in suites)
-          failures = sum(int(s.attrib.get("failures", 0)) for s in suites)
-          errors = sum(int(s.attrib.get("errors", 0)) for s in suites)
-          skipped = sum(int(s.attrib.get("skipped", 0)) for s in suites)
-          passed = total - failures - errors - skipped
-          if failures or errors or passed <= 0:
-              sys.stderr.write(f"Refusing to publish badge: total={total} passed={passed} failures={failures} errors={errors} skipped={skipped}\n")
+          import re, sys
+          from pathlib import Path
+          text = Path("eval/results/full_suite_results.txt").read_text(encoding="utf-8")
+          m = re.search(r"Total:\s*(\d+)\s*passed,\s*(\d+)\s*failed,\s*(\d+)\s*skipped,\s*(\d+)\s*xfailed", text)
+          if not m:
+              sys.stderr.write("Refusing to publish badge: could not parse summary line\n")
+              sys.exit(1)
+          passed, failed, skipped, xfailed = (int(g) for g in m.groups())
+          if failed > 0 or passed <= 0:
+              sys.stderr.write(f"Refusing to publish badge: passed={passed} failed={failed} skipped={skipped} xfailed={xfailed}\n")
               sys.exit(1)
           print(passed)
           ')"

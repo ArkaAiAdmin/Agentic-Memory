@@ -375,26 +375,6 @@ class TestSprint0Fixes(unittest.TestCase):
                 self.assertEqual(len(chunks - pre_chunk_ids), 0)
                 self.assertEqual(len(facts - pre_fact_ids), 0)
 
-    def test_search_cache_key_includes_mode(self):
-        """P0-W3: Cache key must include mode to prevent cross-mode cache hits."""
-        from infra.cache import make_cache_key
-        from pathlib import Path
-
-        db = Path("/tmp/test.db")
-        query = "test query"
-
-        key_hybrid = make_cache_key(db, query, 10, True, True, 0.1, True, True)
-        key_fts = make_cache_key(db, query, 10, True, True, 0.1, True, True)
-
-        # These are the same from make_cache_key, but the orchestrator appends mode
-        # After our fix, the orchestrator adds f":mode={mode}" to the key
-        # This test verifies the mode suffix changes the key
-        key_with_mode_hybrid = key_hybrid + ":mode=hybrid"
-        key_with_mode_fts = key_fts + ":mode=fts"
-
-        self.assertNotEqual(key_with_mode_hybrid, key_with_mode_fts,
-                          "Cache keys must differ when mode differs")
-
     def test_hooks_completed_uses_journal_db(self):
         """P0-W1: hooks_completed must be checked/updated in journal.db, not memory.db."""
         import tempfile

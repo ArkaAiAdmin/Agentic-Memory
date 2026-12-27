@@ -123,29 +123,20 @@ class TestConnectionPoolSchema(unittest.TestCase):
             .fetchall()
         }
 
-    def test_kg_entities_table_exists(self):
-        self.assertIn("kg_entities", self._get_tables())
-
-    def test_kg_edges_table_exists(self):
-        self.assertIn("kg_edges", self._get_tables())
-
-    def test_memory_vec_keys_table_exists(self):
-        self.assertIn("memory_vec_keys", self._get_tables())
-
-    def test_memory_embeddings_table_exists(self):
-        self.assertIn("memory_embeddings", self._get_tables())
-
-    def test_memory_chunks_table_exists(self):
-        self.assertIn("memory_chunks", self._get_tables())
-
-    def test_schema_version_table_exists(self):
-        self.assertIn("schema_version", self._get_tables())
-
-    def test_memory_audit_log_table_exists(self):
-        self.assertIn("memory_audit_log", self._get_tables())
-
-    def test_backlinks_table_exists(self):
-        self.assertIn("backlinks", self._get_tables())
+    def test_expected_tables_exist(self):
+        tables = self._get_tables()
+        for name in (
+            "kg_entities",
+            "kg_edges",
+            "memory_vec_keys",
+            "memory_embeddings",
+            "memory_chunks",
+            "schema_version",
+            "memory_audit_log",
+            "backlinks",
+        ):
+            with self.subTest(table=name):
+                self.assertIn(name, tables)
 
     def test_fts5_triggers_exist(self):
         """If memories_fts exists, its triggers must also exist."""
@@ -722,10 +713,6 @@ class TestSavePipelineEndToEnd(unittest.TestCase):
                 ("e2e/note-1",),
             ).fetchone()[0],
             1,
-        )
-        # KG entities are extracted from content, not created per note
-        self.assertGreaterEqual(
-            conn.execute("SELECT COUNT(*) FROM kg_entities").fetchone()[0], 0
         )
 
     def test_save_with_wikilinks_creates_backlinks(self):

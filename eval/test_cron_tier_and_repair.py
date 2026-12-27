@@ -21,36 +21,12 @@ if str(REPO_ROOT) not in sys.path:
 import consolidation as co
 import tier_migration as tm
 from cron import cron_consolidate, cron_repair_unindexed, cron_tier_migration
+from eval._fixtures import bootstrap_temp_db_clean
 
 
 def _create_tier_db(db_path: Path) -> sqlite3.Connection:
-    conn = sqlite3.connect(str(db_path))
-    conn.execute(
-        """
-        CREATE TABLE memories (
-            id TEXT PRIMARY KEY,
-            content TEXT NOT NULL,
-            category TEXT NOT NULL DEFAULT 'lessons',
-            tags TEXT DEFAULT '[]',
-            created_at TEXT NOT NULL,
-            updated_at TEXT NOT NULL,
-            pinned INTEGER DEFAULT 0,
-            importance INTEGER DEFAULT 1,
-            access_count INTEGER DEFAULT 0,
-            success_score REAL DEFAULT 0.0,
-            tier TEXT,
-            importance_score REAL DEFAULT 0.0,
-            deleted_at TEXT,
-            deleted_by TEXT,
-            superseded_by TEXT,
-            consolidation_state TEXT DEFAULT 'working',
-            tenant_id TEXT DEFAULT 'default',
-            metadata TEXT DEFAULT '{}'
-        )
-        """
-    )
-    conn.commit()
-    return conn
+    bootstrap_temp_db_clean(db_path)
+    return sqlite3.connect(str(db_path))
 
 
 def _create_repair_db(include_tenant_id: bool = True) -> sqlite3.Connection:
@@ -368,10 +344,6 @@ def test_transition_consolidation_state_missing_column_is_safe():
 def test_cron_consolidate_dry_run_is_read_only_and_reports_state(tmp_path: Path, monkeypatch):
     db_path = tmp_path / "cron_cons.db"
     conn = _create_tier_db(db_path)
-    conn.execute("CREATE TABLE memory_chunks (id INTEGER PRIMARY KEY, parent_id TEXT, content TEXT)")
-    conn.execute("CREATE TABLE memory_chunk_embeddings (chunk_id INTEGER PRIMARY KEY, parent_id TEXT)")
-    conn.execute("CREATE TABLE memory_embeddings (memory_id TEXT PRIMARY KEY)")
-    conn.execute("CREATE TABLE memory_vec_keys (key INTEGER PRIMARY KEY, memory_id TEXT)")
 
     now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
     body = "---\ncreated: 2026-08-01\n---\n\n# Note\n\nDuplicate body content for test."
@@ -716,15 +688,6 @@ def test_cron_consolidate_cleans_chunk_vec_keys_and_matches_dry_run(tmp_path: Pa
 
     db_path = tmp_path / "cons_hygiene.db"
     conn = _create_tier_db(db_path)
-    conn.executescript(
-        """
-        CREATE TABLE memory_chunks (id INTEGER PRIMARY KEY, parent_id TEXT, content TEXT);
-        CREATE TABLE memory_chunk_embeddings (chunk_id INTEGER PRIMARY KEY, parent_id TEXT);
-        CREATE TABLE memory_chunk_vec_keys (key INTEGER PRIMARY KEY, chunk_id INTEGER, parent_id TEXT);
-        CREATE TABLE memory_embeddings (memory_id TEXT PRIMARY KEY);
-        CREATE TABLE memory_vec_keys (key INTEGER PRIMARY KEY, memory_id TEXT);
-        """
-    )
     old_iso = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=45)).isoformat()
     now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
     conn.execute(
@@ -733,9 +696,18 @@ def test_cron_consolidate_cleans_chunk_vec_keys_and_matches_dry_run(tmp_path: Pa
         "('sessions/dup_lose', 'same body', 'sessions', ?, ?, 1, 'working')",
         (old_iso, old_iso, now_iso, now_iso),
     )
-    conn.execute("INSERT INTO memory_chunks VALUES (1, 'sessions/dup_lose', 'same body')")
-    conn.execute("INSERT INTO memory_chunk_embeddings VALUES (1, 'sessions/dup_lose')")
-    conn.execute("INSERT INTO memory_chunk_vec_keys VALUES (10, 1, 'sessions/dup_lose')")
+    conn.execute(
+        "INSERT INTO memory_chunks (id, parent_id, chunk_idx, start_offset, end_offset, content) "
+        "VALUES (1, 'sessions/dup_lose', 0, 0, 9, 'same body')"
+    )
+    conn.execute(
+        "INSERT INTO memory_chunk_embeddings (chunk_id, parent_id, content_hash, embedding, model_revision, dim, updated_at) "
+        "VALUES (1, 'sessions/dup_lose', 'h', X'00', 'r1', 1, 1.0)"
+    )
+    conn.execute(
+        "INSERT INTO memory_chunk_vec_keys (key, chunk_id, parent_id) "
+        "VALUES (10, 1, 'sessions/dup_lose')"
+    )
     conn.commit()
     conn.close()
 
@@ -778,7 +750,6 @@ def test_sync_db_tiers_handles_non_dict_metadata_json(tmp_path: Path):
 def test_compact_episodic_traces_passes_large_max_batch(tmp_path: Path, monkeypatch):
     db_path = tmp_path / "compact_batch.db"
     conn = _create_tier_db(db_path)
-    conn.execute("ALTER TABLE memories ADD COLUMN source_file TEXT")
     old_iso = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=2)).isoformat()
     rows = [
         (f"e/{i}", f"[Session big] Step {i} Observation: trace {i}", old_iso, old_iso, "sessions", "[]", "working", f"sessions/step_session_big_{i}.md")

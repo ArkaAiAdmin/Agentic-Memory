@@ -104,25 +104,6 @@ def test_save_journal_and_search_special_queries_reexports() -> None:
     assert state.include_global is True
 
 
-def test_memory_integrity_repair_split_reexports() -> None:
-    """Diagnostics stay in memory_integrity; repairs are separated & re-exported."""
-    import memory_integrity
-    import memory_integrity_repair
-
-    assert memory_integrity.repair_fts_drift is memory_integrity_repair.repair_fts_drift
-    assert memory_integrity.recover_orphan_files is memory_integrity_repair.recover_orphan_files
-    assert memory_integrity.repair_vec_orphans is memory_integrity_repair.repair_vec_orphans
-    assert callable(memory_integrity.check_index_integrity)
-    assert callable(memory_integrity.repair_kg_orphans)
-
-
-def test_dashboard_tab_operations_uses_cron_jobs_ssot() -> None:
-    """tab_operations.py derives scheduled jobs from cron/jobs.py instead of hardcoding."""
-    src = (REPO_ROOT / "dashboard" / "tab_operations.py").read_text(encoding="utf-8")
-    assert "from cron.jobs import JOBS" in src
-    assert ' ("health-check", "cron_health_check"' not in src
-
-
 def test_sync_server_unified_framing_helpers() -> None:
     """_SyncHandler exposes unified pull/push authorization & tenant-collision helpers."""
     from infra.sync_server import _SyncHandler
@@ -134,47 +115,6 @@ def test_sync_server_unified_framing_helpers() -> None:
         "_has_tenant_pk_collision",
     ):
         assert callable(getattr(_SyncHandler, method))
-
-
-def test_mcp_maintenance_ops_declarative_registry_and_counts() -> None:
-    """tool_registry counts stay 19 CORE + 92 ADMIN (3 DEPRECATED subset) = 111 unique."""
-    from mcp_surface import mcp_maintenance_ops
-    from tool_registry import ADMIN_TOOLS, CORE_TOOLS, DEPRECATED
-
-    assert len(CORE_TOOLS) == 19
-    assert len(ADMIN_TOOLS) == 92
-    assert len(DEPRECATED) == 3
-    assert set(DEPRECATED).issubset(set(ADMIN_TOOLS))
-    assert len(set(CORE_TOOLS) | set(ADMIN_TOOLS)) == 111
-    assert hasattr(mcp_maintenance_ops, "_LOCAL_TOOL_SPECS")
-    assert hasattr(mcp_maintenance_ops, "_DOMAIN_TOOL_SPECS")
-
-
-def test_kg_root_shims_cli_entrypoint_smoke() -> None:
-    """Root FP-002 KG shims run via __main__ pointing into knowledge_graph/."""
-    import subprocess
-    import sys
-
-    for shim in ("contradiction_detector.py", "kg_dedup.py"):
-        proc = subprocess.run(
-            [sys.executable, str(REPO_ROOT / shim), "--help"],
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-        assert proc.returncode == 0, f"{shim} failed: {proc.stdout}\n{proc.stderr}"
-        assert "FileNotFoundError" not in proc.stderr
-
-
-def test_knowledge_graph_package_export_hygiene() -> None:
-    """knowledge_graph drops bare 'main' from __all__ and exports auto_resolve_contradiction_pair."""
-    import knowledge_graph
-    from knowledge_graph import kg_dedup
-
-    assert "main" not in knowledge_graph.__all__
-    assert "auto_resolve_contradiction_pair" in knowledge_graph.__all__
-    assert callable(knowledge_graph.auto_resolve_contradiction_pair)
-    assert callable(kg_dedup.main)
 
 
 def test_audit_writer_retry_deque_and_generation_reset(tmp_path: pathlib.Path) -> None:

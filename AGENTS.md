@@ -1,6 +1,6 @@
 # AGENTS.md — agentic-memory (Maintainer Edition)
 
-You maintain **agentic-memory**. Run commands from repo root. Users (not maintainers): read `AGENT_CONTRACT.md` (5 rules) + [AGENT_QUICKSTART.md](file:///Users/arka/.config/agentic-memory/docs/AGENT_QUICKSTART.md) and stop. Live counts: `docs/_meta.json` (`verify_doc_meta.py`). Architecture: `docs/architecture.md`. MCP surface: `docs/MCP_SURFACE.md`.
+You maintain **agentic-memory**. Run commands from repo root. Users (not maintainers): read `AGENT_CONTRACT.md` (5 rules) + [AGENT_QUICKSTART.md](docs/AGENT_QUICKSTART.md) and stop. Live counts: `docs/_meta.json` (`verify_doc_meta.py`). Architecture: `docs/architecture.md`. MCP surface: `docs/MCP_SURFACE.md`.
 
 ## Session Protocol & Self-Editing
 

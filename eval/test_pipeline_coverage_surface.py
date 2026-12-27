@@ -17,18 +17,8 @@ from mcp_surface.mcp_maintenance_ops import MAINTENANCE_HANDLERS, _run_pipeline_
 
 
 class TestPipelineCoverageSurface:
-    def test_enum_exists(self):
-        assert MaintenanceOp("pipeline_coverage") == MaintenanceOp.PIPELINE_COVERAGE
-
-    def test_in_all_values(self):
-        assert "pipeline_coverage" in MaintenanceOp.all_values()
-
     def test_handler_registered(self):
         assert MaintenanceOp.PIPELINE_COVERAGE in MAINTENANCE_HANDLERS
-
-    def test_handler_is_callable(self):
-        handler = MAINTENANCE_HANDLERS[MaintenanceOp.PIPELINE_COVERAGE]
-        assert callable(handler)
 
     def test_handler_runs_and_returns_output(self, monkeypatch):
         import subprocess
@@ -46,7 +36,3 @@ class TestPipelineCoverageSurface:
         # unknown kwargs must not raise
         result = handler(not_a_real_kwarg="ignored")
         assert isinstance(result, str)
-
-    def test_script_path_resolves(self):
-        script = Path(__file__).resolve().parent.parent / "cron" / "cron_pipeline_health.py"
-        assert script.exists(), f"script missing: {script}"

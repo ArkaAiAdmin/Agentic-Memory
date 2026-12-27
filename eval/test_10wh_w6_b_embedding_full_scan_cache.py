@@ -16,6 +16,7 @@ from typing import Any
 import numpy as np
 import pytest
 
+from eval._fixtures import bootstrap_temp_db_clean
 from infra import embedding_search as es_mod
 
 
@@ -59,36 +60,10 @@ def _make_es(dim: int, rev: str = "w6-b-rev") -> Any:
 
 
 def _create_db(db_path: Path, *, wal: bool = False) -> sqlite3.Connection:
+    bootstrap_temp_db_clean(db_path)
     conn = sqlite3.connect(str(db_path))
     if wal:
         conn.execute("PRAGMA journal_mode=WAL;")
-    conn.execute(
-        """
-        CREATE TABLE memories (
-            id TEXT PRIMARY KEY,
-            content TEXT NOT NULL,
-            source_file TEXT,
-            tags TEXT,
-            tenant_id TEXT NOT NULL DEFAULT 'default',
-            deleted_at REAL,
-            updated_at REAL NOT NULL DEFAULT 1.0
-        )
-        """
-    )
-    conn.execute(
-        """
-        CREATE TABLE memory_embeddings (
-            memory_id TEXT PRIMARY KEY,
-            content_hash TEXT NOT NULL,
-            embedding BLOB NOT NULL,
-            model_revision TEXT NOT NULL,
-            dim INTEGER NOT NULL,
-            updated_at REAL NOT NULL DEFAULT 1.0,
-            tenant_id TEXT NOT NULL DEFAULT 'default'
-        )
-        """
-    )
-    conn.commit()
     return conn
 
 

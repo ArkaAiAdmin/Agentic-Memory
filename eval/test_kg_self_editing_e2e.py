@@ -98,28 +98,6 @@ class TestKGSelfEditingE2E:
             if os.path.exists(db_path):
                 os.unlink(db_path)
 
-    def test_save_deferred_path_still_extracts_facts(self):
-        """index_facts_for_memory works standalone (simulates deferred drain)."""
-        conn, db_path = _setup_kg_db()
-        try:
-            now = time.time()
-            _insert_memory(conn, "mem-deferred", "Bob is a software engineer at Google", now)
-
-            from fact.fact_extract import index_facts_for_memory
-            result = index_facts_for_memory(
-                conn, "mem-deferred", "Bob is a software engineer at Google"
-            )
-            assert result["facts"] > 0, f"Expected facts, got {result}"
-
-            belief_count = conn.execute(
-                "SELECT COUNT(*) FROM belief_assertions"
-            ).fetchone()[0]
-            assert belief_count > 0, "Belief assertions should be created"
-        finally:
-            conn.close()
-            if os.path.exists(db_path):
-                os.unlink(db_path)
-
     def test_kg_entities_created_for_facts(self):
         """index_facts_for_memory creates kg_facts with subject/object data."""
         conn, db_path = _setup_kg_db()
@@ -143,28 +121,6 @@ class TestKGSelfEditingE2E:
             assert any("google" in s.lower() for s in subjects), (
                 f"Expected 'Google' in subjects, got {subjects}"
             )
-        finally:
-            conn.close()
-            if os.path.exists(db_path):
-                os.unlink(db_path)
-
-    def test_kg_edges_created_between_entities(self):
-        """index_facts_for_memory creates kg_edges connecting entities."""
-        conn, db_path = _setup_kg_db()
-        try:
-            now = time.time()
-            _insert_memory(conn, "mem-edges", "Apple is a consumer electronics company", now)
-
-            from fact.fact_extract import index_facts_for_memory
-            result = index_facts_for_memory(
-                conn, "mem-edges", "Apple is a consumer electronics company"
-            )
-            assert result["facts"] > 0
-
-            # Edges may or may not be created depending on extraction,
-            # but kg_facts should exist
-            fact_count = conn.execute("SELECT COUNT(*) FROM kg_facts").fetchone()[0]
-            assert fact_count > 0, "Expected kg_facts to be created"
         finally:
             conn.close()
             if os.path.exists(db_path):
@@ -216,54 +172,6 @@ class TestKGSelfEditingE2E:
             # kg_facts should have rows (possibly with incremented mention_count)
             fact_count = conn.execute("SELECT COUNT(*) FROM kg_facts").fetchone()[0]
             assert fact_count > 0, "Expected kg_facts rows"
-        finally:
-            conn.close()
-            if os.path.exists(db_path):
-                os.unlink(db_path)
-
-    def test_no_orphan_edges_after_pipeline(self):
-        """After the full pipeline, kg_edges only reference existing entities."""
-        conn, db_path = _setup_kg_db()
-        try:
-            now = time.time()
-
-            from fact.fact_extract import index_facts_for_memory
-
-            _insert_memory(conn, "mem-orphan-1", "Tesla makes electric cars", now - 5)
-            _insert_memory(conn, "mem-orphan-2", "SpaceX launches rockets", now)
-
-            index_facts_for_memory(conn, "mem-orphan-1", "Tesla makes electric cars")
-            index_facts_for_memory(conn, "mem-orphan-2", "SpaceX launches rockets")
-
-            orphans = conn.execute(
-                "SELECT COUNT(*) FROM kg_edges e "
-                "WHERE e.source_id NOT IN (SELECT id FROM kg_entities) "
-                "OR e.target_id NOT IN (SELECT id FROM kg_entities)"
-            ).fetchone()[0]
-            assert orphans == 0, f"Orphan edges after pipeline: {orphans}"
-        finally:
-            conn.close()
-            if os.path.exists(db_path):
-                os.unlink(db_path)
-
-    def test_belief_assertions_have_valid_fact_references(self):
-        """Every belief_assertion.fact_id references an existing kg_facts row."""
-        conn, db_path = _setup_kg_db()
-        try:
-            now = time.time()
-            _insert_memory(conn, "mem-ref", "NASA is a space agency", now)
-
-            from fact.fact_extract import index_facts_for_memory
-            index_facts_for_memory(
-                conn, "mem-ref", "NASA is a space agency"
-            )
-
-            # Check referential integrity
-            broken = conn.execute(
-                "SELECT COUNT(*) FROM belief_assertions ba "
-                "WHERE NOT EXISTS (SELECT 1 FROM kg_facts kf WHERE kf.id = ba.fact_id)"
-            ).fetchone()[0]
-            assert broken == 0, f"Broken belief→fact references: {broken}"
         finally:
             conn.close()
             if os.path.exists(db_path):

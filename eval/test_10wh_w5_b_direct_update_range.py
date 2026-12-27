@@ -98,21 +98,6 @@ def _eqp_details(conn: sqlite3.Connection, sql: str, params: Any = ()) -> list[s
     return [str(r[3]) for r in conn.execute(f"EXPLAIN QUERY PLAN {sql}", params).fetchall()]
 
 
-def _assert_no_update_tenant_memories_in_sources() -> None:
-    repo_root = Path(__file__).resolve().parent.parent
-    for rel in (
-        "save/post_save_hooks.py",
-        "save/backlinks.py",
-        "save/crdt_helpers.py",
-    ):
-        src = (repo_root / rel).read_text(encoding="utf-8")
-        assert "UPDATE tenant_memories" not in src, f"Stale UPDATE tenant_memories in {rel}"
-
-
-def test_source_files_use_direct_update_memories():
-    _assert_no_update_tenant_memories_in_sources()
-
-
 class TestExplainQueryPlan:
     """All 4 direct UPDATEs and prefix range queries must use PK SEARCH, never SCAN."""
 

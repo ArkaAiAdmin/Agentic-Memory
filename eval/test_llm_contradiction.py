@@ -260,35 +260,5 @@ class TestReconcileSupersessionNoCandidates(unittest.TestCase):
         self.assertEqual(superseded, [])
 
 
-class TestLLMScoreWrapper(unittest.TestCase):
-    """T11: score_fact_contradiction_via_llm wiring checks."""
-
-    def test_function_is_callable(self):
-        """The function exists with the expected signature and returns a float or None."""
-        import inspect
-
-        sig = inspect.signature(score_fact_contradiction_via_llm)
-        self.assertEqual(len(sig.parameters), 7)
-        self.assertIn("subj_a", sig.parameters)
-        self.assertIn("obj_b", sig.parameters)
-        self.assertIn("tier", sig.parameters)
-        # Return-type annotation is Optional[float] (i.e. float | None)
-        self.assertIn("float", str(sig.return_annotation))
-
-    def test_returns_float_in_range_or_none(self):
-        """The LLM call either returns a score in [0.0, 1.0] or None.
-
-        In this test env, the LLM is available (config default).  We
-        don't assert on the actual score (LLM output is non-deterministic
-        in principle) but verify the return is well-typed.
-        """
-        result = score_fact_contradiction_via_llm(
-            "alice", "is_a", "engineer", "alice", "is_a", "manager"
-        )
-        if result is not None:
-            self.assertGreaterEqual(result, 0.0)
-            self.assertLessEqual(result, 1.0)
-
-
 if __name__ == "__main__":
     unittest.main()

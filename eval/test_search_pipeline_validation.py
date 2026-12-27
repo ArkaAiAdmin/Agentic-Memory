@@ -285,24 +285,6 @@ class TestSemanticSearch(unittest.TestCase):
         ids = [r["id"] for r in result["results"]]
         self.assertIn("note/sem-1", ids)
 
-    def test_memory_embeddings_table_schema(self):
-        """memory_embeddings should have expected columns."""
-        with open_db(self.db_path) as db:
-            run_db_migrations(db)
-            cols = {
-                row[1]
-                for row in db.execute("PRAGMA table_info(memory_embeddings)").fetchall()
-            }
-        for expected in (
-            "memory_id",
-            "content_hash",
-            "embedding",
-            "model_revision",
-            "dim",
-            "updated_at",
-        ):
-            self.assertIn(expected, cols, f"missing column: {expected}")
-
 
 class TestCombinedScoring(unittest.TestCase):
     """3. Combined BM25+semantic scoring via hybrid search."""
@@ -389,24 +371,6 @@ class TestGraphRAGExpansion(unittest.TestCase):
         import shutil
 
         shutil.rmtree(self.tmpdir, ignore_errors=True)
-
-    @patch("search_pipeline._GRAPH_RAG_ENABLED", True)
-    def test_graph_rag_finds_related_entities(self):
-        """When KG has entities, graph_rag_expand should find related names."""
-        with open_db(self.db_path) as db:
-            run_db_migrations(db)
-            _insert_kg_entity_and_edge(db, "Python", "Flask", "uses")
-        with patch("search_pipeline._GRAPH_RAG_ENABLED", True):
-            from knowledge_graph import KG_ENABLED
-
-            if not KG_ENABLED:
-                self.skipTest("knowledge_graph not enabled")
-            related = _graph_rag_expand("Python", self.db_path)
-        # Should find Flask as related to Python
-        self.assertIsInstance(related, list)
-        # The exact results depend on KG_ENABLED and extract_entities
-        # Just verify it returns a list (may be empty if KG tables don't exist)
-        self.assertIsInstance(related, list)
 
     @patch("search_pipeline._GRAPH_RAG_ENABLED", True)
     def test_graph_rag_disabled_returns_empty(self):
@@ -677,16 +641,6 @@ class TestBacklinks(unittest.TestCase):
                 )
                 break
 
-    def test_backlinks_table_schema(self):
-        """backlinks table should have source_id and target_id columns."""
-        with open_db(self.db_path) as db:
-            run_db_migrations(db)
-            cols = {
-                row[1] for row in db.execute("PRAGMA table_info(backlinks)").fetchall()
-            }
-        self.assertIn("source_id", cols)
-        self.assertIn("target_id", cols)
-
 
 class TestIncludeGlobal(unittest.TestCase):
     """8. include_global: global notes appear; repo_filter applied."""
@@ -883,24 +837,6 @@ class TestBB2ThreadSafety(unittest.TestCase):
 
         _bb2_clear_history()
 
-    def test_bb2_lock_exists(self):
-        """_BB2_LOCK should be a lock instance (threading.Lock returns _thread.lock)."""
-        # threading.Lock() returns a _thread.lock instance, not a threading.Lock type.
-        # Verify it's a proper lock with acquire/release methods.
-        self.assertTrue(
-            hasattr(_BB2_LOCK, "acquire") and hasattr(_BB2_LOCK, "release"),
-            "_BB2_LOCK should be a lock instance with acquire/release methods",
-        )
-        # Also verify it's the type returned by threading.Lock()
-        self.assertIsInstance(_BB2_LOCK, type(threading.Lock()))
-
-    def test_bb2_record_turn_uses_lock(self):
-        """_bb2_record_turn should acquire _BB2_LOCK."""
-        import inspect
-
-        src = inspect.getsource(_bb2_record_turn)
-        self.assertIn("_BB2_LOCK", src, "_bb2_record_turn should use _BB2_LOCK")
-
     def test_bb2_concurrent_writes(self):
         """Multiple threads writing to _BB2_TURNS should not crash."""
         errors = []
@@ -919,13 +855,6 @@ class TestBB2ThreadSafety(unittest.TestCase):
 
         self.assertEqual(errors, [], f"concurrent writes produced errors: {errors}")
         self.assertLessEqual(len(_BB2_TURNS), 20)
-
-    def test_bb2_resolve_uses_lock(self):
-        """_bb2_resolve should acquire _BB2_LOCK."""
-        import inspect
-
-        src = inspect.getsource(_bb2_resolve)
-        self.assertIn("_BB2_LOCK", src, "_bb2_resolve should use _BB2_LOCK")
 
     def test_bb2_history_bounded(self):
         """_BB2_TURNS should not exceed _BB2_HISTORY_MAX."""

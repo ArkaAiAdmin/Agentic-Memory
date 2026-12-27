@@ -523,33 +523,6 @@ class TestAllIndexersIntegration(unittest.TestCase):
 
         shutil.rmtree(self.tmp, ignore_errors=True)
 
-    def test_all_indexers_run_without_error(self):
-        from save.indexers import (
-            _index_backlinks,
-            _index_chunks,
-            _index_embedding,
-            _index_kg,
-            _index_facts,
-            _index_adaptive_retention,
-        )
-
-        content = (
-            "Alice is an engineer at OpenAI working on the GPT model. "
-            "She collaborates with Bob on [[project-alpha]] and [[design-doc]]. "
-            "See also the meeting notes for 2026-06-09. " * 50
-        )
-        _insert_memory(self.conn, "test/m2", content)
-        self.conn.commit()
-
-        _index_backlinks(self.conn, "test/m2", content)
-        _index_chunks(self.conn, "test/m2", content)
-        _index_embedding(self.conn, "test/m2", content, "general", [], "test/m2.md")
-        _index_kg(self.conn, "test/m2", content)
-        _index_facts(self.conn, "test/m2", content)
-        _index_adaptive_retention(self.conn, "test/m2")
-        self.conn.commit()
-        # No assertion — we just verify nothing raises
-
     def test_backlinks_created(self):
         from save.indexers import _index_backlinks
 

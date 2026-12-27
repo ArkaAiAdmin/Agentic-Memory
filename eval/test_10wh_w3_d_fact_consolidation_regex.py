@@ -37,26 +37,6 @@ def _make_mem_db(
 
 
 class TestFactExtractHoistedRegex:
-    def test_module_level_compiled_patterns_exist(self) -> None:
-        for name in (
-            "_SECTION_SPLIT_RE",
-            "_SUBJ_LEADING_CONJ_RE",
-            "_OBJ_TRAILING_STOP_RE",
-            "_CODE_ACTION_RE",
-            "_FUNC_DEF_RE",
-            "_COPULA_RE",
-            "_COPULA_SUBJ_CONJ_RE",
-            "_NUMERIC_ONLY_RE",
-            "_COLON_DEF_RE",
-            "_PLAIN_DASH_RE",
-            "_SVO_RE",
-            "_TRAILING_COLON_WS_RE",
-            "_DESC_TRIVIAL_RE",
-            "_DESC_NUMERIC_RE",
-        ):
-            pat = getattr(fact_extract, name)
-            assert isinstance(pat, re.Pattern), f"{name} must be compiled re.Pattern"
-
     def test_extract_facts_all_layers_and_filters(self) -> None:
         text = (
             "## Search Engine\n\n"

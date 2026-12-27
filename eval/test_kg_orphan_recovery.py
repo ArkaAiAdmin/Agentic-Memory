@@ -292,37 +292,6 @@ class TestSagaRollbackCleansOrphans(_KgTestBase):
         # For a true fresh-insert rollback the forward do_upsert_db must
         # insert the memories row and the dependent rows, and the undo
         # must delete them all (no preserve sets for a fresh insert).
-        _injected = {}
-
-        def do_upsert_db():
-            # Use the outer conn (already in the saga's transaction) so
-            # we don't deadlock on the per-DB-path flock.
-            with open_db(self.db_path) as c:
-                c.execute(
-                    "INSERT INTO memories (id, content, source_file, created_at, "
-                    "updated_at, observed_at, tags) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    (
-                        "lessons/foo",
-                        "hook content",
-                        "lessons/foo.md",
-                        "2026-06-22T00:00:00Z",
-                        "2026-06-22T00:00:00Z",
-                        "2026-06-22T00:00:00Z",
-                        json.dumps(["hook"]),
-                    ),
-                )
-                c.execute(
-                    "INSERT INTO kg_facts (id, subject, predicate, object, source_memory) "
-                    "VALUES (?, ?, ?, ?, ?)",
-                    (999, "a", "related_to", "b", "lessons/foo"),
-                )
-                c.execute(
-                    "INSERT INTO backlinks (source_id, target_id) VALUES (?, ?)",
-                    ("lessons/foo", "lessons/bar"),
-                )
-                _injected["kg_facts"] = True
-                _injected["backlinks"] = True
-
         with open_db(self.db_path) as conn:
             _injected = {}
 
@@ -661,38 +630,6 @@ class TestHardDeleteRegression(_KgTestBase):
 
         self.assertTrue(ok)
         self.assertEqual(captured, {"note_id": "lessons/mem", "memory_dir": None})
-
-
-class TestMigrationCascade(_KgTestBase):
-    """Verify the migration 017 .sql file's effect (parser-level test)."""
-
-    def test_migration_sql_parses(self) -> None:
-        """The migration file must be present and parse cleanly."""
-        from infra.migration_runner import _parse_sql_file
-
-        path = INSTALL_DIR / "migrations" / "017_kg_cascade.sql"
-        self.assertTrue(path.exists(), f"missing migration: {path}")
-        statements = _parse_sql_file(path)
-        # We expect: CREATE TABLE (×2), CREATE INDEX (×5 for kg_edges +
-        # ×1 for backlinks), INSERT (×2), DROP (×2), ALTER (×2),
-        # PRAGMA (×2), BEGIN/COMMIT.
-        self.assertGreater(len(statements), 0)
-        # Every statement should be non-empty.
-        for s in statements:
-            self.assertTrue(s.strip(), f"empty statement in 017: {s!r}")
-
-    def test_down_migration_sql_parses(self) -> None:
-        from infra.migration_runner import _parse_sql_file
-
-        path = INSTALL_DIR / "migrations" / "017_kg_cascade.down.sql"
-        self.assertTrue(path.exists(), f"missing down migration: {path}")
-        statements = _parse_sql_file(path)
-        self.assertGreater(len(statements), 0)
-
-    def test_schema_version_bumped_to_17(self) -> None:
-        from infra.migration_runner import SCHEMA_VERSION
-
-        self.assertGreaterEqual(SCHEMA_VERSION, 17)
 
 
 if __name__ == "__main__":

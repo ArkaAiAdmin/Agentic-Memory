@@ -48,21 +48,6 @@ class TestDropOn5xx:
             sink.emit(EVENT)
         assert mock_post.call_count == 4  # initial + 3 retries
 
-    def test_no_exception_propagated(self):
-        """Caller never sees an exception from emit on 5xx."""
-        sink = _sink(max_retries=2)
-        mock_resp = MagicMock(status_code=503)
-        with patch.object(sink._session, "post", return_value=mock_resp):
-            sink.emit(EVENT)
-
-    def test_drops_on_persistent_network_error(self):
-        """emit handles repeated network errors without crash."""
-        sink = _sink(max_retries=2)
-        with patch.object(
-            sink._session, "post", side_effect=OSError("connection lost")
-        ):
-            sink.emit(EVENT)
-
     def test_logs_warning_on_drop(self):
         """A warning is logged when an event is dropped after retries."""
         sink = _sink(max_retries=1)

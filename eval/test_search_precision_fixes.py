@@ -160,37 +160,24 @@ class TestSearchPrecisionFixes(unittest.TestCase):
 
     def test_inline_findings_extraction(self):
         """Session notes with 'Fixed:' patterns are extracted as lesson notes."""
+        from eval._fixtures import make_temp_memory_db
+
         tmpdir = tempfile.mkdtemp()
-        db_path = Path(tmpdir) / "memory.db"
-        
-        conn = sqlite3.connect(str(db_path))
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS memories (
-                id TEXT PRIMARY KEY,
-                content TEXT,
-                category TEXT,
-                tags TEXT DEFAULT '[]',
-                source_file TEXT DEFAULT '',
-                pinned INTEGER DEFAULT 0,
-                is_global INTEGER DEFAULT 0,
-                metadata TEXT DEFAULT '{}',
-                created_at TEXT DEFAULT (datetime('now')),
-                updated_at TEXT DEFAULT (datetime('now')),
-                accessed_at TEXT DEFAULT (datetime('now')),
-                importance INTEGER DEFAULT 2,
-                deleted_at TEXT
-            )
-        """)
-        
         now_iso = "2026-07-13T12:00:00Z"
-        conn.execute(
-            "INSERT INTO memories (id, content, category, importance, created_at, updated_at) "
-            "VALUES ('sessions/end-test', 'We investigated the issue. Fixed: resolved the double sigmoid bug by patching query_parser.', 'sessions', 2, ?, ?)",
-            (now_iso, now_iso)
+        make_temp_memory_db(
+            tmpdir,
+            [
+                {
+                    "id": "sessions/end-test",
+                    "content": "We investigated the issue. Fixed: resolved the double sigmoid bug by patching query_parser.",
+                    "category": "sessions",
+                    "importance": 2,
+                    "created_at": now_iso,
+                    "updated_at": now_iso,
+                }
+            ],
+            wal=True,
         )
-        conn.commit()
-        conn.close()
         
         with mock.patch("infra.infrastructure.resolve_active_memory_dir", return_value=Path(tmpdir)):
             extracted_saves = []
@@ -215,42 +202,32 @@ class TestSearchPrecisionFixes(unittest.TestCase):
 
     def test_extraction_skips_duplicate_findings(self):
         """Already-extracted findings are not duplicated."""
+        from eval._fixtures import make_temp_memory_db
+
         tmpdir = tempfile.mkdtemp()
-        db_path = Path(tmpdir) / "memory.db"
-        
-        conn = sqlite3.connect(str(db_path))
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS memories (
-                id TEXT PRIMARY KEY,
-                content TEXT,
-                category TEXT,
-                tags TEXT DEFAULT '[]',
-                source_file TEXT DEFAULT '',
-                pinned INTEGER DEFAULT 0,
-                is_global INTEGER DEFAULT 0,
-                metadata TEXT DEFAULT '{}',
-                created_at TEXT DEFAULT (datetime('now')),
-                updated_at TEXT DEFAULT (datetime('now')),
-                accessed_at TEXT DEFAULT (datetime('now')),
-                importance INTEGER DEFAULT 2,
-                deleted_at TEXT
-            )
-        """)
-        # Pre-seed an existing lesson with similar content
         now_iso = "2026-07-13T12:00:00Z"
-        conn.execute(
-            "INSERT INTO memories (id, content, category, importance, created_at, updated_at) "
-            "VALUES ('lessons/existing-fix', '# Lesson: Fixed: resolved the double sigmoid bug by patching query_parser.', 'lessons', 3, ?, ?)",
-            (now_iso, now_iso)
+        db_path = make_temp_memory_db(
+            tmpdir,
+            [
+                {
+                    "id": "lessons/existing-fix",
+                    "content": "# Lesson: Fixed: resolved the double sigmoid bug by patching query_parser.",
+                    "category": "lessons",
+                    "importance": 3,
+                    "created_at": now_iso,
+                    "updated_at": now_iso,
+                },
+                {
+                    "id": "sessions/end-test",
+                    "content": "We fixed: resolved the double sigmoid bug by patching query_parser.",
+                    "category": "sessions",
+                    "importance": 2,
+                    "created_at": now_iso,
+                    "updated_at": now_iso,
+                },
+            ],
+            wal=True,
         )
-        conn.execute(
-            "INSERT INTO memories (id, content, category, importance, created_at, updated_at) "
-            "VALUES ('sessions/end-test', 'We fixed: resolved the double sigmoid bug by patching query_parser.', 'sessions', 2, ?, ?)",
-            (now_iso, now_iso)
-        )
-        conn.commit()
-        conn.close()
         
         with mock.patch("infra.infrastructure.resolve_active_memory_dir", return_value=Path(tmpdir)):
             def mock_save_memory_auto(content, category, title_slug, tags, pinned, importance, safety_wiring):

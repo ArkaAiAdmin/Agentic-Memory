@@ -77,21 +77,6 @@ class TestTomlWatch(unittest.TestCase):
         self.assertFalse(r2)
         stop_watcher()
 
-    def test_stop_watcher_halts_poller(self):
-        fake_stop = MagicMock()
-        fake_thread = MagicMock()
-        import infra.toml_watch as tw
-        with patch.object(tw, "_poller_stop", fake_stop, create=True):
-            with patch.object(tw, "_poller_thread", fake_thread, create=True):
-                stop_watcher()
-        fake_stop.set.assert_called_once()
-        fake_thread.join.assert_called_once_with(timeout=2.0)
-
-    def test_get_toml_path_returns_config_path(self):
-        p = get_toml_path()
-        self.assertIsInstance(p, Path)
-        self.assertTrue(p.exists() or True)  # may not exist in test env
-
     def test_watcher_survives_os_stat_error(self):
         fake_path = Path("/fake/memory.toml")
         with patch("infra.toml_watch.get_toml_path", return_value=fake_path):

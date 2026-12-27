@@ -183,19 +183,22 @@ class TestKGTraversal:
         assert paths2[0][0]["name"] == "auto_save"
         assert paths2[0][4]["name"] == "db_migrations"
 
-    def test_memory_graph_router_tenant_forwarding(self):
-        import tempfile
-        from pathlib import Path
+    def test_memory_graph_router_tenant_forwarding(self, tmp_path):
         from unittest.mock import patch
+        from infra.audit import flush_audit
+        from infra.db import connection_pool
         from mcp_surface.mcp_verbs import memory_graph
 
-        with tempfile.TemporaryDirectory() as tmpdir:
-            tmp_db = Path(tmpdir) / "memory.db"
-            conn = sqlite3.connect(str(tmp_db))
-            kg.ensure_kg_schema(conn)
-            conn.commit()
-            conn.close()
+        tmp_db = tmp_path / "memory.db"
+        conn = sqlite3.connect(str(tmp_db))
+        kg.ensure_kg_schema(conn)
+        conn.commit()
+        conn.close()
+        try:
             # Verify memory_graph router accepts tenant_id and passes it to handlers
             with patch.dict(os.environ, {"MEMORY_DB_PATH": str(tmp_db)}):
                 res = memory_graph(action="stats", tenant_id="test_tenant_xyz")
+        finally:
+            flush_audit(timeout=2.0)
+            connection_pool.close(str(tmp_db))
         assert "Knowledge graph disabled" in res or "Total Entities" in res or "Entities" in res or "Stats" in res

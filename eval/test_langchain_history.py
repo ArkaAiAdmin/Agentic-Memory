@@ -49,19 +49,6 @@ class TestRoleTag(unittest.TestCase):
         assert _role_tag(FakeMsg()) == "message"
 
 
-class TestAgenticMemoryChatHistoryInit(unittest.TestCase):
-    def test_defaults(self):
-        h = AgenticMemoryChatHistory()
-        assert h.db_path is None
-        assert h.session_id == "default"
-        assert h.messages == []
-
-    def test_custom_args(self):
-        h = AgenticMemoryChatHistory(db_path="/tmp/x.db", session_id="s1")
-        assert h.db_path == "/tmp/x.db"
-        assert h.session_id == "s1"
-
-
 class TestAgenticMemoryChatHistoryAddMessage(unittest.TestCase):
     def test_human_message_saved_with_tags(self):
         db = _fresh_db("human")

@@ -9,6 +9,7 @@ from pathlib import Path
 
 import context_monitor
 import infra.memory_common as memory_common
+from eval._fixtures import bootstrap_temp_db_clean
 from infra.db import open_db
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -49,28 +50,10 @@ def _extract_compaction_queries() -> list[str]:
     return queries
 
 
-def _seed_memories_db(conn: sqlite3.Connection, row_count: int = 2000) -> None:
-    """Create a minimal memories table matching production PK/index/collation."""
-    conn.execute(
-        """
-        CREATE TABLE memories (
-            id TEXT PRIMARY KEY,
-            content TEXT NOT NULL DEFAULT '',
-            source_file TEXT NOT NULL DEFAULT '',
-            tags TEXT DEFAULT '[]',
-            created_at TEXT NOT NULL DEFAULT '',
-            updated_at TEXT NOT NULL DEFAULT '',
-            observed_at TEXT NOT NULL DEFAULT '',
-            pinned INTEGER DEFAULT 0,
-            category TEXT,
-            tenant_id TEXT NOT NULL DEFAULT 'default'
-        )
-        """
-    )
-    conn.execute("CREATE INDEX idx_memories_pinned ON memories(pinned)")
-    conn.execute("CREATE INDEX idx_memories_created_at ON memories(created_at)")
-    conn.execute("CREATE INDEX idx_memories_tenant_id ON memories(tenant_id)")
-
+def _seed_memories_db(db_path: Path, row_count: int = 2000) -> sqlite3.Connection:
+    """Seed a pre-migrated memories DB matching production PK/index/collation."""
+    bootstrap_temp_db_clean(db_path)
+    conn = sqlite3.connect(db_path)
     rows = [
         (
             f"lessons/note-{i:06d}",
@@ -107,6 +90,7 @@ def _seed_memories_db(conn: sqlite3.Connection, row_count: int = 2000) -> None:
         rows,
     )
     conn.execute("ANALYZE")
+    return conn
 
 
 def test_no_compaction_like_remains_in_context_monitor():
@@ -124,9 +108,8 @@ def test_explain_query_plan_uses_pk_range_seek(tmp_path):
     assert len(queries) == 3
 
     db_path = tmp_path / "eqp.db"
-    conn = sqlite3.connect(db_path)
+    conn = _seed_memories_db(db_path, row_count=5000)
     try:
-        _seed_memories_db(conn, row_count=5000)
         _assert_pk_range_plans(conn, queries, "seeded DB")
     finally:
         conn.close()

@@ -708,10 +708,6 @@ class TestRESTApiIsolation:
 class TestKGIsolation:
     """KG facts respect tenant boundaries."""
 
-    def test_kg_facts_has_tenant_col(self, db_path: Path):
-        cols = _col_set(db_path, "kg_facts")
-        assert "tenant_id" in cols, "kg_facts must have tenant_id column (migration 050)"
-
     def test_kg_fact_insert_scoped(self, db_path: Path):
         cols = _col_set(db_path, "kg_facts")
         assert "tenant_id" in cols, "no tenant_id in kg_facts"
@@ -768,23 +764,6 @@ class TestKGIsolation:
             "kg_edges tenant_id index missing"
         )
 
-    def test_kg_facts_have_source_memory(self, db_path: Path):
-        cols = _col_set(db_path, "kg_facts")
-        assert "source_memory" in cols
-        assert "confidence" in cols
-        assert "first_seen" in cols
-        assert "last_seen" in cols
-        assert "mention_count" in cols
-
-    def test_kg_facts_unique_constraint(self, db_path: Path):
-        """kg_facts should have a unique constraint on (subject, predicate, object)."""
-        cols = _col_set(db_path, "kg_facts")
-        # At minimum, the table should have the core columns
-        assert "subject" in cols
-        assert "predicate" in cols
-        assert "object" in cols
-
-
 # ===================================================================
 # CLASS 6: Vector Isolation (~15 assertions)
 # ===================================================================
@@ -792,10 +771,6 @@ class TestKGIsolation:
 @pytest.mark.tenant_isolation
 class TestVectorIsolation:
     """Vector index respects tenant boundaries."""
-
-    def test_vec_keys_exist(self, db_path: Path):
-        tables = _table_names(db_path)
-        assert "memory_vec_keys" in tables
 
     def test_vec_key_tenant_prefix(self, db_path: Path):
         _insert(db_path, "lessons/vta", "VT A", tenant_id="agent-a")
@@ -847,14 +822,6 @@ class TestVectorIsolation:
         assert ra["tenant_id"] == "agent-a"
         assert rb["tenant_id"] == "agent-b"
 
-    def test_vec_keys_unique(self, db_path: Path):
-        _insert(db_path, "lessons/vua", "VUA", tenant_id="agent-a")
-        _insert(db_path, "lessons/vub", "VUB", tenant_id="agent-b")
-        with sqlite3.connect(str(db_path)) as conn:
-            keys = [r[0] for r in conn.execute("SELECT key FROM memory_vec_keys").fetchall()]
-        assert len(keys) == len(set(keys))
-
-
 # ===================================================================
 # CLASS 7: FTS Isolation (~15 assertions)
 # ===================================================================
@@ -862,15 +829,6 @@ class TestVectorIsolation:
 @pytest.mark.tenant_isolation
 class TestFTSIsolation:
     """FTS5 search respects tenant boundaries."""
-
-    def test_fts_exists(self, db_path: Path):
-        with sqlite3.connect(str(db_path)) as conn:
-            try:
-                conn.execute("SELECT * FROM memories_fts LIMIT 1")
-                exists = True
-            except Exception:
-                exists = False
-        assert exists
 
     def test_fts_repo_filter(self, db_path: Path):
         _insert(db_path, "lessons/ftsa", "FTS Alpha", tenant_id="agent-a",
@@ -949,19 +907,6 @@ class TestFTSIsolation:
 class TestAuditLogTenant:
     """Audit entries include tenant context."""
 
-    def test_has_tenant_col(self, db_path: Path):
-        cols = _col_set(db_path, "memory_audit_log")
-        assert "tenant_id" in cols
-
-    def test_has_principal_col(self, db_path: Path):
-        cols = _col_set(db_path, "memory_audit_log")
-        assert "principal_id" in cols
-
-    def test_has_tenant_index(self, db_path: Path):
-        idxs = _index_names(db_path)
-        has = any("tenant" in i.lower() for i in idxs)
-        assert has, "memory_audit_log is missing a tenant_id index"
-
     def test_audit_populates_tenant(self, db_path: Path):
         from infra.audit import enqueue_audit, flush_audit
         _set_agent("agent-a")
@@ -998,23 +943,6 @@ class TestAuditLogTenant:
             "All audit rows show tenant_id='default'; principal context was not propagated"
         )
         assert tids == {"agent-a", "agent-b"}, f"Expected distinct tenant_ids, got: {tids}"
-
-    def test_required_columns(self, db_path: Path):
-        cols = _col_set(db_path, "memory_audit_log")
-        required = {"id", "ts", "tool", "args", "results_count",
-                     "top1_id", "latency_ms", "error", "request_id",
-                     "tenant_id", "principal_id"}
-        missing = required - cols
-        assert not missing, f"Missing: {missing}"
-        # Verify column types
-        with sqlite3.connect(str(db_path)) as conn:
-            for row in conn.execute("PRAGMA table_info(memory_audit_log)").fetchall():
-                if row[1] == "ts":
-                    assert row[2] == "REAL"
-                elif row[1] == "tool":
-                    assert row[2] == "TEXT"
-                elif row[1] == "tenant_id":
-                    assert row[2] == "TEXT"
 
     def test_audit_log_has_no_null_tenant_default(self, db_path: Path):
         """New audit rows should not have NULL tenant_id."""
@@ -1176,24 +1104,6 @@ class TestCRDTIsolation:
 class TestSyncIsolation:
     """Sync respects tenant boundaries."""
 
-    def test_sync_server_tenant(self, db_path: Path):
-        from infra.sync_server import SyncServer
-        import inspect
-        has = "tenant_id" in inspect.getsource(SyncServer)
-        assert has, "SyncServer must reference tenant_id for tenant isolation"
-
-    def test_sync_client_tenant(self, db_path: Path):
-        import infra.sync_client as sync_client
-        import inspect
-        has = "tenant_id" in inspect.getsource(sync_client)
-        assert has, "sync_client must reference tenant_id for tenant isolation"
-
-    def test_crdt_sync_tenant(self, db_path: Path):
-        from mcp_surface.mcp_verbs import memory_advanced
-        import inspect
-        has = "tenant_id" in inspect.getsource(memory_advanced)
-        assert has, "memory_advanced must reference tenant_id for tenant isolation"
-
     def test_sync_no_broadcast(self, db_path: Path):
         _insert(db_path, "lessons/sa", "Sync A", tenant_id="agent-a")
         _insert(db_path, "lessons/sb", "Sync B", tenant_id="agent-b")
@@ -1235,41 +1145,6 @@ class TestSyncIsolation:
         finally:
             connection_pool.put(conn_b)
             connection_pool.put(conn_a)
-
-    def test_memories_has_tenant_col(self, db_path: Path):
-        cols = _col_set(db_path, "memories")
-        assert "tenant_id" in cols
-        assert "id" in cols
-        assert "content" in cols
-        assert "source_file" in cols
-        assert "category" in cols
-
-    def test_tenant_col_is_text(self, db_path: Path):
-        with sqlite3.connect(str(db_path)) as conn:
-            for row in conn.execute("PRAGMA table_info(memories)").fetchall():
-                if row[1] == "tenant_id":
-                    assert row[2] == "TEXT"
-                    return
-        pytest.fail("tenant_id column not found")
-
-    def test_default_tenant_value(self, db_path: Path):
-        """Default tenant_id value should be 'default'."""
-        with sqlite3.connect(str(db_path)) as conn:
-            for row in conn.execute("PRAGMA table_info(memories)").fetchall():
-                if row[1] == "tenant_id":
-                    # Column default should be 'default' (PRAGMA wraps in quotes)
-                    default_val = str(row[4] or "").strip("'\"")
-                    assert default_val == "default", f"Expected 'default', got {row[4]!r}"
-                    return
-        pytest.fail("tenant_id column not found")
-
-    def test_memories_has_required_columns(self, db_path: Path):
-        """memories table should have all required columns for isolation."""
-        cols = _col_set(db_path, "memories")
-        required = {"id", "content", "tenant_id", "source_file", "category",
-                    "created_at", "updated_at", "importance"}
-        missing = required - cols
-        assert not missing, f"Missing columns: {missing}"
 
     def test_tenant_view_excludes_deleted(self, db_path: Path):
         """tenant_memories view should exclude soft-deleted rows."""

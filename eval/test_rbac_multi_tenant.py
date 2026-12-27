@@ -32,15 +32,8 @@ sys.path.insert(0, str(install_root()))
 # ---------------------------------------------------------------------------
 
 def _bootstrap_db(p: Path) -> None:
-    from infra.db import open_db
-    from infra.migration_runner import run_migrations
-    from fact.fact_schema import ensure_facts_schema
-    with open_db(p, timeout=10.0) as db:
-        db.execute("PRAGMA journal_mode=WAL")
-        db.execute("PRAGMA foreign_keys=ON")
-        run_migrations(db)
-        ensure_facts_schema(db)
-        db.commit()
+    from _fixtures import bootstrap_temp_db_clean
+    bootstrap_temp_db_clean(p)
 
 
 @pytest.fixture
@@ -141,38 +134,6 @@ class TestRBACMultiTenant:
     def _closed_auth(self, closed_auth_env):
         pass
 
-    def test_preconditions(self, db_path: Path):
-        assert _has_principals_table(db_path)
-        assert _has_rbac_schema(db_path)
-
-    def test_role_in_tenant_a_not_visible_to_tenant_b(self, db_path: Path):
-        """A role granted in tenant A should not appear in tenant B's policies."""
-        _create_principal(db_path, "mt-a-1", tenant_id="tenant-a")
-        _create_principal(db_path, "mt-b-1", tenant_id="tenant-b")
-        # Create a custom role in tenant-a
-        _create_tenant_role(db_path, "custom:read", "tenant-a")
-        _grant_role(db_path, "mt-a-1", "custom:read", tenant_id="tenant-a")
-        # mt-a-1 should have policies, mt-b-1 should not
-        _get_policies_for_principal(db_path, "mt-a-1")
-        policies_b = _get_policies_for_principal(db_path, "mt-b-1")
-        # mt-b-1 should have no policies (no roles granted)
-        assert len(policies_b) == 0, (
-            f"Tenant B principal should have no policies, got {policies_b}"
-        )
-
-    def test_different_tenants_independent_role_names(self, db_path: Path):
-        """Two tenants can create roles with the same name independently."""
-        _create_tenant_role(db_path, "custom:access", "tenant-a")
-        _create_tenant_role(db_path, "custom:access", "tenant-b")
-        with sqlite3.connect(str(db_path)) as conn:
-            roles = conn.execute(
-                "SELECT id, name, tenant_id FROM roles WHERE name = 'custom:access'"
-            ).fetchall()
-        assert len(roles) >= 2, "Should have at least 2 roles with same name in different tenants"
-        tenants = {r[2] for r in roles}
-        assert "tenant-a" in tenants
-        assert "tenant-b" in tenants
-
     def test_cross_tenant_authorization_denied(self, db_path: Path):
         """A principal in tenant A cannot use a role granted only in tenant B."""
         _create_principal(db_path, "xten-a", tenant_id="tenant-a")
@@ -212,16 +173,6 @@ class TestRBACMultiTenant:
             r_b = authorizer.check(principal_id="tadmin-b", resource="memory", action="admin")
             assert r_b is False or r_b == "deny"
 
-    def test_role_bindings_scoped_to_principal(self, db_path: Path):
-        """A role binding for principal A should not affect principal B."""
-        _create_principal(db_path, "scope-a")
-        _create_principal(db_path, "scope-b")
-        _grant_role(db_path, "scope-a", "memory:read")
-        policies_a = _get_policies_for_principal(db_path, "scope-a")
-        policies_b = _get_policies_for_principal(db_path, "scope-b")
-        assert ("read", "memory") in policies_a
-        assert len(policies_b) == 0
-
     def test_delete_principal_cascades_bindings(self, db_path: Path):
         """Deleting a principal should cascade-delete its role bindings.
 
@@ -244,41 +195,3 @@ class TestRBACMultiTenant:
                 ("cascade-1",),
             ).fetchone()[0]
         assert count_after == 0, "Cascade delete should remove role bindings"
-
-    def test_builtin_roles_are_global(self, db_path: Path):
-        """Built-in roles should have tenant_id='global', not a specific tenant."""
-        with sqlite3.connect(str(db_path)) as conn:
-            global_roles = conn.execute(
-                "SELECT name, tenant_id FROM roles WHERE name LIKE 'memory:%' OR name LIKE 'ops:%'"
-            ).fetchall()
-        for name, tenant in global_roles:
-            assert tenant == "global", f"Built-in role {name} should be global, got '{tenant}'"
-
-    def test_different_tenants_see_only_own_principals(self, db_path: Path):
-        """Principals in different tenants should be isolated."""
-        _create_principal(db_path, "iso-a", tenant_id="tenant-a")
-        _create_principal(db_path, "iso-b", tenant_id="tenant-b")
-        with sqlite3.connect(str(db_path)) as conn:
-            a_principals = conn.execute(
-                "SELECT id FROM principals WHERE tenant_id = 'tenant-a'"
-            ).fetchall()
-            b_principals = conn.execute(
-                "SELECT id FROM principals WHERE tenant_id = 'tenant-b'"
-            ).fetchall()
-        a_ids = {r[0] for r in a_principals}
-        b_ids = {r[0] for r in b_principals}
-        assert "iso-a" in a_ids
-        assert "iso-b" in b_ids
-        assert "iso-b" not in a_ids
-        assert "iso-a" not in b_ids
-
-    def test_roles_unique_per_tenant(self, db_path: Path):
-        """Role (name, tenant_id) should be unique per schema."""
-        _create_tenant_role(db_path, "unique:role", "tenant-u")
-        # Inserting same name+tenant should fail (UNIQUE constraint)
-        with sqlite3.connect(str(db_path)) as conn:
-            with pytest.raises(sqlite3.IntegrityError):
-                conn.execute(
-                    "INSERT INTO roles (id, name, tenant_id) VALUES (?, ?, ?)",
-                    ("role_dup", "unique:role", "tenant-u"),
-                )

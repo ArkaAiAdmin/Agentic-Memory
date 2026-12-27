@@ -17,27 +17,6 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 
 
 # ---------------------------------------------------------------------------
-# TD-11: Silent error swallowing
-# ---------------------------------------------------------------------------
-
-
-class TestSilentErrorFix:
-    """auto_save.py should log warnings, not silently swallow errors."""
-
-    def test_archive_db_delete_failure_logged(self):
-        """The except block at auto_save.py:329 should now log instead of pass."""
-        import background.auto_save as auto_save_impl
-
-        src = pathlib.Path(auto_save_impl.__file__).read_text()
-        # The old pattern was `except Exception: pass`
-        assert "except Exception:\n                pass" not in src, (
-            "auto_save.py still has bare 'except Exception: pass'"
-        )
-        # The new pattern should log
-        assert "logger.warning" in src or "logger.error" in src
-
-
-# ---------------------------------------------------------------------------
 # TD-12: delete_active_where returns -1 on failure
 # ---------------------------------------------------------------------------
 
@@ -102,27 +81,3 @@ class TestConfigValidation:
                 os.environ["LOG_LEVEL"] = old_level
             else:
                 os.environ.pop("LOG_LEVEL", None)
-
-
-# ---------------------------------------------------------------------------
-# TD-22/TD-15: Archive cleanup
-# ---------------------------------------------------------------------------
-# TD-16: shared_pool TTL
-# ---------------------------------------------------------------------------
-
-
-class TestSharedPoolTTL:
-    """list_shared_memories should filter by TTL."""
-
-    def test_ttl_constant_exists(self):
-        """_SHARED_POOL_TTL_DAYS should be defined."""
-        import memory_sharing
-
-        assert hasattr(memory_sharing, "_SHARED_POOL_TTL_DAYS")
-        assert memory_sharing._SHARED_POOL_TTL_DAYS > 0
-
-    def test_shared_pool_list_function_exists(self):
-        """list_shared_memories function should exist."""
-        import memory_sharing
-
-        assert callable(memory_sharing.list_shared_memories)

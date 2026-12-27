@@ -13,6 +13,8 @@ import json
 import sqlite3
 import time
 
+from eval._fixtures import bootstrap_temp_db_clean
+
 
 
 class TestLogisticRegression:
@@ -66,30 +68,8 @@ class TestAUC:
 class TestQueryTypeWeights:
     def _make_db(self, tmp_path):
         db = tmp_path / "test.db"
-        conn = sqlite3.connect(str(db))
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS memory_query_type_stats (
-                query_type   TEXT PRIMARY KEY,
-                weights_json TEXT NOT NULL,
-                sample_count INTEGER NOT NULL DEFAULT 0,
-                updated_at   REAL NOT NULL DEFAULT (unixepoch())
-            )
-            """
-        )
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS memories (
-                id TEXT PRIMARY KEY,
-                content TEXT,
-                fitness_score REAL,
-                importance INTEGER,
-                pinned INTEGER
-            )
-            """
-        )
-        conn.commit()
-        return conn
+        bootstrap_temp_db_clean(db)
+        return sqlite3.connect(str(db))
 
     def test_learned_weights_override_global(self, tmp_path):
         from search.scoring import apply_query_type_weights, _RERANK_WEIGHTS
@@ -161,45 +141,8 @@ class TestQueryTypeWeights:
 class TestTuneWeights:
     def _make_db_with_interactions(self, tmp_path):
         db = tmp_path / "test.db"
+        bootstrap_temp_db_clean(db)
         conn = sqlite3.connect(str(db))
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS memory_search_interaction (
-                id INTEGER PRIMARY KEY,
-                query_id TEXT NOT NULL,
-                memory_id TEXT NOT NULL,
-                action TEXT NOT NULL,
-                tenant_id TEXT DEFAULT 'default',
-                rank INTEGER,
-                ts REAL NOT NULL DEFAULT (unixepoch()),
-                query_type TEXT,
-                UNIQUE (query_id, memory_id, action)
-            )
-            """
-        )
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS memory_query_type_stats (
-                query_type TEXT PRIMARY KEY,
-                weights_json TEXT NOT NULL,
-                sample_count INTEGER DEFAULT 0,
-                updated_at REAL DEFAULT (unixepoch())
-            )
-            """
-        )
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS memories (
-                id TEXT PRIMARY KEY,
-                content TEXT,
-                fitness_score REAL,
-                importance INTEGER,
-                pinned INTEGER,
-                created_at TEXT,
-                last_accessed TEXT
-            )
-        """
-        )
         # Insert memories
         now_dt = time.strftime("%Y-%m-%dT%H:%M:%S")
         for i in range(15):

@@ -19,66 +19,6 @@ import pytest
 # ---------------------------------------------------------------------------
 
 
-class TestColbertMigration:
-    def test_colbert_tokens_table_exists(self, tmp_path):
-        db = tmp_path / "test.db"
-        conn = sqlite3.connect(str(db))
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS colbert_tokens (
-                id          INTEGER PRIMARY KEY,
-                memory_id   TEXT NOT NULL,
-                chunk_id    INTEGER NOT NULL DEFAULT 0,
-                position    INTEGER NOT NULL DEFAULT 0,
-                token_text  TEXT NOT NULL DEFAULT '',
-                vec         BLOB NOT NULL,
-                created_at  REAL NOT NULL DEFAULT (unixepoch())
-            )
-            """
-        )
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_ct_memory ON colbert_tokens(memory_id)")
-        row = conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='colbert_tokens'").fetchone()
-        assert row is not None
-        conn.close()
-
-
-# ---------------------------------------------------------------------------
-# Encoder
-# ---------------------------------------------------------------------------
-
-
-class TestColbertEncoder:
-    def test_encode_query_returns_list(self):
-        from infra.colbert_encoder import encode_query
-        result = encode_query("test query")
-        # Model may not be available in CI — skip if None
-        if result is not None:
-            assert isinstance(result, list)
-            assert len(result) > 0
-            assert isinstance(result[0], list)
-            assert len(result[0]) == 128  # ColBERT-v2 dim
-
-    def test_encode_tokens_returns_pairs(self):
-        from infra.colbert_encoder import encode_tokens
-        result = encode_tokens("hello world test")
-        if result is not None:
-            assert isinstance(result, list)
-            assert len(result) > 0
-            tok, vec = result[0]
-            assert isinstance(tok, str)
-            assert isinstance(vec, list)
-            assert len(vec) == 128
-
-    def test_special_tokens_excluded(self):
-        from infra.colbert_encoder import encode_tokens
-        result = encode_tokens("hello")
-        if result is not None:
-            tokens = [t for t, _ in result]
-            assert "[CLS]" not in tokens
-            assert "[SEP]" not in tokens
-            assert "[PAD]" not in tokens
-
-
 # ---------------------------------------------------------------------------
 # Index
 # ---------------------------------------------------------------------------

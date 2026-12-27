@@ -1507,6 +1507,11 @@ def main() -> int:
     print(f"Failures: {[n for n, _ in failures]}")
     print(f"Results saved to: {results_file}")
 
+    if os.environ.get("CI") and failures:
+        print("\n=== CI FAILURE TRACEBACK TAILS ===", flush=True)
+        for name, out in failures:
+            print(f"\n--- {name} ---\n{out[-2000:]}", flush=True)
+
     return (
         1
         if (

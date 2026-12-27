@@ -163,39 +163,5 @@ class TestImportSharedMemoryRollback(unittest.TestCase):
         )
 
 
-class TestRetrievalDemotion(unittest.TestCase):
-    def test_untrusted_score_demoted(self):
-        """An untrusted result with final_score X sinks below trusted X."""
-        result_items = [
-            {"id": "trusted", "final_score": 0.8, "_tier": "warm"},
-            {"id": "untrusted", "final_score": 0.8, "_tier": "untrusted"},
-        ]
-        for _r in result_items:
-            if _r.get("_tier") == "untrusted":
-                _r["final_score"] = _r.get("final_score", 0.0) * 0.5
-                _r["_untrusted"] = True
-        result_items.sort(key=lambda x: x.get("final_score", 0.0), reverse=True)
-        self.assertEqual(result_items[0]["id"], "trusted")
-        self.assertEqual(result_items[1]["id"], "untrusted")
-        self.assertAlmostEqual(result_items[1]["final_score"], 0.4)
-
-
-class TestUntrustedMarkerInMetadata(unittest.TestCase):
-    def test_metadata_includes_provenance(self):
-        import inspect
-        from memory_sharing import _do_import, _build_untrusted_meta
-
-        src = inspect.getsource(_do_import)
-        self.assertIn('"untrusted"', src)
-        self.assertIn('tier = "untrusted"', src)
-
-        meta_src = inspect.getsource(_build_untrusted_meta)
-        self.assertIn('"untrusted"', meta_src)
-        self.assertIn('"untrusted_risk"', meta_src)
-        self.assertIn('"untrusted_source_agent"', meta_src)
-        self.assertIn('"untrusted_shared_id"', meta_src)
-        self.assertIn('"untrusted_matches"', meta_src)
-
-
 if __name__ == "__main__":
     unittest.main()

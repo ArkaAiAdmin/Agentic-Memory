@@ -172,28 +172,5 @@ class TestRegenerateMemoryMd(unittest.TestCase):
             self.assertTrue((mem_dir / "MEMORY.md").exists())
 
 
-class TestColumnAllowlist(unittest.TestCase):
-    """Verify the SQL injection allowlist in _rebuild_index_body.
-
-    The function builds a `SELECT {col_query} FROM memories` query from
-    a list of column names. If that list isn't validated against an
-    allowlist, a malicious source_file could inject SQL. This test
-    confirms the allowlist is present and only `required_cols` are
-    allowed.
-    """
-
-    def test_required_cols_constant_present(self):
-        """The required_cols list is defined and includes expected entries."""
-        from rebuild_index import _rebuild_index_body
-
-        import inspect
-
-        src = inspect.getsource(_rebuild_index_body)
-        # The allowlist must be present
-        self.assertIn("required_cols", src)
-        # And the validation check
-        self.assertIn("available_cols", src)
-
-
 if __name__ == "__main__":
     unittest.main()

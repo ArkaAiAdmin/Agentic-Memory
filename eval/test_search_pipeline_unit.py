@@ -34,7 +34,6 @@ from search_pipeline import (
     search_memories,
     _compute_final_score,
     ScoreContext,
-    _build_zero_result_suggestions,
     _detect_query_type,
     _weights_for_query_type,
     _expand_query,
@@ -87,27 +86,11 @@ def _hard_delete(db_path, note_id):
 
 
 class TestSearchMemoriesReturnStructure(unittest.TestCase):
-    """Test that search_memories returns the correct structure."""
-
-    def test_returns_dict_with_results_count_output(self):
-        result = search_memories(PROD_DB, "test query", limit=5, safety_wiring=False)
-        self.assertIsInstance(result, dict)
-        self.assertIn("results", result)
-        self.assertIn("count", result)
-        self.assertIn("output", result)
+    """Test that search_memories returns consistent counts and obeys limit."""
 
     def test_count_matches_results_length(self):
         result = search_memories(PROD_DB, "test", limit=5, safety_wiring=False)
         self.assertEqual(result["count"], len(result["results"]))
-
-    def test_results_are_list(self):
-        result = search_memories(PROD_DB, "test", limit=5, safety_wiring=False)
-        self.assertIsInstance(result["results"], list)
-
-    @pytest.mark.timeout(240)
-    def test_output_is_string(self):
-        result = search_memories(PROD_DB, "test", limit=5, safety_wiring=False)
-        self.assertIsInstance(result["output"], str)
 
     def test_limit_respected(self):
         result = search_memories(PROD_DB, "test", limit=3, safety_wiring=False)
@@ -134,24 +117,6 @@ class TestEmptyQueryHandling(unittest.TestCase):
         result = search_memories(PROD_DB, "!@#$%^&*()", limit=5, safety_wiring=False)
         # Special chars may or may not match FTS; just verify no crash
         self.assertIsInstance(result["count"], int)
-
-
-class TestZeroResultSuggestions(unittest.TestCase):
-    """Test _build_zero_result_suggestions returns useful suggestions."""
-
-    def test_returns_dict(self):
-        suggestions = _build_zero_result_suggestions(PROD_DB, "nonexistent_xyz_123")
-        self.assertIsInstance(suggestions, dict)
-
-    def test_suggestions_have_expected_keys(self):
-        suggestions = _build_zero_result_suggestions(PROD_DB, "test")
-        self.assertIsInstance(suggestions, dict)
-        self.assertGreaterEqual(
-            len(suggestions), 1,
-            "Should return at least one suggestion key",
-        )
-        for key in suggestions:
-            self.assertIsInstance(key, str)
 
 
 class TestIncludeGlobalFilter(unittest.TestCase):
@@ -361,14 +326,6 @@ class TestReciprocalRankFusion(unittest.TestCase):
 class TestApplyTemporalDecay(unittest.TestCase):
     """Test _apply_temporal_decay applies decay correctly."""
 
-    def test_decay_returns_list(self):
-        items = [
-            ("id1", "content1", "file1", "[]", now_iso(), -1.0, 0.5, None, None, None)
-        ]
-        result = _apply_temporal_decay(items)
-        self.assertIsInstance(result, list)
-        self.assertEqual(len(result), 1)
-
     def test_decay_preserves_length(self):
         items = [
             ("id1", "c1", "f1", "[]", now_iso(), -1.0, 0.5, None, None, None),
@@ -394,41 +351,8 @@ class TestApplyTemporalDecay(unittest.TestCase):
         self.assertGreater(result[0][6], result[1][6])
 
 
-class TestDetectQueryTypeMore(unittest.TestCase):
-    """Additional tests for _detect_query_type."""
-
-    def test_returns_string(self):
-        result = _detect_query_type("what is python")
-        self.assertIsInstance(result, str)
-
-    def test_entity_type(self):
-        result = _detect_query_type("tell me about John Smith")
-        self.assertIn(
-            result,
-            ["entity", "general", "procedural", "temporal", "comparison", "factual"],
-        )
-
-    def test_procedural_type(self):
-        result = _detect_query_type("how to install docker")
-        self.assertIn(
-            result,
-            ["entity", "general", "procedural", "temporal", "comparison", "factual"],
-        )
-
-    def test_temporal_type(self):
-        result = _detect_query_type("what happened yesterday")
-        self.assertIn(
-            result,
-            ["entity", "general", "procedural", "temporal", "comparison", "factual"],
-        )
-
-
 class TestWeightsForQueryType(unittest.TestCase):
     """Test _weights_for_query_type returns correct weights."""
-
-    def test_returns_dict(self):
-        result = _weights_for_query_type("general")
-        self.assertIsInstance(result, dict)
 
     def test_has_all_keys(self):
         result = _weights_for_query_type("general")
@@ -455,15 +379,6 @@ class TestWeightsForQueryType(unittest.TestCase):
 
 class TestExpandQueryMore(unittest.TestCase):
     """Additional tests for _expand_query."""
-
-    def test_returns_string(self):
-        result = _expand_query("test query")
-        self.assertIsInstance(result, str)
-
-    def test_expands_known_abbreviations(self):
-        result = _expand_query("db")
-        # Should expand to something longer
-        self.assertIsInstance(result, str)
 
     def test_unknown_terms_quoted(self):
         result = _expand_query("xyzabc123")

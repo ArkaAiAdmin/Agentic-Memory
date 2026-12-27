@@ -7,7 +7,6 @@ Step 3 of the Cron Pipeline Maturity plan:
 
 import signal
 import threading
-import time
 
 
 import background.background_worker as _bw
@@ -25,11 +24,18 @@ def test_shutdown_grace_s_default():
 
 
 def test_shutdown_grace_s_from_env(monkeypatch):
-    monkeypatch.setenv("MEMORY_WORKER_SHUTDOWN_GRACE_S", "30")
     import importlib
     import background.background_worker as bw
-    importlib.reload(bw)
-    assert bw._SHUTDOWN_GRACE_S == 30
+
+    orig_grace = bw._SHUTDOWN_GRACE_S
+    try:
+        monkeypatch.setenv("MEMORY_WORKER_SHUTDOWN_GRACE_S", "30")
+        importlib.reload(bw)
+        assert bw._SHUTDOWN_GRACE_S == 30
+    finally:
+        monkeypatch.undo()
+        importlib.reload(bw)
+        bw._SHUTDOWN_GRACE_S = orig_grace
 
 
 def test_handle_signal_sets_shutdown():
@@ -55,17 +61,39 @@ def test_handle_signal_idempotent():
         _bw._RECONCILER_SHUTDOWN.clear()
 
 
-def test_shutdown_force_exit_does_not_fire_before_grace(tmp_path):
+def test_shutdown_force_exit_does_not_fire_before_grace(monkeypatch):
     _shutdown_orig = _bw._shutdown
+    entered_sleep = threading.Event()
+    release_sleep = threading.Event()
+    sleep_args: list[float] = []
+    exit_codes: list[object] = []
+
+    def _controlled_sleep(secs: float) -> None:
+        sleep_args.append(secs)
+        entered_sleep.set()
+        release_sleep.wait(timeout=2.0)
+
+    def _run_force_exit() -> None:
+        try:
+            _shutdown_force_exit()
+        except SystemExit as exc:
+            exit_codes.append(exc.code)
+
+    monkeypatch.setattr(_bw.time, "sleep", _controlled_sleep)
     try:
         _bw._shutdown = True
-        t0 = time.time()
-        thread = threading.Thread(target=_shutdown_force_exit, daemon=True)
+        thread = threading.Thread(target=_run_force_exit, daemon=True)
         thread.start()
-        thread.join(timeout=3)
-        elapsed = time.time() - t0
-        assert elapsed < _SHUTDOWN_GRACE_S + 2
+        assert entered_sleep.wait(timeout=2.0), "_shutdown_force_exit never slept for grace period"
+        assert sleep_args == [_bw._SHUTDOWN_GRACE_S]
+        assert exit_codes == [], "_shutdown_force_exit exited before grace sleep completed"
+        assert thread.is_alive()
+        release_sleep.set()
+        thread.join(timeout=2.0)
+        assert not thread.is_alive(), "_shutdown_force_exit thread leaked"
+        assert exit_codes == [1]
     finally:
+        release_sleep.set()
         _bw._shutdown = _shutdown_orig
         _bw._RECONCILER_SHUTDOWN.clear()
 

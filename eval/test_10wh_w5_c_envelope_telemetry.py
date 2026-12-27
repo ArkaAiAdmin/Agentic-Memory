@@ -532,12 +532,17 @@ class TestTelemetryPathCacheAndBatching:
         assert ino_first is not None
         orig_stat = os.stat
         fake_st = os.stat_result((0o100644, ino_first, 999999, 1, 0, 0, 0, 0, 0, 0))
+        res_calls = 0
+
+        def _counting_resolve_dev(self: Path, strict: bool = False) -> Path:
+            nonlocal res_calls
+            res_calls += 1
+            return orig_resolve(self, strict=strict)
+
         with patch.object(telemetry.os, "stat", side_effect=[fake_st, orig_stat(db_path)]):
-            with patch.object(
-                telemetry.Path, "resolve", wraps=Path(db_path).resolve
-            ) as mock_res:
+            with patch.object(telemetry.Path, "resolve", _counting_resolve_dev):
                 r_second, ino_second = telemetry._resolve_path_and_inode(db_path)
-        assert mock_res.call_count == 1
+        assert res_calls == 1
         assert r_second == r_first
         assert ino_second == ino_first
 

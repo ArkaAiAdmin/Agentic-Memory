@@ -152,42 +152,6 @@ class TestResolveCandidateContradictions:
         r_dict = {r[0]: float(r[6]) for r in result if len(r) > 6 and r[6] is not None}
         assert r_dict["m2"] > r_dict["m1"]
 
-    """State pattern matching — uses 2+ candidates to trigger processing."""
-
-    def test_location_pattern_matches_variants(self):
-        test_cases = [
-            "Alice moved to NYC",
-            "Alice moved from London to NYC",
-            "Alice lives in NYC",
-            "Alice resides in NYC",
-            "Alice relocated to NYC",
-            "Alice is back in NYC",
-        ]
-        for content in test_cases:
-            candidates = [
-                _make_candidate("m1", content),
-                _make_candidate("m2", "Bob lives in LA"),  # second candidate to trigger processing
-            ]
-            result = resolve_candidate_contradictions(candidates, "location")
-            # Both should be processed and have boosted scores
-            assert len(result) == 2
-
-    def test_employer_pattern_matches_variants(self):
-        test_cases = [
-            "Bob works at Google",
-            "Bob working at Google",
-            "Bob employed by Google",
-            "Bob joined Google",
-            "Bob role as engineer at Google",
-        ]
-        for content in test_cases:
-            candidates = [
-                _make_candidate("m1", content),
-                _make_candidate("m2", "Charlie works at Meta"),
-            ]
-            result = resolve_candidate_contradictions(candidates, "employer")
-            assert len(result) == 2
-
     """No state pattern found."""
 
     def test_no_pattern_match_passthrough(self):

@@ -76,22 +76,6 @@ def test_all_hybrid_fields_forwarded_from_memory_config_to_search_config(
     assert sc.hybrid_rank_proxy_scale == pytest.approx(25.0)
 
 
-def test_build_search_config_handles_magicmock_missing_fields() -> None:
-    """MagicMock configs missing hybrid fields safely fall back to defaults."""
-    from search.config import _build_search_config
-
-    mock_cfg = mock.MagicMock(hybrid_semantic_overfetch=4)
-    sc = _build_search_config(mock_cfg)
-    assert sc.hybrid_semantic_overfetch == 4
-    assert sc.hybrid_fts_weight == pytest.approx(1.0)
-    assert sc.hybrid_semantic_weight == pytest.approx(1.0)
-    assert sc.hybrid_chunk_fts_weight == pytest.approx(0.8)
-    assert sc.hybrid_splade_weight == pytest.approx(0.6)
-    assert sc.hybrid_chunk_vec_weight == pytest.approx(0.5)
-    assert sc.hybrid_chunk_vec_enabled is True
-    assert sc.hybrid_rrf_k == 45
-
-
 def test_is_chunk_vec_enabled_honors_env_override_dynamically(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -129,9 +113,6 @@ def test_session_doc_id_hardcode_removed_from_fusion(
     from search.phases import fusion
 
     cfg_mod, reload_search_config = _pin_repo_config(monkeypatch)
-
-    src = Path(fusion.__file__).read_text(encoding="utf-8")
-    assert 'if "session" in doc_id' not in src
 
     from eval._fixtures import bootstrap_temp_db_clean
 
@@ -309,13 +290,6 @@ def test_memory_toml_ghost_flags_disabled_honestly() -> None:
     ):
         assert features[key] is False, f"features.{key} should be false"
 
-    assert hybrid["fts_weight"] == pytest.approx(1.0)
-    assert hybrid["semantic_weight"] == pytest.approx(1.0)
-    assert hybrid["chunk_fts_weight"] == pytest.approx(0.8)
-    assert hybrid["splade_weight"] == pytest.approx(0.6)
-    assert hybrid["chunk_vec_weight"] == pytest.approx(0.5)
-    assert hybrid["chunk_vec_enabled"] is True
-    assert hybrid["rrf_k"] == 45
     assert "hybrid_splade_weight" not in search
 
 

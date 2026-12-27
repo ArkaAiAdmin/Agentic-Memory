@@ -81,6 +81,7 @@ def _run_scheduler_inner(proc_id: int, tmp_dir: str) -> None:
     """Helper for multiprocessing test."""
     env = os.environ.copy()
     env["GLOBAL_MEM_DIR"] = tmp_dir
+    env["MEMORY_DB_PATH"] = str(Path(tmp_dir) / "memory.db")
     try:
         result = subprocess.run(
             [sys.executable, "cron/scheduler.py", "--list"],
@@ -107,6 +108,7 @@ def test_scheduler_lock_wait_mode(tmp_path: Path) -> None:
 
     env = os.environ.copy()
     env["GLOBAL_MEM_DIR"] = str(tmp_path)
+    env["MEMORY_DB_PATH"] = str(tmp_path / "memory.db")
     env["MEMORY_SCHEDULER_LOCK_WAIT_S"] = "3"
 
     first = subprocess.Popen(
@@ -135,13 +137,17 @@ def test_scheduler_lock_wait_mode(tmp_path: Path) -> None:
             pass
 
 
-def test_list_mode_works_without_db() -> None:
+def test_list_mode_works_without_db(tmp_path: Path) -> None:
     """scheduler.py --list should work even with a non-existent DB."""
+    env = os.environ.copy()
+    env["GLOBAL_MEM_DIR"] = str(tmp_path)
+    env["MEMORY_DB_PATH"] = str(tmp_path / "memory.db")
     result = subprocess.run(
         [sys.executable, "cron/scheduler.py", "--list"],
         capture_output=True,
         text=True,
         cwd=str(REPO_ROOT),
+        env=env,
     )
     assert result.returncode == 0
     output = result.stdout + result.stderr

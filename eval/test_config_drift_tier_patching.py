@@ -146,27 +146,6 @@ class TestConfigDriftTierPatching(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("PASS", result.stdout)
 
-    def test_unknown_tier_rejected_not_raising_by_default(self):
-        code = textwrap.dedent(f"""
-            import sys, os
-            sys.path.insert(0, {repr(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))})
-
-            from infra.config_drift_tier_patch import apply_tier_overrides_from_toml
-
-            result = apply_tier_overrides_from_toml(
-                {{"drift_tiers": {{"MEMORY_X": "bogus"}}}},
-            )
-
-            assert len(result.rejected) == 1, (
-                f"expected 1 rejected by default, got {{len(result.rejected)}}"
-            )
-            assert len(result.patched) == 0
-            print("PASS")
-        """)
-        result = _run_subprocess(code, {})
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("PASS", result.stdout)
-
     def test_patch_appended_to_flag_tiers(self):
         code = textwrap.dedent(f"""
             import sys, os
@@ -184,27 +163,6 @@ class TestConfigDriftTierPatching(unittest.TestCase):
                 f"expected INTEGRITY, got {{_FLAG_TIERS.get('MEMORY_X')}}"
             )
             assert len(result.patched) == 1
-            print("PASS")
-        """)
-        result = _run_subprocess(code, {})
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("PASS", result.stdout)
-
-    def test_result_contains_patched_and_rejected_lists(self):
-        code = textwrap.dedent(f"""
-            import sys, os
-            sys.path.insert(0, {repr(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))})
-
-            from infra.config_drift_tier_patch import apply_tier_overrides_from_toml, TierPatchResult
-
-            result = apply_tier_overrides_from_toml(
-                {{"drift_tiers": {{"MEMORY_X": "integrity", "MEMORY_Y": "bogus"}}}},
-            )
-
-            assert isinstance(result, TierPatchResult)
-            assert isinstance(result.patched, list)
-            assert isinstance(result.rejected, list)
-            assert isinstance(result.timestamped_at, float)
             print("PASS")
         """)
         result = _run_subprocess(code, {})
@@ -315,32 +273,6 @@ class TestConfigDriftTierPatching(unittest.TestCase):
             from infra.config_drift import _FLAG_TIERS
             assert _FLAG_TIERS.get("MEMORY_X") == DriftSeverity.INTEGRITY
             assert "MEMORY_Z" not in _FLAG_TIERS
-            print("PASS")
-        """)
-        result = _run_subprocess(code, {})
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("PASS", result.stdout)
-
-    def test_apply_with_none_tier_removes_override(self):
-        code = textwrap.dedent(f"""
-            import sys, os
-            sys.path.insert(0, {repr(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))})
-
-            from infra.config_drift import DriftSeverity, set_flag_tier
-            from infra.config_drift_tier_patch import apply_tier_overrides_from_toml
-
-            set_flag_tier("MEMORY_X", DriftSeverity.OPERATIONAL)
-
-            result = apply_tier_overrides_from_toml(
-                {{"drift_tiers": {{"MEMORY_X": ""}}}},
-            )
-
-            from infra.config_drift import _FLAG_TIERS
-            assert "MEMORY_X" not in _FLAG_TIERS, (
-                f"MEMORY_X should be removed but found in _FLAG_TIERS"
-            )
-            # After the reset-based fix, runtime keys not in _HARDCODE_DEFAULTS
-            # are already absent from _FLAG_TIERS; patched is empty.
             print("PASS")
         """)
         result = _run_subprocess(code, {})

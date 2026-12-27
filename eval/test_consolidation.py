@@ -2,9 +2,9 @@
 
 import os
 import sys
-import sqlite3
 import json
 import time
+import pytest
 
 sys.path.insert(
     0,
@@ -19,37 +19,23 @@ from infra.memory_config import install_root
 sys.path.insert(0, str(install_root()))
 
 import consolidation as co
+from eval._fixtures import bootstrap_temp_db_clean
 
-# Production-faithful schema — keep in sync with db.py memories table definition.
-_PRODUCTION_SCHEMA = """
-    CREATE TABLE memories (
-        id TEXT PRIMARY KEY,
-        content TEXT NOT NULL,
-        source_file TEXT NOT NULL,
-        tags TEXT DEFAULT '[]',
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL,
-        observed_at TEXT NOT NULL,
-        pinned INTEGER DEFAULT 0,
-        importance INTEGER DEFAULT 3,
-        decay TEXT DEFAULT 'none',
-        score REAL DEFAULT 1.0,
-        supersedes TEXT,
-        repo_id TEXT,
-        access_count INTEGER DEFAULT 1,
-        success_score REAL DEFAULT 0.0,
-        fitness_score REAL DEFAULT 1.0,
-        conflict_policy TEXT DEFAULT 'supersede',
-        version_vector TEXT DEFAULT '{}',
-        logical_clock INTEGER DEFAULT 0,
-        consolidation_state TEXT DEFAULT 'working',
-        category TEXT,
-        tier TEXT DEFAULT 'warm',
-        importance_score REAL DEFAULT 0.5,
-        deleted_at REAL,
-        model_revision TEXT
-    )
-"""
+
+@pytest.fixture
+def mem_conn(tmp_path):
+    db_path = tmp_path / "consolidation.db"
+    bootstrap_temp_db_clean(db_path)
+    import sqlite3
+    conn = sqlite3.connect(str(db_path))
+    yield conn
+    conn.close()
+
+
+class _DBTestBase:
+    @pytest.fixture(autouse=True)
+    def _bind_conn(self, mem_conn):
+        self.conn = mem_conn
 
 
 class TestSimilarity:
@@ -76,14 +62,7 @@ class TestSimilarity:
         assert h1 != h2
 
 
-class TestDuplicateDetection:
-    def setup_method(self):
-        self.conn = sqlite3.connect(":memory:")
-        self.conn.execute(_PRODUCTION_SCHEMA)
-
-    def teardown_method(self):
-        self.conn.close()
-
+class TestDuplicateDetection(_DBTestBase):
     def test_exact_duplicates(self):
         now = time.time()
         self.conn.execute(
@@ -186,14 +165,7 @@ class TestDuplicateDetection:
         assert len(dupes) == 0
 
 
-class TestClustering:
-    def setup_method(self):
-        self.conn = sqlite3.connect(":memory:")
-        self.conn.execute(_PRODUCTION_SCHEMA)
-
-    def teardown_method(self):
-        self.conn.close()
-
+class TestClustering(_DBTestBase):
     def test_cluster_by_tags(self):
         now = time.time()
         tags1 = json.dumps(["python", "ml"])
@@ -218,14 +190,7 @@ class TestClustering:
         assert any(len(c["members"]) >= 2 for c in clusters)
 
 
-class TestMergeSuggestions:
-    def setup_method(self):
-        self.conn = sqlite3.connect(":memory:")
-        self.conn.execute(_PRODUCTION_SCHEMA)
-
-    def teardown_method(self):
-        self.conn.close()
-
+class TestMergeSuggestions(_DBTestBase):
     def test_merge_suggestions(self):
         now = time.time()
         self.conn.execute(
@@ -260,14 +225,7 @@ class TestMergeSuggestions:
         assert suggestions[0]["keep"] == "m1"  # higher access count
 
 
-class TestConsolidationStats:
-    def setup_method(self):
-        self.conn = sqlite3.connect(":memory:")
-        self.conn.execute(_PRODUCTION_SCHEMA)
-
-    def teardown_method(self):
-        self.conn.close()
-
+class TestConsolidationStats(_DBTestBase):
     def test_stats(self):
         now = time.time()
         self.conn.execute(

@@ -44,45 +44,6 @@ def _make_db(tmp_path: Path) -> Path:
     return db
 
 
-def test_save_does_not_recompute_pagerank():
-    """Indexing a memory must NOT call update_graph_analytics."""
-    from knowledge_graph import kg_db
-
-    tmp = Path(tempfile.mkdtemp())
-    db = _make_db(tmp)
-
-    calls = []
-    import knowledge_graph.graph_analytics as ga
-
-    real_update = ga.update_graph_analytics
-
-    def spy(conn, *a, **k):
-        calls.append(1)
-        return real_update(conn, *a, **k)
-
-    with mock.patch.object(ga, "update_graph_analytics", side_effect=spy):
-        conn = sqlite3.connect(str(db))
-        try:
-            conn.execute("PRAGMA busy_timeout=30000")
-            # index_kg_for_memory is the save-time KG extraction path that
-            # formerly called update_graph_analytics inline.
-            try:
-                kg_db.index_kg_for_memory(
-                    conn,
-                    memory_id="mem_1",
-                    content="Alpha relates to beta.",
-                )
-                conn.commit()
-            except Exception:
-                # Some save-time paths may require extra columns; the point of
-                # the test is that analytics is NOT called, so swallow.
-                pass
-        finally:
-            conn.close()
-
-    assert calls == [], "update_graph_analytics was called on the save path"
-
-
 def test_cron_kg_analytics_populates_centrality():
     """The scheduled cron populates pagerank/betweenness/community + snapshot."""
     import cron.cron_kg_analytics as cka

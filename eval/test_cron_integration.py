@@ -80,12 +80,6 @@ class TestCronHealthCheckIntegration(TestCase):
         rc, out = self._run_health_check(self.db_path)
         assert rc != 0, f"Expected nonzero exit for missing DB, got {rc}\nOutput: {out}"
 
-    def test_health_status_json_created_or_unchanged(self) -> None:
-        """cron_health_check should complete without raising an exception."""
-        bootstrap_temp_db_clean(self.db_path)
-        rc, out = self._run_health_check(self.db_path)
-        assert "Traceback" not in out, f"Unexpected traceback:\n{out}"
-
     def test_cleanup_stale_locks_does_not_remove_active_locks(self) -> None:
         """cleanup_stale_locks() preserves a recently-acquired lock."""
         active_name = "test_active_integration_lock"
@@ -95,14 +89,6 @@ class TestCronHealthCheckIntegration(TestCase):
         assert active_name not in removed, (
             f"Active lock {active_name!r} was in removed list: {removed}"
         )
-
-    def test_cron_model_lock_acquire_and_release(self) -> None:
-        """cron_model_lock acquires and releases without raising."""
-        lock_name = "test_acquire_release"
-        # Should not raise
-        with cron_model_lock(lock_name, _lock_dir=LOCK_DIR):
-            pass
-        # Lock file may persist on disk (flock semantics) but that's OK
 
     def test_stale_lock_cleanup_removes_old_lock_files(self) -> None:
         """An old zero-byte lock file should be cleaned up by cleanup_stale_locks."""

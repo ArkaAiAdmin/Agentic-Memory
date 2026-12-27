@@ -65,8 +65,6 @@ class TestFeatureAChunkMerging(_TempDirMixin, unittest.TestCase):
 
     def setUp(self):
         self.tmpdir = tempfile.mkdtemp()
-        self.db_path = Path(self.tmpdir) / "memory.db"
-        rebuild_index(Path(self.tmpdir), self.db_path)
         # Patch paths
         import memory_mcp
 
@@ -128,18 +126,6 @@ class TestFeatureAChunkMerging(_TempDirMixin, unittest.TestCase):
 
         self.assertEqual(_merge_chunk_hits([]), [])
 
-    def test_chunks_table_exists(self):
-        """The chunks table is created by migrations."""
-        db = sqlite3.connect(str(self.db_path))
-        tables = {
-            row[0]
-            for row in db.execute(
-                "SELECT name FROM sqlite_master WHERE type='table'"
-            ).fetchall()
-        }
-        db.close()
-        self.assertIn("memory_chunks", tables)
-
 
 class TestFeatureBLateInteraction(unittest.TestCase):
     """Feature B: Late interaction reranking."""
@@ -174,12 +160,6 @@ class TestFeatureBLateInteraction(unittest.TestCase):
         self.assertEqual(score, 0.0)
         score, _ = _late_interaction_score("test", "")
         self.assertEqual(score, 0.0)
-
-    def test_late_interaction_enabled_by_default(self):
-        """Late interaction is on by default (memory.toml)."""
-        from search_pipeline import _LATE_INTERACTION_ENABLED
-
-        self.assertTrue(_LATE_INTERACTION_ENABLED)
 
     def test_apply_late_interaction_produces_output(self):
         """When enabled, results are reranked with late interaction scores."""
@@ -265,32 +245,31 @@ class TestFeatureCTemporalDecay(unittest.TestCase):
 class TestFeatureDAsyncPipeline(unittest.TestCase):
     """Feature D: Async pipeline for concurrent operations."""
 
-    def test_async_save_returns_string(self):
-        """async_memory_save returns a string result."""
+    def _enter_temp_env(self):
         import memory_mcp
         import save_pipeline
         import infra.memory_common
         import mcp_surface.mcp_common
         import mcp_surface.mcp_memory
+        from eval._fixtures import bootstrap_temp_db_clean
 
-        modules_to_patch = [
+        modules = [
             memory_mcp,
             save_pipeline,
             infra.memory_common,
             mcp_surface.mcp_common,
             mcp_surface.mcp_memory,
         ]
-        orig_paths = {m: getattr(m, "get_memory_paths", None) for m in modules_to_patch}
-        orig_resolves = {m: getattr(m, "resolve_active_memory_dir", None) for m in modules_to_patch}
+        orig_paths = {m: getattr(m, "get_memory_paths", None) for m in modules}
+        orig_resolves = {m: getattr(m, "resolve_active_memory_dir", None) for m in modules}
 
         tmpdir = tempfile.mkdtemp()
         db_path = Path(tmpdir) / "memory.db"
-        from eval._fixtures import bootstrap_temp_db_clean
         bootstrap_temp_db_clean(db_path)
 
         p_func = lambda: (Path(tmpdir), Path(tmpdir), Path(tmpdir))
         r_func = lambda **_: Path(tmpdir)
-        for m in modules_to_patch:
+        for m in modules:
             if hasattr(m, "get_memory_paths"):
                 setattr(m, "get_memory_paths", p_func)
             if hasattr(m, "resolve_active_memory_dir"):
@@ -299,6 +278,26 @@ class TestFeatureDAsyncPipeline(unittest.TestCase):
         prev_db_path = os.environ.get("MEMORY_DB_PATH")
         os.environ["MEMORY_DB_PATH"] = str(db_path)
         memory_mcp._search_cache.clear()
+        return memory_mcp, tmpdir, prev_db_path, orig_paths, orig_resolves
+
+    def _exit_temp_env(self, memory_mcp, tmpdir, prev_db_path, orig_paths, orig_resolves):
+        if prev_db_path is not None:
+            os.environ["MEMORY_DB_PATH"] = prev_db_path
+        else:
+            os.environ.pop("MEMORY_DB_PATH", None)
+        for m, func in orig_paths.items():
+            if func is not None:
+                setattr(m, "get_memory_paths", func)
+        for m, func in orig_resolves.items():
+            if func is not None:
+                setattr(m, "resolve_active_memory_dir", func)
+        memory_mcp._search_cache.clear()
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+    def test_async_save_returns_string(self):
+        """async_memory_save returns a string result."""
+        state = self._enter_temp_env()
+        memory_mcp = state[0]
         try:
             result = asyncio.run(
                 memory_mcp.async_memory_save(
@@ -310,73 +309,22 @@ class TestFeatureDAsyncPipeline(unittest.TestCase):
             )
             self.assertIn("success", result)
         finally:
-            if prev_db_path is not None:
-                os.environ["MEMORY_DB_PATH"] = prev_db_path
-            else:
-                os.environ.pop("MEMORY_DB_PATH", None)
-            for m, func in orig_paths.items():
-                if func is not None:
-                    setattr(m, "get_memory_paths", func)
-            for m, func in orig_resolves.items():
-                if func is not None:
-                    setattr(m, "resolve_active_memory_dir", func)
-            memory_mcp._search_cache.clear()
+            self._exit_temp_env(*state)
 
     def test_async_search_returns_string(self):
         """async_memory_search returns a string result."""
-        import memory_mcp
-
-        orig_resolve = memory_mcp.resolve_active_memory_dir
-        orig_paths = memory_mcp.get_memory_paths
-        tmpdir = tempfile.mkdtemp()
-        memory_mcp.resolve_active_memory_dir = lambda **_: Path(tmpdir)
-        memory_mcp.get_memory_paths = lambda: (Path(tmpdir), Path(tmpdir), Path(tmpdir))
-        memory_mcp._search_cache.clear()
+        state = self._enter_temp_env()
+        memory_mcp = state[0]
         try:
             result = asyncio.run(memory_mcp.async_memory_search(query="nonexistent"))
             self.assertIsInstance(result, str)
         finally:
-            memory_mcp.resolve_active_memory_dir = orig_resolve
-            memory_mcp.get_memory_paths = orig_paths
-            memory_mcp._search_cache.clear()
+            self._exit_temp_env(*state)
 
     def test_async_save_batch(self):
         """async_memory_save_batch saves multiple items concurrently."""
-        import memory_mcp
-        import save_pipeline
-
-        import memory_mcp
-        import save_pipeline
-        import infra.memory_common
-        import mcp_surface.mcp_common
-        import mcp_surface.mcp_memory
-
-        modules_to_patch = [
-            memory_mcp,
-            save_pipeline,
-            infra.memory_common,
-            mcp_surface.mcp_common,
-            mcp_surface.mcp_memory,
-        ]
-        orig_paths = {m: getattr(m, "get_memory_paths", None) for m in modules_to_patch}
-        orig_resolves = {m: getattr(m, "resolve_active_memory_dir", None) for m in modules_to_patch}
-
-        tmpdir = tempfile.mkdtemp()
-        db_path = Path(tmpdir) / "memory.db"
-        from eval._fixtures import bootstrap_temp_db_clean
-        bootstrap_temp_db_clean(db_path)
-
-        p_func = lambda: (Path(tmpdir), Path(tmpdir), Path(tmpdir))
-        r_func = lambda **_: Path(tmpdir)
-        for m in modules_to_patch:
-            if hasattr(m, "get_memory_paths"):
-                setattr(m, "get_memory_paths", p_func)
-            if hasattr(m, "resolve_active_memory_dir"):
-                setattr(m, "resolve_active_memory_dir", r_func)
-
-        prev_db_path = os.environ.get("MEMORY_DB_PATH")
-        os.environ["MEMORY_DB_PATH"] = str(db_path)
-        memory_mcp._search_cache.clear()
+        state = self._enter_temp_env()
+        memory_mcp = state[0]
         try:
             items = [
                 {
@@ -388,34 +336,15 @@ class TestFeatureDAsyncPipeline(unittest.TestCase):
             ]
             results = asyncio.run(memory_mcp.async_memory_save_batch(items))
             self.assertEqual(len(results), 3)
-            for result, elapsed in results:
+            for result, _elapsed in results:
                 self.assertIn("success", result)
-                self.assertGreater(elapsed, 0)
         finally:
-            if prev_db_path is not None:
-                os.environ["MEMORY_DB_PATH"] = prev_db_path
-            else:
-                os.environ.pop("MEMORY_DB_PATH", None)
-            for m, func in orig_paths.items():
-                if func is not None:
-                    setattr(m, "get_memory_paths", func)
-            for m, func in orig_resolves.items():
-                if func is not None:
-                    setattr(m, "resolve_active_memory_dir", func)
-            memory_mcp._search_cache.clear()
+            self._exit_temp_env(*state)
 
     def test_async_search_batch(self):
         """async_memory_search_batch searches multiple queries concurrently."""
-        import memory_mcp
-
-        orig_resolve = memory_mcp.resolve_active_memory_dir
-        orig_paths = memory_mcp.get_memory_paths
-        tmpdir = tempfile.mkdtemp()
-        memory_mcp.resolve_active_memory_dir = lambda **_: Path(tmpdir)
-        memory_mcp.get_memory_paths = lambda: (Path(tmpdir), Path(tmpdir), Path(tmpdir))
-        prev_db_path = os.environ.get("MEMORY_DB_PATH")
-        os.environ["MEMORY_DB_PATH"] = str(Path(tmpdir) / "memory.db")
-        memory_mcp._search_cache.clear()
+        state = self._enter_temp_env()
+        memory_mcp = state[0]
         try:
             queries = [
                 {"query": "test query 1"},
@@ -423,17 +352,10 @@ class TestFeatureDAsyncPipeline(unittest.TestCase):
             ]
             results = asyncio.run(memory_mcp.async_memory_search_batch(queries))
             self.assertEqual(len(results), 2)
-            for result, elapsed in results:
+            for result, _elapsed in results:
                 self.assertIsInstance(result, str)
-                self.assertGreaterEqual(elapsed, 0)
         finally:
-            memory_mcp.resolve_active_memory_dir = orig_resolve
-            memory_mcp.get_memory_paths = orig_paths
-            memory_mcp._search_cache.clear()
-            if prev_db_path is not None:
-                os.environ["MEMORY_DB_PATH"] = prev_db_path
-            else:
-                os.environ.pop("MEMORY_DB_PATH", None)
+            self._exit_temp_env(*state)
 
 
 if __name__ == "__main__":

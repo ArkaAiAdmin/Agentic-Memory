@@ -16,7 +16,9 @@ import tempfile
 import threading as _threading
 import time
 import uuid
+from collections.abc import Mapping, Sequence
 from pathlib import Path
+from typing import Any
 
 logger = logging.getLogger(__name__)
 
@@ -194,6 +196,63 @@ def bootstrap_temp_db(db_path: Path | str) -> None:
 def bootstrap_temp_db_clean(db_path: Path | str) -> None:
     """Create a fresh DB with the full schema by cloning the cached template in <1ms."""
     _clone_template_db(db_path)
+
+
+def seed_memory_rows(
+    conn: sqlite3.Connection,
+    rows: Sequence[Mapping[str, Any]],
+) -> None:
+    """Insert mapping rows into ``memories`` using explicit validated column names."""
+    if not rows:
+        return
+    valid_cols = {row[1] for row in conn.execute("PRAGMA table_info(memories)").fetchall()}
+    for row in rows:
+        cols = list(row.keys())
+        if not cols:
+            continue
+        unknown = [col for col in cols if col not in valid_cols]
+        if unknown:
+            raise ValueError(f"Unknown memories columns: {unknown}")
+        placeholders = ", ".join("?" for _ in cols)
+        col_list = ", ".join(cols)
+        conn.execute(
+            f"INSERT INTO memories ({col_list}) VALUES ({placeholders})",
+            tuple(row[col] for col in cols),
+        )
+
+
+def make_temp_memory_db(
+    tmp_path: Path | str,
+    seed_rows: Sequence[Mapping[str, Any]] | None = None,
+    *,
+    name: str = "memory.db",
+    wal: bool = False,
+) -> Path:
+    """Clone a pre-migrated temp DB under *tmp_path*, optionally enabling WAL and seeding rows."""
+    db_path = Path(tmp_path) / name
+    bootstrap_temp_db_clean(db_path)
+    if wal or seed_rows:
+        conn = sqlite3.connect(str(db_path))
+        try:
+            if wal:
+                conn.execute("PRAGMA journal_mode=WAL")
+            if seed_rows:
+                seed_memory_rows(conn, seed_rows)
+            conn.commit()
+        finally:
+            conn.close()
+    return db_path
+
+
+def make_temp_rbac_db(
+    tmp_path: Path | str,
+    *,
+    name: str = "rbac.db",
+) -> Path:
+    """Clone a pre-migrated temp DB (including RBAC tables) under *tmp_path*."""
+    db_path = Path(tmp_path) / name
+    bootstrap_temp_db_clean(db_path)
+    return db_path
 
 
 def set_benchmark_env() -> None:
@@ -468,10 +527,13 @@ __all__ = [
     "bootstrap_temp_db_clean",
     "format_query_progress",
     "init_benchmark_stdout",
+    "make_temp_memory_db",
+    "make_temp_rbac_db",
     "populate_eval_memory_indexes",
     "populate_eval_memory_indexes_batch",
     "print_stage_banner",
     "print_summary_report",
+    "seed_memory_rows",
     "set_benchmark_env",
     "write_live_progress",
 ]

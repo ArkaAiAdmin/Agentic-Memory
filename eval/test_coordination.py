@@ -306,67 +306,6 @@ class TestProjectState(unittest.TestCase):
         self.assertEqual(status, "working")
 
 
-class TestTaskManagement(unittest.TestCase):
-    """Tests for shared task board."""
-
-    def setUp(self):
-        self.conn, self.db_path = _make_db()
-
-    def tearDown(self):
-        self.conn.close()
-        os.unlink(self.db_path)
-
-    def test_create_task(self):
-        """Can create a task."""
-        cursor = self.conn.execute(
-            "INSERT INTO shared_tasks (project_id, task_type, description, assigned_to, status, created_by, created_at, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            ("proj-1", "fix", "Fix bug in main", None, "pending", "agent-a", time.time(), time.time()),
-        )
-        self.conn.commit()
-        task_id = cursor.lastrowid
-        self.assertGreater(task_id, 0)
-
-    def test_claim_task(self):
-        """Agent can claim a pending task."""
-        cursor = self.conn.execute(
-            "INSERT INTO shared_tasks (project_id, task_type, description, assigned_to, status, created_by, created_at, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            ("proj-1", "fix", "Fix bug", None, "pending", "agent-a", time.time(), time.time()),
-        )
-        self.conn.commit()
-        task_id = cursor.lastrowid
-
-        self.conn.execute(
-            "UPDATE shared_tasks SET assigned_to='agent-b', status='active', updated_at=? WHERE id=?",
-            (time.time(), task_id),
-        )
-        self.conn.commit()
-
-        row = self.conn.execute("SELECT assigned_to, status FROM shared_tasks WHERE id=?", (task_id,)).fetchone()
-        self.assertEqual(row[0], "agent-b")
-        self.assertEqual(row[1], "active")
-
-    def test_complete_task(self):
-        """Agent can complete a task."""
-        cursor = self.conn.execute(
-            "INSERT INTO shared_tasks (project_id, task_type, description, assigned_to, status, created_by, created_at, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            ("proj-1", "fix", "Fix bug", "agent-a", "active", "agent-a", time.time(), time.time()),
-        )
-        self.conn.commit()
-        task_id = cursor.lastrowid
-
-        self.conn.execute(
-            "UPDATE shared_tasks SET status='completed', updated_at=? WHERE id=?",
-            (time.time(), task_id),
-        )
-        self.conn.commit()
-
-        row = self.conn.execute("SELECT status FROM shared_tasks WHERE id=?", (task_id,)).fetchone()
-        self.assertEqual(row[0], "completed")
-
-
 class TestDurability(unittest.TestCase):
     """Tests for crash recovery, heartbeats, and audit logging."""
 

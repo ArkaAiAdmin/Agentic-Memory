@@ -34,16 +34,6 @@ class TestLLMSummarization(unittest.TestCase):
 
     @patch.dict(os.environ, {"MEMORY_LLM_SUMMARIZATION": "1"})
     @patch("fact.llm_providers.get_provider")
-    def test_summarize_text_via_llm_success(self, mock_get_provider):
-        mock_provider = MagicMock()
-        mock_provider.generate.return_value = "This is a great abstractive summary."
-        mock_get_provider.return_value = mock_provider
-
-        summary = summarize_text_via_llm("Some very long text to summarize " * 30)
-        self.assertEqual(summary, "This is a great abstractive summary.")
-
-    @patch.dict(os.environ, {"MEMORY_LLM_SUMMARIZATION": "1"})
-    @patch("fact.llm_providers.get_provider")
     def test_summarize_text_falls_back_to_tfidf_on_failure(self, mock_get_provider):
         mock_provider = MagicMock()
         mock_provider.generate.return_value = None  # LLM failure

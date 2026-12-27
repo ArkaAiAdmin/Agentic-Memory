@@ -192,14 +192,6 @@ class TestCheck(unittest.TestCase):
         self.assertTrue(any("over a week" in a for a in alerts))
 
 
-class TestLoadEntries(unittest.TestCase):
-    def test_load_filters_by_age(self):
-        mod = _load_monitor()
-        # We can't easily redirect LOG_FILE because the module reads it
-        # at module load time. Just verify the function exists and is callable.
-        self.assertTrue(callable(mod._load_entries))
-
-
 class TestEndToEnd(unittest.TestCase):
     """Run the monitor as a subprocess against a synthetic log file."""
 

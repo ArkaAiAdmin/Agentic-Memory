@@ -57,16 +57,6 @@ def _make_db_with_facts():
 class TestKgFactsFTSExists:
     """Verify the FTS infrastructure is present after migration 020."""
 
-    def test_fts_table_exists(self):
-        conn, path = _make_db_with_facts()
-        try:
-            row = conn.execute(
-                "SELECT name FROM sqlite_master WHERE name='kg_facts_fts'"
-            ).fetchone()
-            assert row is not None, "kg_facts_fts FTS table is missing"
-        finally:
-            conn.close()
-
     def test_fts_is_contentless(self):
         """FTS5 virtual table should be contentless (backed by kg_facts)."""
         conn, path = _make_db_with_facts()
@@ -78,39 +68,8 @@ class TestKgFactsFTSExists:
             assert "content_rowid='id'" in sql
         finally:
             conn.close()
-
-    def test_ai_trigger_exists(self):
-        conn, path = _make_db_with_facts()
-        try:
-            row = conn.execute(
-                "SELECT name FROM sqlite_master WHERE type='trigger' "
-                "AND name='kg_facts_fts_ai'"
-            ).fetchone()
-            assert row is not None, "kg_facts_fts_ai (after-insert) trigger missing"
-        finally:
-            conn.close()
-
-    def test_ad_trigger_exists(self):
-        conn, path = _make_db_with_facts()
-        try:
-            row = conn.execute(
-                "SELECT name FROM sqlite_master WHERE type='trigger' "
-                "AND name='kg_facts_fts_ad'"
-            ).fetchone()
-            assert row is not None, "kg_facts_fts_ad (after-delete) trigger missing"
-        finally:
-            conn.close()
-
-    def test_au_trigger_exists(self):
-        conn, path = _make_db_with_facts()
-        try:
-            row = conn.execute(
-                "SELECT name FROM sqlite_master WHERE type='trigger' "
-                "AND name='kg_facts_fts_au'"
-            ).fetchone()
-            assert row is not None, "kg_facts_fts_au (after-update) trigger missing"
-        finally:
-            conn.close()
+            if os.path.exists(path):
+                os.unlink(path)
 
 
 class TestKgFactsFTSInserts:

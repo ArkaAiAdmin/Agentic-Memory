@@ -11,6 +11,7 @@ import sys
 import tempfile
 from pathlib import Path
 
+import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -78,6 +79,19 @@ def _table_exists(db_path: Path, name: str) -> bool:
         return row is not None
 
 
+@pytest.fixture
+def isolated_env():
+    """Redirect all DB paths to a fresh temp directory and bootstrap tables."""
+    tmpdir = tempfile.mkdtemp()
+    state = _setup_test_env(tmpdir)
+    try:
+        yield tmpdir, Path(tmpdir) / "memory.db"
+    finally:
+        _restore_test_env(state)
+        import shutil
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
 # ---------------------------------------------------------------------------
 # Section 1: Orchestrator Category Filter — known vulnerability regression
 # ---------------------------------------------------------------------------
@@ -85,15 +99,9 @@ def _table_exists(db_path: Path, name: str) -> bool:
 class TestCategorySQLInjection:
     """Category is interpolated into SQL at search/orchestrator.py:1931."""
 
-    def setup_method(self) -> None:
-        self.tmpdir = tempfile.mkdtemp()
-        self._env_state = _setup_test_env(self.tmpdir)
-        self.db_path = Path(self.tmpdir) / "memory.db"
-
-    def teardown_method(self) -> None:
-        _restore_test_env(self._env_state)
-        import shutil
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
+    @pytest.fixture(autouse=True)
+    def _env(self, isolated_env):
+        self.tmpdir, self.db_path = isolated_env
 
     def _save(self, content: str, category: str = "lessons", title_slug: str = ""):
         return memory_mcp.memory_save(
@@ -167,15 +175,9 @@ class TestCategorySQLInjection:
 class TestParameterizedSavePaths:
     """Content/tags/slug go through SQL via X parameterized bindings."""
 
-    def setup_method(self) -> None:
-        self.tmpdir = tempfile.mkdtemp()
-        self._env_state = _setup_test_env(self.tmpdir)
-        self.db_path = Path(self.tmpdir) / "memory.db"
-
-    def teardown_method(self) -> None:
-        _restore_test_env(self._env_state)
-        import shutil
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
+    @pytest.fixture(autouse=True)
+    def _env(self, isolated_env):
+        self.tmpdir, self.db_path = isolated_env
 
     def test_save_content_with_sql_payload(self):
         payload = "'); DROP TABLE memories; --"
@@ -246,15 +248,9 @@ class TestParameterizedSavePaths:
 class TestFTS5Adversarial:
     """User queries go through FTS5 MATCH via parameterized bindings."""
 
-    def setup_method(self) -> None:
-        self.tmpdir = tempfile.mkdtemp()
-        self._env_state = _setup_test_env(self.tmpdir)
-        self.db_path = Path(self.tmpdir) / "memory.db"
-
-    def teardown_method(self) -> None:
-        _restore_test_env(self._env_state)
-        import shutil
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
+    @pytest.fixture(autouse=True)
+    def _env(self, isolated_env):
+        self.tmpdir, self.db_path = isolated_env
 
     def _save(self, content: str, category: str = "lessons", title_slug: str = ""):
         return memory_mcp.memory_save(
@@ -310,15 +306,9 @@ class TestFTS5Adversarial:
 class TestDeleteNoteIdGate:
     """note_id must pass _validate_note_id before any SQL is built."""
 
-    def setup_method(self) -> None:
-        self.tmpdir = tempfile.mkdtemp()
-        self._env_state = _setup_test_env(self.tmpdir)
-        self.db_path = Path(self.tmpdir) / "memory.db"
-
-    def teardown_method(self) -> None:
-        _restore_test_env(self._env_state)
-        import shutil
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
+    @pytest.fixture(autouse=True)
+    def _env(self, isolated_env):
+        self.tmpdir, self.db_path = isolated_env
 
     def test_delete_note_id_with_sql_payload(self):
         memory_mcp.memory_save(content="del1", category="lessons", title_slug="del1")
@@ -347,15 +337,9 @@ class TestDeleteNoteIdGate:
 class TestBacklinkSafety:
     """[[wiki-link]] targets extracted from content go through parameterized ? bindings."""
 
-    def setup_method(self) -> None:
-        self.tmpdir = tempfile.mkdtemp()
-        self._env_state = _setup_test_env(self.tmpdir)
-        self.db_path = Path(self.tmpdir) / "memory.db"
-
-    def teardown_method(self) -> None:
-        _restore_test_env(self._env_state)
-        import shutil
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
+    @pytest.fixture(autouse=True)
+    def _env(self, isolated_env):
+        self.tmpdir, self.db_path = isolated_env
 
     def test_save_content_with_sql_wikilink(self):
         payload = "See [[foo'; DROP TABLE--]] for details."
@@ -383,15 +367,9 @@ class TestBacklinkSafety:
 class TestCrossCuttingSafety:
     """Run the full adversarial battery against a single temp DB."""
 
-    def setup_method(self) -> None:
-        self.tmpdir = tempfile.mkdtemp()
-        self._env_state = _setup_test_env(self.tmpdir)
-        self.db_path = Path(self.tmpdir) / "memory.db"
-
-    def teardown_method(self) -> None:
-        _restore_test_env(self._env_state)
-        import shutil
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
+    @pytest.fixture(autouse=True)
+    def _env(self, isolated_env):
+        self.tmpdir, self.db_path = isolated_env
 
     def _save(self, content: str, category: str = "lessons", title_slug: str = ""):
         return memory_mcp.memory_save(

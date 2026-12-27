@@ -220,22 +220,6 @@ def test_rank_lock_enrichment_does_not_reorder(monkeypatch):
     assert [it["id"] for it in enriched] == ce_order
 
 
-# -- static wiring: orchestrator uses the single CE, not the dual path ------
-
-
-def test_orchestrator_wires_single_ce_once():
-    orch_src = (search_orchestrator_path()).read_text(encoding="utf-8")
-    # The single CE dispatcher is called exactly once in the rerank function.
-    assert orch_src.count("_apply_single_ce_rerank(") == 1
-    # The legacy dual-CE path must be gone.
-    assert "_apply_cross_encoder_rerank(" not in orch_src
-    assert "_apply_ce_chunk_rerank(" not in orch_src
-    # late-interaction (a non-CE reranker) still runs once.
-    assert orch_src.count("_apply_late_interaction_rerank(") == 1
-    # The PR1.1 final rank-first sort is preserved.
-    assert "out = sorted(" in orch_src
-
-
 class _FakeCEModel:
     """Deterministic stand-in for the ms-marco-MiniLM cross-encoder."""
 

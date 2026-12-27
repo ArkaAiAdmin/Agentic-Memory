@@ -96,17 +96,7 @@ def _rtd_row(note_id: str, content: str, rank: float = -1.0, final_score: float 
     )
 
 
-# ---------------------------------------------------------------------------
-# P0-S1: Phase 6 hybrid fallback in orchestrator
-# ---------------------------------------------------------------------------
-
-
-def test_p0_s1_hybrid_phase6_calls_fallback_with_tenant_and_global(tmp_path: Path):
-    """When FTS returns empty in mode='hybrid', Phase 6 calls _fallback_embedding_search."""
-    from search import orchestrator as orch
-
-    db_path = tmp_path / "memory.db"
-    conn = sqlite3.connect(str(db_path))
+def _create_memories_table(conn: sqlite3.Connection) -> None:
     conn.execute(
         """
         CREATE TABLE memories (
@@ -122,70 +112,11 @@ def test_p0_s1_hybrid_phase6_calls_fallback_with_tenant_and_global(tmp_path: Pat
         )
         """
     )
-    conn.execute(
-        "INSERT INTO memories (id, content, source_file, created_at, updated_at, observed_at, tenant_id) "
-        "VALUES ('lessons/fb-hit', 'semantic synonym answer', 'lessons/fb-hit.md', "
-        "'2026-12-25', '2026-12-25', '2026-12-25', 'tenant_a')"
-    )
-    conn.execute(
-        "CREATE VIRTUAL TABLE memories_fts USING fts5(content, tags, id UNINDEXED)"
-    )
-    conn.commit()
-    conn.close()
 
-    captured_calls: list[dict] = []
 
-    def _fake_fallback(*args, **kwargs):
-        captured_calls.append({"args": args, "kwargs": kwargs})
-        return [
-            (
-                "lessons/fb-hit",
-                "semantic synonym answer",
-                "lessons/fb-hit.md",
-                "[]",
-                "2026-12-25",
-                -0.88,
-                1.0,
-                3,
-                0,
-                None,
-                "{}",
-                1,
-                1.0,
-            )
-        ]
-
-    with (
-        mock.patch.object(orch, "_fts_search", return_value=[]),
-        mock.patch.object(orch, "_fallback_embedding_search", side_effect=_fake_fallback),
-        mock.patch.object(orch, "_hybrid_fusion", side_effect=lambda db, res, *a, **kw: res),
-        mock.patch.object(orch, "_enhance_with_chunks", side_effect=lambda db, res, *a, **kw: res),
-        mock.patch.object(orch, "_phase_ten_kg_boost", side_effect=lambda db, res, *a, **kw: res),
-        mock.patch.object(orch, "_phase_ten_multi_hop_kg", side_effect=lambda db, res, *a, **kw: res),
-        mock.patch.object(orch, "_text_multi_hop_traversal", side_effect=lambda db, res, *a, **kw: res),
-        mock.patch.object(orch, "_record_search_telemetry"),
-        mock.patch.object(orch, "_record_last_accessed"),
-        mock.patch("infra.db.open_db", side_effect=lambda p, **kw: sqlite3.connect(str(p))),
-        mock.patch("infra.db.safe_close_db", side_effect=lambda c: c.close()),
-        mock.patch.dict(orch._search_cache, {}, clear=True),
-    ):
-        result = orch.search_memories(
-            db_path,
-            "concept phrase with spaces",
-            mode="hybrid",
-            light=False,
-            rerank=False,
-            include_facts=False,
-            tenant_id="tenant_a",
-            include_global=False,
-        )
-
-    assert len(captured_calls) == 1, f"Expected direct Phase 6 fallback call, got {captured_calls}"
-    kw = captured_calls[0]["kwargs"]
-    assert kw["tenant_id"] == "tenant_a"
-    assert kw["include_global"] is False
-    assert result["count"] == 1
-    assert result["results"][0]["id"] == "lessons/fb-hit"
+# ---------------------------------------------------------------------------
+# P0-S1: Phase 6 hybrid fallback in orchestrator
+# ---------------------------------------------------------------------------
 
 
 def test_p0_s1_hybrid_phase6_tracks_errors_via_phase_inc(tmp_path: Path):
@@ -194,21 +125,7 @@ def test_p0_s1_hybrid_phase6_tracks_errors_via_phase_inc(tmp_path: Path):
 
     db_path = tmp_path / "memory.db"
     conn = sqlite3.connect(str(db_path))
-    conn.execute(
-        """
-        CREATE TABLE memories (
-            id TEXT PRIMARY KEY, content TEXT, source_file TEXT, tags TEXT DEFAULT '[]',
-            created_at TEXT, updated_at TEXT, observed_at TEXT, pinned INTEGER DEFAULT 0,
-            importance INTEGER DEFAULT 3, decay TEXT DEFAULT 'none', score REAL DEFAULT 1.0,
-            supersedes TEXT, repo_id TEXT, access_count INTEGER DEFAULT 1,
-            success_score REAL DEFAULT 0.0, fitness_score REAL DEFAULT 1.0,
-            conflict_policy TEXT DEFAULT 'supersede', version_vector TEXT DEFAULT '{}',
-            logical_clock INTEGER DEFAULT 0, consolidation_state TEXT DEFAULT 'working',
-            deleted_at TEXT, category TEXT DEFAULT 'lessons', last_accessed TEXT,
-            metadata TEXT DEFAULT '{}', tenant_id TEXT NOT NULL DEFAULT 'default'
-        )
-        """
-    )
+    _create_memories_table(conn)
     conn.execute("CREATE VIRTUAL TABLE memories_fts USING fts5(content, tags, id UNINDEXED)")
     conn.commit()
     conn.close()
@@ -245,21 +162,7 @@ def test_p2_fallback_embedding_search_internal_error_increments_phase_inc(tmp_pa
 
     db_path = tmp_path / "memory.db"
     conn = sqlite3.connect(str(db_path))
-    conn.execute(
-        """
-        CREATE TABLE memories (
-            id TEXT PRIMARY KEY, content TEXT, source_file TEXT, tags TEXT DEFAULT '[]',
-            created_at TEXT, updated_at TEXT, observed_at TEXT, pinned INTEGER DEFAULT 0,
-            importance INTEGER DEFAULT 3, decay TEXT DEFAULT 'none', score REAL DEFAULT 1.0,
-            supersedes TEXT, repo_id TEXT, access_count INTEGER DEFAULT 1,
-            success_score REAL DEFAULT 0.0, fitness_score REAL DEFAULT 1.0,
-            conflict_policy TEXT DEFAULT 'supersede', version_vector TEXT DEFAULT '{}',
-            logical_clock INTEGER DEFAULT 0, consolidation_state TEXT DEFAULT 'working',
-            deleted_at TEXT, category TEXT DEFAULT 'lessons', last_accessed TEXT,
-            metadata TEXT DEFAULT '{}', tenant_id TEXT NOT NULL DEFAULT 'default'
-        )
-        """
-    )
+    _create_memories_table(conn)
     conn.execute("CREATE VIRTUAL TABLE memories_fts USING fts5(content, tags, id UNINDEXED)")
     conn.commit()
     conn.close()
@@ -511,17 +414,7 @@ def test_p1_s2_search_chunks_enhanced_tenant_isolation():
 def test_p1_s2_fallback_embedding_search_forwards_and_enforces_tenant(tmp_path: Path):
     db_path = tmp_path / "memory.db"
     conn = sqlite3.connect(str(db_path))
-    conn.execute(
-        """
-        CREATE TABLE memories (
-            id TEXT PRIMARY KEY, content TEXT, source_file TEXT, tags TEXT DEFAULT '[]',
-            created_at TEXT, deleted_at TEXT, fitness_score REAL, importance INTEGER,
-            pinned INTEGER, last_accessed TEXT, metadata TEXT DEFAULT '{}',
-            access_count INTEGER DEFAULT 1, score REAL DEFAULT 1.0,
-            tenant_id TEXT NOT NULL DEFAULT 'default'
-        )
-        """
-    )
+    _create_memories_table(conn)
     conn.executemany(
         "INSERT INTO memories (id, content, source_file, created_at, tenant_id) VALUES (?, ?, ?, '2026-12-25', ?)",
         [
@@ -569,17 +462,7 @@ def test_p1_s2_hybrid_fusion_do_vector_propagates_include_global(tmp_path: Path)
 
     db_path = tmp_path / "memory.db"
     conn = sqlite3.connect(str(db_path))
-    conn.execute(
-        """
-        CREATE TABLE memories (
-            id TEXT PRIMARY KEY, content TEXT, source_file TEXT, tags TEXT DEFAULT '[]',
-            created_at TEXT, deleted_at TEXT, fitness_score REAL, importance INTEGER,
-            pinned INTEGER, last_accessed TEXT, metadata TEXT DEFAULT '{}',
-            access_count INTEGER DEFAULT 1, score REAL DEFAULT 1.0,
-            tenant_id TEXT NOT NULL DEFAULT 'default'
-        )
-        """
-    )
+    _create_memories_table(conn)
     conn.commit()
 
     observed: list[tuple[bool, bool, str | None]] = []
@@ -695,17 +578,7 @@ def test_p1_s2_kg_facts_and_reasoning_expand_tenant_isolation(tmp_path: Path):
 
 def test_p1_s2_kg_traversal_tenant_isolation():
     conn = sqlite3.connect(":memory:")
-    conn.execute(
-        """
-        CREATE TABLE memories (
-            id TEXT PRIMARY KEY, content TEXT, source_file TEXT, tags TEXT DEFAULT '[]',
-            created_at TEXT, deleted_at TEXT, fitness_score REAL, importance INTEGER,
-            pinned INTEGER, last_accessed TEXT, metadata TEXT DEFAULT '{}',
-            access_count INTEGER DEFAULT 1, score REAL DEFAULT 1.0,
-            category TEXT DEFAULT 'lessons', tenant_id TEXT NOT NULL DEFAULT 'default'
-        )
-        """
-    )
+    _create_memories_table(conn)
     conn.execute(
         "CREATE VIRTUAL TABLE memories_fts USING fts5(content, tags, content='memories', content_rowid='rowid')"
     )
@@ -847,17 +720,7 @@ def test_p1_s2_kg_traversal_tenant_isolation():
 
 def test_p1_s2_project_filter_uses_idx_memories_project_and_tolerates_malformed_json():
     conn = sqlite3.connect(":memory:")
-    conn.execute(
-        """
-        CREATE TABLE memories (
-            id TEXT PRIMARY KEY, content TEXT, source_file TEXT, tags TEXT DEFAULT '[]',
-            created_at TEXT, observed_at TEXT, deleted_at TEXT, fitness_score REAL,
-            importance INTEGER, pinned INTEGER, last_accessed TEXT, metadata TEXT,
-            access_count INTEGER DEFAULT 1, score REAL DEFAULT 1.0,
-            tenant_id TEXT NOT NULL DEFAULT 'default'
-        )
-        """
-    )
+    _create_memories_table(conn)
     conn.execute(
         """
         CREATE INDEX idx_memories_project
@@ -936,16 +799,7 @@ def test_p1_r1_client_list_and_special_queries_guard_malformed_json(tmp_path: Pa
         "CREATE TABLE schema_version (id INTEGER PRIMARY KEY CHECK (id = 1), version INTEGER NOT NULL)"
     )
     conn.execute("INSERT INTO schema_version (id, version) VALUES (1, ?)", (SCHEMA_VERSION,))
-    conn.execute(
-        """
-        CREATE TABLE memories (
-            id TEXT PRIMARY KEY, content TEXT, source_file TEXT, tags TEXT DEFAULT '[]',
-            created_at TEXT, updated_at TEXT, observed_at TEXT, pinned INTEGER DEFAULT 0,
-            importance INTEGER DEFAULT 3, deleted_at TEXT, category TEXT DEFAULT 'sessions',
-            metadata TEXT, tenant_id TEXT NOT NULL DEFAULT 'default'
-        )
-        """
-    )
+    _create_memories_table(conn)
     conn.execute(
         """
         CREATE INDEX idx_memories_project

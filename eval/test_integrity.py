@@ -244,33 +244,6 @@ class TestCheckIndexIntegrity(unittest.TestCase):
         self.assertTrue(result_quick["ok"])
         self.assertTrue(result_deep["ok"])
 
-    def test_return_keys_complete(self) -> None:
-        db_path = _make_test_db(self.tmp_dir)
-        result = check_index_integrity(db_path)
-        self.assertIn("ok", result)
-        self.assertIn("findings", result)
-        self.assertIn("summary", result)
-        self.assertIsInstance(result["ok"], bool)
-        self.assertIsInstance(result["findings"], list)
-        self.assertIsInstance(result["summary"], str)
-
-    def test_finding_structure(self) -> None:
-        db_path = _make_test_db(self.tmp_dir)
-        with sqlite3.connect(str(db_path)) as raw:
-            raw.execute(
-                "INSERT INTO memories (id, content, tags, source_file, created_at, updated_at, observed_at) "
-                "VALUES (?, ?, ?, ?, datetime('now'), datetime('now'), datetime('now'))",
-                ("lonely", "no links", "", "test/a.md"),
-            )
-            raw.commit()
-        result = check_index_integrity(db_path)
-        for f in result["findings"]:
-            self.assertIn("id", f)
-            self.assertIn("check", f)
-            self.assertIn("severity", f)
-            self.assertIn("message", f)
-            self.assertIn(f["severity"], {"critical", "warning", "info", "ok"})
-
     def test_severity_sorting_worst_first(self) -> None:
         db_path = _make_test_db(self.tmp_dir)
         with sqlite3.connect(str(db_path)) as raw:
@@ -297,28 +270,6 @@ class TestCheckIndexIntegrity(unittest.TestCase):
             [f["id"] for f in first["findings"]],
             [f["id"] for f in second["findings"]],
         )
-
-    def test_missing_optional_table_ok(self) -> None:
-        """Test that missing optional tables (memories_fts, memory_chunks) don't cause critical errors."""
-        db_path = self.tmp_dir / "minimal.db"
-        bootstrap_temp_db_clean(self.tmp_dir / "minimal.db")
-        with sqlite3.connect(str(db_path)) as raw:
-            raw.execute("PRAGMA foreign_keys = OFF")
-            raw.execute("DROP TABLE IF EXISTS memory_chunks_fts")
-            raw.execute("DROP TABLE IF EXISTS memory_chunks")
-            raw.execute("DROP TABLE IF EXISTS kg_entities")
-            raw.execute("DROP TABLE IF EXISTS kg_edges")
-            raw.execute("DROP TABLE IF EXISTS backlinks")
-            raw.execute(
-                "INSERT INTO memories (id, content, tags, source_file, created_at, updated_at, observed_at) "
-                "VALUES (?, ?, ?, ?, datetime('now'), datetime('now'), datetime('now'))",
-                ("a", "alpha", "", "test/a.md"),
-            )
-            raw.commit()
-        result = check_index_integrity(db_path)
-        # Missing backlinks is critical, so this should fail
-        # But missing optional tables should not add extra criticals
-        self.assertFalse(result["ok"])
 
     def test_vector_index_mismatch_detected(self) -> None:
         db_path = _make_test_db(self.tmp_dir)

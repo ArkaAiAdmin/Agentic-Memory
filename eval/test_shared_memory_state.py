@@ -368,21 +368,6 @@ class TestConcurrency(unittest.TestCase):
         self.assertEqual(len(errors), 0)
 
 
-class TestSizeConstants(unittest.TestCase):
-    def test_size_is_at_least_one_os_page(self) -> None:
-        # On supported platforms, one OS page is 4KB-16KB. 16KB
-        # covers all of them.
-        self.assertGreaterEqual(sms.SIZE, 4096)
-        self.assertGreaterEqual(sms.SIZE, 16384)  # Apple Silicon page
-
-    def test_magic_is_constant(self) -> None:
-        # "MMST" in ASCII = 0x4D4D5354.
-        self.assertEqual(sms.MAGIC, 0x4D4D5354)
-
-    def test_version_is_current(self) -> None:
-        self.assertEqual(sms.VERSION, 1)
-
-
 # Top-level helper for the concurrency test. Must be module-level
 # (not a method or local) so multiprocessing can pickle it.
 def _concurrent_reader(segment_name: str) -> None:
@@ -393,19 +378,6 @@ def _concurrent_reader(segment_name: str) -> None:
     r.detach()
     if state is None:
         raise RuntimeError("read_state returned None")
-
-    def test_size_is_at_least_one_os_page(self) -> None:
-        # On supported platforms, one OS page is 4KB-16KB. 16KB
-        # covers all of them.
-        self.assertGreaterEqual(sms.SIZE, 4096)
-        self.assertGreaterEqual(sms.SIZE, 16384)  # Apple Silicon page
-
-    def test_magic_is_constant(self) -> None:
-        # "MMST" in ASCII = 0x4D4D5354.
-        self.assertEqual(sms.MAGIC, 0x4D4D5354)
-
-    def test_version_is_current(self) -> None:
-        self.assertEqual(sms.VERSION, 1)
 
 
 if __name__ == "__main__":

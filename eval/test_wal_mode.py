@@ -93,13 +93,17 @@ class TestWalMode(unittest.TestCase):
         Without the WAL PRAGMA, this test would either take many
         seconds (busy_timeout kicking in) or raise SQLITE_BUSY.
         """
+        from _fixtures import bootstrap_temp_db_clean
+
+        bootstrap_temp_db_clean(self.db_path)
+
         # Seed a small table so the readers have something to read.
         # Explicit commit() after the inserts to eliminate any
         # ambiguity about transaction visibility — open_db closes
         # the connection on exit which *should* commit, but we
         # don't want this test to depend on that timing.
         with open_db(self.db_path) as db:
-            db.execute("CREATE TABLE kv (k TEXT PRIMARY KEY, v INTEGER)")
+            db.execute("CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v INTEGER)")
             for i in range(100):
                 db.execute(
                     "INSERT OR REPLACE INTO kv VALUES (?, ?)",
@@ -111,38 +115,44 @@ class TestWalMode(unittest.TestCase):
 
         errors: list = []
         read_counts: list = []
+        start_barrier = threading.Barrier(6)
+        writer_done = threading.Event()
+        target_writes = 30
+        target_reads = 50
 
         def writer():
             try:
-                end = time.time() + 1.0
+                start_barrier.wait(timeout=5.0)
                 with open_db(self.db_path) as db:
-                    i = 0
-                    while time.time() < end:
+                    for i in range(target_writes):
                         db.execute(
                             "INSERT OR REPLACE INTO kv VALUES (?, ?)",
                             (f"w{i}", i),
                         )
                         db.commit()
-                        i += 1
-                        # Anti-thundering-herd: tiny yield between rapid
-                        # writer commits so the reader thread sees WAL frames
-                        # at a realistic cadence and exercises the WAL->reader
-                        # notification path (not just one big batch).
-                        time.sleep(0.01)
+                        # Tiny yield between rapid commits so readers observe
+                        # WAL frames concurrently rather than one batch.
+                        time.sleep(0.002)
             except Exception as e:  # noqa: BLE001
                 errors.append(("writer", e))
+            finally:
+                writer_done.set()
 
         def reader(idx: int):
             try:
-                # Use pooled=True to test WAL mode correctly (readers
-                # should not go through the write queue).
-                with open_db(self.db_path, pooled=True) as db:
+                start_barrier.wait(timeout=5.0)
+                # Use write=False + pooled=True so readers run concurrently
+                # under WAL without acquiring the writer flock.
+                with open_db(self.db_path, pooled=True, write=False) as db:
                     seen = 0
-                    end = time.time() + 1.0
-                    while time.time() < end:
+                    while seen < target_reads or not writer_done.is_set():
                         n = db.execute("SELECT COUNT(*) FROM kv").fetchone()[0]
                         seen += 1
                         self.assertGreater(n, 0)
+                        if seen >= target_reads and writer_done.is_set():
+                            break
+                        if seen % 25 == 0:
+                            time.sleep(0.001)
                 read_counts.append(seen)
             except Exception as e:  # noqa: BLE001
                 errors.append((f"reader{idx}", e))
@@ -163,15 +173,14 @@ class TestWalMode(unittest.TestCase):
                 f"{name} raised {type(exc).__name__}: {exc} (elapsed={elapsed:.2f}s)"
             )
 
-        # Sanity: every reader ran for the full second and got plenty
-        # of successful reads. Without WAL, busy_timeout would have
-        # stalled at least some of them.
+        # Sanity: every reader completed >=50 reads concurrently with the writer.
+        # Without WAL, busy_timeout would have stalled at least some of them.
         self.assertEqual(len(read_counts), 5)
         for c in read_counts:
-            self.assertGreater(
+            self.assertGreaterEqual(
                 c,
-                5,
-                f"reader only completed {c} reads in 1s — "
+                target_reads,
+                f"reader only completed {c} reads — "
                 f"reads are likely blocking on the writer",
             )
 

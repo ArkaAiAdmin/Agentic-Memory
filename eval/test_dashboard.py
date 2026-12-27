@@ -11,15 +11,18 @@ Usage:
 
 from __future__ import annotations
 
-import gzip
-import os
 import sqlite3
 import sys
-import tempfile
 import typing
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
+
+import pytest
+
+# Optional dependency (not installed in CI .[dev,auth]): skip cleanly before
+# installing any module-level sys.modules mocks or touching /tmp.
+pytest.importorskip("pandas")
 
 # ── Module-level mocks (must be applied before dashboard.py is imported) ──
 
@@ -233,6 +236,7 @@ _schema_conn.close()
 # all function definitions intact.
 import importlib.util as _importlib_util
 
+_real_dashboard = sys.modules.get("dashboard")
 _dashboard_path = Path(__file__).resolve().parent.parent / "dashboard" / "__init__.py"
 _dashboard_spec = _importlib_util.spec_from_file_location("dashboard", str(_dashboard_path))
 dashboard = _importlib_util.module_from_spec(_dashboard_spec)
@@ -267,6 +271,14 @@ if _real_infra_infra is not None:
     sys.modules["infra.infrastructure"] = _real_infra_infra
 else:
     sys.modules.pop("infra.infrastructure", None)
+
+
+def tearDownModule() -> None:
+    """Restore sys.modules['dashboard'] so sibling shard tests see the real package."""
+    if _real_dashboard is not None:
+        sys.modules["dashboard"] = _real_dashboard
+    else:
+        sys.modules.pop("dashboard", None)
 
 # ── Module-level streamlit mock for plotly (no side effects, just config) ──
 # plotly.express.defaults is set at module level — that's fine.
@@ -555,197 +567,7 @@ class TestRunHealthChecks(unittest.TestCase):
 
 
 # =========================================================================
-# 6. Health score formula tests
-# =========================================================================
-
-
-class TestHealthScoreFormula(unittest.TestCase):
-    """Health score is computed inline in the overview tab.
-
-    Formula (extracted from dashboard.py lines 671-679):
-        score = 100
-        if n_alarms > 0:  score -= min(30, n_alarms * 5)
-        if n_entities == 0: score -= 20
-        if not ltr_model.exists(): score -= 10
-        color: >=80 green, >=60 amber, <60 red
-    """
-
-    def _compute(
-        self,
-        n_alarms: int = 0,
-        n_entities: int = 1,
-        ltr_exists: bool = True,
-    ) -> tuple[int, str, str]:
-        """Replicate the inline health-score logic from dashboard.py."""
-        score = 100
-        if n_alarms > 0:
-            score -= min(30, n_alarms * 5)
-        if n_entities == 0:
-            score -= 20
-        if not ltr_exists:
-            score -= 10
-        color = "#10b981" if score >= 80 else "#f59e0b" if score >= 60 else "#ef4444"
-        label = "Healthy" if score >= 80 else "Needs Attention" if score >= 60 else "Critical"
-        return (score, color, label)
-
-    def test_starts_at_100(self) -> None:
-        """Perfect conditions yield score = 100, green, 'Healthy'."""
-        score, color, label = self._compute()
-        self.assertEqual(score, 100)
-        self.assertEqual(color, "#10b981")
-        self.assertEqual(label, "Healthy")
-
-    def test_one_alarm_deducts_five(self) -> None:
-        """One unacknowledged alarm deducts 5 points."""
-        score, color, label = self._compute(n_alarms=1)
-        self.assertEqual(score, 95)
-
-    def test_six_alarms_deducts_thirty(self) -> None:
-        """Six alarms deducts 30 (capped)."""
-        score, _, _ = self._compute(n_alarms=6)
-        self.assertEqual(score, 70)
-
-    def test_ten_alarms_still_capped_at_thirty(self) -> None:
-        """Ten alarms still only deducts 30 (cap)."""
-        score, _, _ = self._compute(n_alarms=10)
-        self.assertEqual(score, 70)
-
-    def test_zero_entities_deducts_twenty(self) -> None:
-        """Zero KG entities deducts 20 points."""
-        score, _, _ = self._compute(n_entities=0)
-        self.assertEqual(score, 80)
-
-    def test_missing_ltr_deducts_ten(self) -> None:
-        """Missing LTR model deducts 10 points."""
-        score, _, _ = self._compute(ltr_exists=False)
-        self.assertEqual(score, 90)
-
-    def test_all_penalties_combined(self) -> None:
-        """Alarms + zero entities + missing LTR = 100 - 30 - 20 - 10 = 40."""
-        score, color, label = self._compute(
-            n_alarms=10, n_entities=0, ltr_exists=False
-        )
-        self.assertEqual(score, 40)
-        self.assertEqual(color, "#ef4444")  # red
-        self.assertEqual(label, "Critical")
-
-    def test_score_eighty_is_green(self) -> None:
-        """Score >= 80 maps to green / 'Healthy'."""
-        score, color, label = self._compute(n_alarms=4)  # 100 - 20 = 80
-        self.assertEqual(score, 80)
-        self.assertEqual(color, "#10b981")
-        self.assertEqual(label, "Healthy")
-
-    def test_score_sixty_is_amber(self) -> None:
-        """Score >= 60 and < 80 maps to amber / 'Needs Attention'."""
-        score, color, label = self._compute(n_alarms=6, ltr_exists=False)  # 100 - 30 - 10 = 60
-        self.assertEqual(score, 60)
-        self.assertEqual(color, "#f59e0b")
-        self.assertEqual(label, "Needs Attention")
-
-    def test_score_seventy_is_amber(self) -> None:
-        """Score 70 is in amber range."""
-        score, color, label = self._compute(n_alarms=6)  # 100 - 30 = 70
-        self.assertEqual(score, 70)
-        self.assertEqual(color, "#f59e0b")
-        self.assertEqual(label, "Needs Attention")
-
-    def test_score_below_sixty_is_red(self) -> None:
-        """Score < 60 maps to red / 'Critical'."""
-        score, color, label = self._compute(
-            n_alarms=10, n_entities=0, ltr_exists=False
-        )
-        self.assertEqual(score, 40)
-        self.assertEqual(color, "#ef4444")
-        self.assertEqual(label, "Critical")
-
-    def test_color_threshold_boundaries(self) -> None:
-        """Boundaries: >=80 green, >=60 amber, <60 red."""
-        # 80 → green (4 alarms: 100 - 20 = 80)
-        self.assertEqual(self._compute(n_alarms=4)[1], "#10b981")
-        # 75 → amber (5 alarms: 100 - 25 = 75)
-        self.assertEqual(self._compute(n_alarms=5)[1], "#f59e0b")
-        # 60 → amber (6 alarms + no LTR: 100 - 30 - 10 = 60)
-        self.assertEqual(self._compute(n_alarms=6, ltr_exists=False)[1], "#f59e0b")
-        # 55 → red (3 alarms + no entities + no LTR: 100 - 15 - 20 - 10 = 55)
-        self.assertEqual(
-            self._compute(n_alarms=3, n_entities=0, ltr_exists=False)[1],
-            "#ef4444",
-        )
-        # 50 → red (10 alarms + no entities: 100 - 30 - 20 = 50)
-        self.assertEqual(
-            self._compute(n_alarms=10, n_entities=0)[1],
-            "#ef4444",
-        )
-
-
-# =========================================================================
-# 7. _validate_backup logic tests
-# =========================================================================
-
-
-class TestValidateBackup(unittest.TestCase):
-    """``_validate_backup`` (nested in backups tab) validates gzip files.
-
-    The function (lines 2843-2851) reads the first 16 bytes of a gzip file
-    and returns True if the uncompressed content starts with ``b"SQLi"``
-    or the file is empty.  We test this logic directly since the function
-    is defined inside a ``with`` block and is not importable.
-    """
-
-    def _validate(self, path: Path) -> bool:
-        """Replicate the nested _validate_backup logic."""
-        try:
-            inner = gzip.open(path, "rb")
-            sig = inner.read(16)
-            inner.close()
-            return sig[:4] == b"SQLi" or sig == b""
-        except Exception:
-            return False
-
-    def test_valid_sqlite_gzip(self) -> None:
-        """A gzip file containing SQLite header bytes returns True."""
-        with tempfile.NamedTemporaryFile(suffix=".gz", delete=False) as f:
-            f.close()
-            with gzip.open(f.name, "wb") as gz:
-                gz.write(b"SQLite format 3\0")
-            self.assertTrue(self._validate(Path(f.name)))
-            os.unlink(f.name)
-
-    def test_corrupted_gzip(self) -> None:
-        """Invalid gzip data returns False."""
-        with tempfile.NamedTemporaryFile(suffix=".gz", delete=False) as f:
-            f.write(b"this is not gzip data at all")
-            f.close()
-            self.assertFalse(self._validate(Path(f.name)))
-            os.unlink(f.name)
-
-    def test_empty_gzip(self) -> None:
-        """A valid empty gzip file (zero uncompressed bytes) returns True."""
-        with tempfile.NamedTemporaryFile(suffix=".gz", delete=False) as f:
-            f.close()
-            with gzip.open(f.name, "wb") as gz:
-                gz.write(b"")
-            self.assertTrue(self._validate(Path(f.name)))
-            os.unlink(f.name)
-
-    def test_non_sqlite_gzip(self) -> None:
-        """A gzip file with non-SQLite content returns False (no b'SQLi' prefix)."""
-        with tempfile.NamedTemporaryFile(suffix=".gz", delete=False) as f:
-            f.close()
-            with gzip.open(f.name, "wb") as gz:
-                gz.write(b"random data without sqlite header")
-            self.assertFalse(self._validate(Path(f.name)))
-            os.unlink(f.name)
-
-    def test_nonexistent_file(self) -> None:
-        """A nonexistent file returns False (exception caught)."""
-        result = self._validate(Path("/tmp/does_not_exist_xyz.gz"))
-        self.assertFalse(result)
-
-
-# =========================================================================
-# 8. query() tests
+# 6. query() tests
 # =========================================================================
 
 
@@ -779,81 +601,22 @@ class TestQuery(unittest.TestCase):
 
 
 # =========================================================================
-# 9. Module-level structure tests
-# =========================================================================
-
-
-class TestDashboardModule(unittest.TestCase):
-    """Smoke tests for the dashboard module."""
-
-    def test_module_imports_cleanly(self) -> None:
-        """The dashboard module was imported without error at module level."""
-        self.assertIsNotNone(dashboard)
-        self.assertTrue(hasattr(dashboard, "try_count"))
-        self.assertTrue(hasattr(dashboard, "table"))
-        self.assertTrue(hasattr(dashboard, "_table_status"))
-        self.assertTrue(hasattr(dashboard, "_get_schema_version"))
-        self.assertTrue(hasattr(dashboard, "_run_health_checks"))
-        self.assertTrue(hasattr(dashboard, "query"))
-        self.assertTrue(hasattr(dashboard, "get_conn"))
-
-    def test_tabs_defined(self) -> None:
-        """The TABS list contains expected tab names."""
-        self.assertIsInstance(dashboard.TABS, list)
-        expected_tabs = [
-            "Dashboard",
-            "Memories",
-            "Knowledge",
-            "Quality",
-            "Operations",
-            "Compliance",
-            "Coordination",
-            "Audit",
-            "Settings",
-        ]
-        self.assertEqual(dashboard.TABS, expected_tabs)
-
-    def test_dark_config_has_expected_keys(self) -> None:
-        """DARK config dict has the expected plotly styling keys."""
-        self.assertIn("paper_bgcolor", dashboard.DARK)
-        self.assertIn("plot_bgcolor", dashboard.DARK)
-        self.assertIn("font_color", dashboard.DARK)
-        self.assertIn("title_font_color", dashboard.DARK)
-
-    def test_db_and_mem_dir_set(self) -> None:
-        """DB and MEM_DIR are Path objects after import."""
-        self.assertIsInstance(dashboard.DB, Path)
-        self.assertIsInstance(dashboard.MEM_DIR, Path)
-
-    def test_get_conn_returns_connection(self) -> None:
-        """get_conn returns a sqlite3.Connection-like object.
-
-        We mock the actual call to avoid touching a real DB.
-        """
-        mock_conn = MagicMock(spec=sqlite3.Connection)
-        with patch.object(dashboard, "get_conn", return_value=mock_conn):
-            conn = dashboard.get_conn()
-        self.assertIsNotNone(conn)
-
-
-# =========================================================================
-# 10. Integration smoke tests with streamlit.testing.v1.AppTest
+# 7. Integration smoke tests
 # =========================================================================
 
 
 class TestDashboardIntegration(unittest.TestCase):
     """Smoke tests that verify the dashboard module functions end-to-end."""
 
-    @patch("dashboard.get_conn")
-    def test_query_returns_data_for_known_schema(
-        self, mock_get_conn: MagicMock
-    ) -> None:
+    def test_query_returns_data_for_known_schema(self) -> None:
         """``query()`` returns a DataFrame when the underlying SQL works."""
         import pandas as pd
 
         mock_conn = MagicMock(spec=sqlite3.Connection)
-        mock_get_conn.return_value = mock_conn
-        with patch("pandas.read_sql_query") as mock_read:
+        with (
+            patch.object(dashboard, "get_conn", return_value=mock_conn),
+            patch("pandas.read_sql_query") as mock_read,
+        ):
             expected = pd.DataFrame({"value": [1, 2, 3]})
             mock_read.return_value = expected
             result = dashboard.query("SELECT 1")

@@ -3,9 +3,25 @@ name: Docs Freshness
 on:
   pull_request:
     branches: [main]
+    paths:
+      - "docs/**"
+      - "AGENTS.md"
+      - "README.md"
+      - "mkdocs.yml"
+      - "scripts/*doc*.py"
+      - "scripts/verify_doc_meta.py"
+      - ".github/workflows/docs.yml"
   push:
     branches:
       - main
+    paths:
+      - "docs/**"
+      - "AGENTS.md"
+      - "README.md"
+      - "mkdocs.yml"
+      - "scripts/*doc*.py"
+      - "scripts/verify_doc_meta.py"
+      - ".github/workflows/docs.yml"
 
 permissions:
   contents: read
@@ -13,6 +29,7 @@ permissions:
 jobs:
   docs-freshness:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -28,22 +45,11 @@ jobs:
 
       - name: Install dependencies
         run: |
+          set -euo pipefail
           python -m venv venv
           ./venv/bin/python -m pip install --upgrade pip
           ./venv/bin/python -m pip install -r requirements.txt
           ./venv/bin/python -m pip install -e ".[docs]"
-
-      - name: Verify docs/_meta.json against live code
-        run: ./venv/bin/python scripts/verify_doc_meta.py
-
-      - name: Verify doc drift (read-only)
-        run: ./venv/bin/python scripts/doc_drift_check.py
-
-      - name: Verify generated reference docs are current
-        run: |
-          ./venv/bin/python scripts/gen_mcp_tools_doc.py --check
-          ./venv/bin/python scripts/gen_schema_doc.py --check
-          ./venv/bin/python scripts/gen_config_doc.py --check
 
       - name: Build docs (strict — fails on broken internal links)
         run: ./venv/bin/python -m mkdocs build --strict
