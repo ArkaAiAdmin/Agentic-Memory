@@ -159,6 +159,8 @@ def renew_lock(conn: sqlite3.Connection, file_path: str, agent_id: str, ttl: int
     ).fetchone()
 
     if not existing or existing[0] != agent_id:
+        if getattr(conn, "in_transaction", False):
+            conn.rollback()
         return False
 
     conn.execute(

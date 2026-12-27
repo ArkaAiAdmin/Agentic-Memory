@@ -140,8 +140,11 @@ def memory_save(
             try:
                 from coordination.locking import check_lock
                 import coordination.hooks as _ch
-                _cl_conn = _ch._make_conn()
-                lock_info = check_lock(_cl_conn, _coord_lock_path) if _cl_conn else None
+                _cl_conn, _cl_pooled = _ch._acquire_conn()
+                try:
+                    lock_info = check_lock(_cl_conn, _coord_lock_path) if _cl_conn else None
+                finally:
+                    _ch._release_conn(_cl_conn, _cl_pooled)
                 if lock_info:
                     queue_lock_conflict_message(
                         _coord_lock_path, lock_info["locked_by"],

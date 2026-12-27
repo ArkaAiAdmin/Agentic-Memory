@@ -91,63 +91,99 @@ def _auto_fts_backlinks(
             else None
         )
 
-        related = []
-        seen = set()
-        for term in search_terms[:5]:
-            try:
-                safe_term = '"' + term.replace('"', '""') + '"'
-                if has_mem_tenant:
-                    rows = db.execute(
-                        """SELECT m.id
-                           FROM memories_fts fts
-                           JOIN memories m ON m.rowid = fts.rowid
-                           WHERE memories_fts MATCH ?
-                           AND m.id != ?
-                           AND m.deleted_at IS NULL
-                           AND m.tenant_id = ?
-                           ORDER BY rank
-                           LIMIT ?""",
-                        (safe_term, note_id, eff_tenant, max_links),
-                    ).fetchall()
-                else:
-                    rows = db.execute(
-                        """SELECT m.id
-                           FROM memories_fts fts
-                           JOIN memories m ON m.rowid = fts.rowid
-                           WHERE memories_fts MATCH ?
-                           AND m.id != ?
-                           AND m.deleted_at IS NULL
-                           ORDER BY rank
-                           LIMIT ?""",
-                        (safe_term, note_id, max_links),
-                    ).fetchall()
-                for (rid,) in rows:
-                    if rid not in seen:
-                        seen.add(rid)
-                        related.append(rid)
-            except Exception:
-                logger.warning(
-                    "FTS backlink search failed for term '%s' on note %s", term, note_id
-                )
-                continue
+        related: list[str] = []
+        seen: set[str] = set()
+        terms = search_terms[:5]
+        combined_match = " OR ".join('"' + t.replace('"', '""') + '"' for t in terms)
+        try:
+            if has_mem_tenant:
+                rows = db.execute(
+                    """SELECT m.id
+                       FROM memories_fts fts
+                       JOIN memories m ON m.rowid = fts.rowid
+                       WHERE memories_fts MATCH ?
+                       AND m.id != ?
+                       AND m.deleted_at IS NULL
+                       AND m.tenant_id = ?
+                       ORDER BY rank
+                       LIMIT ?""",
+                    (combined_match, note_id, eff_tenant, max_links),
+                ).fetchall()
+            else:
+                rows = db.execute(
+                    """SELECT m.id
+                       FROM memories_fts fts
+                       JOIN memories m ON m.rowid = fts.rowid
+                       WHERE memories_fts MATCH ?
+                       AND m.id != ?
+                       AND m.deleted_at IS NULL
+                       ORDER BY rank
+                       LIMIT ?""",
+                    (combined_match, note_id, max_links),
+                ).fetchall()
+            for (rid,) in rows:
+                if rid not in seen:
+                    seen.add(rid)
+                    related.append(rid)
+        except Exception:
+            for term in terms:
+                try:
+                    safe_term = '"' + term.replace('"', '""') + '"'
+                    if has_mem_tenant:
+                        rows = db.execute(
+                            """SELECT m.id
+                               FROM memories_fts fts
+                               JOIN memories m ON m.rowid = fts.rowid
+                               WHERE memories_fts MATCH ?
+                               AND m.id != ?
+                               AND m.deleted_at IS NULL
+                               AND m.tenant_id = ?
+                               ORDER BY rank
+                               LIMIT ?""",
+                            (safe_term, note_id, eff_tenant, max_links),
+                        ).fetchall()
+                    else:
+                        rows = db.execute(
+                            """SELECT m.id
+                               FROM memories_fts fts
+                               JOIN memories m ON m.rowid = fts.rowid
+                               WHERE memories_fts MATCH ?
+                               AND m.id != ?
+                               AND m.deleted_at IS NULL
+                               ORDER BY rank
+                               LIMIT ?""",
+                            (safe_term, note_id, max_links),
+                        ).fetchall()
+                    for (rid,) in rows:
+                        if rid not in seen:
+                            seen.add(rid)
+                            related.append(rid)
+                except Exception:
+                    logger.warning(
+                        "FTS backlink search failed for term '%s' on note %s", term, note_id
+                    )
+                    continue
 
         if not related:
             return
 
-        for target_id in related[:max_links]:
-            insert_backlink(
-                db,
-                note_id,
-                target_id,
-                tenant_id=eff_tenant,
-                _has_tenant=has_backlink_tenant,
+        if has_backlink_tenant:
+            bl_rows = []
+            for target_id in related[:max_links]:
+                bl_rows.append((note_id, target_id, eff_tenant))
+                bl_rows.append((target_id, note_id, eff_tenant))
+            db.executemany(
+                "INSERT OR IGNORE INTO backlinks (source_id, target_id, tenant_id) VALUES (?, ?, ?)",
+                bl_rows,
             )
-            insert_backlink(
-                db,
-                target_id,
-                note_id,
-                tenant_id=eff_tenant,
-                _has_tenant=has_backlink_tenant,
+        else:
+            bl_rows_no_tenant = []
+            for target_id in related[:max_links]:
+                bl_rows_no_tenant.append((note_id, target_id))
+                bl_rows_no_tenant.append((target_id, note_id))
+            db.executemany(
+                "INSERT OR IGNORE INTO backlinks (source_id, target_id) VALUES (?, ?)",
+                bl_rows_no_tenant,
             )
     except Exception as e:
         logger.debug("Auto-FTS-backlinks skipped for %s: %s", note_id, e)
@@ -245,50 +281,141 @@ def _auto_semantic_backlinks(
         ]
         if not scores:
             return
-        # Ensure relation entity exists
-        db.execute(
-            "INSERT OR IGNORE INTO kg_entities (name, entity_type) VALUES ('semantically_related', 'relation')"
-        )
-        rel_row = db.execute(
-            "SELECT id FROM kg_entities WHERE name = 'semantically_related' AND entity_type = 'relation'"
-        ).fetchone()
-        if not rel_row:
+        # Query existing relation + memory entities first (earliest id ASC)
+        # so migrated DBs without UNIQUE(name, entity_type) never duplicate rows
+        # or overwrite canonical IDs with newly inserted NULL-fingerprint rows.
+        mem_names = list(dict.fromkeys([note_id, *(tid for tid, _ in scores)]))
+        has_kg_tenant = _has_column(db, "kg_entities", "tenant_id")
+        sem_tenant: str | None = None
+        if has_kg_tenant:
+            sem_tenant = (
+                str(tenant_id).strip()
+                if tenant_id is not None and str(tenant_id).strip()
+                else None
+            )
+            if sem_tenant is None and _has_column(db, "memories", "tenant_id"):
+                try:
+                    trow = db.execute(
+                        "SELECT tenant_id FROM memories WHERE id = ?",
+                        (note_id,),
+                    ).fetchone()
+                    if trow and trow[0]:
+                        sem_tenant = str(trow[0]).strip() or None
+                except sqlite3.Error:
+                    pass
+            if sem_tenant is None:
+                sem_tenant = "default"
+
+        rel_id = None
+        mem_id_map: dict[str, int] = {}
+
+        def _lookup_entities(target_names: list[str], include_rel: bool) -> None:
+            nonlocal rel_id
+            if not target_names and not include_rel:
+                return
+            if not target_names:
+                if has_kg_tenant:
+                    rows = db.execute(
+                        "SELECT name, entity_type, id FROM kg_entities "
+                        "WHERE tenant_id = ? AND entity_type = 'relation' "
+                        "AND name = 'semantically_related' ORDER BY id ASC",
+                        (sem_tenant,),
+                    ).fetchall()
+                else:
+                    rows = db.execute(
+                        "SELECT name, entity_type, id FROM kg_entities "
+                        "WHERE entity_type = 'relation' "
+                        "AND name = 'semantically_related' ORDER BY id ASC",
+                    ).fetchall()
+                for r_name, r_type, r_id in rows:
+                    if r_type == "relation" and r_name == "semantically_related" and rel_id is None:
+                        rel_id = r_id
+                return
+            for i in range(0, len(target_names), 499):
+                chunk = target_names[i : i + 499]
+                ph = ",".join("?" for _ in chunk)
+                if include_rel and i == 0:
+                    if has_kg_tenant:
+                        sql = (
+                            f"SELECT name, entity_type, id FROM kg_entities "
+                            f"WHERE tenant_id = ? AND ("
+                            f"(entity_type = 'relation' AND name = 'semantically_related') "
+                            f"OR (entity_type = 'memory' AND name IN ({ph}))) "
+                            f"ORDER BY id ASC"
+                        )
+                        params: list[object] = [sem_tenant, *chunk]
+                    else:
+                        sql = (
+                            f"SELECT name, entity_type, id FROM kg_entities "
+                            f"WHERE (entity_type = 'relation' AND name = 'semantically_related') "
+                            f"OR (entity_type = 'memory' AND name IN ({ph})) "
+                            f"ORDER BY id ASC"
+                        )
+                        params = list(chunk)
+                else:
+                    if has_kg_tenant:
+                        sql = (
+                            f"SELECT name, entity_type, id FROM kg_entities "
+                            f"WHERE tenant_id = ? AND entity_type = 'memory' AND name IN ({ph}) "
+                            f"ORDER BY id ASC"
+                        )
+                        params = [sem_tenant, *chunk]
+                    else:
+                        sql = (
+                            f"SELECT name, entity_type, id FROM kg_entities "
+                            f"WHERE entity_type = 'memory' AND name IN ({ph}) "
+                            f"ORDER BY id ASC"
+                        )
+                        params = list(chunk)
+                for r_name, r_type, r_id in db.execute(sql, params).fetchall():
+                    if r_type == "relation" and r_name == "semantically_related":
+                        if rel_id is None:
+                            rel_id = r_id
+                    elif r_type == "memory":
+                        mem_id_map.setdefault(r_name, r_id)
+
+        _lookup_entities(mem_names, include_rel=True)
+        need_rel = rel_id is None
+        missing_mems = [n for n in mem_names if n not in mem_id_map]
+        if need_rel or missing_mems:
+            if has_kg_tenant:
+                entity_rows_t: list[tuple[str, str, str]] = []
+                if need_rel:
+                    entity_rows_t.append(("semantically_related", "relation", sem_tenant or "default"))
+                entity_rows_t.extend((n, "memory", sem_tenant or "default") for n in missing_mems)
+                db.executemany(
+                    "INSERT OR IGNORE INTO kg_entities (name, entity_type, tenant_id) VALUES (?, ?, ?)",
+                    entity_rows_t,
+                )
+            else:
+                entity_rows: list[tuple[str, str]] = []
+                if need_rel:
+                    entity_rows.append(("semantically_related", "relation"))
+                entity_rows.extend((n, "memory") for n in missing_mems)
+                db.executemany(
+                    "INSERT OR IGNORE INTO kg_entities (name, entity_type) VALUES (?, ?)",
+                    entity_rows,
+                )
+            _lookup_entities(missing_mems, include_rel=need_rel)
+        if rel_id is None:
             return
-        # Get or create entity for this memory
-        db.execute(
-            "INSERT OR IGNORE INTO kg_entities (name, entity_type) VALUES (?, 'memory')",
-            (note_id,),
-        )
-        src_row = db.execute(
-            "SELECT id FROM kg_entities WHERE name = ? AND entity_type = 'memory'",
-            (note_id,),
-        ).fetchone()
-        if not src_row:
+        src_id = mem_id_map.get(note_id)
+        if src_id is None:
             return
-        src_id = src_row[0]
+        edge_rows = []
         edges_created = 0
         for target_id, score in scores:
-            db.execute(
-                "INSERT OR IGNORE INTO kg_entities (name, entity_type) VALUES (?, 'memory')",
-                (target_id,),
-            )
-            tgt_row = db.execute(
-                "SELECT id FROM kg_entities WHERE name = ? AND entity_type = 'memory'",
-                (target_id,),
-            ).fetchone()
-            if not tgt_row:
+            tgt_id = mem_id_map.get(target_id)
+            if tgt_id is None:
                 continue
-            tgt_id = tgt_row[0]
-            # Bidirectional edges
-            db.execute(
-                "INSERT OR IGNORE INTO kg_edges (source_id, target_id, relation, weight) VALUES (?, ?, ?, ?)",
-                (src_id, tgt_id, "semantically_related", score),
-            )
-            db.execute(
-                "INSERT OR IGNORE INTO kg_edges (source_id, target_id, relation, weight) VALUES (?, ?, ?, ?)",
-                (tgt_id, src_id, "semantically_related", score),
-            )
+            edge_rows.append((src_id, tgt_id, "semantically_related", score))
+            edge_rows.append((tgt_id, src_id, "semantically_related", score))
             edges_created += 1
+        if edge_rows:
+            db.executemany(
+                "INSERT OR IGNORE INTO kg_edges (source_id, target_id, relation, weight) VALUES (?, ?, ?, ?)",
+                edge_rows,
+            )
         if edges_created > 0:
             logger.debug(
                 "Auto-backlinks: created %d semantic edges for %s",

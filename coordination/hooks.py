@@ -29,31 +29,137 @@ import logging
 import os
 import re
 import sqlite3
+import threading
 import time
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
 
-def _make_conn(db_path: Path | str | None = None) -> sqlite3.Connection | None:
-    """Create a new database connection. Returns None if DB not available.
+def _resolve_db_path(db_path: Path | str | None = None) -> Path | None:
+    """Resolve the coordination DB path without opening a connection."""
+    if db_path is not None:
+        resolved = Path(db_path)
+    else:
+        env_path = os.environ.get("MEMORY_DB_PATH", "").strip()
+        if env_path:
+            resolved = Path(env_path)
+        else:
+            from infra.infrastructure import resolve_active_memory_dir
+            resolved = resolve_active_memory_dir() / "memory.db"
+    if not resolved.exists():
+        return None
+    return resolved
 
+
+def _find_active_pool_path(connection_pool: object, resolved: Path) -> str:
+    """Return an active pool path key matching *resolved* on this thread, else canonical path.
+
+    ``connection_pool.get()`` does not canonicalize symlink/relative paths on all
+    revisions. Checking both raw/abs/resolved spellings and resolving active keys
+    for the current thread keeps hook checkouts aligned with outer callers
+    without modifying ``infra/db.py``.
+    """
+    raw_str = str(resolved)
+    abs_str = os.path.abspath(raw_str)
+    canon_str = str(resolved.resolve())
+    active_map = getattr(connection_pool, "_active_by_path_thread", None)
+    if not isinstance(active_map, dict):
+        return canon_str
+
+    tid = threading.current_thread().ident or 0
+    candidates = tuple(dict.fromkeys((canon_str, raw_str, abs_str)))
+
+    def _match_locked() -> str | None:
+        for cand in candidates:
+            if active_map.get((cand, tid)):
+                return cand
+        for (k_path, k_tid), tenants in active_map.items():
+            if k_tid != tid or not tenants or k_path == ":memory:":
+                continue
+            try:
+                if str(Path(k_path).resolve()) == canon_str:
+                    return k_path
+            except OSError:
+                continue
+        return None
+
+    lock = getattr(connection_pool, "_lock", None)
+    if lock is not None:
+        with lock:
+            matched = _match_locked()
+    else:
+        matched = _match_locked()
+    return matched if matched is not None else canon_str
+
+
+def _acquire_conn(db_path: Path | str | None = None) -> tuple[sqlite3.Connection | None, bool]:
+    """Acquire a pooled DB connection (preferred) or raw sqlite3 fallback.
+
+    Returns ``(conn, is_pooled)``. Pooled connections already configure WAL mode,
+    so redundant ``PRAGMA journal_mode=WAL`` calls are skipped. Re-entrant pooled
+    connections with an active caller transaction fall back to a dedicated raw
+    connection so hook commits can never prematurely commit an outer transaction.
+    """
+    try:
+        resolved = _resolve_db_path(db_path)
+        if resolved is None:
+            return None, False
+        fallback_timeout = 30.0
+        try:
+            from infra._lazy_imports import connection_pool
+            pool_path = _find_active_pool_path(connection_pool, resolved)
+            pconn = connection_pool.get(pool_path, timeout=30.0)
+            if (
+                connection_pool.get_depth(pconn) > 1
+                and getattr(pconn, "in_transaction", False)
+            ):
+                connection_pool.put(pconn)
+                # Same thread already holds an open write txn on the pooled conn:
+                # use a short timeout so a hook write cannot self-stall for 30s.
+                fallback_timeout = 0.2
+            else:
+                return pconn, True
+        except Exception as pool_exc:
+            logger.debug("coordination hook: pool get fallback: %s", pool_exc)
+        conn = sqlite3.connect(str(resolved), timeout=fallback_timeout)
+        return conn, False
+    except Exception as e:
+        logger.debug("coordination hook: cannot create conn: %s", e)
+        return None, False
+
+
+def _release_conn(conn: sqlite3.Connection | None, is_pooled: bool) -> None:
+    """Return a pooled connection or close a raw fallback connection."""
+    if conn is None:
+        return
+    try:
+        if is_pooled:
+            if getattr(conn, "in_transaction", False):
+                try:
+                    conn.rollback()
+                except Exception as rb_exc:
+                    logger.debug("coordination hook: rollback before pool put failed: %s", rb_exc)
+            from infra._lazy_imports import connection_pool
+            connection_pool.put(conn)
+        else:
+            conn.close()
+    except Exception:
+        pass
+
+
+def _make_conn(db_path: Path | str | None = None) -> sqlite3.Connection | None:
+    """Create a dedicated non-pooled database connection. Returns None if DB not available.
+
+    Callers own the returned connection and must close it with ``conn.close()``.
     Precedence: explicit ``db_path`` arg -> ``MEMORY_DB_PATH`` env var ->
     ``resolve_active_memory_dir() / memory.db``. This ensures the
     coordination hook connects to the correct DB regardless of which
     agent's hooks are running.
     """
     try:
-        if db_path is not None:
-            resolved = Path(db_path)
-        else:
-            env_path = os.environ.get("MEMORY_DB_PATH", "").strip()
-            if env_path:
-                resolved = Path(env_path)
-            else:
-                from infra.infrastructure import resolve_active_memory_dir
-                resolved = resolve_active_memory_dir() / "memory.db"
-        if not resolved.exists():
+        resolved = _resolve_db_path(db_path)
+        if resolved is None:
             return None
         conn = sqlite3.connect(str(resolved), timeout=30)
         conn.execute("PRAGMA journal_mode=WAL")
@@ -124,8 +230,9 @@ def acquire_save_lock(
             ...
     """
     own_conn = conn is None
+    is_pooled = False
     if own_conn:
-        conn = _make_conn(db_path=db_path)
+        conn, is_pooled = _acquire_conn(db_path=db_path)
     if not conn:
         logger.warning("acquire_save_lock: DB unavailable, failing open")
         return {"acquired": True, "version": 0, "holder": agent_id or "default", "expires_at": 0.0}
@@ -173,10 +280,7 @@ def acquire_save_lock(
         return {"acquired": False, "version": 0, "holder": "", "expires_at": 0.0}
     finally:
         if own_conn:
-            try:
-                conn.close()
-            except Exception:
-                pass
+            _release_conn(conn, is_pooled)
 
 
 def verify_save_lock(
@@ -191,8 +295,9 @@ def verify_save_lock(
     Call before the actual save write to ensure no other agent took over.
     """
     own_conn = conn is None
+    is_pooled = False
     if own_conn:
-        conn = _make_conn(db_path=db_path)
+        conn, is_pooled = _acquire_conn(db_path=db_path)
     if not conn:
         return True
 
@@ -203,10 +308,7 @@ def verify_save_lock(
         return True
     finally:
         if own_conn:
-            try:
-                conn.close()
-            except Exception:
-                pass
+            _release_conn(conn, is_pooled)
 
 
 def renew_save_lock(
@@ -221,8 +323,9 @@ def renew_save_lock(
     Does NOT increment fencing version — this is a refresh, not a takeover.
     """
     own_conn = conn is None
+    is_pooled = False
     if own_conn:
-        conn = _make_conn(db_path=db_path)
+        conn, is_pooled = _acquire_conn(db_path=db_path)
     if not conn:
         return False
 
@@ -235,10 +338,7 @@ def renew_save_lock(
         return False
     finally:
         if own_conn:
-            try:
-                conn.close()
-            except Exception:
-                pass
+            _release_conn(conn, is_pooled)
 
 
 def release_save_lock(
@@ -249,8 +349,9 @@ def release_save_lock(
 ) -> None:
     """Release a file lock after writing a memory."""
     own_conn = conn is None
+    is_pooled = False
     if own_conn:
-        conn = _make_conn(db_path=db_path)
+        conn, is_pooled = _acquire_conn(db_path=db_path)
     if not conn:
         logger.warning("release_save_lock: DB unavailable for %s", file_path)
         return
@@ -265,10 +366,7 @@ def release_save_lock(
         logger.warning("release_save_lock failed for %s: %s", file_path, e)
     finally:
         if own_conn:
-            try:
-                conn.close()
-            except Exception:
-                pass
+            _release_conn(conn, is_pooled)
 
 
 # ── Cron Task Auto-Creation ─────────────────────────────────────────────
@@ -283,8 +381,9 @@ def create_coordination_task(
 ) -> int | None:
     """Create a coordination task from a cron event. Returns task ID or None."""
     own_conn = conn is None
+    is_pooled = False
     if own_conn:
-        conn = _make_conn()
+        conn, is_pooled = _acquire_conn()
     if not conn:
         return None
 
@@ -332,10 +431,7 @@ def create_coordination_task(
         return None
     finally:
         if own_conn:
-            try:
-                conn.close()
-            except Exception:
-                pass
+            _release_conn(conn, is_pooled)
 
 
 def create_contradiction_tasks(contradictions: list[dict], conn: sqlite3.Connection | None = None) -> int:
@@ -344,24 +440,28 @@ def create_contradiction_tasks(contradictions: list[dict], conn: sqlite3.Connect
     Only dispatches if the target agent has a recent heartbeat (is alive).
     """
     count = 0
-    for c in contradictions:
-        src = c.get("source", "")
-        tgt = c.get("target", "")
-        if not src or not tgt or src == tgt:
-            continue
-        confidence = c.get("confidence", "unknown")
-        desc = f"Resolve contradiction between '{src}' and '{tgt}' (confidence: {confidence})"
+    own_conn = conn is None
+    work_conn: sqlite3.Connection | None = conn
+    is_pooled = False
+    target_agent = "drift-investigator"
+    try:
+        from coordination.durability import check_agent_alive
+        for c in contradictions:
+            src = c.get("source", "")
+            tgt = c.get("target", "")
+            if not src or not tgt or src == tgt:
+                continue
+            if own_conn and work_conn is None:
+                work_conn, is_pooled = _acquire_conn()
+                if not work_conn:
+                    return count
+            if work_conn is None:
+                return count
+            confidence = c.get("confidence", "unknown")
+            desc = f"Resolve contradiction between '{src}' and '{tgt}' (confidence: {confidence})"
 
-        # Guard: check if target agent is alive before dispatching
-        target_agent = "drift-investigator"
-        own_conn = conn is None
-        if own_conn:
-            conn = _make_conn()
-        if not conn:
-            return count
-        try:
-            from coordination.durability import check_agent_alive
-            if not check_agent_alive(conn, target_agent):
+            # Guard: check if target agent is alive before dispatching
+            if not check_agent_alive(work_conn, target_agent):
                 # Create as pending (unassigned) instead of dispatching to dead agent
                 task_id = create_coordination_task(
                     task_type="resolve_contradiction",
@@ -369,7 +469,7 @@ def create_contradiction_tasks(contradictions: list[dict], conn: sqlite3.Connect
                     project_id="knowledge_graph",
                     assigned_to=None,
                     created_by="cron_contradictions",
-                    conn=conn,
+                    conn=work_conn,
                 )
             else:
                 task_id = create_and_dispatch_task(
@@ -378,16 +478,15 @@ def create_contradiction_tasks(contradictions: list[dict], conn: sqlite3.Connect
                     target_agent=target_agent,
                     project_id="knowledge_graph",
                     created_by="cron_contradictions",
-                    conn=conn,
+                    conn=work_conn,
                 )
-        finally:
-            if own_conn:
-                try:
-                    conn.close()
-                except Exception:
-                    pass
-        if task_id:
-            count += 1
+            if task_id:
+                count += 1
+        if own_conn and work_conn is not None:
+            work_conn.commit()
+    finally:
+        if own_conn and work_conn is not None:
+            _release_conn(work_conn, is_pooled)
     return count
 
 
@@ -423,8 +522,9 @@ def claim_pending_tasks(agent_id: str | None = None, project_id: str = "default"
     avoiding the TOCTOU race between SELECT and UPDATE.
     """
     own_conn = conn is None
+    is_pooled = False
     if own_conn:
-        conn = _make_conn()
+        conn, is_pooled = _acquire_conn()
     if not conn:
         return []
 
@@ -495,10 +595,7 @@ def claim_pending_tasks(agent_id: str | None = None, project_id: str = "default"
         return []
     finally:
         if own_conn:
-            try:
-                conn.close()
-            except Exception:
-                pass
+            _release_conn(conn, is_pooled)
 
 
 def _auto_import_shared_memory(
@@ -628,8 +725,9 @@ def update_project_activity(
     Called by memory_save to let other agents know what this agent is doing.
     """
     own_conn = conn is None
+    is_pooled = False
     if own_conn:
-        conn = _make_conn(db_path=db_path)
+        conn, is_pooled = _acquire_conn(db_path=db_path)
     if not conn:
         return
 
@@ -656,10 +754,7 @@ def update_project_activity(
         logger.debug("update_project_activity failed: %s", e)
     finally:
         if own_conn:
-            try:
-                conn.close()
-            except Exception:
-                pass
+            _release_conn(conn, is_pooled)
 
 
 def clear_project_activity(
@@ -671,8 +766,9 @@ def clear_project_activity(
 ) -> None:
     """Clear project state activity after save completes."""
     own_conn = conn is None
+    is_pooled = False
     if own_conn:
-        conn = _make_conn(db_path=db_path)
+        conn, is_pooled = _acquire_conn(db_path=db_path)
     if not conn:
         return
 
@@ -696,10 +792,7 @@ def clear_project_activity(
         logger.debug("clear_project_activity failed: %s", e)
     finally:
         if own_conn:
-            try:
-                conn.close()
-            except Exception:
-                pass
+            _release_conn(conn, is_pooled)
 
 
 # ── Lock Conflict Messaging ─────────────────────────────────────────────
@@ -712,8 +805,9 @@ def queue_lock_conflict_message(
 ) -> None:
     """Send a message to the lock holder when a lock conflict occurs."""
     own_conn = conn is None
+    is_pooled = False
     if own_conn:
-        conn = _make_conn()
+        conn, is_pooled = _acquire_conn()
     if not conn:
         return
 
@@ -735,10 +829,7 @@ def queue_lock_conflict_message(
         logger.debug("queue_lock_conflict_message failed: %s", e)
     finally:
         if own_conn:
-            try:
-                conn.close()
-            except Exception:
-                pass
+            _release_conn(conn, is_pooled)
 
 
 # ── Agent Dispatch ──────────────────────────────────────────────────────
@@ -753,8 +844,9 @@ def send_task_notification(
 ) -> None:
     """Notify a target agent that a task has been created for them."""
     own_conn = conn is None
+    is_pooled = False
     if own_conn:
-        conn = _make_conn()
+        conn, is_pooled = _acquire_conn()
     if not conn:
         return
 
@@ -777,10 +869,7 @@ def send_task_notification(
         logger.debug("send_task_notification failed: %s", e)
     finally:
         if own_conn:
-            try:
-                conn.close()
-            except Exception:
-                pass
+            _release_conn(conn, is_pooled)
 
 
 def create_and_dispatch_task(
@@ -820,8 +909,9 @@ def get_coordination_context(
 ) -> dict:
     """Get coordination context to enrich search results."""
     own_conn = conn is None
+    is_pooled = False
     if own_conn:
-        conn = _make_conn()
+        conn, is_pooled = _acquire_conn()
     if not conn:
         return {}
 
@@ -879,10 +969,7 @@ def get_coordination_context(
         return {}
     finally:
         if own_conn:
-            try:
-                conn.close()
-            except Exception:
-                pass
+            _release_conn(conn, is_pooled)
 
 
 # ── Supersession Task Creation ──────────────────────────────────────────
@@ -895,8 +982,9 @@ def detect_supersession_tasks(
 ) -> int | None:
     """Check if a newly saved memory supersedes existing notes and create tasks."""
     own_conn = conn is None
+    is_pooled = False
     if own_conn:
-        conn = _make_conn()
+        conn, is_pooled = _acquire_conn()
     if not conn:
         return None
 
@@ -927,7 +1015,4 @@ def detect_supersession_tasks(
         return None
     finally:
         if own_conn:
-            try:
-                conn.close()
-            except Exception:
-                pass
+            _release_conn(conn, is_pooled)

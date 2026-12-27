@@ -53,6 +53,7 @@ except ImportError:
 
 __all__ = [
     "ensure_skill_schema",
+    "clear_skill_schema_cache",
     "extract_skill_from_memory",
     "save_skill",
     "search_skills",
@@ -68,8 +69,8 @@ __all__ = [
 # Schema
 # ---------------------------------------------------------------------------
 
-_SKILL_SCHEMA_SQL = """
-CREATE TABLE IF NOT EXISTS "memory_skills" (
+_SKILL_SCHEMA_STATEMENTS: tuple[str, ...] = (
+    """CREATE TABLE IF NOT EXISTS "memory_skills" (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
     name            TEXT NOT NULL UNIQUE,
     source_memory_id TEXT,
@@ -83,14 +84,31 @@ CREATE TABLE IF NOT EXISTS "memory_skills" (
     last_used_at    REAL,
     created_at      REAL NOT NULL,
     updated_at      REAL NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_memory_skills_topic ON "memory_skills"(topic);
-CREATE INDEX IF NOT EXISTS idx_memory_skills_hit ON "memory_skills"(hit_count DESC);
-"""
+)""",
+    'CREATE INDEX IF NOT EXISTS idx_memory_skills_topic ON "memory_skills"(topic)',
+    'CREATE INDEX IF NOT EXISTS idx_memory_skills_hit ON "memory_skills"(hit_count DESC)',
+)
+
+_SKILL_SCHEMA_SQL = ";\n".join(_SKILL_SCHEMA_STATEMENTS) + ";\n"
+
+from knowledge_graph.kg_schema import (
+    DbKey as _DbKey,
+    _SchemaInitGuard,
+    _current_schema_version,
+)
+
+_SKILL_SCHEMA_GUARD = _SchemaInitGuard(
+    ("memory_skills", "idx_memory_skills_topic", "idx_memory_skills_hit")
+)
 
 
-def _reject_invalid_skill_db_conn(conn: AnyConnection) -> None:
-    """Refuse None / literal 'None' db paths so no orphan 'None' SQLite DB is created."""
+def clear_skill_schema_cache() -> None:
+    """Clear the thread-safe memory_skills schema-init cache."""
+    _SKILL_SCHEMA_GUARD.clear()
+
+
+def _resolve_and_validate_skill_db_key(conn: AnyConnection) -> _DbKey | None:
+    """Validate *conn* and return ``(resolved_path, st_dev, st_ino, schema_version)`` or ``None``."""
     if conn is None or isinstance(conn, (str, Path)):
         raise ValueError(
             f"Refusing to initialize memory_skills schema for invalid db_path/connection: {conn!r}"
@@ -99,22 +117,47 @@ def _reject_invalid_skill_db_conn(conn: AnyConnection) -> None:
         rows = conn.execute("PRAGMA database_list").fetchall()
     except Exception as exc:
         raise ValueError(f"Refusing to initialize memory_skills schema on invalid connection: {exc}") from exc
+    main_file = ""
     for row in rows:
         if len(row) >= 3 and row[1] == "main":
-            main_file = row[2] or ""
-            if main_file and (
-                main_file.strip() == "None" or Path(main_file).name == "None"
-            ):
-                raise ValueError(
-                    f"Refusing to initialize memory_skills schema on invalid database path: {main_file!r}"
-                )
+            main_file = str(row[2] or "")
+            break
+    if not main_file and rows and len(rows[0]) >= 3:
+        main_file = str(rows[0][2] or "")
+    if main_file and (
+        main_file.strip() == "None" or Path(main_file).name == "None"
+    ):
+        raise ValueError(
+            f"Refusing to initialize memory_skills schema on invalid database path: {main_file!r}"
+        )
+    if not main_file or main_file == ":memory:":
+        return None
+    try:
+        resolved = os.path.realpath(main_file)
+        st = os.stat(resolved)
+    except OSError:
+        return None
+    return (resolved, int(st.st_dev), int(st.st_ino), _current_schema_version())
+
+
+def _reject_invalid_skill_db_conn(conn: AnyConnection) -> None:
+    """Refuse None / literal 'None' db paths so no orphan 'None' SQLite DB is created."""
+    _resolve_and_validate_skill_db_key(conn)
 
 
 def ensure_skill_schema(conn: AnyConnection) -> None:
-    """Create the memory_skills table if it doesn't exist. Idempotent."""
-    _reject_invalid_skill_db_conn(conn)
-    conn.executescript(_SKILL_SCHEMA_SQL)
-    conn.commit()
+    """Create the memory_skills table if it doesn't exist. Idempotent and guarded."""
+    db_key = _resolve_and_validate_skill_db_key(conn)
+    outer_txn = bool(getattr(conn, "in_transaction", False))
+
+    def _init_skill_schema(target_conn: AnyConnection) -> bool:
+        for stmt in _SKILL_SCHEMA_STATEMENTS:
+            target_conn.execute(stmt)
+        if not outer_txn:
+            target_conn.commit()
+        return True
+
+    _SKILL_SCHEMA_GUARD.run(conn, _init_skill_schema, db_key=db_key, in_outer=outer_txn)
 
 
 # ---------------------------------------------------------------------------
