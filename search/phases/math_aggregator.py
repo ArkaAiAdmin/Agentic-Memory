@@ -7,6 +7,7 @@ associated with retrieved candidate snippets, and computes deterministic arithme
 
 from __future__ import annotations
 
+import functools
 import logging
 import re
 
@@ -33,6 +34,159 @@ _DIFF_PATTERNS = [
 
 # Regex for numbers (supports integers, decimals, commas e.g. 500,000 or 500k/300k, $400,000)
 _NUM_RE = re.compile(r"\$?(\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?)\s*(k|m|b|million|billion|thousand)?\b", re.IGNORECASE)
+
+# Precompiled shared regexes
+_WORD_RE = re.compile(r"\w+")
+_ALPHA_WORD_RE = re.compile(r"[a-z]+")
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?\n])\s+")
+_GPA_SENTENCE_SPLIT_RE = re.compile(r"(?<=[a-zA-Z\)])\.\s+|\n+")
+_DOLLAR_AMOUNT_STRICT_RE = re.compile(r"\$\s*(\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?)")
+_DOLLAR_AMOUNT_RE = re.compile(r"\$\s*(\d{1,3}(?:,\d{3})*|\d+(?:\.\d+)?)")
+_CONTRACTION_RE = re.compile(r"\b([a-zA-Z]+)'([a-zA-Z]+)\b")
+_QUOTED_RE = re.compile(r"['\"]([^'\"]{2,})['\"]")
+_TRAILING_PUNCT_RE = re.compile(r"[\?\.\!]+$")
+
+# Precompiled extract_query_unit regexes
+_HOW_MANY_COUNT_RE = re.compile(
+    r"\bhow\s+many\s+([A-Za-z0-9_\-\s]+?)(?:\s+(?:did|have|do|are|were|am|was|can|i|that|currently|own|viewed|completed|written|spent|made|attended|visited|started|got|left|participated|learn|learned|in\s+total|in)\b|\?|$)"
+)
+_COUNT_PREFIX_RE = re.compile(r"^(?:total\s+|different\s+|distinct\s+|types\s+of\s+)")
+_CURRENCY_QUERY_RE = re.compile(
+    r"\b(how\s+much\s+(?:money|cash|did|have|was|is)|cost|price|budget|fee|total\s+amount\s+i\s+spent|total\s+amount\s+of\s+money|spend|spent|paid|pay|earned|earn|raised|raise|saved|save|cashback|sales?)\b"
+)
+_PHYSICAL_UNITS = (
+    "miles", "km", "pages", "meals", "episodes", "comments", "views", "times",
+    "courses", "books", "weights", "pounds", "lbs", "kg", "people", "persons",
+    "users", "attendees", "guests", "participants", "followers",
+)
+_TIME_UNITS = ("days", "weeks", "months", "years", "hours", "minutes", "seconds")
+_PHYSICAL_UNIT_PATTERNS = tuple(
+    (u.rstrip("s"), re.compile(rf"\b{u}\b"), re.compile(rf"\b{u[:-1]}\b"))
+    for u in _PHYSICAL_UNITS
+)
+_TIME_UNIT_PATTERNS = tuple(
+    (u.rstrip("s"), re.compile(rf"\b{u}\b"), re.compile(rf"\b{u[:-1]}\b"))
+    for u in _TIME_UNITS
+)
+
+# Precompiled _compute_difference_delta regexes
+_AGE_PAT_1_RE = re.compile(r"(?:I\'?m|you\'?re|I am)\s+(?:currently\s+|a\s+)?(\d{1,3})[-\s]year[-\s]old", re.I)
+_AGE_PAT_2_RE = re.compile(r"\b(?:I\'?m|I am)\s+(\d{1,3})\s+years?\s+old\b", re.I)
+_AGE_PAT_3_RE = re.compile(r"(?:Since\s+I\'?m|As\s+you\'?re|I\'?m\s+currently)\s+(\d{1,3})\b", re.I)
+_AGE_PAT_4_RE = re.compile(r"\b(\d{1,3})\s+is\s+a\s+great\s+age\b", re.I)
+_AGE_PAT_5_RE = re.compile(r"I\'?m\s+(\d{1,3}),\s+so\s+I\'?m\s+in\s+my\s+\d+s", re.I)
+_AGE_DUR_RE = re.compile(
+    r"(?:for\s+(?:the\s+)?past\s+|for\s+|living\s+in[^\.\n]*?for\s+|been\s+in[^\.\n]*?for\s+)(\d+|one|two|three|four|five|six|seven|eight|nine|ten)\s+years",
+    re.I,
+)
+_AGE_BDAY_RE = re.compile(r"(\d{1,3})(?:th|st|nd|rd)?\s+birthday", re.I)
+_AGE_AVG_RE = re.compile(r"average\s+age[^\.\n]*?\bis\s+(\d+(?:\.\d+)?)", re.I)
+_AGE_FUTURE_RE = re.compile(r"(?:in|after|upcoming.*?in)\s+(\d+|one|two|three|four|five)\s+years", re.I)
+_COMP_BETWEEN_RE = re.compile(r"between\s+(?:my\s+|the\s+)?([A-Za-z\s]+?)\s+and\s+([A-Za-z\s]+)", re.I)
+_COMP_IN_THAN_RE = re.compile(r"in\s+([A-Za-z\s]+?)\s+(?:compared\s+to|than)\s+([A-Za-z\s]+)", re.I)
+_COMP_GENERIC_RE = re.compile(r"([A-Za-z\s]{3,30}?)\s+(?:compared\s+to|than)\s+([A-Za-z\s]{3,30})", re.I)
+
+# Precompiled _accumulate_category_dollars regexes
+_USER_SPEND_VERBS = re.compile(
+    r"\b(spent|spend|paid|pay|bought|buy|purchased|purchase|cost(?:\s+me)?|got\s+for|installed|tuition)\b",
+    re.I,
+)
+_DISALLOWED_TERMS = re.compile(
+    r"\b(stock\s+market|crypto\s+market|housing\s+market|market\s+cap|company\s+revenue|annual\s+revenue|budget|range\s+from|between\s+\$|retail|msrp|distractor|such\s+as|for\s+example|e\.g\.|sponsor\s+a)\b",
+    re.I,
+)
+_RAISE_VERB_RE = re.compile(r"\b(raise|raised|raising|fundrais\w*)\b", re.I)
+_EARN_VERB_RE = re.compile(r"\b(earned|earn|sold|sell|made|generated)\b", re.I)
+_WORKSHOP_VERB_RE = re.compile(
+    r"\b(paid\s+\$\d+|fee\s+(?:was|is)?\s+\$\d+|\$\d+\s+to\s+attend|spent\s+\$\d+|cost\s+\$\d+|\$\d+\s+for\s+the\s+workshop|\$\d+\s+registration)\b",
+    re.I,
+)
+_MULT_EACH_RE = re.compile(r"(\d+)[^\.\n]*?\$\s*(\d+(?:\.\d+)?)\s+each", re.I)
+
+# Precompiled extract_and_aggregate_quantities regexes
+_NON_NUMERIC_INTENTS = (
+    re.compile(r"\b(?:issue|issues|problem|problems|defect|defects|trouble|broken|error|errors|fault|malfunction)\b"),
+    re.compile(r"\b(?:what\s+happened|why\s+did|why\s+was|how\s+come)\b"),
+    re.compile(r"\b(?:did\s+i|was\s+it|were\s+they|is\s+it)\s+.*?\b(?:or\s+not|with\s+a\s+friend\s+or\s+not)\b"),
+    re.compile(r"\bwhat\s+(?:.*?\s+)?(?:activity|milestone|appliance|investment|decision|recommendation|habit)\b"),
+    re.compile(r"\bwhat\s+did\s+i\s+(?:do|buy|mention|participate|eat|visit|see|get)\b"),
+)
+_EACH_QUERY_RE = re.compile(r"(?:spend|spent|cost|price|pay|paid)\s+(?:on\s+)?(?:each|per)\s+([A-Za-z0-9_\-\s]+)")
+_EACH_NOUN_TAIL_RE = re.compile(r"\s+(?:for|my|the|coworkers?|friends?|kids?).*$")
+_TOTAL_PAGES_RE = re.compile(r"(?:with|has|is|total\s+of)?\s*(\d{2,4})\s+pages", re.I)
+_READ_PAGES_RE = re.compile(
+    r"(?:on\s+page|currently\s+on\s+page|read\s+page)\s+(\d{1,4})|(?:finished\s+reading|reading|read)\s+(\d{1,4})\s+pages",
+    re.I,
+)
+_BUDGET_RE = re.compile(r"budget(?:\s+\w+)*\s+is\s+\$?([\d,]+)", re.IGNORECASE)
+_DEDUCTION_RE = re.compile(r"(?:upgrade|cost|spent|expense|allocated)[^\.\n]*\$?([\d,]+)", re.IGNORECASE)
+_AVG_AGE_RE = re.compile(r"\b(?:is|turned|am)\s+(\d{1,2})\b|\b(\d{1,2})\s+years?\s+old\b", re.I)
+_AVG_GPA_RE = re.compile(r"\b(?:GPA\s+(?:of|was|is)|equivalent\s+to\s+a\s+GPA\s+of)\s+([2-4]\.\d{1,2})\b", re.I)
+_RARE_ITEM_RE = re.compile(
+    r"\b(\d+)\s+rare\s+([a-zA-Z]+)|\bcollection\s+of\s+(\d+)\s+(?:rare\s+)?([a-zA-Z]+)",
+    re.I,
+)
+_MOVED_QUERY_RE = re.compile(
+    r"how\s+old\s+was\s+i\s+when\s+i\s+(?:moved|started|joined|arrived|immigrated|came)"
+)
+_MOVED_AGE_RE = re.compile(r"\b(?:I\s+am|I\x27m|I\s+was)\s+(\d{1,2})[- ](?:year[- ]old|years\s+old)\b", re.I)
+_MOVED_DUR_RE = re.compile(
+    r"\b(?:living\s+in|been\s+in|for\s+the\s+past)\s+(\d{1,2}|one|two|three|four|five|six|seven|eight|nine|ten)\s+years\b",
+    re.I,
+)
+_COLLECTION_BASE_RE = re.compile(
+    r"\b(?:displaying|holding|collection\s+of|cataloging|have)\s+(\d{1,4})\s+([a-zA-Z\s\-]+)",
+    re.I,
+)
+_COLLECTION_ADD_RE = re.compile(
+    r"\b(?:just\s+added|added|bought|got)\s+(?:a|an|\d+)\s+new\s+([a-zA-Z\s\-]+?)\s+to\s+my\s+collection\b",
+    re.I,
+)
+_MIN_ITEMS_QUERY_RE = re.compile(
+    r"(?:sold|sell|value\s+of|get\s+if\s+i\s+sold)\s+(?:the\s+)?([A-Za-z\s]+?)\s+and\s+(?:the\s+)?([A-Za-z\s]+?)(?:\?|$)",
+    re.I,
+)
+_MIN_WORTH_RE = re.compile(
+    r"(?:worth|valued\s+at|at\s+least|bought\s+it\s+for|sell\s+it\s+for\s+at\s+least|purchased\s+for)\s+\$\s*(\d{1,3}(?:,\d{3})*|\d+)",
+    re.I,
+)
+_BOOK_PAGE_COUNT_RE = re.compile(r"(\d{3,4})[-\s]page|had\s+(\d{3,4})\s+pages", re.I)
+_CONJ_RIGHT_TAIL_RE = re.compile(
+    r"\s+(?:i\s+(?:purchased|bought|attended|visited|listened(?:\s+to)?|watched|spent|did|finished)|combined|in\s+total)$",
+    flags=re.I,
+)
+_CONJ_LEFT_PREP_RE = re.compile(
+    r"\b(?:from|by|on|for|between|in|with|at)\s+(?:the\s+|my\s+|our\s+|a\s+|an\s+|two\s+|most\s+|popular\s+|recent\s+)*([A-Za-z0-9_\-\s]+)$",
+    re.I,
+)
+_DATE_RANGE_RE = re.compile(
+    r"([A-Za-z]+)\s+(\d{1,2})(?:st|nd|rd|th)?\s+to\s+(\d{1,2})(?:st|nd|rd|th)?",
+    re.I,
+)
+_TRIP_DAYS_RE = re.compile(r"(\d+)\s*(?:-|–|\s+)?days?\b", re.I)
+_DURATION_TOOK_RE = re.compile(
+    r"took\s+me\s+(?:around\s+|about\s+)?(two\s+and\s+a\s+half|one\s+and\s+a\s+half|\d+(?:\.\d+)?|one|two|three|four|five)\s+(weeks?|days?|months?|years?)",
+    re.I,
+)
+_REACH_RE = re.compile(r"(?:reached|audience\s+of)\s+(\d{1,3}(?:,\d{3})*|\d+)", re.I)
+_SIMPLE_PAGES_RE = re.compile(r"(\d{1,3}(?:,\d{3})*|\d+)\s+pages?", re.I)
+_HEADCOUNT_START_RE = re.compile(r"started\s+with\s+(\d+)", re.I)
+_HEADCOUNT_SUB_RE = re.compile(r"(\d+)\s+(?:transferred|left|departed|resigned|quit)", re.I)
+_HEADCOUNT_ADD_RE = re.compile(r"(\d+)\s+(?:new\s+hires|joined|added|hired)", re.I)
+_GAMING_HOUR_PAT = re.compile(
+    r"\b(?:took\s+me|i\s+spent|spent\s+around|immersed\s+in|logged|played\s+for|completed\s+it\s+in)\s*(?:around\s+|about\s+)?(\d+)\s+hours?\b",
+    re.IGNORECASE,
+)
+_GEN_VAL_RE = re.compile(
+    r"\b(?:value|is|has|have|with|at)?\s*(\d{1,3}(?:,\d{3})*|\d+(?:\.\d+)?)\s*(k|thousand|m|million)?\s*(?:engineers?|people|members?|employees?|staff|workers?|users?|requests?|bandwidth)?\b",
+    re.I,
+)
+_SUB_CAT_QUERY_RE = re.compile(r"\b(?:including|such as|for)\s+(.*?)(?:\?|$)")
+_SUB_CAT_SPLIT_RE = re.compile(r",\s*(?:and\s+)?|\s+and\s+")
+_SUB_CAT_PREFIX_RE = re.compile(r"^(?:my|the|pieces\s+for\s+the|pieces\s+for)\s+")
+_FESTIVAL_RE = re.compile(
+    r"\b([A-Z][a-zA-Z]+(?:\s+[A-Z][a-zA-Z]+)*\s+(?:Film\s+Festival|International\s+Film\s+Festival|Fest))\b"
+)
 
 
 def parse_numeric_val(val_str: str, suffix: str = "") -> float:
@@ -113,6 +267,53 @@ def _get_item_content(item, user_turn_only: bool = False) -> str:
     return str(item)
 
 
+@functools.lru_cache(maxsize=128)
+def _get_word_unit_patterns(
+    unit_stem: str, unit_name: str
+) -> tuple[tuple[str, float, re.Pattern[str]], ...]:
+    unit_alt = rf"(?:{re.escape(unit_stem)}s?|{re.escape(unit_name)}|hrs|hr|break|trip|vacation)\b"
+    return tuple(
+        (
+            w_word,
+            w_val,
+            re.compile(rf"\b{re.escape(w_word)}\s*(?:-|–|\s+)?{unit_alt}"),
+        )
+        for w_word, w_val in WORD_TO_NUM.items()
+        if w_val > 0
+    )
+
+
+@functools.lru_cache(maxsize=128)
+def _get_unit_diff_re(unit_name: str) -> re.Pattern[str]:
+    return re.compile(rf"(\d+(?:\.\d+)?)\s*(?:-|–|\s+)?{unit_name}", re.I)
+
+
+@functools.lru_cache(maxsize=128)
+def _get_unit_conj_patterns(
+    unit_name: str,
+) -> tuple[re.Pattern[str], re.Pattern[str], re.Pattern[str]]:
+    half_a_re = re.compile(rf"\b(?:a\s+)?{unit_name}s?\s+and\s+a\s+half\b", re.I)
+    half_n_re = re.compile(rf"(\w+|\d+(?:\.\d+)?)\s+{unit_name}s?\s+and\s+a\s+half\b", re.I)
+    synonyms = [re.escape(unit_name.rstrip("s")) + r"s?", re.escape(unit_name)]
+    if unit_name in ("meal", "meals"):
+        synonyms.extend(["lunches", "lunch", "dinners", "breakfasts", "servings", "meals"])
+    elif unit_name in ("people", "person"):
+        synonyms.extend(["people", "followers", "users", "reach", "accounts"])
+    syn_pat = "(?:" + "|".join(synonyms) + ")"
+    syn_word_re = re.compile(
+        rf"\b(\d{{1,3}}(?:,\d{{3}})*|\d+(?:\.\d+)?|[a-zA-Z]+)\s*(?:-|–|\s+){syn_pat}\b",
+        re.I,
+    )
+    return half_a_re, half_n_re, syn_word_re
+
+
+@functools.lru_cache(maxsize=128)
+def _get_unit_val_re(unit_stem: str, unit_name: str) -> re.Pattern[str]:
+    return re.compile(
+        rf"\b(\d{{1,3}}(?:,\d{{3}})*|\d+(?:\.\d+)?)\s*(k|thousand|m|million)?\s*(?:-|–|\s+)?(?:{re.escape(unit_stem)}s?|{re.escape(unit_name)}|hrs|hr|requests?|active\s+users?|users?|bandwidth)\b"
+    )
+
+
 def extract_query_unit(query: str) -> tuple[str, bool]:
     """Determine the primary measurement unit and whether currency is the target.
 
@@ -122,13 +323,10 @@ def extract_query_unit(query: str) -> tuple[str, bool]:
     q_lower = query.lower()
 
     # 1. Count target from 'how many <noun>'
-    m_count = re.search(
-        r"\bhow\s+many\s+([A-Za-z0-9_\-\s]+?)(?:\s+(?:did|have|do|are|were|am|was|can|i|that|currently|own|viewed|completed|written|spent|made|attended|visited|started|got|left|participated|learn|learned|in\s+total|in)\b|\?|$)",
-        q_lower,
-    )
+    m_count = _HOW_MANY_COUNT_RE.search(q_lower)
     if m_count:
         noun = m_count.group(1).strip()
-        noun_clean = re.sub(r"^(?:total\s+|different\s+|distinct\s+|types\s+of\s+)", "", noun).strip()
+        noun_clean = _COUNT_PREFIX_RE.sub("", noun).strip()
         time_units = {"day", "days", "week", "weeks", "month", "months", "year", "years", "hour", "hours", "minute", "minutes", "second", "seconds"}
         if noun_clean in time_units:
             return noun_clean.rstrip("s"), False
@@ -136,21 +334,18 @@ def extract_query_unit(query: str) -> tuple[str, bool]:
             return noun_clean, False
 
     # 2. Currency target
-    if "$" in query or re.search(
-        r"\b(how\s+much\s+(?:money|cash|did|have|was|is)|cost|price|budget|fee|total\s+amount\s+i\s+spent|total\s+amount\s+of\s+money|spend|spent|paid|pay|earned|earn|raised|raise|saved|save|cashback|sales?)\b",
-        q_lower,
-    ):
+    if "$" in query or _CURRENCY_QUERY_RE.search(q_lower):
         return "$", True
 
     # 3. Physical / Counting units
-    for u in ["miles", "km", "pages", "meals", "episodes", "comments", "views", "times", "courses", "books", "weights", "pounds", "lbs", "kg", "people", "persons", "users", "attendees", "guests", "participants", "followers"]:
-        if re.search(rf"\b{u}\b", q_lower) or re.search(rf"\b{u[:-1]}\b", q_lower):
-            return u.rstrip("s"), False
+    for unit_key, pat_full, pat_stem in _PHYSICAL_UNIT_PATTERNS:
+        if pat_full.search(q_lower) or pat_stem.search(q_lower):
+            return unit_key, False
 
     # 4. Time / Duration units
-    for u in ["days", "weeks", "months", "years", "hours", "minutes", "seconds"]:
-        if re.search(rf"\b{u}\b", q_lower) or re.search(rf"\b{u[:-1]}\b", q_lower):
-            return u.rstrip("s"), False
+    for unit_key, pat_full, pat_stem in _TIME_UNIT_PATTERNS:
+        if pat_full.search(q_lower) or pat_stem.search(q_lower):
+            return unit_key, False
 
     return "", False
 
@@ -172,19 +367,19 @@ def _compute_difference_delta(query: str, candidates: list) -> str | None:
 
     # Helper to extract user age from candidate snippet
     def _get_my_age(content: str) -> float | None:
-        m = re.search(r"(?:I\'?m|you\'?re|I am)\s+(?:currently\s+|a\s+)?(\d{1,3})[-\s]year[-\s]old", content, re.I)
+        m = _AGE_PAT_1_RE.search(content)
         if m:
             return float(m.group(1))
-        m = re.search(r"\b(?:I\'?m|I am)\s+(\d{1,3})\s+years?\s+old\b", content, re.I)
+        m = _AGE_PAT_2_RE.search(content)
         if m:
             return float(m.group(1))
-        m = re.search(r"(?:Since\s+I\'?m|As\s+you\'?re|I\'?m\s+currently)\s+(\d{1,3})\b", content, re.I)
+        m = _AGE_PAT_3_RE.search(content)
         if m and 18 <= float(m.group(1)) <= 100:
             return float(m.group(1))
-        m = re.search(r"\b(\d{1,3})\s+is\s+a\s+great\s+age\b", content, re.I)
+        m = _AGE_PAT_4_RE.search(content)
         if m:
             return float(m.group(1))
-        m = re.search(r"I\'?m\s+(\d{1,3}),\s+so\s+I\'?m\s+in\s+my\s+\d+s", content, re.I)
+        m = _AGE_PAT_5_RE.search(content)
         if m:
             return float(m.group(1))
         return None
@@ -197,7 +392,7 @@ def _compute_difference_delta(query: str, candidates: list) -> str | None:
             a = _get_my_age(cnt)
             if a and not my_age:
                 my_age = a
-            m_dur = re.search(r"(?:for\s+(?:the\s+)?past\s+|for\s+|living\s+in[^\.\n]*?for\s+|been\s+in[^\.\n]*?for\s+)(\d+|one|two|three|four|five|six|seven|eight|nine|ten)\s+years", cnt, re.I)
+            m_dur = _AGE_DUR_RE.search(cnt)
             if m_dur and not duration:
                 d_str = m_dur.group(1).lower()
                 duration = float(WORD_TO_NUM.get(d_str, d_str))
@@ -212,10 +407,10 @@ def _compute_difference_delta(query: str, candidates: list) -> str | None:
             a = _get_my_age(cnt)
             if a and not my_age:
                 my_age = a
-            m_bday = re.search(r"(\d{1,3})(?:th|st|nd|rd)?\s+birthday", cnt, re.I)
+            m_bday = _AGE_BDAY_RE.search(cnt)
             if m_bday and not other_age and any(w in cnt.lower() for w in ["grandma", "grandpa", "mom", "dad", "sister", "brother", "friend"]):
                 other_age = float(m_bday.group(1))
-            m_avg = re.search(r"average\s+age[^\.\n]*?\bis\s+(\d+(?:\.\d+)?)", cnt, re.I)
+            m_avg = _AGE_AVG_RE.search(cnt)
             if m_avg and not avg_age:
                 avg_age = float(m_avg.group(1))
         if "average" in q_lower and my_age is not None and avg_age is not None:
@@ -237,7 +432,7 @@ def _compute_difference_delta(query: str, candidates: list) -> str | None:
                 my_age = a
             if "next year" in cnt.lower():
                 future_yrs = 1.0
-            m_fut = re.search(r"(?:in|after|upcoming.*?in)\s+(\d+|one|two|three|four|five)\s+years", cnt, re.I)
+            m_fut = _AGE_FUTURE_RE.search(cnt)
             if m_fut:
                 f_str = m_fut.group(1).lower()
                 future_yrs = float(WORD_TO_NUM.get(f_str, f_str))
@@ -246,36 +441,37 @@ def _compute_difference_delta(query: str, candidates: list) -> str | None:
 
     # 1. Explicit comparison entities
     comp_match = (
-        re.search(r"between\s+(?:my\s+|the\s+)?([A-Za-z\s]+?)\s+and\s+([A-Za-z\s]+)", query, re.I)
-        or re.search(r"in\s+([A-Za-z\s]+?)\s+(?:compared\s+to|than)\s+([A-Za-z\s]+)", query, re.I)
-        or re.search(r"([A-Za-z\s]{3,30}?)\s+(?:compared\s+to|than)\s+([A-Za-z\s]{3,30})", query, re.I)
+        _COMP_BETWEEN_RE.search(query)
+        or _COMP_IN_THAN_RE.search(query)
+        or _COMP_GENERIC_RE.search(query)
     )
     if comp_match:
         _STOP_C = {"spend", "spent", "more", "less", "much", "how", "did", "per", "night", "accommodations", "was", "the", "a", "an", "my", "is", "difference", "in", "price", "cost"}
-        ent1_words = [w.lower() for w in re.findall(r"\w+", comp_match.group(1)) if len(w) > 2 and w.lower() not in _STOP_C]
-        ent2_words = [w.lower() for w in re.findall(r"\w+", comp_match.group(2)) if len(w) > 2 and w.lower() not in _STOP_C]
+        ent1_words = [w.lower() for w in _WORD_RE.findall(comp_match.group(1)) if len(w) > 2 and w.lower() not in _STOP_C]
+        ent2_words = [w.lower() for w in _WORD_RE.findall(comp_match.group(2)) if len(w) > 2 and w.lower() not in _STOP_C]
         if ent1_words and ent2_words:
             p1, p2 = None, None
+            unit_diff_re = _get_unit_diff_re(unit_name) if unit_name else None
             for c in candidates[:20]:
                 cnt = _get_item_content(c)
-                for s in re.split(r"(?<=[.!?\n])\s+", cnt):
+                for s in _SENTENCE_SPLIT_RE.split(cnt):
                     s_lower = s.lower()
                     if is_curr or "$" in s:
                         if p1 is None and any(w in s_lower for w in ent1_words):
-                            d_matches = re.findall(r"\$\s*(\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?)", s)
+                            d_matches = _DOLLAR_AMOUNT_STRICT_RE.findall(s)
                             if d_matches:
                                 p1 = parse_numeric_val(d_matches[0])
                         if p2 is None and any(w in s_lower for w in ent2_words):
-                            d_matches = re.findall(r"\$\s*(\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?)", s)
+                            d_matches = _DOLLAR_AMOUNT_STRICT_RE.findall(s)
                             if d_matches:
                                 p2 = parse_numeric_val(d_matches[0])
-                    elif unit_name:
+                    elif unit_diff_re is not None:
                         if p1 is None and any(w in s_lower for w in ent1_words):
-                            m_u = re.search(rf"(\d+(?:\.\d+)?)\s*(?:-|–|\s+)?{unit_name}", s, re.I)
+                            m_u = unit_diff_re.search(s)
                             if m_u:
                                 p1 = parse_numeric_val(m_u.group(1))
                         if p2 is None and any(w in s_lower for w in ent2_words):
-                            m_u = re.search(rf"(\d+(?:\.\d+)?)\s*(?:-|–|\s+)?{unit_name}", s, re.I)
+                            m_u = unit_diff_re.search(s)
                             if m_u:
                                 p2 = parse_numeric_val(m_u.group(1))
 
@@ -291,14 +487,14 @@ def _compute_difference_delta(query: str, candidates: list) -> str | None:
     # 2. General cross-session price difference for same topic (e.g. quote vs final, save on boots)
     if is_curr or "price" in q_lower or "cost" in q_lower or "save" in q_lower or "quote" in q_lower or "pay" in q_lower:
         stopwords_diff = {"what", "is", "the", "difference", "in", "price", "cost", "how", "much", "did", "i", "save", "saved", "more", "less", "have", "to", "pay", "for", "after", "initial", "quote", "on", "a", "an", "my", "than", "was", "between", "at", "by", "using"}
-        q_diff_words = [w.lower() for w in re.findall(r"\w+", query) if w.lower() not in stopwords_diff and len(w) > 2]
+        q_diff_words = [w.lower() for w in _WORD_RE.findall(query) if w.lower() not in stopwords_diff and len(w) > 2]
         session_diff_prices: list[float] = []
         for c in candidates[:20]:
             cnt = _get_item_content(c)
             for para in cnt.split("\n\n"):
                 if q_diff_words and not any(w in para.lower() for w in q_diff_words):
                     continue
-                d_matches = re.findall(r"\$\s*(\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?)", para)
+                d_matches = _DOLLAR_AMOUNT_STRICT_RE.findall(para)
                 for d in d_matches:
                     v = parse_numeric_val(d)
                     if v > 0 and v not in session_diff_prices:
@@ -313,8 +509,6 @@ def _compute_difference_delta(query: str, candidates: list) -> str | None:
 def _accumulate_category_dollars(query: str, candidates: list) -> str | None:
     """Accumulate dollar amounts from sessions matching category-specific spending or earnings."""
     query_lower = query.lower()
-    _USER_SPEND_VERBS = re.compile(r"\b(spent|spend|paid|pay|bought|buy|purchased|purchase|cost(?:\s+me)?|got\s+for|installed|tuition)\b", re.I)
-    _DISALLOWED_TERMS = re.compile(r"\b(stock\s+market|crypto\s+market|housing\s+market|market\s+cap|company\s+revenue|annual\s+revenue|budget|range\s+from|between\s+\$|retail|msrp|distractor|such\s+as|for\s+example|e\.g\.|sponsor\s+a)\b", re.I)
 
     GENERIC_FRAME_WORDS = {
         "what", "is", "the", "total", "amount", "of", "money", "how", "much",
@@ -329,16 +523,16 @@ def _accumulate_category_dollars(query: str, candidates: list) -> str | None:
 
     is_earn = any(w in query_lower for w in ["earn", "earned", "raise", "raised", "selling", "sold"])
     if "raise" in query_lower or "raised" in query_lower:
-        target_verb_re = re.compile(r"\b(raise|raised|raising|fundrais\w*)\b", re.I)
+        target_verb_re = _RAISE_VERB_RE
     elif "earn" in query_lower or "earned" in query_lower or "selling" in query_lower or "sold" in query_lower:
-        target_verb_re = re.compile(r"\b(earned|earn|sold|sell|made|generated)\b", re.I)
+        target_verb_re = _EARN_VERB_RE
     elif "workshop" in query_lower or "workshops" in query_lower:
-        target_verb_re = re.compile(r"\b(paid\s+\$\d+|fee\s+(?:was|is)?\s+\$\d+|\$\d+\s+to\s+attend|spent\s+\$\d+|cost\s+\$\d+|\$\d+\s+for\s+the\s+workshop|\$\d+\s+registration)\b", re.I)
+        target_verb_re = _WORKSHOP_VERB_RE
     else:
         target_verb_re = _USER_SPEND_VERBS
 
     # Domain topic keywords (exclude generic framing words)
-    q_topic_words = [w.rstrip("s") for w in re.findall(r"\w+", query_lower) if w not in GENERIC_FRAME_WORDS and len(w) > 2]
+    q_topic_words = [w.rstrip("s") for w in _WORD_RE.findall(query_lower) if w not in GENERIC_FRAME_WORDS and len(w) > 2]
     if "charity" in query_lower:
         q_topic_words.append("charit")
 
@@ -360,24 +554,24 @@ def _accumulate_category_dollars(query: str, candidates: list) -> str | None:
             continue
 
         # Multi-unit check
-        mult_match = re.search(r"(\d+)[^\.\n]*?\$\s*(\d+(?:\.\d+)?)\s+each", cnt, re.I)
+        mult_match = _MULT_EACH_RE.search(cnt)
         if mult_match and is_earn:
             qty = float(mult_match.group(1))
             unit_p = float(mult_match.group(2))
             extracted_amounts.append((cid, qty * unit_p))
             continue
 
-        for s in re.split(r"(?<=[.!?\n])\s+", cnt):
+        for s in _SENTENCE_SPLIT_RE.split(cnt):
             if "$" in s:
                 if _DISALLOWED_TERMS.search(s):
                     continue
                 if not target_verb_re.search(s):
                     continue
 
-                for d in re.findall(r"\$\s*(\d{1,3}(?:,\d{3})*|\d+(?:\.\d+)?)", s):
+                for d in _DOLLAR_AMOUNT_RE.findall(s):
                     v = parse_numeric_val(d)
                     if 0 < v < 100_000:
-                        noun_set = set(re.findall(r"[a-z]+", s.lower())) - {"which", "were", "there", "also", "recently", "installed", "speaking", "took", "done", "when", "with", "from", "cost", "bought", "spent", "paid", "attend", "while", "that", "this", "have", "been"}
+                        noun_set = set(_ALPHA_WORD_RE.findall(s.lower())) - {"which", "were", "there", "also", "recently", "installed", "speaking", "took", "done", "when", "with", "from", "cost", "bought", "spent", "paid", "attend", "while", "that", "this", "have", "been"}
                         is_dup = False
                         for prev_nouns, prev_val in seen_items:
                             if prev_val == v and (not noun_set or not prev_nouns or bool(noun_set & prev_nouns)):
@@ -416,41 +610,37 @@ def extract_and_aggregate_quantities(query: str, candidates: list) -> str | None
     query_lower = query.lower()
 
     # Non-numeric intent guard: issues, defects, reasons, or boolean verification
-    NON_NUMERIC_INTENTS = [
-        r"\b(?:issue|issues|problem|problems|defect|defects|trouble|broken|error|errors|fault|malfunction)\b",
-        r"\b(?:what\s+happened|why\s+did|why\s+was|how\s+come)\b",
-        r"\b(?:did\s+i|was\s+it|were\s+they|is\s+it)\s+.*?\b(?:or\s+not|with\s+a\s+friend\s+or\s+not)\b",
-        r"\bwhat\s+(?:.*?\s+)?(?:activity|milestone|appliance|investment|decision|recommendation|habit)\b",
-        r"\bwhat\s+did\s+i\s+(?:do|buy|mention|participate|eat|visit|see|get)\b",
-    ]
-    if any(re.search(pat, query_lower) for pat in NON_NUMERIC_INTENTS):
+    if any(pat.search(query_lower) for pat in _NON_NUMERIC_INTENTS):
         return None
 
     unit_name, is_curr = extract_query_unit(query)
 
     # 1. Unit-price division (e.g. "How much did I spend on each coffee mug?")
     if "each" in query_lower or "per" in query_lower:
-        m_each = re.search(r"(?:spend|spent|cost|price|pay|paid)\s+(?:on\s+)?(?:each|per)\s+([A-Za-z0-9_\-\s]+)", query_lower)
+        m_each = _EACH_QUERY_RE.search(query_lower)
         if m_each:
             noun = m_each.group(1).strip()
-            noun_stem = re.sub(r"\s+(?:for|my|the|coworkers?|friends?|kids?).*$", "", noun).strip().rstrip("s")
+            noun_stem = _EACH_NOUN_TAIL_RE.sub("", noun).strip().rstrip("s")
             total_spent = None
             item_count = None
+            item_count_re = re.compile(
+                r"\b(?:purchased|bought|got|have|ordered)\s+(\d+|[a-z]+)\s+" + re.escape(noun_stem)
+            )
             for c in candidates[:15]:
                 cnt = _get_item_content(c)
                 if noun_stem and noun_stem not in cnt.lower():
                     continue
-                for s in re.split(r"(?<=[.!?\n])\s+", cnt):
+                for s in _SENTENCE_SPLIT_RE.split(cnt):
                     s_lower = s.lower()
                     if not total_spent:
-                        d_m = re.findall(r"\$\s*(\d{1,3}(?:,\d{3})*|\d+(?:\.\d+)?)", s)
+                        d_m = _DOLLAR_AMOUNT_RE.findall(s)
                         if d_m:
                             v = parse_numeric_val(d_m[0])
                             if v > 0:
                                 total_spent = v
                     if not item_count:
                         # Find "purchased 5 coffee mugs" / "bought 5 mugs"
-                        c_m = re.search(r"\b(?:purchased|bought|got|have|ordered)\s+(\d+|[a-z]+)\s+" + re.escape(noun_stem), s_lower)
+                        c_m = item_count_re.search(s_lower)
                         if c_m:
                             c_val = parse_num_word(c_m.group(1))
                             if c_val and c_val > 0:
@@ -462,8 +652,8 @@ def extract_and_aggregate_quantities(query: str, candidates: list) -> str | None
     # 2. Subtraction / Remaining balance / Pages left to read
     if "remaining" in query_lower or "allocated to" in query_lower or "left to read" in query_lower or "pages left" in query_lower or "have left" in query_lower:
         q_norm = query.replace("’", "'").replace("‘", "'").replace("“", '"').replace("”", '"')
-        q_no_contractions = re.sub(r"\b([a-zA-Z]+)'([a-zA-Z]+)\b", r"\1\2", q_norm)
-        entities = re.findall(r"['\"]([^'\"]{2,})['\"]", q_no_contractions)
+        q_no_contractions = _CONTRACTION_RE.sub(r"\1\2", q_norm)
+        entities = _QUOTED_RE.findall(q_no_contractions)
         book_title = entities[0].lower() if entities else ""
 
         tot_p, read_p = None, None
@@ -473,13 +663,13 @@ def extract_and_aggregate_quantities(query: str, candidates: list) -> str | None
             if book_title and book_title not in cnt_lower:
                 continue
             if tot_p is None:
-                m_t = re.search(r"(?:with|has|is|total\s+of)?\s*(\d{2,4})\s+pages", cnt, re.I)
+                m_t = _TOTAL_PAGES_RE.search(cnt)
                 if m_t and ("long" in cnt_lower or "finish" in cnt_lower or "pages" in cnt_lower):
                     v = parse_numeric_val(m_t.group(1))
                     if v > 100:
                         tot_p = v
             if read_p is None:
-                m_r = re.search(r"(?:on\s+page|currently\s+on\s+page|read\s+page)\s+(\d{1,4})|(?:finished\s+reading|reading|read)\s+(\d{1,4})\s+pages", cnt, re.I)
+                m_r = _READ_PAGES_RE.search(cnt)
                 if m_r:
                     read_p = parse_numeric_val(m_r.group(1) or m_r.group(2))
 
@@ -488,8 +678,8 @@ def extract_and_aggregate_quantities(query: str, candidates: list) -> str | None
             return format_numeric_val(rem_p)
 
         all_text = " ".join(_get_item_content(c) for c in candidates[:35])
-        budget_match = re.search(r"budget(?:\s+\w+)*\s+is\s+\$?([\d,]+)", all_text, re.IGNORECASE)
-        deduction_matches = re.findall(r"(?:upgrade|cost|spent|expense|allocated)[^\.\n]*\$?([\d,]+)", all_text, re.IGNORECASE)
+        budget_match = _BUDGET_RE.search(all_text)
+        deduction_matches = _DEDUCTION_RE.findall(all_text)
         if budget_match:
             b_val = parse_numeric_val(budget_match.group(1))
             d_vals = [parse_numeric_val(d) for d in deduction_matches if parse_numeric_val(d) != b_val]
@@ -504,7 +694,7 @@ def extract_and_aggregate_quantities(query: str, candidates: list) -> str | None
             ages: list[float] = []
             for c in candidates[:15]:
                 cnt = _get_item_content(c)
-                for m in re.finditer(r"\b(?:is|turned|am)\s+(\d{1,2})\b|\b(\d{1,2})\s+years?\s+old\b", cnt, re.I):
+                for m in _AVG_AGE_RE.finditer(cnt):
                     v = float(m.group(1) or m.group(2))
                     if 1 <= v <= 120 and v not in ages:
                         ages.append(v)
@@ -516,11 +706,11 @@ def extract_and_aggregate_quantities(query: str, candidates: list) -> str | None
             for c in candidates[:50]:
                 cnt = _get_item_content(c)
                 for turn in cnt.split("\n\n"):
-                    for s in re.split(r"(?<=[a-zA-Z\)])\.\s+|\n+", turn):
+                    for s in _GPA_SENTENCE_SPLIT_RE.split(turn):
                         if "gpa" in s.lower():
                             if any(w in s.lower() for w in ["or higher", "or above", "minimum", "at least", "target gpa"]):
                                 continue
-                            m_user = re.search(r"\b(?:GPA\s+(?:of|was|is)|equivalent\s+to\s+a\s+GPA\s+of)\s+([2-4]\.\d{1,2})\b", s, re.I)
+                            m_user = _AVG_GPA_RE.search(s)
                             if m_user:
                                 v = float(m_user.group(1))
                                 if v not in gpas:
@@ -536,7 +726,7 @@ def extract_and_aggregate_quantities(query: str, candidates: list) -> str | None
             cid = _get_item_id(c)
             cnt = _get_item_content(c)
             for turn in cnt.split("\n\n"):
-                m_r = re.search(r"\b(\d+)\s+rare\s+([a-zA-Z]+)|\bcollection\s+of\s+(\d+)\s+(?:rare\s+)?([a-zA-Z]+)", turn, re.I)
+                m_r = _RARE_ITEM_RE.search(turn)
                 if m_r:
                     val = float(m_r.group(1) or m_r.group(3))
                     if 0 < val < 1000:
@@ -547,16 +737,16 @@ def extract_and_aggregate_quantities(query: str, candidates: list) -> str | None
             return format_numeric_val(tot)
 
     # Age when moved / started / immigrated / joined (e.g. "How old was I when I moved to the United States?")
-    m_moved = re.search(r"how\s+old\s+was\s+i\s+when\s+i\s+(?:moved|started|joined|arrived|immigrated|came)", query_lower)
+    m_moved = _MOVED_QUERY_RE.search(query_lower)
     if m_moved:
         current_age: float | None = None
         years_ago: float | None = None
         for c in candidates[:50]:
             cnt = _get_item_content(c)
-            m_age = re.search(r"\b(?:I\s+am|I\x27m|I\s+was)\s+(\d{1,2})[- ](?:year[- ]old|years\s+old)\b", cnt, re.I)
+            m_age = _MOVED_AGE_RE.search(cnt)
             if m_age and current_age is None:
                 current_age = float(m_age.group(1))
-            m_dur = re.search(r"\b(?:living\s+in|been\s+in|for\s+the\s+past)\s+(\d{1,2}|one|two|three|four|five|six|seven|eight|nine|ten)\s+years\b", cnt, re.I)
+            m_dur = _MOVED_DUR_RE.search(cnt)
             if m_dur and years_ago is None:
                 dur_word = m_dur.group(1).lower()
                 years_ago = float(WORD_TO_NUM.get(dur_word, dur_word))
@@ -571,10 +761,10 @@ def extract_and_aggregate_quantities(query: str, candidates: list) -> str | None
         for c in candidates[:50]:
             cnt = _get_item_content(c)
             for turn in cnt.split("\n\n"):
-                m_base = re.search(r"\b(?:displaying|holding|collection\s+of|cataloging|have)\s+(\d{1,4})\s+([a-zA-Z\s\-]+)", turn, re.I)
+                m_base = _COLLECTION_BASE_RE.search(turn)
                 if m_base and base_count is None:
                     base_count = float(m_base.group(1))
-                m_add = re.search(r"\b(?:just\s+added|added|bought|got)\s+(?:a|an|\d+)\s+new\s+([a-zA-Z\s\-]+?)\s+to\s+my\s+collection\b", turn, re.I)
+                m_add = _COLLECTION_ADD_RE.search(turn)
                 if m_add:
                     added_count += 1.0
         if base_count is not None and added_count > 0:
@@ -582,19 +772,19 @@ def extract_and_aggregate_quantities(query: str, candidates: list) -> str | None
 
     # Minimum amount for named items
     if "minimum amount" in query_lower or ("minimum" in query_lower and ("sold" in query_lower or "sell" in query_lower or "get" in query_lower)):
-        m_items = re.search(r"(?:sold|sell|value\s+of|get\s+if\s+i\s+sold)\s+(?:the\s+)?([A-Za-z\s]+?)\s+and\s+(?:the\s+)?([A-Za-z\s]+?)(?:\?|$)", query, re.I)
+        m_items = _MIN_ITEMS_QUERY_RE.search(query)
         if m_items:
             items = [m_items.group(1).strip(), m_items.group(2).strip()]
             item_mins: dict[str, float] = {}
             for itm in items:
-                core_nouns = [w.lower() for w in re.findall(r"\w+", itm) if len(w) > 3 and w.lower() not in {"the", "and", "of", "for", "vintage", "antique", "old"}]
+                core_nouns = [w.lower() for w in _WORD_RE.findall(itm) if len(w) > 3 and w.lower() not in {"the", "and", "of", "for", "vintage", "antique", "old"}]
                 for item in candidates[:50]:
                     cnt = _get_item_content(item)
                     cnt_lower = cnt.lower()
                     if core_nouns and any(cn in cnt_lower for cn in core_nouns):
                         for para in cnt.split("\n\n"):
                             if core_nouns and any(cn in para.lower() for cn in core_nouns):
-                                m_w = re.search(r"(?:worth|valued\s+at|at\s+least|bought\s+it\s+for|sell\s+it\s+for\s+at\s+least|purchased\s+for)\s+\$\s*(\d{1,3}(?:,\d{3})*|\d+)", para, re.I)
+                                m_w = _MIN_WORTH_RE.search(para)
                                 if m_w:
                                     v = float(m_w.group(1).replace(",", ""))
                                     item_mins[itm] = v
@@ -611,7 +801,7 @@ def extract_and_aggregate_quantities(query: str, candidates: list) -> str | None
         for item in candidates[:50]:
             cnt = _get_item_content(item)
             if "finished" in cnt.lower() or "read" in cnt.lower():
-                m_p = re.search(r"(\d{3,4})[-\s]page|had\s+(\d{3,4})\s+pages", cnt, re.I)
+                m_p = _BOOK_PAGE_COUNT_RE.search(cnt)
                 if m_p:
                     p = float(m_p.group(1) or m_p.group(2))
                     if p not in pages:
@@ -627,27 +817,32 @@ def extract_and_aggregate_quantities(query: str, candidates: list) -> str | None
 
     # 5. Multi-entity conjunction aggregation (e.g. item X and item Y)
     q_norm = query.replace("’", "'").replace("‘", "'").replace("“", '"').replace("”", '"')
-    q_no_contractions = re.sub(r"\b([a-zA-Z]+)'([a-zA-Z]+)\b", r"\1\2", q_norm)
-    quoted_match = re.findall(r"['\"]([^'\"]{2,})['\"]", q_no_contractions)
+    q_no_contractions = _CONTRACTION_RE.sub(r"\1\2", q_norm)
+    quoted_match = _QUOTED_RE.findall(q_no_contractions)
     entity_list: list[str] = []
     if len(quoted_match) >= 2:
         entity_list = [q.strip().lower() for q in quoted_match if q.strip()]
     elif " and " in query:
-        clean_q = re.sub(r"[\?\.\!]+$", "", query)
+        clean_q = _TRAILING_PUNCT_RE.sub("", query)
         parts = clean_q.split(" and ")
         if len(parts) == 2:
             left, right = parts[0], parts[1]
-            right_clean = re.sub(r"\s+(?:i\s+(?:purchased|bought|attended|visited|listened(?:\s+to)?|watched|spent|did|finished)|combined|in\s+total)$", "", right, flags=re.I)
-            m_prep = re.search(r"\b(?:from|by|on|for|between|in|with|at)\s+(?:the\s+|my\s+|our\s+|a\s+|an\s+|two\s+|most\s+|popular\s+|recent\s+)*([A-Za-z0-9_\-\s]+)$", left, re.I)
+            right_clean = _CONJ_RIGHT_TAIL_RE.sub("", right)
+            m_prep = _CONJ_LEFT_PREP_RE.search(left)
             left_clean = m_prep.group(1) if m_prep else left
             stopwords = {"the", "a", "an", "my", "two", "all", "our", "most", "popular", "recent", "what", "is", "total", "was", "number", "of", "amount", "cost", "page", "count", "views", "view", "comments", "comment", "videos", "video", "episodes", "episode", "on", "got", "from", "in", "for", "with", "between", "to", "by", "at"}
-            left_words = [w.lower() for w in re.findall(r"\w+", left_clean) if w.lower() not in stopwords]
-            right_words = [w.lower() for w in re.findall(r"\w+", right_clean) if w.lower() not in stopwords]
+            left_words = [w.lower() for w in _WORD_RE.findall(left_clean) if w.lower() not in stopwords]
+            right_words = [w.lower() for w in _WORD_RE.findall(right_clean) if w.lower() not in stopwords]
             if left_words and right_words:
                 entity_list = [" ".join(left_words), " ".join(right_words)]
 
     if len(entity_list) >= 2:
         vals: dict[str, tuple[float, str]] = {}
+        unit_half_a_re: re.Pattern[str] | None = None
+        unit_half_n_re: re.Pattern[str] | None = None
+        unit_syn_word_re: re.Pattern[str] | None = None
+        if unit_name and unit_name not in ("day", "week", "weeks", "days", "month", "months", "year", "years"):
+            unit_half_a_re, unit_half_n_re, unit_syn_word_re = _get_unit_conj_patterns(unit_name)
         for ent in entity_list:
             ent_words = [w for w in ent.split() if len(w) > 2]
             for c in candidates[:50]:
@@ -661,9 +856,9 @@ def extract_and_aggregate_quantities(query: str, candidates: list) -> str | None
                 if ent_words and not all(w in cnt_lower for w in ent_words):
                     continue
                 if is_curr:
-                    for s_item in re.split(r"(?<=[.!?\n])\s+", cnt):
+                    for s_item in _SENTENCE_SPLIT_RE.split(cnt):
                         if any(w in s_item.lower() for w in ent_words) and any(kw in s_item.lower() for kw in ["worth", "apprais", "bought", "cost", "sell", "paid", "spent", "$"]):
-                            m_p = re.search(r"\$\s*(\d{1,3}(?:,\d{3})*|\d+(?:\.\d+)?)", s_item)
+                            m_p = _DOLLAR_AMOUNT_RE.search(s_item)
                             if m_p:
                                 v = parse_numeric_val(m_p.group(1))
                                 if v > 0:
@@ -672,19 +867,19 @@ def extract_and_aggregate_quantities(query: str, candidates: list) -> str | None
                     if ent in vals:
                         break
                 elif unit_name == "day":
-                    m_range = re.search(r"([A-Za-z]+)\s+(\d{1,2})(?:st|nd|rd|th)?\s+to\s+(\d{1,2})(?:st|nd|rd|th)?", cnt, re.I)
+                    m_range = _DATE_RANGE_RE.search(cnt)
                     if m_range:
                         d1, d2 = int(m_range.group(2)), int(m_range.group(3))
                         vals[ent] = (float(abs(d2 - d1)), cid)
                         break
-                    m_trip = re.search(r"(\d+)\s*(?:-|–|\s+)?days?\b", cnt, re.I)
+                    m_trip = _TRIP_DAYS_RE.search(cnt)
                     if m_trip:
                         vals[ent] = (float(m_trip.group(1)), cid)
                         break
                 elif unit_name in ("week", "weeks", "day", "days", "month", "months", "year", "years") or "how long" in query_lower or "took" in query_lower:
-                    for s_line in re.split(r"(?<=[.!?\n])\s+", cnt):
+                    for s_line in _SENTENCE_SPLIT_RE.split(cnt):
                         if (ent in s_line.lower() or (ent_words and any(w in s_line.lower() for w in ent_words))) and ("finished" in s_line.lower() or "read" in s_line.lower() or "took" in s_line.lower() or "completed" in s_line.lower()):
-                            m_d = re.search(r"took\s+me\s+(?:around\s+|about\s+)?(two\s+and\s+a\s+half|one\s+and\s+a\s+half|\d+(?:\.\d+)?|one|two|three|four|five)\s+(weeks?|days?|months?|years?)", s_line, re.I)
+                            m_d = _DURATION_TOOK_RE.search(s_line)
                             if m_d:
                                 dur_str = m_d.group(1).lower()
                                 u_match = m_d.group(2).lower()
@@ -695,26 +890,20 @@ def extract_and_aggregate_quantities(query: str, candidates: list) -> str | None
                                     break
                     if ent in vals:
                         break
-                elif unit_name:
+                elif unit_name and unit_half_a_re is not None and unit_half_n_re is not None and unit_syn_word_re is not None:
                     # Check fractional or word forms: e.g. "two weeks", "a week and a half", "3 weeks"
-                    if re.search(rf"\b(?:a\s+)?{unit_name}s?\s+and\s+a\s+half\b", cnt, re.I):
+                    if unit_half_a_re.search(cnt):
                         vals[ent] = (1.5, cid)
                         break
-                    m_half = re.search(rf"(\w+|\d+(?:\.\d+)?)\s+{unit_name}s?\s+and\s+a\s+half\b", cnt, re.I)
+                    m_half = unit_half_n_re.search(cnt)
                     if m_half:
                         base = parse_num_word(m_half.group(1)) or 0.0
                         vals[ent] = (base + 0.5, cid)
                         break
-                    synonyms = [re.escape(unit_name.rstrip("s")) + r"s?", re.escape(unit_name)]
-                    if unit_name in ("meal", "meals"):
-                        synonyms.extend(["lunches", "lunch", "dinners", "breakfasts", "servings", "meals"])
-                    elif unit_name in ("people", "person"):
-                        synonyms.extend(["people", "followers", "users", "reach", "accounts"])
-                    syn_pat = "(?:" + "|".join(synonyms) + ")"
-                    for s_item in re.split(r"(?<=[.!?\n])\s+", cnt):
+                    for s_item in _SENTENCE_SPLIT_RE.split(cnt):
                         if ent_words and not any(w in s_item.lower() for w in ent_words):
                             continue
-                        for m_w in re.finditer(rf"\b(\d{{1,3}}(?:,\d{{3}})*|\d+(?:\.\d+)?|[a-zA-Z]+)\s*(?:-|–|\s+){syn_pat}\b", s_item, re.I):
+                        for m_w in unit_syn_word_re.finditer(s_item):
                             v_w = parse_num_word(m_w.group(1))
                             if v_w is not None and v_w > 0:
                                 vals[ent] = (v_w, cid)
@@ -722,20 +911,20 @@ def extract_and_aggregate_quantities(query: str, candidates: list) -> str | None
                         if ent in vals:
                             break
                         if unit_name in ("people", "person"):
-                            m_reach = re.search(r"(?:reached|audience\s+of)\s+(\d{1,3}(?:,\d{3})*|\d+)", s_item, re.I)
+                            m_reach = _REACH_RE.search(s_item)
                             if m_reach:
                                 v_reach = parse_num_word(m_reach.group(1))
                                 if v_reach is not None and v_reach > 0:
                                     vals[ent] = (v_reach, cid)
                                     break
                     if ent not in vals:
-                        for m_w in re.finditer(rf"\b(\d{{1,3}}(?:,\d{{3}})*|\d+(?:\.\d+)?|[a-zA-Z]+)\s*(?:-|–|\s+){syn_pat}\b", cnt, re.I):
+                        for m_w in unit_syn_word_re.finditer(cnt):
                             v_w = parse_num_word(m_w.group(1))
                             if v_w is not None and v_w > 0:
                                 vals[ent] = (v_w, cid)
                                 break
                     if unit_name in ("page", "pages") or "page" in query_lower:
-                        m_p = re.search(r"(\d{1,3}(?:,\d{3})*|\d+)\s+pages?", cnt, re.I)
+                        m_p = _SIMPLE_PAGES_RE.search(cnt)
                         if m_p:
                             v = parse_numeric_val(m_p.group(1))
                             if v > 0:
@@ -769,20 +958,16 @@ def extract_and_aggregate_quantities(query: str, candidates: list) -> str | None
     if "headcount" in query_lower:
         for c in candidates[:10]:
             cnt = _get_item_content(c)
-            m_start = re.search(r"started\s+with\s+(\d+)", cnt, re.I)
+            m_start = _HEADCOUNT_START_RE.search(cnt)
             if m_start:
                 base = float(m_start.group(1))
-                sub_vals = [float(x) for x in re.findall(r"(\d+)\s+(?:transferred|left|departed|resigned|quit)", cnt, re.I)]
-                add_vals = [float(x) for x in re.findall(r"(\d+)\s+(?:new\s+hires|joined|added|hired)", cnt, re.I)]
+                sub_vals = [float(x) for x in _HEADCOUNT_SUB_RE.findall(cnt)]
+                add_vals = [float(x) for x in _HEADCOUNT_ADD_RE.findall(cnt)]
                 res_hc = base - sum(sub_vals) + sum(add_vals)
                 return format_numeric_val(res_hc)
 
     # Gaming hours aggregation across sessions
     if "games" in query_lower and ("hours" in query_lower or unit_name == "hour"):
-        _GAMING_HOUR_PAT = re.compile(
-            r"\b(?:took\s+me|i\s+spent|spent\s+around|immersed\s+in|logged|played\s+for|completed\s+it\s+in)\s*(?:around\s+|about\s+)?(\d+)\s+hours?\b",
-            re.IGNORECASE,
-        )
         sess_hours: dict[str, float] = {}
         for c in candidates[:35]:
             cid = c[0] if isinstance(c, (list, tuple)) and len(c) > 0 else str(id(c))
@@ -807,8 +992,15 @@ def extract_and_aggregate_quantities(query: str, candidates: list) -> str | None
             "trip", "trips", "year", "years", "day", "days", "week", "weeks", "month", "months", "time", "times", "state"
         }
         _ABSTRACT_TERMS = {"headcount", "bandwidth", "capacity", "traffic", "size", "sum", "total", "amount", "number", "figure", "quantity", "metric"}
-        target_q_words = {w.rstrip("s") for w in re.findall(r"\w+", query_lower) if len(w) > 2 and w not in stopwords_agg}
+        target_q_words = {w.rstrip("s") for w in _WORD_RE.findall(query_lower) if len(w) > 2 and w not in stopwords_agg}
         concrete_q_words = target_q_words - _ABSTRACT_TERMS
+
+        unit_val_re: re.Pattern[str] | None = None
+        word_unit_pats: tuple[tuple[str, float, re.Pattern[str]], ...] = ()
+        if unit_name:
+            unit_stem = unit_name.rstrip("s")
+            unit_val_re = _get_unit_val_re(unit_stem, unit_name)
+            word_unit_pats = _get_word_unit_patterns(unit_stem, unit_name)
 
         session_vals: dict[str, float] = {}
         for c in candidates[:25]:
@@ -827,17 +1019,16 @@ def extract_and_aggregate_quantities(query: str, candidates: list) -> str | None
                     continue
 
             from search.rerankers import _cross_encoder_score
-            for content_line in re.split(r"(?<=[.!?\n])\s+", full_content):
+            for content_line in _SENTENCE_SPLIT_RE.split(full_content):
                 content_line_lower = content_line.lower()
                 if "migrated" in content_line_lower and "from" in content_line_lower and "to" in content_line_lower:
                     continue
 
-                if unit_name:
-                    unit_stem = unit_name.rstrip("s")
+                if unit_val_re is not None:
                     if concrete_q_words and not any(tw in content_line_lower for tw in concrete_q_words):
                         continue
 
-                    m_unit_val = re.search(rf"\b(\d{{1,3}}(?:,\d{{3}})*|\d+(?:\.\d+)?)\s*(k|thousand|m|million)?\s*(?:-|–|\s+)?(?:{re.escape(unit_stem)}s?|{re.escape(unit_name)}|hrs|hr|requests?|active\s+users?|users?|bandwidth)\b", content_line_lower)
+                    m_unit_val = unit_val_re.search(content_line_lower)
                     if m_unit_val:
                         score = _cross_encoder_score(query, content_line)
                         if score >= 0.12 or any(tw in content_line_lower for tw in target_q_words):
@@ -846,14 +1037,14 @@ def extract_and_aggregate_quantities(query: str, candidates: list) -> str | None
                                 session_vals[cid] = v
                                 break
                     # Word form / interval form
-                    for w_word, w_val in WORD_TO_NUM.items():
-                        if re.search(rf"\b{re.escape(w_word)}\s*(?:-|–|\s+)?(?:{re.escape(unit_stem)}s?|{re.escape(unit_name)}|hrs|hr|break|trip|vacation)\b", content_line_lower):
+                    for w_word, w_val, w_pat in word_unit_pats:
+                        if w_word in content_line_lower and w_pat.search(content_line_lower):
                             score = _cross_encoder_score(query, content_line)
-                            if (score >= 0.12 or any(tw in content_line_lower for tw in target_q_words)) and w_val > 0:
+                            if score >= 0.12 or any(tw in content_line_lower for tw in target_q_words):
                                 session_vals[cid] = w_val
                                 break
                 else:
-                    m_gen_val = re.search(r"\b(?:value|is|has|have|with|at)?\s*(\d{1,3}(?:,\d{3})*|\d+(?:\.\d+)?)\s*(k|thousand|m|million)?\s*(?:engineers?|people|members?|employees?|staff|workers?|users?|requests?|bandwidth)?\b", content_line_lower, re.I)
+                    m_gen_val = _GEN_VAL_RE.search(content_line_lower)
                     if m_gen_val:
                         v = parse_numeric_val(m_gen_val.group(1), suffix=m_gen_val.group(2) or "")
                         if 0 < v < 1_000_000_000:
@@ -864,24 +1055,25 @@ def extract_and_aggregate_quantities(query: str, candidates: list) -> str | None
 
         # Check sub-category quantity aggregation
         if not session_vals or len(session_vals) < 2:
-            sub_matches = re.findall(r"\b(?:including|such as|for)\s+(.*?)(?:\?|$)", query_lower)
+            sub_matches = _SUB_CAT_QUERY_RE.findall(query_lower)
             if sub_matches:
-                sub_parts = re.split(r",\s*(?:and\s+)?|\s+and\s+", sub_matches[0])
+                sub_parts = _SUB_CAT_SPLIT_RE.split(sub_matches[0])
                 sub_counts: dict[str, float] = {}
                 for sp in sub_parts:
-                    sp_clean = re.sub(r"^(?:my|the|pieces\s+for\s+the|pieces\s+for)\s+", "", sp.strip()).strip()
+                    sp_clean = _SUB_CAT_PREFIX_RE.sub("", sp.strip()).strip()
                     if len(sp_clean) < 3:
                         continue
                     synonyms = [re.escape(sp_clean), re.escape(sp_clean.rstrip("s"))]
                     if sp_clean in ("poems", "poem"):
                         synonyms.extend(["poetry", "poems", "poem"])
                     syn_pat = "(?:" + "|".join(synonyms) + ")"
+                    sp_re = re.compile(rf"\b(\d+|[a-z]+)\s+{syn_pat}\b")
 
                     # Pass 1: explicit quantity
                     found_num = False
                     for c in candidates[:20]:
                         cnt = _get_item_content(c).lower()
-                        m_sp = re.search(rf"\b(\d+|[a-z]+)\s+{syn_pat}\b", cnt)
+                        m_sp = sp_re.search(cnt)
                         if m_sp:
                             v_sp = parse_num_word(m_sp.group(1))
                             if v_sp and v_sp > 0:
@@ -911,7 +1103,7 @@ def extract_and_aggregate_quantities(query: str, candidates: list) -> str | None
         # Distinct named entity count (e.g. movie festivals, film festivals)
         if "festival" in query_lower or "fest" in query_lower:
             all_txt = " ".join(_get_item_content(c) for c in candidates[:20])
-            festivals = set(re.findall(r"\b([A-Z][a-zA-Z]+(?:\s+[A-Z][a-zA-Z]+)*\s+(?:Film\s+Festival|International\s+Film\s+Festival|Fest))\b", all_txt))
+            festivals = set(_FESTIVAL_RE.findall(all_txt))
             if len(festivals) >= 2:
                 return str(len(festivals))
 
@@ -919,7 +1111,7 @@ def extract_and_aggregate_quantities(query: str, candidates: list) -> str | None
         if unit_name and "how many" in query_lower:
             target_noun_words = [
                 stem
-                for w in re.findall(r"\w+", unit_name)
+                for w in _WORD_RE.findall(unit_name)
                 if w.lower()
                 not in {"total", "different", "distinct", "many", "how", "item", "items"}
                 and len(stem := _stem_plural(w)) > 2
