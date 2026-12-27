@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import sqlite3
 import uuid
 from typing import TYPE_CHECKING, Any, Optional
 
@@ -53,7 +54,7 @@ def _build_result_items(
     """
     from search.enrichment import _apply_post_rank_metadata
 
-    result_items = []
+    result_items: list[dict[str, Any]] = []
     result_ids = [r[0] for r in results_to_display]
     backlinks_map: dict = {}
     category_map: dict = {}
@@ -72,19 +73,33 @@ def _build_result_items(
         except Exception as _oe:
             logger.warning("backlinks fetch failed: %s", _oe)
         try:
-            _cat_table = "tenant_memories"
             try:
-                db.execute("SELECT 1 FROM tenant_memories LIMIT 0")
-            except Exception:
-                _cat_table = "memories"
-            for row in db.execute(
-                f"SELECT id, category FROM {_cat_table} WHERE id IN ({ph})",
-                result_ids,
-            ).fetchall():
+                cat_rows = db.execute(
+                    f"SELECT id, category FROM tenant_memories WHERE id IN ({ph})",
+                    result_ids,
+                ).fetchall()
+            except sqlite3.OperationalError as _cat_oe:
+                _msg = str(_cat_oe).lower()
+                if (
+                    "no such table" in _msg or "no such view" in _msg
+                ) and "tenant_memories" in _msg:
+                    cat_rows = db.execute(
+                        f"SELECT id, category FROM memories WHERE id IN ({ph})",
+                        result_ids,
+                    ).fetchall()
+                else:
+                    raise
+            for row in cat_rows:
                 category_map[row[0]] = row[1]
         except Exception as _ce:
             logger.warning("category fetch failed: %s", _ce)
+    _json_loads = json.loads
+    _json_decode_err = json.JSONDecodeError
+    _bm_get = backlinks_map.get
+    _cm_get = category_map.get
+    _append_item = result_items.append
     for r in results_to_display:
+        r_len = len(r)
         (
             note_id,
             content,
@@ -97,28 +112,50 @@ def _build_result_items(
             importance_val,
             pinned,
         ) = r[:10]
-        last_accessed = r[10] if len(r) > 10 else None
-        metadata_json = r[11] if len(r) > 11 else None
-        supersedes = r[12] if len(r) > 12 else None
-        try:
-            tags = json.loads(tags_json) if tags_json else []
-        except (json.JSONDecodeError, TypeError):
+        last_accessed = r[10] if r_len > 10 else None
+        metadata_json = r[11] if r_len > 11 else None
+        supersedes = r[12] if r_len > 12 else None
+        tags: Any
+        if not tags_json or (
+            isinstance(tags_json, str) and tags_json == "[]"
+        ) or (
+            isinstance(tags_json, (bytes, bytearray)) and tags_json == b"[]"
+        ):
             tags = []
-        backlinks = backlinks_map.get(note_id, [])
-        auto_summary = None
-        meta = None
-        if metadata_json:
+        elif (isinstance(tags_json, str) and tags_json == "{}") or (
+            isinstance(tags_json, (bytes, bytearray)) and tags_json == b"{}"
+        ):
+            tags = {}
+        else:
             try:
-                meta = (
-                    json.loads(metadata_json)
-                    if isinstance(metadata_json, str)
-                    else metadata_json
-                )
+                tags = _json_loads(tags_json)
+            except (_json_decode_err, TypeError):
+                tags = []
+        bl = _bm_get(note_id)
+        backlinks = bl if bl is not None else []
+        auto_summary = None
+        meta: Any = None
+        if not metadata_json or metadata_json == "{}":
+            meta = {}
+        elif metadata_json == "[]":
+            meta = []
+        elif isinstance(metadata_json, str):
+            try:
+                meta = _json_loads(metadata_json)
+                if meta and isinstance(meta, dict):
+                    _auto_sum = meta.get("auto_summary")
+                    if _auto_sum:
+                        auto_summary = _auto_sum
+            except (_json_decode_err, TypeError, AttributeError):
+                pass
+        else:
+            meta = metadata_json
+            try:
                 if meta and meta.get("auto_summary"):
                     auto_summary = meta["auto_summary"]
-            except (json.JSONDecodeError, TypeError, AttributeError):
+            except (TypeError, AttributeError):
                 pass
-        result_items.append(
+        _append_item(
             {
                 "id": note_id,
                 "content": content,
@@ -135,7 +172,7 @@ def _build_result_items(
                 "last_accessed": last_accessed,
                 "metadata": meta if meta is not None else {},
                 "summary": auto_summary,
-                "category": category_map.get(note_id),
+                "category": _cm_get(note_id),
                 "supersedes": supersedes,
             }
         )

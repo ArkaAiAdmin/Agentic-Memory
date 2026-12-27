@@ -126,6 +126,18 @@ def _get_query_type_weights() -> dict:
 _MIN_INTERACTIONS = 10
 
 
+@lru_cache(maxsize=2048)
+def _parse_timestamp_str(val: str) -> int:
+    """Bounded LRU helper for parsing string timestamps into unix epoch ints."""
+    try:
+        return int(val)
+    except (ValueError, TypeError):
+        try:
+            return int(datetime.fromisoformat(val).timestamp())
+        except Exception:
+            return 0
+
+
 def _parse_timestamp(val: Any) -> int:
     """Safely parse a timestamp into a unix epoch integer.
     Supports int/float numeric, integer strings, ISO 8601 strings, and
@@ -135,6 +147,8 @@ def _parse_timestamp(val: Any) -> int:
         return 0
     if isinstance(val, (int, float)):
         return int(val)
+    if type(val) is str:
+        return _parse_timestamp_str(val)
     try:
         return int(val)
     except (ValueError, TypeError):
@@ -854,6 +868,7 @@ def clear_scoring_caches() -> None:
     _extract_relative_time_offset_days.cache_clear()
     _extract_query_tokens.cache_clear()
     _parse_tag_tokens_cached.cache_clear()
+    _parse_timestamp_str.cache_clear()
 
 
 
