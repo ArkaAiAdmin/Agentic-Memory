@@ -764,6 +764,34 @@ def _migrate_add_fk_constraints(conn) -> None:
                 conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_kg_facts_entailed ON kg_facts(is_entailed) WHERE is_entailed = 1"
                 )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_kg_facts_tenant ON kg_facts(tenant_id)"
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_kg_facts_active_conf_mentions "
+                    "ON kg_facts(tenant_id, confidence DESC, mention_count DESC) "
+                    "WHERE superseded_by IS NULL AND invalid_at IS NULL"
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_kg_facts_source_memory "
+                    "ON kg_facts(source_memory, invalid_at)"
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_kg_facts_txn_time "
+                    "ON kg_facts(transaction_time DESC, invalid_at)"
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_kg_facts_invalid_at "
+                    "ON kg_facts(invalid_at DESC) WHERE invalid_at IS NOT NULL"
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_kg_facts_tenant_conf_active "
+                    "ON kg_facts(tenant_id, confidence DESC) WHERE invalid_at IS NULL"
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_kg_facts_supersedes "
+                    "ON kg_facts(supersedes)"
+                )
                 _ensure_kg_facts_fts(conn)
             elif table == "shared_memories":
                 conn.execute(
@@ -783,6 +811,10 @@ def _migrate_add_fk_constraints(conn) -> None:
                 )
                 conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_shared_tenant_id ON shared_memories(tenant_id)"
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_shared_memories_source_note_id "
+                    "ON shared_memories(source_note_id)"
                 )
             elif table == "user_profile_access_log":
                 conn.execute(
@@ -943,7 +975,7 @@ def _ensure_kg_facts_fts(conn) -> None:
             " VALUES('delete', old.id, old.subject, old.predicate, old.object, old.context); END"
         )
         conn.execute(
-            "CREATE TRIGGER IF NOT EXISTS kg_facts_fts_au AFTER UPDATE ON kg_facts BEGIN"
+            "CREATE TRIGGER IF NOT EXISTS kg_facts_fts_au AFTER UPDATE OF id, subject, predicate, object, context ON kg_facts BEGIN"
             " INSERT INTO kg_facts_fts(kg_facts_fts, rowid, subject, predicate, object, context)"
             " VALUES('delete', old.id, old.subject, old.predicate, old.object, old.context);"
             " INSERT INTO kg_facts_fts(rowid, subject, predicate, object, context)"

@@ -178,7 +178,7 @@ def test_dynamic_concept_keywords_mutation(monkeypatch: pytest.MonkeyPatch) -> N
     ) == _reference_extract_concepts("Use Python and embedding vector")
 
 
-def test_speedup_benchmark_500_docs() -> None:
+def test_speedup_benchmark_500_docs(tmp_path: Path) -> None:
     """Confirm >=10x speedup on a 500-document workload and write benchmark log."""
     corpus = [
         (
@@ -218,7 +218,7 @@ def test_speedup_benchmark_500_docs() -> None:
     after_med = statistics.median(after_runs)
     speedup = before_med / after_med
 
-    log_path = Path("/tmp/10wh-w6-am-a-bench.log")
+    log_path = tmp_path / "10wh-w6-am-a-bench.log"
     log_path.write_text(
         "\n".join(
             [

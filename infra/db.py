@@ -554,7 +554,7 @@ def _setup_tenant_view(
                     created_tables.add(tbl)
                     created_triggers.add(ins_trig)
                     created_triggers.add(upd_trig)
-        post_sv: tuple[int, int] | None = None
+        post_sv = None
         if active_pool is not None:
             post_sv = _get_schema_versions(conn)
             if (

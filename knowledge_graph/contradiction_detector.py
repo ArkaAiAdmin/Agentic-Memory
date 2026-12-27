@@ -1000,10 +1000,18 @@ def _get_antonym_index() -> _AntonymIndex:
     """Return cached read-only bitmask index for TECHNICAL_ANTONYMS, rebuilding if mutated."""
     global _ANTONYM_INDEX_CACHE
     with _ANTONYM_INDEX_LOCK:
-        # Capture TECHNICAL_ANTONYMS once under the lock to prevent TOCTOU drift.
-        raw_items = tuple(
-            (key, tuple(values)) for key, values in TECHNICAL_ANTONYMS.items()
-        )
+        # Snapshot TECHNICAL_ANTONYMS under the lock and retry if an external
+        # mutator resizes the dict or one of its value sets concurrently.
+        for _attempt in range(32):
+            try:
+                raw_items = tuple(
+                    (key, tuple(values))
+                    for key, values in list(TECHNICAL_ANTONYMS.items())
+                )
+                break
+            except RuntimeError:
+                if _attempt == 31:
+                    raise
         snapshot = tuple((key, frozenset(values)) for key, values in raw_items)
         cached = _ANTONYM_INDEX_CACHE
         if cached is not None and cached[0] == snapshot:

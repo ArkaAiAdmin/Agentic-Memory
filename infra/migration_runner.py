@@ -288,7 +288,9 @@ def _migration_lock(conn: "AnyConnection | None" = None):
 # and sessions (10WH AM W5-E).
 # 2026-12-27: bumped to 90 — add 11 non-partial indexes for all remaining
 # unindexed FOREIGN KEY columns (10WH AM W7-A).
-SCHEMA_VERSION = 90
+# 2026-12-27: bumped to 91 — add non-partial FK index on
+# shared_memories(source_note_id) without mutating merged migration 090.
+SCHEMA_VERSION = 91
 
 # Schema is locked at the version above. Set to False when a new
 # migration is intentionally added, then back to True once the

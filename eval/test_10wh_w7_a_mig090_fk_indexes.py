@@ -16,6 +16,8 @@ Verifies:
 
 from __future__ import annotations
 
+import hashlib
+import json
 import sqlite3
 import sys
 import time
@@ -26,7 +28,7 @@ import pytest
 PROJ = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJ))
 
-from infra import migration_runner
+from infra import db_migrations, migration_runner
 from infra.migration_runner import SCHEMA_VERSION, migrate_down, run_migrations
 
 EXPECTED_FK_INDEXES: dict[str, tuple[str, str]] = {
@@ -46,6 +48,20 @@ EXPECTED_FK_INDEXES: dict[str, tuple[str, str]] = {
     "idx_thread_events_session_id": ("thread_events", "session_id"),
 }
 
+EXPECTED_091_FK_INDEXES: dict[str, tuple[str, str]] = {
+    "idx_shared_memories_source_note_id": ("shared_memories", "source_note_id"),
+}
+
+ALL_EXPECTED_FK_INDEXES: dict[str, tuple[str, str]] = {
+    **EXPECTED_FK_INDEXES,
+    **EXPECTED_091_FK_INDEXES,
+}
+
+# SHA256 of merged origin/main migrations/090_fk_indexes.sql (commit ff7cbb17).
+ORIGIN_MAIN_090_SHA256 = (
+    "130442c0db1eb6a0a675be42690d6b9a7f7b8218fc30f6d176ad7e64d784b76c"
+)
+
 TARGET_TABLES = (
     "belief_assertions",
     "belief_review_queue",
@@ -53,6 +69,7 @@ TARGET_TABLES = (
     "kg_facts",
     "session_compaction_log",
     "sessions",
+    "shared_memories",
     "shared_tasks",
     "thread_events",
 )
@@ -204,6 +221,12 @@ def _seed_fk_graph(conn: sqlite3.Connection, n: int = 200) -> None:
         ],
     )
     conn.executemany(
+        "INSERT INTO shared_memories "
+        "(id, agent_id, content, shared_at, source_note_id, tenant_id) "
+        "VALUES (?, 'agent-a', ?, ?, ?, 'default')",
+        [(f"sm-{i}", f"shared {i}", now + i, f"m/{i}") for i in range(n)],
+    )
+    conn.executemany(
         "INSERT INTO shared_tasks "
         "(id, project_id, task_type, description, status, created_by, created_at, updated_at, depends_on, tenant_id) "
         "VALUES (?, 'proj-a', 'work', ?, 'pending', 'agent-a', ?, ?, ?, 'default')",
@@ -219,24 +242,24 @@ class TestMigration090FKIndexes:
     def test_loaded_modules_from_worktree(self) -> None:
         assert Path(migration_runner.__file__).resolve().parent.parent == PROJ
 
-    def test_schema_version_at_least_90(self) -> None:
-        assert SCHEMA_VERSION >= 90
+    def test_schema_version_at_least_91(self) -> None:
+        assert SCHEMA_VERSION >= 91
 
-    def test_sql_files_rule_19_and_non_partial(self) -> None:
-        up_sql = (PROJ / "migrations" / "090_fk_indexes.sql").read_text(
-            encoding="utf-8"
-        )
-        down_sql = (PROJ / "migrations" / "090_fk_indexes.down.sql").read_text(
-            encoding="utf-8"
-        )
+    def test_migration_090_unchanged_from_origin_main_and_rule_19(self) -> None:
+        mig_090 = PROJ / "migrations" / "090_fk_indexes.sql"
+        mig_090_down = PROJ / "migrations" / "090_fk_indexes.down.sql"
+        assert hashlib.sha256(mig_090.read_bytes()).hexdigest() == ORIGIN_MAIN_090_SHA256
+
+        up_sql = mig_090.read_text(encoding="utf-8")
+        down_sql = mig_090_down.read_text(encoding="utf-8")
         upper_up = up_sql.upper()
         for forbidden in ("DROP TABLE", "DELETE FROM", "ALTER TABLE", "TRUNCATE "):
             assert forbidden not in upper_up
         assert upper_up.count("CREATE INDEX IF NOT EXISTS") == len(EXPECTED_FK_INDEXES)
+        assert "idx_shared_memories_source_note_id" not in up_sql
+        assert "idx_shared_memories_source_note_id" not in down_sql
 
-        up_stmts = migration_runner._parse_sql_file(
-            PROJ / "migrations" / "090_fk_indexes.sql"
-        )
+        up_stmts = migration_runner._parse_sql_file(mig_090)
         assert len(up_stmts) == len(EXPECTED_FK_INDEXES)
         for stmt in up_stmts:
             assert " WHERE " not in stmt.upper(), (
@@ -253,6 +276,45 @@ class TestMigration090FKIndexes:
             EXPECTED_FK_INDEXES
         )
 
+    def test_migration_091_sql_files_rule_19_and_non_partial(self) -> None:
+        mig_091 = PROJ / "migrations" / "091_shared_memories_fk_index.sql"
+        mig_091_down = PROJ / "migrations" / "091_shared_memories_fk_index.down.sql"
+        up_sql = mig_091.read_text(encoding="utf-8")
+        down_sql = mig_091_down.read_text(encoding="utf-8")
+        upper_up = up_sql.upper()
+        for forbidden in (
+            "DROP TABLE",
+            "DELETE FROM",
+            "TRUNCATE ",
+            "DROP COLUMN",
+            "RENAME ",
+        ):
+            assert forbidden not in upper_up
+        assert upper_up.count("CREATE INDEX IF NOT EXISTS") == len(
+            EXPECTED_091_FK_INDEXES
+        )
+
+        up_stmts = migration_runner._parse_sql_file(mig_091)
+        assert len(up_stmts) == 2
+        assert up_stmts[0] == "ALTER TABLE shared_memories ADD COLUMN source_note_id TEXT"
+        idx_stmts = [
+            s for s in up_stmts if s.upper().startswith("CREATE INDEX IF NOT EXISTS")
+        ]
+        assert len(idx_stmts) == len(EXPECTED_091_FK_INDEXES)
+        for stmt in idx_stmts:
+            assert " WHERE " not in stmt.upper(), (
+                f"FK index must be non-partial: {stmt!r}"
+            )
+
+        for idx, (tbl, col) in EXPECTED_091_FK_INDEXES.items():
+            assert idx in up_sql
+            assert f"ON {tbl}({col})" in up_sql
+            assert f"DROP INDEX IF EXISTS {idx};" in down_sql
+
+        assert down_sql.upper().count("DROP INDEX IF EXISTS") == len(
+            EXPECTED_091_FK_INDEXES
+        )
+
     def test_forward_rollback_reapply_idempotency_and_row_preservation(self) -> None:
         conn = sqlite3.connect(":memory:")
         conn.execute("PRAGMA foreign_keys = ON")
@@ -260,7 +322,7 @@ class TestMigration090FKIndexes:
             run_migrations(conn)
             assert _get_schema_version(conn) == SCHEMA_VERSION
             indexes = _get_indexes(conn)
-            for idx in EXPECTED_FK_INDEXES:
+            for idx in ALL_EXPECTED_FK_INDEXES:
                 assert idx in indexes, f"missing index {idx}"
                 assert " WHERE " not in indexes[idx].upper(), (
                     f"index {idx} must be non-partial: {indexes[idx]!r}"
@@ -272,18 +334,27 @@ class TestMigration090FKIndexes:
                 for tbl in TARGET_TABLES
             }
 
+            # Roll back 91 -> 90: only 091's index drops; all 11 of 090 remain
+            migrate_down(conn, 90)
+            assert _get_schema_version(conn) == 90
+            after_down_90 = _get_indexes(conn)
+            for idx in EXPECTED_091_FK_INDEXES:
+                assert idx not in after_down_90, f"index {idx} survived rollback to 90"
+            for idx in EXPECTED_FK_INDEXES:
+                assert idx in after_down_90, f"index {idx} dropped on rollback to 90"
+
             # Roll back 90 -> 89 and confirm all 11 FK indexes are dropped
             migrate_down(conn, 89)
             assert _get_schema_version(conn) == 89
             after_down = _get_indexes(conn)
-            for idx in EXPECTED_FK_INDEXES:
+            for idx in ALL_EXPECTED_FK_INDEXES:
                 assert idx not in after_down, f"index {idx} survived rollback"
 
             # Re-apply 89 -> SCHEMA_VERSION
             run_migrations(conn)
             assert _get_schema_version(conn) == SCHEMA_VERSION
             after_reapply = _get_indexes(conn)
-            for idx in EXPECTED_FK_INDEXES:
+            for idx in ALL_EXPECTED_FK_INDEXES:
                 assert idx in after_reapply, f"index {idx} missing after reapply"
 
             # Second run is a clean idempotent no-op
@@ -291,18 +362,40 @@ class TestMigration090FKIndexes:
             assert _get_schema_version(conn) == SCHEMA_VERSION
 
             # Direct raw SQL idempotency checks (IF NOT EXISTS / IF EXISTS)
-            up_path = PROJ / "migrations" / "090_fk_indexes.sql"
-            down_path = PROJ / "migrations" / "090_fk_indexes.down.sql"
-            for stmt in migration_runner._parse_sql_file(down_path):
-                conn.execute(stmt)
-            assert not (set(EXPECTED_FK_INDEXES) & set(_get_indexes(conn)))
-            for stmt in migration_runner._parse_sql_file(up_path):
-                conn.execute(stmt)
-            for stmt in migration_runner._parse_sql_file(up_path):
-                conn.execute(stmt)
-            final_indexes = _get_indexes(conn)
-            for idx in EXPECTED_FK_INDEXES:
-                assert idx in final_indexes
+            for up_name, down_name, expected in (
+                (
+                    "090_fk_indexes.sql",
+                    "090_fk_indexes.down.sql",
+                    EXPECTED_FK_INDEXES,
+                ),
+                (
+                    "091_shared_memories_fk_index.sql",
+                    "091_shared_memories_fk_index.down.sql",
+                    EXPECTED_091_FK_INDEXES,
+                ),
+            ):
+                up_path = PROJ / "migrations" / up_name
+                down_path = PROJ / "migrations" / down_name
+                for stmt in migration_runner._parse_sql_file(down_path):
+                    conn.execute(stmt)
+                assert not (set(expected) & set(_get_indexes(conn)))
+                for stmt in migration_runner._parse_sql_file(up_path):
+                    add_col = migration_runner._ADD_COLUMN_RE.match(stmt)
+                    if add_col and migration_runner._column_exists(
+                        conn, add_col.group(1), add_col.group(2)
+                    ):
+                        continue
+                    conn.execute(stmt)
+                for stmt in migration_runner._parse_sql_file(up_path):
+                    add_col = migration_runner._ADD_COLUMN_RE.match(stmt)
+                    if add_col and migration_runner._column_exists(
+                        conn, add_col.group(1), add_col.group(2)
+                    ):
+                        continue
+                    conn.execute(stmt)
+                final_indexes = _get_indexes(conn)
+                for idx in expected:
+                    assert idx in final_indexes
 
             counts_after = {
                 tbl: conn.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0]
@@ -310,6 +403,51 @@ class TestMigration090FKIndexes:
             }
             assert counts_after == counts_before
             assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+        finally:
+            conn.close()
+
+    def test_v90_to_v91_upgrade_via_run_schema_setup(self) -> None:
+        """Simulated v90 DB with origin/main's 090 checksum upgrades cleanly to v91."""
+        conn = sqlite3.connect(":memory:")
+        conn.execute("PRAGMA foreign_keys = ON")
+        try:
+            db_migrations.run_schema_setup(conn)
+            row = conn.execute(
+                "SELECT checksums FROM schema_version WHERE id=1"
+            ).fetchone()
+            checksums = json.loads(row[0])
+            checksums.pop("91", None)
+            checksums["90"] = ORIGIN_MAIN_090_SHA256
+            conn.execute("DROP INDEX IF EXISTS idx_shared_memories_source_note_id")
+            conn.execute(
+                "UPDATE schema_version SET version = 90, checksums = ? WHERE id = 1",
+                (json.dumps(checksums),),
+            )
+            conn.commit()
+
+            assert _get_schema_version(conn) == 90
+            assert "idx_shared_memories_source_note_id" not in _get_indexes(conn)
+
+            # Must NOT raise checksum RuntimeError and must apply migration 091.
+            db_migrations.run_schema_setup(conn)
+
+            assert _get_schema_version(conn) == SCHEMA_VERSION
+            indexes = _get_indexes(conn)
+            assert "idx_shared_memories_source_note_id" in indexes
+            assert " WHERE " not in indexes["idx_shared_memories_source_note_id"].upper()
+            assert _find_unindexed_fks(conn) == []
+
+            upgraded_checksums = json.loads(
+                conn.execute(
+                    "SELECT checksums FROM schema_version WHERE id=1"
+                ).fetchone()[0]
+            )
+            assert upgraded_checksums["90"] == ORIGIN_MAIN_090_SHA256
+            assert "91" in upgraded_checksums
+
+            # Subsequent startup call is a clean no-op.
+            db_migrations.run_schema_setup(conn)
+            assert _get_schema_version(conn) == SCHEMA_VERSION
         finally:
             conn.close()
 
@@ -330,7 +468,7 @@ class TestMigration090FKIndexes:
         conn = sqlite3.connect(":memory:")
         conn.execute("PRAGMA foreign_keys = ON")
         try:
-            run_migrations(conn)
+            db_migrations.run_schema_setup(conn)
             _seed_fk_graph(conn, n=200)
             if run_analyze:
                 conn.execute("ANALYZE")
@@ -341,6 +479,7 @@ class TestMigration090FKIndexes:
                     "m/1",
                     (
                         "idx_session_compaction_log_summary_note_id",
+                        "idx_shared_memories_source_note_id",
                         "idx_thread_events_memory_id",
                         "idx_sessions_summary_note_id",
                     ),
@@ -414,7 +553,7 @@ class TestMigration090FKIndexes:
                     "VALUES (999999, 'bad', 'pending', 1700000000.0, 'default')"
                 )
 
-            # Sanity check insert throughput with all 11 FK indexes maintained
+            # Sanity check insert throughput with all 12 FK indexes maintained
             t0 = time.perf_counter()
             conn.executemany(
                 "INSERT INTO thread_events "
@@ -426,5 +565,77 @@ class TestMigration090FKIndexes:
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
             assert elapsed_ms < 2000.0, f"500 inserts took {elapsed_ms:.1f}ms"
             assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+        finally:
+            conn.close()
+
+    def test_run_schema_setup_zero_unindexed_fks_and_legacy_rebuild_indexes(
+        self,
+    ) -> None:
+        conn = sqlite3.connect(":memory:")
+        conn.execute("PRAGMA foreign_keys = ON")
+        try:
+            db_migrations.run_schema_setup(conn)
+            assert "idx_shared_memories_source_note_id" in _get_indexes(conn)
+            assert _find_unindexed_fks(conn) == []
+
+            _seed_fk_graph(conn, n=10)
+            # Simulate a legacy kg_facts table lacking the source_memory FK so
+            # _migrate_add_fk_constraints executes its rebuild path.
+            conn.execute("PRAGMA foreign_keys = OFF")
+            cols = [
+                r[1] for r in conn.execute("PRAGMA table_info(kg_facts)").fetchall()
+            ]
+            col_list = ", ".join(cols)
+            conn.execute("CREATE TABLE kg_facts_tmp AS SELECT * FROM kg_facts")
+            conn.execute("DROP TABLE kg_facts")
+            conn.execute(
+                "CREATE TABLE kg_facts ("
+                "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                "subject TEXT NOT NULL, predicate TEXT NOT NULL, object TEXT NOT NULL, "
+                "confidence REAL DEFAULT 1.0, locked INTEGER DEFAULT 0, "
+                "first_seen REAL, last_seen REAL, mention_count INTEGER DEFAULT 1, "
+                "source_memory TEXT, context TEXT, "
+                "subject_entity_id INTEGER, object_entity_id INTEGER, "
+                "event_time REAL, event_time_granularity TEXT, transaction_time REAL, "
+                "valid_at REAL, invalid_at REAL, superseded_by INTEGER, supersedes INTEGER, "
+                "contradiction_score REAL DEFAULT 0.0, invalidation_reason TEXT, "
+                "belief_status TEXT DEFAULT 'active', epistemic_source TEXT DEFAULT 'agent', "
+                "asserting_agent_id TEXT, evidence_chain TEXT, embedding BLOB, "
+                "fact_type TEXT DEFAULT 'observation', is_entailed BOOLEAN DEFAULT 0, "
+                "tenant_id TEXT NOT NULL DEFAULT 'default', "
+                "UNIQUE(subject, predicate, object))"
+            )
+            conn.execute(
+                f"INSERT INTO kg_facts ({col_list}) SELECT {col_list} FROM kg_facts_tmp"
+            )
+            conn.execute("DROP TABLE kg_facts_tmp")
+
+            db_migrations._migrate_add_fk_constraints(conn)
+            conn.execute("PRAGMA foreign_keys = ON")
+
+            rebuilt_idxs = _get_indexes(conn)
+            expected_kg_fact_idxs = {
+                "idx_kg_facts_tenant",
+                "idx_kg_facts_active_conf_mentions",
+                "idx_kg_facts_source_memory",
+                "idx_kg_facts_txn_time",
+                "idx_kg_facts_invalid_at",
+                "idx_kg_facts_tenant_conf_active",
+                "idx_kg_facts_supersedes",
+            }
+            missing_kg = sorted(expected_kg_fact_idxs - set(rebuilt_idxs))
+            assert missing_kg == [], (
+                f"kg_facts rebuild dropped indexes: {missing_kg}"
+            )
+            trigger_row = conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type='trigger' AND name='kg_facts_fts_au'"
+            ).fetchone()
+            assert trigger_row is not None
+            assert (
+                "AFTER UPDATE OF id, subject, predicate, object, context ON kg_facts"
+                in trigger_row[0]
+            ), f"kg_facts_fts_au trigger lost column scope: {trigger_row[0]!r}"
+            assert _find_unindexed_fks(conn) == []
+            assert conn.execute("SELECT COUNT(*) FROM kg_facts").fetchone()[0] == 10
         finally:
             conn.close()
