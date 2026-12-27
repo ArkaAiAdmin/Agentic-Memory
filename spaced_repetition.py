@@ -1,9 +1,73 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
-import os
 import datetime
+import os
+import threading
+from collections.abc import Sequence
 from pathlib import Path
+
+_BATCH_CHUNK_SIZE = 500
+_ENSURED_TABLES_MAX = 256
+_ENSURED_TABLES_LOCK = threading.Lock()
+_ENSURED_TABLES_GEN = 0
+_ENSURED_TABLES: set[tuple[str, int, int]] = set()
+
+
+def clear_review_schedule_cache() -> None:
+    """Clear the per-DB initialized guard cache for ``review_schedule``."""
+    global _ENSURED_TABLES_GEN
+    with _ENSURED_TABLES_LOCK:
+        _ENSURED_TABLES_GEN += 1
+        _ENSURED_TABLES.clear()
+
+
+def _resolve_db_key(db_path: str | Path | None) -> tuple[str, int, int] | None:
+    """Return ``(resolved_path, st_dev, st_ino)`` for file-backed DBs, else ``None``."""
+    if not db_path:
+        return None
+    target = str(db_path)
+    if not target or target == ":memory:":
+        return None
+    try:
+        resolved = os.path.realpath(target)
+        st = os.stat(resolved)
+    except OSError:
+        return None
+    return (resolved, int(st.st_dev), int(st.st_ino))
+
+
+def _resolve_db_key_from_conn(conn: object) -> tuple[str, int, int] | None:
+    """Fallback resolver using ``PRAGMA database_list`` when no path was stored."""
+    try:
+        rows = conn.execute("PRAGMA database_list").fetchall()  # type: ignore[attr-defined]
+    except Exception:
+        return None
+    db_file = ""
+    for row in rows:
+        if len(row) >= 3 and row[1] == "main":
+            db_file = str(row[2] or "")
+            break
+    if not db_file and rows and len(rows[0]) >= 3:
+        db_file = str(rows[0][2] or "")
+    return _resolve_db_key(db_file)
+
+
+def _compute_sm2_success(
+    state: tuple[int, float, float] | None,
+) -> tuple[int, float, float]:
+    """Compute next ``(retrieval_count, interval_days, ease_factor)`` for SM-2 success."""
+    if state is not None:
+        rc, interval, ef = state
+        # SM-2: interval *= ease_factor
+        new_interval = min(interval * ef, 180)  # Cap at 180 days
+        new_ef = min(ef + 0.1, 3.0)  # Increase ease, cap at 3.0
+        new_rc = rc + 1
+    else:
+        new_interval = 1.0
+        new_ef = 2.5
+        new_rc = 1
+    return (new_rc, new_interval, new_ef)
 
 
 
@@ -27,10 +91,33 @@ class SpacedRepetition:
         from infra.db_write_queue import sqlite_write_queue
 
         self.db = sqlite_write_queue.start_session(db_path, timeout=session_timeout)
-        self.db.execute("PRAGMA busy_timeout = 30000;")
-        self._ensure_table()
+        try:
+            self._db_key: tuple[str, int, int] | None = _resolve_db_key(db_path)
+            self._ensure_table()
+        except BaseException:
+            try:
+                self.db.rollback()
+            except Exception:
+                pass
+            try:
+                self.db.close()
+            except Exception:
+                pass
+            raise
 
     def _ensure_table(self) -> None:
+        key = self._db_key
+        if key is None:
+            key = _resolve_db_key_from_conn(self.db)
+            self._db_key = key
+
+        gen: int | None = None
+        if key is not None:
+            with _ENSURED_TABLES_LOCK:
+                if key in _ENSURED_TABLES:
+                    return
+                gen = _ENSURED_TABLES_GEN
+
         self.db.execute("""
             CREATE TABLE IF NOT EXISTS review_schedule (
                 memory_id TEXT PRIMARY KEY,
@@ -43,43 +130,113 @@ class SpacedRepetition:
         """)
         self.db.commit()
 
+        if key is not None and not bool(getattr(self.db, "in_transaction", False)):
+            with _ENSURED_TABLES_LOCK:
+                if _ENSURED_TABLES_GEN == gen:
+                    if len(_ENSURED_TABLES) >= _ENSURED_TABLES_MAX:
+                        _ENSURED_TABLES.clear()
+                    _ENSURED_TABLES.add(key)
+
     def record_success(self, memory_id: str) -> None:
         """Record successful retrieval. Increase interval exponentially."""
-        row = self.db.execute(
-            "SELECT retrieval_count, interval_days, ease_factor FROM review_schedule WHERE memory_id = ?",
-            (memory_id,),
-        ).fetchone()
+        try:
+            row = self.db.execute(
+                "SELECT retrieval_count, interval_days, ease_factor FROM review_schedule WHERE memory_id = ?",
+                (memory_id,),
+            ).fetchone()
 
-        if row:
-            rc, interval, ef = row
-            # SM-2: interval *= ease_factor
-            new_interval = min(interval * ef, 180)  # Cap at 180 days
-            new_ef = min(ef + 0.1, 3.0)  # Increase ease, cap at 3.0
-            new_rc = rc + 1
-        else:
-            new_interval = 1.0
-            new_ef = 2.5
-            new_rc = 1
+            state = (row[0], row[1], row[2]) if row else None
+            new_rc, new_interval, new_ef = _compute_sm2_success(state)
 
-        next_review = (
-            datetime.date.today() + datetime.timedelta(days=int(new_interval))
-        ).isoformat()
-        self.db.execute(
-            """
-            INSERT OR REPLACE INTO review_schedule
-            (memory_id, retrieval_count, interval_days, next_review, last_reviewed, ease_factor)
-            VALUES (?, ?, ?, ?, ?, ?)
-        """,
-            (
-                memory_id,
-                new_rc,
-                new_interval,
-                next_review,
-                datetime.date.today().isoformat(),
-                new_ef,
-            ),
-        )
-        self.db.commit()
+            today = datetime.date.today()
+            next_review = (
+                today + datetime.timedelta(days=int(new_interval))
+            ).isoformat()
+            self.db.execute(
+                """
+                INSERT OR REPLACE INTO review_schedule
+                (memory_id, retrieval_count, interval_days, next_review, last_reviewed, ease_factor)
+                VALUES (?, ?, ?, ?, ?, ?)
+            """,
+                (
+                    memory_id,
+                    new_rc,
+                    new_interval,
+                    next_review,
+                    today.isoformat(),
+                    new_ef,
+                ),
+            )
+            self.db.commit()
+        except BaseException:
+            try:
+                self.db.rollback()
+            except Exception:
+                pass
+            raise
+
+    def record_success_batch(self, memory_ids: Sequence[str]) -> None:
+        """Record multiple successful retrievals using chunked SELECT + single upsert + single COMMIT.
+
+        Preserves exact SM-2 formula parity with sequential ``record_success()``
+        calls, including duplicate IDs within ``memory_ids``. Empty input is a
+        no-op with zero DB reads or writes. Bare ``str`` / ``bytes`` inputs are
+        rejected with ``TypeError`` so they cannot be split into single-char IDs.
+        """
+        if isinstance(memory_ids, (str, bytes)):
+            raise TypeError(
+                "memory_ids must be a sequence of memory ID strings, not a bare str or bytes"
+            )
+        ids = [str(mid) for mid in memory_ids if mid is not None and str(mid)]
+        if not ids:
+            return
+
+        unique_ids = list(dict.fromkeys(ids))
+        states: dict[str, tuple[int, float, float]] = {}
+        try:
+            for i in range(0, len(unique_ids), _BATCH_CHUNK_SIZE):
+                chunk = unique_ids[i : i + _BATCH_CHUNK_SIZE]
+                placeholders = ",".join("?" for _ in chunk)
+                rows = self.db.execute(
+                    "SELECT memory_id, retrieval_count, interval_days, ease_factor "
+                    f"FROM review_schedule WHERE memory_id IN ({placeholders})",
+                    tuple(chunk),
+                ).fetchall()
+                for r in rows:
+                    states[str(r[0])] = (r[1], r[2], r[3])
+
+            for mid in ids:
+                states[mid] = _compute_sm2_success(states.get(mid))
+
+            today = datetime.date.today()
+            today_iso = today.isoformat()
+            upsert_rows = [
+                (
+                    mid,
+                    new_rc,
+                    new_interval,
+                    (today + datetime.timedelta(days=int(new_interval))).isoformat(),
+                    today_iso,
+                    new_ef,
+                )
+                for mid in unique_ids
+                for new_rc, new_interval, new_ef in (states[mid],)
+            ]
+            self.db.executemany(
+                """
+                INSERT OR REPLACE INTO review_schedule
+                (memory_id, retrieval_count, interval_days, next_review, last_reviewed, ease_factor)
+                VALUES (?, ?, ?, ?, ?, ?)
+            """,
+                upsert_rows,
+            )
+            self.db.commit()
+        except BaseException:
+            try:
+                self.db.rollback()
+            except Exception:
+                pass
+            raise
 
     def record_failure(self, memory_id: str) -> None:
         """Record failed retrieval. Reset interval, decrease ease factor."""
