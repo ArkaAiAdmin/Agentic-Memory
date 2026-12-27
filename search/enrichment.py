@@ -29,7 +29,10 @@ import threading
 import time
 from collections import OrderedDict
 from types import MappingProxyType
-from typing import Any, Mapping, Optional
+from typing import TYPE_CHECKING, Any, Mapping, Optional
+
+if TYPE_CHECKING:
+    from infra.db_cache_guard import DiskSig
 
 logger = logging.getLogger(__name__)
 
@@ -48,7 +51,7 @@ _RE_CONCEPT_TOK = re.compile(r"\b\w[\w\-]+\b", re.UNICODE)
 def _get_fast_sig_and_active(
     db_path: Any,
     pool: Any | None = None,
-) -> tuple[tuple[str, tuple[int, int, int, bytes, int, int, bytes]] | None, bool]:
+) -> tuple[tuple[str, DiskSig] | None, bool]:
     """Compute ``(disk_change_signature(db_path), thread_has_active_pool_conn)`` once.
 
     Checks raw/abspath keys in ``pool._active_by_path_thread`` BEFORE calling
@@ -75,8 +78,8 @@ def _get_fast_sig_and_active(
 def _get_guard_sig(
     db: Any,
     db_path: Any,
-    shared_guard: dict[str, tuple[Any, tuple[str, tuple[int, int, int, bytes, int, int, bytes], int] | None]] | None,
-) -> tuple[str, tuple[int, int, int, bytes, int, int, bytes], int] | None:
+    shared_guard: dict[str, tuple[Any, tuple[str, DiskSig, int] | None]] | None,
+) -> tuple[str, DiskSig, int] | None:
     """Return ``db_cache_guard_signature(db, db_path)``, reusing per-call snapshot."""
     from infra.db_cache_guard import db_cache_guard_signature
 
@@ -168,15 +171,15 @@ def _apply_post_rank_metadata(
     _concept_sig = ""
     _max_centrality: Optional[float] = None
     _fast_sig_computed = False
-    _fast_sig: tuple[str, tuple[int, int, int, bytes, int, int, bytes]] | None = None
+    _fast_sig: tuple[str, DiskSig] | None = None
     _has_active_conn = True
     _shared_guard: dict[
         str,
-        tuple[Any, tuple[str, tuple[int, int, int, bytes, int, int, bytes], int] | None],
+        tuple[Any, tuple[str, DiskSig, int] | None],
     ] = {}
 
     def _ensure_fast_sig() -> tuple[
-        tuple[str, tuple[int, int, int, bytes, int, int, bytes]] | None, bool
+        tuple[str, DiskSig] | None, bool
     ]:
         nonlocal _fast_sig_computed, _fast_sig, _has_active_conn
         if not _fast_sig_computed:
@@ -190,7 +193,7 @@ def _apply_post_rank_metadata(
                 _cached_maps[1]
             )
         else:
-            _shared_fast: tuple[str, tuple[int, int, int, bytes, int, int, bytes]] | None = None
+            _shared_fast: tuple[str, DiskSig] | None = None
             _shared_active = True
             if tenant_id is not None and str(tenant_id).strip():
                 _shared_fast, _shared_active = _ensure_fast_sig()
@@ -387,10 +390,10 @@ def _load_concept_map_ro_with_sig(
     db_path: Any,
     tenant_id: Optional[str] = None,
     *,
-    _fast_sig: tuple[str, tuple[int, int, int, bytes, int, int, bytes]] | None = None,
+    _fast_sig: tuple[str, DiskSig] | None = None,
     _has_active_conn: bool = True,
     _fast_sig_provided: bool = False,
-    _shared_guard: dict[str, tuple[Any, tuple[str, tuple[int, int, int, bytes, int, int, bytes], int] | None]] | None = None,
+    _shared_guard: dict[str, tuple[Any, tuple[str, DiskSig, int] | None]] | None = None,
 ) -> tuple[Mapping[str, frozenset[int]], str]:
     """Return read-only ``(MappingProxyType{concept_id: frozenset(entity_id)}, sig)``.
 
@@ -495,10 +498,10 @@ def _load_centrality_map_ro_with_max(
     db_path: Any,
     tenant_id: Optional[str] = None,
     *,
-    _fast_sig: tuple[str, tuple[int, int, int, bytes, int, int, bytes]] | None = None,
+    _fast_sig: tuple[str, DiskSig] | None = None,
     _has_active_conn: bool = True,
     _fast_sig_provided: bool = False,
-    _shared_guard: dict[str, tuple[Any, tuple[str, tuple[int, int, int, bytes, int, int, bytes], int] | None]] | None = None,
+    _shared_guard: dict[str, tuple[Any, tuple[str, DiskSig, int] | None]] | None = None,
 ) -> tuple[Mapping[int, float], float]:
     """Return read-only ``(MappingProxyType{entity_id: betweenness}, max_betweenness)``.
 
@@ -675,9 +678,9 @@ def _load_jaccard_map_cached(
     query: str,
     *,
     db_path: Any = None,
-    _fast_sig: tuple[str, tuple[int, int, int, bytes, int, int, bytes]] | None = None,
+    _fast_sig: tuple[str, DiskSig] | None = None,
     _has_active_conn: bool | None = None,
-    _shared_guard: dict[str, tuple[Any, tuple[str, tuple[int, int, int, bytes, int, int, bytes], int] | None]] | None = None,
+    _shared_guard: dict[str, tuple[Any, tuple[str, DiskSig, int] | None]] | None = None,
 ) -> dict:
     """Return ``{note_id: last_access_query}`` with disk-signature caching.
 
@@ -718,7 +721,7 @@ def _load_jaccard_map_cached(
 
     inc_global = bool(get_include_global())
     resolved_db = ""
-    disk_sig: tuple[int, int, int, bytes, int, int, bytes] | None = None
+    disk_sig: DiskSig | None = None
     if not has_active:
         fast = (
             _fast_sig
@@ -998,10 +1001,10 @@ def _load_temporal_priors_ro(
     db_path: Any,
     tenant_id: Optional[str] = None,
     *,
-    _fast_sig: tuple[str, tuple[int, int, int, bytes, int, int, bytes]] | None = None,
+    _fast_sig: tuple[str, DiskSig] | None = None,
     _has_active_conn: bool = True,
     _fast_sig_provided: bool = False,
-    _shared_guard: dict[str, tuple[Any, tuple[str, tuple[int, int, int, bytes, int, int, bytes], int] | None]] | None = None,
+    _shared_guard: dict[str, tuple[Any, tuple[str, DiskSig, int] | None]] | None = None,
 ) -> Mapping[str, float]:
     """Return read-only ``{category: half_life_days}`` from memory_temporal_priors.
 
