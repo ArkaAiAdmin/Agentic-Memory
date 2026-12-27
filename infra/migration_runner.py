@@ -278,7 +278,10 @@ def _migration_lock(conn: "AnyConnection | None" = None):
 # 2026-12-27: bumped to 87 — add 3 Wave-2 partial/covering indexes and scope
 # kg_facts_fts_au trigger to OF id, subject, predicate, object, context
 # (10WH AM W2-D).
-SCHEMA_VERSION = 87
+# 2026-12-27: bumped to 88 — add 5 Wave-4 tenant-scoped covering/partial
+# indexes eliminating TEMP B-TREE sorts on 50k memories/audit/kg_facts
+# (10WH AM W4-D).
+SCHEMA_VERSION = 88
 
 # Schema is locked at the version above. Set to False when a new
 # migration is intentionally added, then back to True once the

@@ -21,7 +21,6 @@ import stat
 import threading
 import time
 
-from pathlib import Path
 logger = logging.getLogger(__name__)
 
 # Memoized clean migration-check cache keyed by resolved DB path.
@@ -70,6 +69,24 @@ def clear_migration_check_cache() -> None:
         _CLEAN_MIGRATION_CACHE.clear()
     with _MIGRATION_DIR_STATE_LOCK:
         _MIGRATION_DIR_STATE_CACHE.clear()
+
+
+# Backward-compatible alias: run_schema_setup() uses _CLEAN_MIGRATION_CACHE as
+# the single source of truth so clearing always forces full re-verification.
+clear_schema_setup_guard = clear_migration_check_cache
+
+
+def _store_clean_migration_cache(
+    resolved_path: str,
+    entry: tuple[int, int, int, str, str, int, tuple[tuple[str, int, int, int, int], ...], bool],
+) -> None:
+    with _CLEAN_MIGRATION_CACHE_LOCK:
+        if (
+            len(_CLEAN_MIGRATION_CACHE) >= _CLEAN_MIGRATION_CACHE_MAX
+            and resolved_path not in _CLEAN_MIGRATION_CACHE
+        ):
+            _CLEAN_MIGRATION_CACHE.clear()
+        _CLEAN_MIGRATION_CACHE[resolved_path] = entry
 
 
 def _invalidate_migration_check_cache(resolved_db_path: str | None) -> None:
@@ -212,9 +229,9 @@ def _resolve_migration_cache_db_key(
     if not _is_file_db_path(db_path):
         return None
     try:
-        resolved = Path(db_path).resolve()  # type: ignore[arg-type]
+        resolved = os.path.realpath(os.fspath(db_path))  # type: ignore[arg-type]
         st = os.stat(resolved)
-        return (str(resolved), st.st_dev, st.st_ino)
+        return (resolved, st.st_dev, st.st_ino)
     except OSError:
         return None
 
@@ -1178,13 +1195,14 @@ def run_schema_setup(conn: AnyConnection) -> None:
                 and cached[5] == _max_mtime_ns
                 and cached[6] == _mig_fp
             ):
-                if _is_query_only(conn) or cached[7]:
+                if cached[7] or _is_query_only(conn):
                     return
                 if not _audit_log_ready(conn):
                     _migrate_memory_audit_log(conn)
                 audit_ready = _audit_log_ready(conn)
-                with _CLEAN_MIGRATION_CACHE_LOCK:
-                    _CLEAN_MIGRATION_CACHE[_resolved_path] = (
+                _store_clean_migration_cache(
+                    _resolved_path,
+                    (
                         _dev,
                         _ino,
                         row[0],
@@ -1193,7 +1211,8 @@ def run_schema_setup(conn: AnyConnection) -> None:
                         _max_mtime_ns,
                         _mig_fp,
                         audit_ready,
-                    )
+                    ),
+                )
                 return
 
         try:
@@ -1211,13 +1230,9 @@ def run_schema_setup(conn: AnyConnection) -> None:
             assert db_cache_key is not None and mig_state is not None and stored_checksums is not None
             _resolved_path, _dev, _ino = db_cache_key
             _mig_dir, _max_mtime_ns, _mig_fp = mig_state
-            with _CLEAN_MIGRATION_CACHE_LOCK:
-                if (
-                    len(_CLEAN_MIGRATION_CACHE) >= _CLEAN_MIGRATION_CACHE_MAX
-                    and _resolved_path not in _CLEAN_MIGRATION_CACHE
-                ):
-                    _CLEAN_MIGRATION_CACHE.clear()
-                _CLEAN_MIGRATION_CACHE[_resolved_path] = (
+            _store_clean_migration_cache(
+                _resolved_path,
+                (
                     _dev,
                     _ino,
                     row[0],
@@ -1226,7 +1241,8 @@ def run_schema_setup(conn: AnyConnection) -> None:
                     _max_mtime_ns,
                     _mig_fp,
                     audit_ready,
-                )
+                ),
+            )
         return
 
     _invalidate_migration_check_cache(resolved_db_key)

@@ -191,7 +191,45 @@ class TestDeterministicTenantViewIsolation:
                     pool.put(conn)
 
             c0.set_trace_callback(None)
-            assert ddl_seen == [], f"Expected zero DDL on pooled fast switch, saw {ddl_seen}"
+            # Alternating include_global toggles on writable pooled connections
+            # intentionally swap between equality (=) and IN temp views; verify
+            # only temp view/trigger DDL ran (no ALTER or base-table DDL).
+            assert ddl_seen, "Expected temp view/trigger DDL on alternating include_global toggles"
+            allowed_ddl_prefixes = (
+                "DROP VIEW IF EXISTS TENANT_MEMORIES",
+                "CREATE TEMP VIEW TENANT_MEMORIES",
+                "DROP TRIGGER IF EXISTS _TENANT_MEMORIES_UPDATE",
+                "CREATE TEMP TRIGGER _TENANT_MEMORIES_UPDATE",
+                "CREATE TEMP TRIGGER IF NOT EXISTS _GUARD_TENANT_",
+            )
+            for stmt in ddl_seen:
+                upper = stmt.lstrip().upper()
+                assert upper.startswith(allowed_ddl_prefixes), (
+                    f"Unexpected DDL during include_global toggle: {stmt}"
+                )
+
+            # Same-mode pooled tenant switches must emit ZERO DDL.
+            same_mode_ddl: list[str] = []
+            infra_db.set_include_global(False)
+            primed = pool.get(str(db_path), tenant_id="default")
+            pool.put(primed)
+            c0.set_trace_callback(
+                lambda sql: same_mode_ddl.append(sql)
+                if sql.lstrip().upper().startswith(("DROP ", "CREATE ", "ALTER "))
+                else None
+            )
+            for i in range(50):
+                t = tenants[i % len(tenants)]
+                conn = pool.get(str(db_path), tenant_id=t)
+                try:
+                    assert conn is c0
+                    assert {r[0] for r in conn.execute(sql_all).fetchall()} == expected[t]
+                finally:
+                    pool.put(conn)
+            c0.set_trace_callback(None)
+            assert same_mode_ddl == [], (
+                f"Expected zero DDL on same-mode pooled fast switch, saw {same_mode_ddl}"
+            )
         finally:
             infra_db.set_include_global(False)
             pool.close_all()
@@ -339,11 +377,13 @@ class TestDeterministicTenantViewIsolation:
                 "SELECT COUNT(*) FROM tenant_memories WHERE deleted_at IS NULL",
                 "SELECT id FROM tenant_memories WHERE id = 'm/3'",
             ):
-                # Cold run may invoke 0-arg deterministic UDFs during sqlite3_prepare_v2
-                # planning under ANALYZE; steady-state cached execution calls each at most once.
+                # Cold run may invoke 0-arg deterministic UDFs once per candidate
+                # index during sqlite3_prepare_v2 planning under ANALYZE (v88 adds
+                # 3 partial active indexes on memories); steady-state cached
+                # execution calls each at most once.
                 calls[0] = calls[1] = 0
                 conn.execute(q).fetchall()
-                assert sum(calls) <= 6, f"Expected <=6 cold UDF calls for {q}, got {calls}"
+                assert sum(calls) <= 12, f"Expected <=12 cold UDF calls for {q}, got {calls}"
                 calls[0] = calls[1] = 0
                 conn.execute(q).fetchall()
                 assert sum(calls) <= 2, f"Expected <=2 warm UDF calls for {q}, got {calls}"

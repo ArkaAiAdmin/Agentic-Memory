@@ -122,6 +122,7 @@ TABLES_BY_MIGRATION: dict[int, list[str]] = {
     85: ["kg_fact_extraction_state"],  # incremental KG backfill watermark table
     86: [],  # covering/partial/expression indexes + scoped FTS trigger
     87: [],  # Wave-2 partial/covering indexes + scoped kg_facts FTS trigger
+    88: [],  # Wave-4 tenant-scoped covering/partial indexes
 }
 
 # Column checks: for migrations that add specific columns, verify a
@@ -275,9 +276,9 @@ class TestMigrationsForward:
     """Verify full forward migration state (migrated once per module)."""
 
     def test_run_all_migrations_forward(self, migrated_conn):
-        """All migrations 000-087 apply cleanly on a fresh DB."""
+        """All migrations 000-088 apply cleanly on a fresh DB."""
         version = _get_schema_version(migrated_conn)
-        assert SCHEMA_VERSION == 87
+        assert SCHEMA_VERSION == 88
         assert version == SCHEMA_VERSION, (
             f"Expected schema_version={SCHEMA_VERSION} after full forward, got {version}"
         )
