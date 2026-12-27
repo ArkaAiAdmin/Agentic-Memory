@@ -1344,6 +1344,27 @@ def _escape_fts_query(query: str) -> str:
     return " ".join(escaped)
 
 
+def _parse_community_id(value) -> int | None:
+    """Parse a non-zero integer community_id, rejecting booleans and malformed values."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return None
+    return parsed if parsed != 0 else None
+
+
+def _parse_entity_id(value) -> int | None:
+    """Parse an integer entity id, rejecting booleans and malformed values."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
 def _graph_rag_expand(query: str, db_path: Path, conn=None) -> list[str]:
     """Graph-RAG: extract entities from query, traverse KG, return related entity names.
 
@@ -1395,19 +1416,42 @@ def _graph_rag_expand(query: str, db_path: Path, conn=None) -> list[str]:
         except Exception:
             return []
     try:
+        from infra.tenant_query import resolve_tenant_id
+
+        resolved_tenant = resolve_tenant_id(conn)
         combined_query = " ".join(name for name, _ in query_entities[:5])
 
-        query_entity_ids: set[int] = set()
-        for name, _ in query_entities[:3]:
+        query_names_lower = list(
+            dict.fromkeys(name.lower() for name, _ in query_entities[:3])
+        )
+        query_community_ids: set[int] = set()
+        if query_names_lower:
+            placeholders = ",".join("?" * len(query_names_lower))
             try:
                 rows = conn.execute(
-                    "SELECT id, community_id FROM kg_entities WHERE lower(name) = ? AND community_id IS NOT NULL AND community_id != 0 LIMIT 1",
-                    (name.lower(),),
+                    f"SELECT lower(name), community_id FROM kg_entities "
+                    f"WHERE tenant_id = ? AND lower(name) IN ({placeholders}) "
+                    f"AND community_id IS NOT NULL AND community_id != 0",
+                    (resolved_tenant, *query_names_lower),
                 ).fetchall()
-                if rows:
-                     query_entity_ids.add(int(rows[0][0]))
             except Exception as exc:
-                logger.debug("kg_entities lookup failed for %r: %s", name, exc)
+                logger.debug(
+                    "kg_entities lookup failed for %r: %s", query_names_lower, exc
+                )
+                rows = []
+            seen_query_names: set[str] = set()
+            for row in rows:
+                row_name = row[0]
+                if row_name in seen_query_names:
+                    continue
+                seen_query_names.add(row_name)
+                comm_id = _parse_community_id(row[1])
+                if comm_id is not None:
+                    query_community_ids.add(comm_id)
+                else:
+                    logger.debug(
+                        "invalid community_id %r for query entity %r", row[1], row_name
+                    )
 
         results = _graph_search(
             conn,
@@ -1415,37 +1459,70 @@ def _graph_rag_expand(query: str, db_path: Path, conn=None) -> list[str]:
             limit=10,
             max_hops=getattr(search_pipeline, "_GRAPH_RAG_MAX_HOPS", 3),
         )
-        entity_communities: dict[str, int] = {}
-        for entity in results.get("entities", []):
-            eid = entity.get("id")
-            comm = entity.get("community_id")
-            if eid is not None and comm:
-                entity_communities[str(eid)] = int(comm)
+        query_entity_names_lower = {n.lower() for n, _ in query_entities}
+        result_entities = results.get("entities", [])
+        parsed_entities: list[tuple[str, int | None, int | None]] = []
+        candidate_eids: list[int] = []
+        seen_eids: set[int] = set()
+        for entity in result_entities:
+            display = entity.get("name", "")
+            if not display or display.lower() in query_entity_names_lower:
+                continue
+            eid_int: int | None = None
+            comm_int: int | None = None
+            if query_community_ids:
+                raw_comm = entity.get("community_id")
+                if raw_comm:
+                    comm_int = _parse_community_id(raw_comm)
+                    if comm_int is not None:
+                        eid_int = _parse_entity_id(entity.get("id"))
+                        if eid_int is not None and eid_int not in seen_eids:
+                            seen_eids.add(eid_int)
+                            candidate_eids.append(eid_int)
+                    else:
+                        logger.debug(
+                            "invalid community_id %r for entity %r",
+                            raw_comm,
+                            entity.get("id"),
+                        )
+            parsed_entities.append((display, eid_int, comm_int))
+
+        live_community_by_id: dict[int, int] = {}
+        if candidate_eids:
+            eid_placeholders = ",".join("?" * len(candidate_eids))
+            try:
+                # Unary '+' keeps SQLite on the INTEGER PRIMARY KEY (rowid=?)
+                # instead of scanning idx_kg_entities_tenant_lower_name_type(tenant_id=?)
+                # when len(candidate_eids) grows (measured 0.15ms -> 0.007ms at 25 eids).
+                cand_rows = conn.execute(
+                    f"SELECT id, community_id FROM kg_entities "
+                    f"WHERE id IN ({eid_placeholders}) AND +tenant_id = ? "
+                    f"AND community_id IS NOT NULL AND community_id != 0",
+                    (*candidate_eids, resolved_tenant),
+                ).fetchall()
+            except Exception as exc:
+                logger.debug(
+                    "kg_entities candidate lookup failed for %r: %s",
+                    candidate_eids,
+                    exc,
+                )
+                cand_rows = []
+            for cand_row in cand_rows:
+                cand_eid = _parse_entity_id(cand_row[0])
+                cand_comm = _parse_community_id(cand_row[1])
+                if cand_eid is not None and cand_comm is not None:
+                    live_community_by_id[cand_eid] = cand_comm
 
         same_community_terms: list[str] = []
         other_terms: list[str] = []
-        for entity in results.get("entities", []):
-            display = entity.get("name", "")
-            if not display or display.lower() in {n.lower() for n, _ in query_entities}:
+        for display, eid_int, comm_int in parsed_entities:
+            if (
+                eid_int is not None
+                and comm_int is not None
+                and live_community_by_id.get(eid_int) in query_community_ids
+            ):
+                same_community_terms.append(display)
                 continue
-            eid = entity.get("id")
-            comm = entity.get("community_id")
-            if query_entity_ids and eid is not None and comm:
-                eid_int = int(eid)
-                try:
-                    in_same_community = any(
-                        conn.execute(
-                            "SELECT 1 FROM kg_entities WHERE id = ? AND community_id = (SELECT community_id FROM kg_entities WHERE id = ? LIMIT 1)",
-                            (eid_int, qid),
-                        ).fetchone()
-                        for qid in query_entity_ids
-                     )
-                except Exception as exc:
-                    logger.debug("community check failed for entity %s: %s", eid_int, exc)
-                    in_same_community = False
-                if in_same_community:
-                    same_community_terms.append(display)
-                    continue
             other_terms.append(display)
 
         combined = same_community_terms + other_terms
@@ -1461,6 +1538,8 @@ def _graph_rag_expand(query: str, db_path: Path, conn=None) -> list[str]:
             ):
                 break
         return expanded
+    except PermissionError:
+        raise
     except Exception:
         logger.warning("Failed to expand query via graph RAG")
         return []
