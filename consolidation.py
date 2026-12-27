@@ -260,18 +260,30 @@ def merge_suggestions(
     Returns list of {keep, merge, similarity, reason}.
     """
     dupes = detect_duplicates(conn, threshold=duplicate_threshold, limit=limit)
+    if not dupes:
+        return []
+
+    # Batch-fetch metadata for all unique candidate IDs (chunked for SQLite variable limits)
+    unique_ids = list(
+        dict.fromkeys(mid for d in dupes for mid in (d["id_a"], d["id_b"]))
+    )
+    meta_by_id: dict[Any, tuple[Any, Any, Any]] = {}
+    chunk_size = 500
+    for start in range(0, len(unique_ids), chunk_size):
+        chunk = unique_ids[start : start + chunk_size]
+        placeholders = ",".join("?" for _ in chunk)
+        rows = conn.execute(
+            f"SELECT id, access_count, pinned, tier FROM memories WHERE id IN ({placeholders})",
+            chunk,
+        ).fetchall()
+        for r in rows:
+            meta_by_id[r[0]] = (r[1], r[2], r[3])
 
     suggestions = []
     for d in dupes:
-        # Determine which to keep: higher access_count wins
-        row_a = conn.execute(
-            "SELECT access_count, pinned, tier FROM memories WHERE id = ?",
-            (d["id_a"],),
-        ).fetchone()
-        row_b = conn.execute(
-            "SELECT access_count, pinned, tier FROM memories WHERE id = ?",
-            (d["id_b"],),
-        ).fetchone()
+        # Determine which to keep: pinned wins, then higher access_count
+        row_a = meta_by_id.get(d["id_a"])
+        row_b = meta_by_id.get(d["id_b"])
 
         if not row_a or not row_b:
             continue
@@ -315,37 +327,20 @@ def consolidation_stats(conn: AnyConnection) -> dict:
         return {"enabled": False}
 
     try:
-        total_row = conn.execute(
-            "SELECT COUNT(*) FROM memories WHERE deleted_at IS NULL"
-        ).fetchone()
-        total = int(total_row[0]) if total_row is not None else 0
-
-        # Content hash distribution
+        # Single full-table scan for count, content hash distribution, and tags
         rows = conn.execute(
-            "SELECT content FROM memories WHERE deleted_at IS NULL"
+            "SELECT content, tags FROM memories WHERE deleted_at IS NULL"
         ).fetchall()
+        total = len(rows)
 
         hashes: dict[bytes, int] = {}
         norm_fn = _normalize_text
         sha256 = hashlib.sha256
-        for (content,) in rows:
-            h = sha256(norm_fn(content or "").encode()).digest()
-            hashes[h] = hashes.get(h, 0) + 1
-
-        exact_groups = 0
-        exact_dupes = 0
-        for cnt in hashes.values():
-            if cnt > 1:
-                exact_groups += 1
-                exact_dupes += cnt - 1
-
-        # Tag distribution
-        tag_rows = conn.execute(
-            "SELECT tags FROM memories WHERE deleted_at IS NULL AND tags IS NOT NULL"
-        ).fetchall()
         all_tags = set()
         seen_valid_tag_strs: set[str] = set()
-        for (tags_str,) in tag_rows:
+        for content, tags_str in rows:
+            h = sha256(norm_fn(content or "").encode()).digest()
+            hashes[h] = hashes.get(h, 0) + 1
             if not isinstance(tags_str, str):
                 continue
             if tags_str in seen_valid_tag_strs:
@@ -357,6 +352,13 @@ def consolidation_stats(conn: AnyConnection) -> dict:
                     seen_valid_tag_strs.add(tags_str)
             except (json.JSONDecodeError, TypeError):
                 logger.warning("consolidation: failed to parse tags for stats, skipping entry")
+
+        exact_groups = 0
+        exact_dupes = 0
+        for cnt in hashes.values():
+            if cnt > 1:
+                exact_groups += 1
+                exact_dupes += cnt - 1
 
         return {
             "enabled": True,
