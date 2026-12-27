@@ -113,7 +113,10 @@ def set_include_global(enabled: bool) -> None:
         try:
             cur_sv = _get_schema_versions(active_conn)
             post_sv = pool_ref._bind_tenant_view_from_pool(
-                active_conn, cur_tenant, cur_sv
+                active_conn,
+                cur_tenant,
+                cur_sv,
+                view_only=(view_state is not None),
             )
             if was_in_txn or post_sv is None:
                 # Fail closed: never leave cached view metadata across an open
@@ -307,6 +310,7 @@ def _setup_tenant_view(
     *,
     fail_closed: bool | None = None,
     _from_pool: bool = False,
+    view_only: bool = False,
 ) -> tuple[int, int] | None:
     """Register tenant_id() UDF and create the tenant_memories view.
 
@@ -364,12 +368,12 @@ def _setup_tenant_view(
                 saved_ig,
             ) = entry
             if stored_conn is conn:
+                cur_sv = (
+                    _get_schema_versions(conn)
+                    if supplied_sv is _UNSET_SV
+                    else supplied_sv
+                )
                 if cur_ig == saved_ig:
-                    cur_sv = (
-                        _get_schema_versions(conn)
-                        if supplied_sv is _UNSET_SV
-                        else supplied_sv
-                    )
                     if cur_sv is not None:
                         if cur_sv == (saved_main_sv, saved_temp_sv):
                             cell[0] = effective_tenant
@@ -400,6 +404,62 @@ def _setup_tenant_view(
                             if bind_ctx is not None:
                                 _POOL_BIND_LOCAL.post_sv = cur_sv
                             return cur_sv
+                elif (
+                    cur_sv is not None
+                    and cur_sv == (saved_main_sv, saved_temp_sv)
+                ):
+                    # W5-A view_only fast path: guard triggers and UDFs are
+                    # already verified for (saved_main_sv, saved_temp_sv), so
+                    # toggling include_global only swaps the temp view and its
+                    # INSTEAD OF UPDATE trigger (skipping _GUARDED_TABLES_QUERY
+                    # and all _guard_tenant_* trigger DDLs).
+                    try:
+                        cell[0] = effective_tenant
+                        conn.execute("DROP VIEW IF EXISTS tenant_memories")
+                        if _from_pool and not cur_ig:
+                            conn.execute(
+                                "CREATE TEMP VIEW tenant_memories AS "
+                                "SELECT * FROM memories "
+                                "WHERE tenant_id = tenant_id()"
+                            )
+                        else:
+                            conn.execute(
+                                "CREATE TEMP VIEW tenant_memories AS "
+                                "SELECT * FROM memories "
+                                "WHERE tenant_id IN (tenant_id(), tenant_id_global())"
+                            )
+                        conn.execute(_TENANT_MEMORIES_UPDATE_SQL)
+                        post_sv = _get_schema_versions(conn)
+                        if post_sv is not None:
+                            active_pool._set_tenant_cell(
+                                conn_id,
+                                (
+                                    conn,
+                                    cell,
+                                    post_sv[0],
+                                    post_sv[1],
+                                    expected_triggers,
+                                    expected_tables,
+                                    cur_ig,
+                                ),
+                                expected_entry=entry,
+                            )
+                        else:
+                            active_pool._clear_tenant_cell(conn_id)
+                        if bind_ctx is not None:
+                            _POOL_BIND_LOCAL.post_sv = post_sv
+                        return post_sv
+                    except Exception as exc:
+                        active_pool._clear_tenant_cell(conn_id)
+                        logger.warning(
+                            "_setup_tenant_view view_only swap failed for tenant=%s on %s: %s",
+                            effective_tenant,
+                            type(conn).__name__,
+                            exc,
+                        )
+                        if should_fail_closed:
+                            raise
+                        return None
             else:
                 active_pool._clear_tenant_cell(conn_id)
     try:
@@ -922,13 +982,21 @@ class _ConnectionPool:
         conn: AnyConnection,
         tenant_id: str,
         cur_sv: tuple[int, int] | None,
+        *,
+        view_only: bool = False,
     ) -> tuple[int, int] | None:
         prev_active = getattr(_POOL_BIND_LOCAL, "active", None)
         prev_post_sv = getattr(_POOL_BIND_LOCAL, "post_sv", _UNSET_SV)
         _POOL_BIND_LOCAL.active = (self, cur_sv)
         _POOL_BIND_LOCAL.post_sv = _UNSET_SV
         try:
-            _setup_tenant_view(conn, tenant_id, fail_closed=True, _from_pool=True)
+            _setup_tenant_view(
+                conn,
+                tenant_id,
+                fail_closed=True,
+                _from_pool=True,
+                view_only=view_only,
+            )
             post_sv = getattr(_POOL_BIND_LOCAL, "post_sv", _UNSET_SV)
             if post_sv is _UNSET_SV:
                 return _get_schema_versions(conn)
@@ -1220,47 +1288,62 @@ class _ConnectionPool:
                             return conn
 
             if bind_conn is None:
-                # Reuse an idle connection holding the same path (any thread/tenant key).
-                for other_key in list(self._pool):
-                    if other_key[0] == path and self._depth.get(other_key, 0) == 0:
-                        candidate = self._pool.pop(other_key)
-                        cand_id = id(candidate)
-                        self._conn_key.pop(cand_id, None)
-                        cand_inode = self._inodes.pop(other_key, None)
-                        self._depth.pop(other_key, None)
-                        self._tenant_stack.pop(other_key, None)
-                        stale = False
-                        try:
-                            candidate.execute("SELECT 1")
-                        except Exception:
-                            stale = True
-                        exists, current_inode = _stat_inode_and_exists(path) if not stale else (False, 0)
-                        if not stale and (
-                            not exists
-                            or (cand_inode and current_inode and cand_inode != current_inode)
-                        ):
-                            stale = True
-                        if stale:
-                            try:
-                                candidate.close()
-                            except Exception as close_exc:
-                                logger.warning("db: stale candidate close_failed: %s", close_exc)
-                            self._pooled_ids.discard(cand_id)
-                            self._migrated.discard((path, cand_id))
-                            self._clear_view_state(cand_id)
-                            continue
+                # Reuse an idle connection holding the same path (any thread/tenant key),
+                # preferring one whose cached include_global mode (and tenant) already matches.
+                idle_keys = [
+                    ok
+                    for ok in self._pool
+                    if ok[0] == path and self._depth.get(ok, 0) == 0
+                ]
+                if len(idle_keys) > 1:
+                    want_ig = get_include_global()
 
-                        self._pool[key] = candidate
-                        self._pool.move_to_end(key)
-                        self._conn_key[cand_id] = key
-                        self._depth[key] = 1
-                        self._inodes[key] = current_inode or cand_inode or 0
-                        self._tenant_stack[key] = [effective_tenant]
-                        self._active_by_path_thread.setdefault(pt_key, []).append(effective_tenant)
-                        bind_conn = candidate
-                        bind_tenant = effective_tenant
-                        bind_view_state = self._get_view_state(cand_id)
-                        break
+                    def _idle_rank(ok: tuple[str, int, str]) -> int:
+                        vs = self._get_view_state(id(self._pool[ok]))
+                        if vs is not None and vs[1] is want_ig:
+                            return 0 if vs[0] == effective_tenant else 1
+                        return 2
+
+                    idle_keys.sort(key=_idle_rank)
+                for other_key in idle_keys:
+                    candidate = self._pool.pop(other_key)
+                    cand_id = id(candidate)
+                    self._conn_key.pop(cand_id, None)
+                    cand_inode = self._inodes.pop(other_key, None)
+                    self._depth.pop(other_key, None)
+                    self._tenant_stack.pop(other_key, None)
+                    stale = False
+                    try:
+                        candidate.execute("SELECT 1")
+                    except Exception:
+                        stale = True
+                    exists, current_inode = _stat_inode_and_exists(path) if not stale else (False, 0)
+                    if not stale and (
+                        not exists
+                        or (cand_inode and current_inode and cand_inode != current_inode)
+                    ):
+                        stale = True
+                    if stale:
+                        try:
+                            candidate.close()
+                        except Exception as close_exc:
+                            logger.warning("db: stale candidate close_failed: %s", close_exc)
+                        self._pooled_ids.discard(cand_id)
+                        self._migrated.discard((path, cand_id))
+                        self._clear_view_state(cand_id)
+                        continue
+
+                    self._pool[key] = candidate
+                    self._pool.move_to_end(key)
+                    self._conn_key[cand_id] = key
+                    self._depth[key] = 1
+                    self._inodes[key] = current_inode or cand_inode or 0
+                    self._tenant_stack[key] = [effective_tenant]
+                    self._active_by_path_thread.setdefault(pt_key, []).append(effective_tenant)
+                    bind_conn = candidate
+                    bind_tenant = effective_tenant
+                    bind_view_state = self._get_view_state(cand_id)
+                    break
 
             if bind_conn is None:
                 evicted_conns = self._evict_lru()
