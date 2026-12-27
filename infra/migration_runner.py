@@ -286,7 +286,9 @@ def _migration_lock(conn: "AnyConnection | None" = None):
 # 2026-12-27: bumped to 89 — add 6 Wave-5 covering/partial/expression
 # indexes across kg_entities, file_locks, memory_skills, review_schedule,
 # and sessions (10WH AM W5-E).
-SCHEMA_VERSION = 89
+# 2026-12-27: bumped to 90 — add 11 non-partial indexes for all remaining
+# unindexed FOREIGN KEY columns (10WH AM W7-A).
+SCHEMA_VERSION = 90
 
 # Schema is locked at the version above. Set to False when a new
 # migration is intentionally added, then back to True once the

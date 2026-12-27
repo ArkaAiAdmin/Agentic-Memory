@@ -1,0 +1,430 @@
+#!/usr/bin/env python3
+"""10WH AM W7-A tests: Migration 090 non-partial FK indexes.
+
+Verifies:
+  1. SQL files satisfy Rule 19 (strictly additive, non-partial CREATE INDEX IF NOT EXISTS,
+     matching DROP INDEX IF EXISTS in .down.sql).
+  2. Forward migration (89->90), idempotency, rollback (90->89), re-apply, and row
+     preservation all pass.
+  3. Zero unindexed FOREIGN KEY columns remain in the v90 schema (every FK column has a
+     non-partial index whose leading column matches the FK column).
+  4. With PRAGMA foreign_keys = ON, EXPLAIN QUERY PLAN DELETE FROM <parent> WHERE id = ?
+     for memories, kg_facts, belief_assertions, sessions, decision_threads, and
+     shared_tasks shows zero SCAN lines on any table and uses the new indexes.
+  5. FK enforcement remains active and bulk INSERT overhead stays bounded.
+"""
+
+from __future__ import annotations
+
+import sqlite3
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+PROJ = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(PROJ))
+
+from infra import migration_runner
+from infra.migration_runner import SCHEMA_VERSION, migrate_down, run_migrations
+
+EXPECTED_FK_INDEXES: dict[str, tuple[str, str]] = {
+    "idx_belief_assertions_superseded_by": ("belief_assertions", "superseded_by"),
+    "idx_belief_assertions_supersedes": ("belief_assertions", "supersedes"),
+    "idx_belief_review_queue_belief_id": ("belief_review_queue", "belief_id"),
+    "idx_decision_threads_superseded_by": ("decision_threads", "superseded_by"),
+    "idx_kg_facts_supersedes": ("kg_facts", "supersedes"),
+    "idx_session_compaction_log_summary_note_id": (
+        "session_compaction_log",
+        "summary_note_id",
+    ),
+    "idx_sessions_summary_note_id": ("sessions", "summary_note_id"),
+    "idx_sessions_parent_session_id": ("sessions", "parent_session_id"),
+    "idx_shared_tasks_depends_on": ("shared_tasks", "depends_on"),
+    "idx_thread_events_memory_id": ("thread_events", "memory_id"),
+    "idx_thread_events_session_id": ("thread_events", "session_id"),
+}
+
+TARGET_TABLES = (
+    "belief_assertions",
+    "belief_review_queue",
+    "decision_threads",
+    "kg_facts",
+    "session_compaction_log",
+    "sessions",
+    "shared_tasks",
+    "thread_events",
+)
+
+
+def _get_schema_version(conn: sqlite3.Connection) -> int:
+    row = conn.execute("SELECT version FROM schema_version WHERE id=1").fetchone()
+    return int(row[0]) if row else 0
+
+
+def _get_indexes(conn: sqlite3.Connection) -> dict[str, str]:
+    return {
+        row[0]: (row[1] or "")
+        for row in conn.execute(
+            "SELECT name, sql FROM sqlite_master WHERE type='index'"
+        ).fetchall()
+    }
+
+
+def _find_unindexed_fks(conn: sqlite3.Connection) -> list[tuple[str, str, str, str]]:
+    tables = [
+        r[0]
+        for r in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' "
+            "AND name NOT LIKE 'sqlite_%' ORDER BY name"
+        ).fetchall()
+    ]
+    missing: list[tuple[str, str, str, str]] = []
+    for tbl in tables:
+        fks = conn.execute(f"PRAGMA foreign_key_list('{tbl}')").fetchall()
+        if not fks:
+            continue
+        leading_nonpartial: set[str] = set()
+        for idx_row in conn.execute(f"PRAGMA index_list('{tbl}')").fetchall():
+            idx_name = idx_row[1]
+            is_partial = bool(idx_row[4]) if len(idx_row) > 4 else False
+            if is_partial:
+                continue
+            cols = [
+                c[2]
+                for c in conn.execute(f"PRAGMA index_info('{idx_name}')").fetchall()
+            ]
+            if cols and cols[0] is not None:
+                leading_nonpartial.add(cols[0])
+        for fk in fks:
+            ref_tbl, from_col, to_col = fk[2], fk[3], fk[4]
+            if from_col not in leading_nonpartial:
+                missing.append((tbl, from_col, ref_tbl, to_col))
+    return missing
+
+
+def _seed_fk_graph(conn: sqlite3.Connection, n: int = 200) -> None:
+    now = 1700000000.0
+    conn.executemany(
+        "INSERT INTO memories "
+        "(id, content, source_file, created_at, updated_at, observed_at, tenant_id) "
+        "VALUES (?, ?, ?, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z', "
+        "'2026-12-01T00:00:00Z', 'default')",
+        [(f"m/{i}", f"body {i}", f"m/{i}.md") for i in range(n)],
+    )
+    conn.executemany(
+        "INSERT INTO kg_facts "
+        "(id, subject, predicate, object, confidence, first_seen, last_seen, "
+        "source_memory, supersedes, tenant_id) "
+        "VALUES (?, ?, 'p', 'o', 0.9, ?, ?, ?, ?, 'default')",
+        [
+            (i, f"s{i}", now, now, f"m/{i - 1}", i - 1 if i > 1 else None)
+            for i in range(1, n + 1)
+        ],
+    )
+    conn.executemany(
+        "INSERT INTO belief_assertions "
+        "(id, fact_id, memory_id, belief_status, confidence, epistemic_source, "
+        "rationale, created_at, updated_at, supersedes, superseded_by, tenant_id) "
+        "VALUES (?, ?, ?, 'active', 0.8, 'agent', 'r', ?, ?, ?, NULL, 'default')",
+        [
+            (
+                i,
+                i,
+                f"m/{i - 1}",
+                now,
+                now,
+                i - 1 if i > 1 else None,
+            )
+            for i in range(1, n + 1)
+        ],
+    )
+    conn.executemany(
+        "UPDATE belief_assertions SET superseded_by = ? WHERE id = ?",
+        [(i + 1, i) for i in range(1, n)],
+    )
+    conn.executemany(
+        "INSERT INTO belief_review_queue "
+        "(belief_id, reason, status, created_at, tenant_id) "
+        "VALUES (?, 'stale', 'pending', ?, 'default')",
+        [(i, now) for i in range(1, n + 1)],
+    )
+    conn.executemany(
+        "INSERT INTO sessions "
+        "(id, agent_id, project_root, started_at, status, parent_session_id, "
+        "summary_note_id, tenant_id) "
+        "VALUES (?, 'agent-a', '/tmp/proj', ?, 'ended', ?, ?, 'default')",
+        [
+            (
+                f"s-{i}",
+                f"2026-12-01T00:00:{i % 60:02d}Z",
+                f"s-{i - 1}" if i > 0 else None,
+                f"m/{i}",
+            )
+            for i in range(n)
+        ],
+    )
+    conn.executemany(
+        "INSERT INTO session_compaction_log "
+        "(id, session_id, compacted_at, summary_note_id, recovered_note_ids, tenant_id) "
+        "VALUES (?, ?, ?, ?, '[]', 'default')",
+        [(f"c-{i}", f"s-{i}", f"2026-12-01T00:00:{i % 60:02d}Z", f"m/{i}") for i in range(n)],
+    )
+    conn.executemany(
+        "INSERT INTO decision_threads "
+        "(id, session_id, title, status, created_at, superseded_by, tenant_id) "
+        "VALUES (?, ?, ?, 'open', ?, ?, 'default')",
+        [
+            (
+                f"dt-{i}",
+                f"s-{i}",
+                f"topic-{i}",
+                f"2026-12-01T00:00:{i % 60:02d}Z",
+                f"dt-{i - 1}" if i > 0 else None,
+            )
+            for i in range(n)
+        ],
+    )
+    conn.executemany(
+        "INSERT INTO thread_events "
+        "(id, thread_id, session_id, seq, event_type, content, memory_id, created_at, tenant_id) "
+        "VALUES (?, ?, ?, ?, 'claim', ?, ?, ?, 'default')",
+        [
+            (
+                f"te-{i}",
+                f"dt-{i}",
+                f"s-{i}",
+                1,
+                f"event-{i}",
+                f"m/{i}",
+                f"2026-12-01T00:00:{i % 60:02d}Z",
+            )
+            for i in range(n)
+        ],
+    )
+    conn.executemany(
+        "INSERT INTO shared_tasks "
+        "(id, project_id, task_type, description, status, created_by, created_at, updated_at, depends_on, tenant_id) "
+        "VALUES (?, 'proj-a', 'work', ?, 'pending', 'agent-a', ?, ?, ?, 'default')",
+        [
+            (i, f"task-{i}", now + i, now + i, i - 1 if i > 1 else None)
+            for i in range(1, n + 1)
+        ],
+    )
+    conn.commit()
+
+
+class TestMigration090FKIndexes:
+    def test_loaded_modules_from_worktree(self) -> None:
+        assert Path(migration_runner.__file__).resolve().parent.parent == PROJ
+
+    def test_schema_version_at_least_90(self) -> None:
+        assert SCHEMA_VERSION >= 90
+
+    def test_sql_files_rule_19_and_non_partial(self) -> None:
+        up_sql = (PROJ / "migrations" / "090_fk_indexes.sql").read_text(
+            encoding="utf-8"
+        )
+        down_sql = (PROJ / "migrations" / "090_fk_indexes.down.sql").read_text(
+            encoding="utf-8"
+        )
+        upper_up = up_sql.upper()
+        for forbidden in ("DROP TABLE", "DELETE FROM", "ALTER TABLE", "TRUNCATE "):
+            assert forbidden not in upper_up
+        assert upper_up.count("CREATE INDEX IF NOT EXISTS") == len(EXPECTED_FK_INDEXES)
+
+        up_stmts = migration_runner._parse_sql_file(
+            PROJ / "migrations" / "090_fk_indexes.sql"
+        )
+        assert len(up_stmts) == len(EXPECTED_FK_INDEXES)
+        for stmt in up_stmts:
+            assert " WHERE " not in stmt.upper(), (
+                f"FK index must be non-partial: {stmt!r}"
+            )
+
+        for idx, (tbl, col) in EXPECTED_FK_INDEXES.items():
+            assert f"idx_" in idx
+            assert idx in up_sql
+            assert f"ON {tbl}({col})" in up_sql
+            assert f"DROP INDEX IF EXISTS {idx};" in down_sql
+
+        assert down_sql.upper().count("DROP INDEX IF EXISTS") == len(
+            EXPECTED_FK_INDEXES
+        )
+
+    def test_forward_rollback_reapply_idempotency_and_row_preservation(self) -> None:
+        conn = sqlite3.connect(":memory:")
+        conn.execute("PRAGMA foreign_keys = ON")
+        try:
+            run_migrations(conn)
+            assert _get_schema_version(conn) == SCHEMA_VERSION
+            indexes = _get_indexes(conn)
+            for idx in EXPECTED_FK_INDEXES:
+                assert idx in indexes, f"missing index {idx}"
+                assert " WHERE " not in indexes[idx].upper(), (
+                    f"index {idx} must be non-partial: {indexes[idx]!r}"
+                )
+
+            _seed_fk_graph(conn, n=50)
+            counts_before = {
+                tbl: conn.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0]
+                for tbl in TARGET_TABLES
+            }
+
+            # Roll back 90 -> 89 and confirm all 11 FK indexes are dropped
+            migrate_down(conn, 89)
+            assert _get_schema_version(conn) == 89
+            after_down = _get_indexes(conn)
+            for idx in EXPECTED_FK_INDEXES:
+                assert idx not in after_down, f"index {idx} survived rollback"
+
+            # Re-apply 89 -> SCHEMA_VERSION
+            run_migrations(conn)
+            assert _get_schema_version(conn) == SCHEMA_VERSION
+            after_reapply = _get_indexes(conn)
+            for idx in EXPECTED_FK_INDEXES:
+                assert idx in after_reapply, f"index {idx} missing after reapply"
+
+            # Second run is a clean idempotent no-op
+            run_migrations(conn)
+            assert _get_schema_version(conn) == SCHEMA_VERSION
+
+            # Direct raw SQL idempotency checks (IF NOT EXISTS / IF EXISTS)
+            up_path = PROJ / "migrations" / "090_fk_indexes.sql"
+            down_path = PROJ / "migrations" / "090_fk_indexes.down.sql"
+            for stmt in migration_runner._parse_sql_file(down_path):
+                conn.execute(stmt)
+            assert not (set(EXPECTED_FK_INDEXES) & set(_get_indexes(conn)))
+            for stmt in migration_runner._parse_sql_file(up_path):
+                conn.execute(stmt)
+            for stmt in migration_runner._parse_sql_file(up_path):
+                conn.execute(stmt)
+            final_indexes = _get_indexes(conn)
+            for idx in EXPECTED_FK_INDEXES:
+                assert idx in final_indexes
+
+            counts_after = {
+                tbl: conn.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0]
+                for tbl in TARGET_TABLES
+            }
+            assert counts_after == counts_before
+            assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+        finally:
+            conn.close()
+
+    def test_zero_unindexed_fk_columns_in_v90_schema(self) -> None:
+        conn = sqlite3.connect(":memory:")
+        conn.execute("PRAGMA foreign_keys = ON")
+        try:
+            run_migrations(conn)
+            missing = _find_unindexed_fks(conn)
+            assert missing == [], f"Found unindexed FK columns: {missing}"
+        finally:
+            conn.close()
+
+    @pytest.mark.parametrize("run_analyze", [False, True])
+    def test_eqp_delete_parent_zero_scans_on_fk_children(
+        self, run_analyze: bool
+    ) -> None:
+        conn = sqlite3.connect(":memory:")
+        conn.execute("PRAGMA foreign_keys = ON")
+        try:
+            run_migrations(conn)
+            _seed_fk_graph(conn, n=200)
+            if run_analyze:
+                conn.execute("ANALYZE")
+
+            cases = [
+                (
+                    "memories",
+                    "m/1",
+                    (
+                        "idx_session_compaction_log_summary_note_id",
+                        "idx_thread_events_memory_id",
+                        "idx_sessions_summary_note_id",
+                    ),
+                ),
+                (
+                    "kg_facts",
+                    1,
+                    ("idx_kg_facts_supersedes",),
+                ),
+                (
+                    "belief_assertions",
+                    1,
+                    (
+                        "idx_belief_assertions_superseded_by",
+                        "idx_belief_assertions_supersedes",
+                        "idx_belief_review_queue_belief_id",
+                    ),
+                ),
+                (
+                    "sessions",
+                    "s-1",
+                    (
+                        "idx_thread_events_session_id",
+                        "idx_sessions_parent_session_id",
+                    ),
+                ),
+                (
+                    "decision_threads",
+                    "dt-1",
+                    ("idx_decision_threads_superseded_by",),
+                ),
+                (
+                    "shared_tasks",
+                    1,
+                    ("idx_shared_tasks_depends_on",),
+                ),
+            ]
+
+            for parent, pk_val, expected_idxs in cases:
+                eqp_rows = conn.execute(
+                    f"EXPLAIN QUERY PLAN DELETE FROM {parent} WHERE id = ?",
+                    (pk_val,),
+                ).fetchall()
+                details = [str(r[3]) for r in eqp_rows]
+                plan = " | ".join(details)
+                scans = [d for d in details if d.startswith("SCAN ")]
+                assert scans == [], (
+                    f"DELETE FROM {parent} (analyze={run_analyze}) had SCANs: "
+                    f"{scans} | full plan: {plan}"
+                )
+                for idx in expected_idxs:
+                    assert idx in plan, (
+                        f"DELETE FROM {parent} (analyze={run_analyze}) did not use "
+                        f"{idx}: {plan}"
+                    )
+        finally:
+            conn.close()
+
+    def test_fk_enforcement_and_insert_overhead_sanity(self) -> None:
+        conn = sqlite3.connect(":memory:")
+        conn.execute("PRAGMA foreign_keys = ON")
+        try:
+            run_migrations(conn)
+            _seed_fk_graph(conn, n=50)
+
+            # FK constraint still actively enforced on indexed child column
+            with pytest.raises(sqlite3.IntegrityError):
+                conn.execute(
+                    "INSERT INTO belief_review_queue "
+                    "(belief_id, reason, status, created_at, tenant_id) "
+                    "VALUES (999999, 'bad', 'pending', 1700000000.0, 'default')"
+                )
+
+            # Sanity check insert throughput with all 11 FK indexes maintained
+            t0 = time.perf_counter()
+            conn.executemany(
+                "INSERT INTO thread_events "
+                "(id, thread_id, session_id, seq, event_type, content, memory_id, created_at, tenant_id) "
+                "VALUES (?, 'dt-0', 's-0', ?, 'claim', 'bench', 'm/0', '2026-12-01T00:00:00Z', 'default')",
+                [(f"te-bench-{i}", i + 10) for i in range(500)],
+            )
+            conn.commit()
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            assert elapsed_ms < 2000.0, f"500 inserts took {elapsed_ms:.1f}ms"
+            assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+        finally:
+            conn.close()
