@@ -30,12 +30,14 @@ import logging
 import argparse
 import contextlib
 import contextvars
+from collections import OrderedDict
 import hashlib
 import json
 import os
 import re
 import sqlite3
 import sys
+import threading
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -348,20 +350,27 @@ def _column_exists(conn: "AnyConnection", table: str, column: str) -> bool:
         return False
 
 
-def _parse_sql_file(path: Path) -> list[str]:
-    """Parse a .sql file into a list of executable statements.
+_PARSED_SQL_CACHE_MAX = 512
+_PARSED_SQL_CACHE: OrderedDict[tuple[str, int, int, int, int, int], tuple[str, ...]] = (
+    OrderedDict()
+)
+_PARSED_SQL_CACHE_LOCK = threading.Lock()
 
-    Quote- and comment-aware SQLite statement splitter:
-      - Preserves ``--``, ``/* ... */``, and exact whitespace/newlines inside
-        single-quoted string literals (handling escaped ``''``) and quoted
-        identifiers (``"..."``, `` `...` ``, and ``[...]``).
-      - Strips line comments (``-- ...``) and block comments (``/* ... */``)
-        and collapses whitespace only outside quotes.
-      - Tracks ``BEGIN ... END`` only inside ``CREATE [TEMP|TEMPORARY] TRIGGER``
-        statements (never standalone transaction ``BEGIN;``), plus
-        ``CASE ... END`` nesting.
-    """
-    content = path.read_text(encoding="utf-8")
+# Single-pass SQLite lexer:
+#   1: quoted literal/identifier (preserved verbatim, incl. escaped quotes)
+#   2: fused line/block comments and ASCII SQL whitespace (collapsed to " ")
+#   3: semicolon statement terminator (split only when block_stack is empty)
+#   4: ASCII identifier/keyword (tracks CREATE [TEMP|TEMPORARY] TRIGGER, BEGIN/CASE/END)
+_SQL_TOKEN_RE = re.compile(
+    r"('(?:[^']|'')*'?|\"(?:[^\"]|\"\")*\"?|`(?:[^`]|``)*`?|\[[^\]]*\]?)"
+    r"|((?:--[^\n]*+\n?+|/\*[\s\S]*?(?:\*/|\Z)|[ \t\r\n]++)++)"
+    r"|(;)"
+    r"|([A-Za-z_][A-Za-z0-9_]*)"
+)
+
+
+def _parse_sql_text_unicode(content: str) -> list[str]:
+    """Legacy Unicode-aware char-by-char fallback when non-ASCII alnum appears outside quotes/comments."""
     statements: list[str] = []
     buf: list[str] = []
     block_stack: list[str] = []
@@ -434,7 +443,6 @@ def _parse_sql_file(path: Path) -> list[str]:
             i += 1
             continue
 
-        # Line comment outside quotes.
         if ch == "-" and i + 1 < n and content[i + 1] == "-":
             nl = content.find("\n", i + 2)
             if nl == -1:
@@ -444,7 +452,6 @@ def _parse_sql_file(path: Path) -> list[str]:
             i = nl + 1
             continue
 
-        # Block comment outside quotes.
         if ch == "/" and i + 1 < n and content[i + 1] == "*":
             end_comment = content.find("*/", i + 2)
             if end_comment == -1:
@@ -524,6 +531,139 @@ def _parse_sql_file(path: Path) -> list[str]:
     if tail:
         statements.append(tail)
     return statements
+
+
+def _parse_sql_text(content: str) -> list[str]:
+    """Parse raw SQL text into a list of executable statements.
+
+    Quote- and comment-aware SQLite statement splitter:
+      - Preserves ``--``, ``/* ... */``, and exact whitespace/newlines inside
+        single-quoted string literals (handling escaped ``''``) and quoted
+        identifiers (``"..."``, `` `...` ``, and ``[...]``).
+      - Strips line comments (``-- ...``) and block comments (``/* ... */``)
+        and collapses ASCII whitespace (space, tab, CR, LF) only outside quotes.
+      - Tracks ``BEGIN ... END`` only inside ``CREATE [TEMP|TEMPORARY] TRIGGER``
+        statements (never standalone transaction ``BEGIN;``), plus
+        ``CASE ... END`` nesting.
+    """
+    statements: list[str] = []
+    parts: list[str] = []
+    append = parts.append
+    block_stack: list[str] = []
+    kw_count = 0
+    kw0 = kw1 = ""
+    is_trigger = False
+    pos = 0
+
+    for m in _SQL_TOKEN_RE.finditer(content):
+        start = m.start()
+        if start > pos:
+            gap = content[pos:start]
+            if not gap.isascii() and any(ch.isalnum() for ch in gap):
+                return _parse_sql_text_unicode(content)
+            append(gap)
+        kind = m.lastindex
+        if kind == 2:
+            if parts:
+                append(" ")
+        elif kind == 3:
+            if not block_stack:
+                if parts:
+                    stmt = "".join(parts).strip()
+                    if stmt:
+                        statements.append(stmt)
+                    parts.clear()
+                kw_count = 0
+                kw0 = kw1 = ""
+                is_trigger = False
+            else:
+                append(";")
+        elif kind == 4:
+            tok = m.group(4)
+            append(tok)
+            if kw_count < 3 or len(tok) in (3, 4, 5):
+                word = tok.upper()
+                if kw_count == 0:
+                    kw0 = word
+                    kw_count = 1
+                elif kw_count == 1:
+                    kw1 = word
+                    kw_count = 2
+                    if kw0 == "CREATE" and kw1 == "TRIGGER":
+                        is_trigger = True
+                elif kw_count == 2:
+                    kw_count = 3
+                    if (
+                        kw0 == "CREATE"
+                        and kw1 in ("TEMP", "TEMPORARY")
+                        and word == "TRIGGER"
+                    ):
+                        is_trigger = True
+                if word == "BEGIN" and is_trigger:
+                    block_stack.append("BEGIN")
+                elif word == "CASE":
+                    block_stack.append("CASE")
+                elif word == "END" and block_stack:
+                    block_stack.pop()
+        else:
+            append(m.group(1))
+        pos = m.end()
+
+    if pos < len(content):
+        gap = content[pos:]
+        if not gap.isascii() and any(ch.isalnum() for ch in gap):
+            return _parse_sql_text_unicode(content)
+        append(gap)
+
+    if parts:
+        tail = "".join(parts).strip()
+        if tail:
+            statements.append(tail)
+    return statements
+
+
+def _parse_sql_file(path: Path) -> list[str]:
+    """Parse a .sql file into a list of executable statements with stat-keyed caching.
+
+    Uses ``(os.fspath(path), st_dev, st_ino, st_mtime_ns, st_ctime_ns, st_size)``
+    as the cache key (avoiding ``path.resolve()`` lstat chains while invalidating
+    on content edits, mtime/size changes, and atomic rename replacements).
+    Returns a fresh ``list[str]`` copied from an immutable cached ``tuple[str, ...]``.
+    Missing or unreadable files propagate ``OSError`` unchanged.
+    """
+    st = os.stat(path)
+    cache_key = (
+        os.fspath(path),
+        st.st_dev,
+        st.st_ino,
+        st.st_mtime_ns,
+        st.st_ctime_ns,
+        st.st_size,
+    )
+    with _PARSED_SQL_CACHE_LOCK:
+        cached = _PARSED_SQL_CACHE.get(cache_key)
+        if cached is not None:
+            _PARSED_SQL_CACHE.move_to_end(cache_key)
+            return list(cached)
+
+    with open(path, "r", encoding="utf-8") as fh:
+        st_read = os.fstat(fh.fileno())
+        content = fh.read()
+    parsed = tuple(_parse_sql_text(content))
+    read_key = (
+        os.fspath(path),
+        st_read.st_dev,
+        st_read.st_ino,
+        st_read.st_mtime_ns,
+        st_read.st_ctime_ns,
+        st_read.st_size,
+    )
+    with _PARSED_SQL_CACHE_LOCK:
+        _PARSED_SQL_CACHE[read_key] = parsed
+        _PARSED_SQL_CACHE.move_to_end(read_key)
+        while len(_PARSED_SQL_CACHE) > _PARSED_SQL_CACHE_MAX:
+            _PARSED_SQL_CACHE.popitem(last=False)
+    return list(parsed)
 
 
 def _get_applied_migrations(conn: AnyConnection) -> set[int]:
