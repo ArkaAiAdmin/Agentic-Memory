@@ -991,68 +991,146 @@ def _defer_indexing_background_tasks(
     Called when ``defer_expensive=True`` in the save path.  The background
     worker processes these asynchronously so the MCP tool returns fast.
     """
+    bq_conn = None
     try:
-        from background.background_queue import init_task_queue, enqueue_task
+        from background.background_queue import (
+            enqueue_task,
+            enqueue_tasks_batch,
+        )
         from infra._lazy_imports import get_config
+        from save.post_save_hooks import (
+            _batch_task_enqueue_enabled,
+            _ensure_task_queue_initialized,
+            _invalidate_task_queue_init_cache,
+        )
 
         cfg = get_config()
         max_qs = getattr(cfg, "background_max_queue_size", 500)
         reject_pol = getattr(cfg, "background_reject_policy", "reject_new")
+        db_path_obj = db_path if isinstance(db_path, Path) else Path(db_path)
 
         bq_conn = conn
         if bq_conn is None:
             from infra.db_write_queue import sqlite_write_queue
             bq_conn = sqlite_write_queue.start_session(db_path)
-        init_task_queue(bq_conn)
-        enqueue_task(
-            bq_conn,
-            "embedding_index",
-            {"memory_id": note_id, "content": content, "source_file": source_file,
-             "category": category, "tags": tags or []},
-            max_queue_size=max_qs,
-            reject_policy=reject_pol,
-        )
-        enqueue_task(
-            bq_conn,
-            "kg_and_fact_index",
-            {"memory_id": note_id, "content": content,
-             "belief_status": belief_status, "epistemic_source": epistemic_source,
-             "asserting_agent_id": asserting_agent_id,
-             "evidence_chain": evidence_chain, "fact_type": fact_type},
-            max_queue_size=max_qs,
-            reject_policy=reject_pol,
-        )
-        enqueue_task(
-            bq_conn,
-            "semantic_backlinks",
-            {"memory_id": note_id, "content": content, "tenant_id": tenant_id},
-            max_queue_size=max_qs,
-            reject_policy=reject_pol,
-        )
-        enqueue_task(
-            bq_conn,
-            "chunk_embedding_index",
-            {"memory_id": note_id, "content": content},
-            max_queue_size=max_qs,
-            reject_policy=reject_pol,
-        )
-        enqueue_task(
-            bq_conn,
-            "colbert_index",
-            {"memory_id": note_id, "content": content, "category": category,
-             "tags": tags or [], "source_file": source_file},
-            max_queue_size=max_qs,
-            reject_policy=reject_pol,
-        )
+
+        _ensure_task_queue_initialized(bq_conn, db_path_obj)
+
+        tag_list = tags or []
+        tasks: list[tuple[str, dict[str, Any]]] = [
+            (
+                "embedding_index",
+                {
+                    "memory_id": note_id,
+                    "content": content,
+                    "source_file": source_file,
+                    "category": category,
+                    "tags": tag_list,
+                },
+            ),
+            (
+                "kg_and_fact_index",
+                {
+                    "memory_id": note_id,
+                    "content": content,
+                    "belief_status": belief_status,
+                    "epistemic_source": epistemic_source,
+                    "asserting_agent_id": asserting_agent_id,
+                    "evidence_chain": evidence_chain,
+                    "fact_type": fact_type,
+                },
+            ),
+            (
+                "semantic_backlinks",
+                {"memory_id": note_id, "content": content, "tenant_id": tenant_id},
+            ),
+            (
+                "chunk_embedding_index",
+                {"memory_id": note_id, "content": content},
+            ),
+            (
+                "colbert_index",
+                {
+                    "memory_id": note_id,
+                    "content": content,
+                    "category": category,
+                    "tags": tag_list,
+                    "source_file": source_file,
+                },
+            ),
+        ]
         if getattr(getattr(cfg, "search", None), "splade_enabled", False):
-            enqueue_task(
-                bq_conn,
-                "splade_index",
-                {"memory_id": note_id, "content": content, "category": category,
-                 "tags": tags or [], "source_file": source_file},
-                max_queue_size=max_qs,
-                reject_policy=reject_pol,
+            tasks.append(
+                (
+                    "splade_index",
+                    {
+                        "memory_id": note_id,
+                        "content": content,
+                        "category": category,
+                        "tags": tag_list,
+                        "source_file": source_file,
+                    },
+                )
             )
+
+        if _batch_task_enqueue_enabled():
+            try:
+                results = enqueue_tasks_batch(
+                    bq_conn,
+                    tasks,
+                    max_queue_size=max_qs,
+                    reject_policy=reject_pol,
+                )
+            except Exception as _eq_exc:
+                if "no such table" in str(_eq_exc).lower():
+                    _invalidate_task_queue_init_cache(db_path_obj)
+                    _ensure_task_queue_initialized(bq_conn, db_path_obj)
+                    results = enqueue_tasks_batch(
+                        bq_conn,
+                        tasks,
+                        max_queue_size=max_qs,
+                        reject_policy=reject_pol,
+                    )
+                else:
+                    raise
+            for (task_type, _payload), res in zip(tasks, results):
+                if isinstance(res, dict) and not res.get("queued", True):
+                    logger.warning(
+                        "save: background task dropped (%s for %s): %s",
+                        task_type,
+                        note_id,
+                        res,
+                    )
+        else:
+            for task_type, payload in tasks:
+                try:
+                    res = enqueue_task(
+                        bq_conn,
+                        task_type,
+                        payload,
+                        max_queue_size=max_qs,
+                        reject_policy=reject_pol,
+                    )
+                except Exception as _eq_exc:
+                    if "no such table" in str(_eq_exc).lower():
+                        _invalidate_task_queue_init_cache(db_path_obj)
+                        _ensure_task_queue_initialized(bq_conn, db_path_obj)
+                        res = enqueue_task(
+                            bq_conn,
+                            task_type,
+                            payload,
+                            max_queue_size=max_qs,
+                            reject_policy=reject_pol,
+                        )
+                    else:
+                        raise
+                if isinstance(res, dict) and not res.get("queued", True):
+                    logger.warning(
+                        "save: background task dropped (%s for %s): %s",
+                        task_type,
+                        note_id,
+                        res,
+                    )
     except Exception as _e:
         logger.warning("save: background task enqueue failed: %s", _e)
     finally:
