@@ -227,7 +227,7 @@ def cluster_related(
             )
             tag_sets[mid] = empty_fset
 
-    if tag_threshold > 1.0:
+    if not (tag_threshold <= 1.0):
         return []
 
     # Fallback for non-positive threshold where empty-tag notes can match.

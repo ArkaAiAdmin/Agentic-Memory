@@ -99,7 +99,7 @@ Agentic Memory uses SQLite with FTS5 for full-text search. Schema version **90**
 | 87 | `087_w2_covering_partial_indexes.sql` | Add Wave-2 covering/partial indexes and scope kg_facts_fts_au |
 | 88 | `088_w4_covering_indexes.sql` | Add Wave-4 covering/partial indexes for tenant-scoped sorts |
 | 89 | `089_w5_covering_indexes.sql` | Add Wave-5 covering/partial/expression indexes (10WH AM W5-E) |
-| 90 | `090_fk_indexes.sql` | Add non-partial indexes for all 11 unindexed FOREIGN KEY columns (10WH AM W7-A) |
+| 90 | `090_fk_indexes.sql` | Add non-partial indexes for all 12 unindexed FOREIGN KEY columns (10WH AM W7-A) |
 
 ## Detailed Migration Breakdown
 
@@ -1072,6 +1072,9 @@ add entity_id FKs to kg_facts
 P1-17 fix — add an index on memory_embeddings.memory_id.
 
 
+**Index:** `idx_memory_embeddings_memory_id`
+
+
 ---
 
 ### Migration 11: `011_idx_memories_observed_at.sql`
@@ -1137,8 +1140,10 @@ CREATE TABLE memory_field_crdt (
     field_name TEXT NOT NULL,
     value TEXT NOT NULL,
     version_vector TEXT NOT NULL,
+    logical_clock INTEGER NOT NULL,
     last_writer_agent TEXT NOT NULL,
     is_deleted INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ',
     PRIMARY KEY (memory_id,
     FOREIGN KEY (memory_id) REFERENCES memories(id) ON DELETE CASCADE
 );
@@ -1150,8 +1155,10 @@ CREATE TABLE memory_field_crdt (
 | `field_name` | TEXT | NOT NULL |
 | `value` | TEXT | NOT NULL |
 | `version_vector` | TEXT | NOT NULL |
+| `logical_clock` | INTEGER | NOT NULL |
 | `last_writer_agent` | TEXT | NOT NULL |
 | `is_deleted` | INTEGER | NOT NULL, DEFAULT 0 |
+| `updated_at` | TEXT | NOT NULL, DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ' |
 
 
 **Index:** `idx_memory_field_crdt_memory`
@@ -1831,6 +1838,7 @@ Chunk-level embeddings + multi-vector ANN support
 ```sql
 CREATE TABLE memory_chunk_embeddings (
     chunk_id INTEGER PRIMARY KEY,
+    parent_id TEXT NOT NULL REFERENCES memories(id),
     content_hash TEXT NOT NULL,
     embedding BLOB NOT NULL,
     model_revision TEXT NOT NULL,
@@ -1842,6 +1850,7 @@ CREATE TABLE memory_chunk_embeddings (
 | Column | Type | Constraints |
 |--------|------|-------------|
 | `chunk_id` | INTEGER | PK |
+| `parent_id` | TEXT | NOT NULL, FK→memories(id) |
 | `content_hash` | TEXT | NOT NULL |
 | `embedding` | BLOB | NOT NULL |
 | `model_revision` | TEXT | NOT NULL |
@@ -2031,9 +2040,11 @@ CREATE TABLE memory_revision_log (
     id INTEGER PRIMARY KEY,
     memory_id TEXT NOT NULL,
     revision_type TEXT NOT NULL,
+    old_content TEXT,
     new_content TEXT,
     rationale TEXT,
     metadata TEXT,
+    agent_id TEXT,
     created_at REAL
 );
 ```
@@ -2043,9 +2054,11 @@ CREATE TABLE memory_revision_log (
 | `id` | INTEGER | PK |
 | `memory_id` | TEXT | NOT NULL |
 | `revision_type` | TEXT | NOT NULL |
+| `old_content` | TEXT |  |
 | `new_content` | TEXT |  |
 | `rationale` | TEXT |  |
 | `metadata` | TEXT |  |
+| `agent_id` | TEXT |  |
 | `created_at` | REAL |  |
 
 
@@ -2113,7 +2126,9 @@ CREATE TABLE graph_snapshots (
     edge_count INTEGER,
     community_count INTEGER,
     avg_centrality REAL,
-    top_entities TEXT
+    top_entities TEXT,
+    new_entities TEXT,
+    removed_entities TEXT
 );
 ```
 
@@ -2126,6 +2141,8 @@ CREATE TABLE graph_snapshots (
 | `community_count` | INTEGER |  |
 | `avg_centrality` | REAL |  |
 | `top_entities` | TEXT |  |
+| `new_entities` | TEXT |  |
+| `removed_entities` | TEXT |  |
 
 
 **Index:** `idx_graph_snapshots_captured_at`
@@ -2163,6 +2180,7 @@ Outbox events for REST & WebSocket streaming APIs
 CREATE TABLE memory_events (
     id INTEGER PRIMARY KEY,
     event_type TEXT NOT NULL,
+    note_id TEXT NOT NULL,
     payload TEXT NOT NULL
 );
 ```
@@ -2171,6 +2189,7 @@ CREATE TABLE memory_events (
 |--------|------|-------------|
 | `id` | INTEGER | PK |
 | `event_type` | TEXT | NOT NULL |
+| `note_id` | TEXT | NOT NULL |
 | `payload` | TEXT | NOT NULL |
 
 
@@ -3063,6 +3082,7 @@ CREATE TABLE memory_search_interaction (
     query_id TEXT NOT NULL,
     memory_id TEXT NOT NULL,
     action TEXT NOT NULL,
+    tenant_id TEXT NOT NULL DEFAULT 'default',
     rank INTEGER,
     ts REAL NOT NULL DEFAULT (unixepoch()),
     UNIQUE (query_id
@@ -3075,6 +3095,7 @@ CREATE TABLE memory_search_interaction (
 | `query_id` | TEXT | NOT NULL |
 | `memory_id` | TEXT | NOT NULL |
 | `action` | TEXT | NOT NULL |
+| `tenant_id` | TEXT | NOT NULL, DEFAULT 'default' |
 | `rank` | INTEGER |  |
 | `ts` | REAL | NOT NULL, DEFAULT (unixepoch()) |
 
@@ -4476,6 +4497,9 @@ Add Wave-4 covering/partial indexes for tenant-scoped sorts
 Add Wave-5 covering/partial/expression indexes (10WH AM W5-E)
 
 
+**Index:** `idx_kg_entities_lower_type`
+
+
 **Index:** `idx_kg_entities_mentions_pos`
 
 
@@ -4495,7 +4519,7 @@ Add Wave-5 covering/partial/expression indexes (10WH AM W5-E)
 
 ### Migration 90: `090_fk_indexes.sql`
 
-Add non-partial indexes for all 11 unindexed FOREIGN KEY columns (10WH AM W7-A)
+Add non-partial indexes for all 12 unindexed FOREIGN KEY columns (10WH AM W7-A)
 
 
 **Index:** `idx_belief_assertions_superseded_by`
@@ -4520,6 +4544,9 @@ Add non-partial indexes for all 11 unindexed FOREIGN KEY columns (10WH AM W7-A)
 
 
 **Index:** `idx_sessions_parent_session_id`
+
+
+**Index:** `idx_shared_memories_source_note_id`
 
 
 **Index:** `idx_shared_tasks_depends_on`

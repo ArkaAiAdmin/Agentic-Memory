@@ -26,6 +26,7 @@ import pytest
 import infra.db as infra_db
 import infra.db_migrations as db_migrations
 from knowledge_graph.graph_analytics import compute_betweenness
+from search.phases.retrieve import _STD_TENANT_VIEW_RE, _inspect_tenant_view
 
 
 def _bootstrap_db(db_path: Path) -> None:
@@ -320,6 +321,26 @@ class TestDeterministicTenantViewIsolation:
                 )
                 for i in range(10000)
             ]
+            rows.extend(
+                [
+                    (
+                        "m/default_0",
+                        "default payload 0",
+                        "m/default_0.md",
+                        "default",
+                        "2025-01-28T23:59:00Z",
+                        "2025-01-28T23:59:00Z",
+                    ),
+                    (
+                        "m/default_1",
+                        "default payload 1",
+                        "m/default_1.md",
+                        "default",
+                        "2025-01-28T23:58:00Z",
+                        "2025-01-28T23:58:00Z",
+                    ),
+                ]
+            )
             conn.executemany(
                 "INSERT INTO memories "
                 "(id, content, source_file, tenant_id, created_at, updated_at) "
@@ -386,7 +407,30 @@ class TestDeterministicTenantViewIsolation:
                 assert sum(calls) <= 12, f"Expected <=12 cold UDF calls for {q}, got {calls}"
                 calls[0] = calls[1] = 0
                 conn.execute(q).fetchall()
-                assert sum(calls) <= 2, f"Expected <=2 warm UDF calls for {q}, got {calls}"
+                assert 1 <= sum(calls) <= 2, f"Expected 1..2 warm UDF calls for {q}, got {calls}"
+
+            # Post-ANALYZE dynamic switch check: ensure deterministic=True 0-arg
+            # UDFs are NOT compile-time folded across tenant or include_global
+            # switches on cached statements.
+            q_ids = "SELECT id FROM tenant_memories ORDER BY updated_at DESC LIMIT 20"
+            cell[0] = "tenant_3"
+            infra_db.set_include_global(False)
+            rows_t3 = {r[0] for r in conn.execute(q_ids).fetchall()}
+            assert rows_t3 and all(int(rid.split("/")[1]) % 10 == 3 for rid in rows_t3)
+
+            cell[0] = "tenant_7"
+            rows_t7 = {r[0] for r in conn.execute(q_ids).fetchall()}
+            assert rows_t7 and all(int(rid.split("/")[1]) % 10 == 7 for rid in rows_t7)
+            assert rows_t7.isdisjoint(rows_t3)
+
+            infra_db.set_include_global(True)
+            rows_t7_ig = {r[0] for r in conn.execute(q_ids).fetchall()}
+            assert {"m/default_0", "m/default_1"}.issubset(rows_t7_ig)
+
+            infra_db.set_include_global(False)
+            rows_t7_again = {r[0] for r in conn.execute(q_ids).fetchall()}
+            assert rows_t7_again == rows_t7
+            assert {"m/default_0", "m/default_1"}.isdisjoint(rows_t7_again)
         finally:
             infra_db.set_include_global(False)
             conn.close()
@@ -419,6 +463,79 @@ class TestDeterministicTenantViewIsolation:
             assert "_guard_tenant_insert_memories" in trigs
             assert "_tenant_memories_update" in trigs
         finally:
+            conn.close()
+
+
+class TestStdTenantViewRegexAndInspect:
+    @pytest.mark.parametrize(
+        "sql",
+        [
+            "CREATE TEMP VIEW tenant_memories AS SELECT * FROM memories WHERE tenant_id IN (tenant_id(), tenant_id_global())",
+            "CREATE TEMPORARY VIEW IF NOT EXISTS tenant_memories AS SELECT * FROM memories WHERE tenant_id IN ( tenant_id( ) , tenant_id_global( ) )",
+            "CREATE VIEW tenant_memories AS SELECT * FROM memories WHERE tenant_id IN (tenant_id(), tenant_id_global())",
+            "CREATE TEMP VIEW tenant_memories AS SELECT * FROM memories WHERE tenant_id = tenant_id() OR (is_global() = 1 AND tenant_id = 'default')",
+        ],
+    )
+    def test_accepts_valid_standard_views(self, sql: str) -> None:
+        norm = " ".join(sql.lower().split()).rstrip(";").strip()
+        assert _STD_TENANT_VIEW_RE.match(norm) is not None
+
+        conn = sqlite3.connect(":memory:")
+        try:
+            conn.execute("CREATE TABLE memories (id TEXT, tenant_id TEXT)")
+            conn.create_function("tenant_id", 0, lambda: "tenant_a", deterministic=True)
+            conn.create_function("is_global", 0, lambda: 0, deterministic=True)
+            conn.create_function(
+                "tenant_id_global", 0, lambda: "tenant_a", deterministic=True
+            )
+            conn.execute(sql)
+            assert _inspect_tenant_view(conn) == (True, True)
+        finally:
+            conn.close()
+
+    @pytest.mark.parametrize(
+        "sql",
+        [
+            "CREATE TEMP VIEW tenant_memories AS SELECT * FROM memories WHERE tenant_id IN (tenant_id(), 'default')",
+            "CREATE TEMP VIEW tenant_memories AS SELECT * FROM memories WHERE tenant_id IN (tenant_id(), tenant_id_global()) OR 1=1",
+            "CREATE TEMP VIEW tenant_memories AS SELECT * FROM memories WHERE tenant_id IN (tenant_id(), tenant_id_global()) AND 1=1",
+            "CREATE TEMP VIEW tenant_memories AS SELECT * FROM memories WHERE other_id IN (tenant_id(), tenant_id_global())",
+            "CREATE TEMP VIEW tenant_memories AS SELECT * FROM memories WHERE tenant_id IN (tenant_id(), tenant_id_global(), 'default')",
+            "CREATE TEMP VIEW tenant_memories AS SELECT id FROM memories WHERE tenant_id IN (tenant_id(), tenant_id_global())",
+            "CREATE TEMP VIEW tenant_memories AS SELECT * FROM other_memories WHERE tenant_id IN (tenant_id(), tenant_id_global())",
+            "CREATE TEMP VIEW tenant_memories AS SELECT * FROM memories WHERE tenant_id = tenant_id()",
+        ],
+    )
+    def test_rejects_spoofed_or_non_standard_views(self, sql: str) -> None:
+        norm = " ".join(sql.lower().split()).rstrip(";").strip()
+        assert _STD_TENANT_VIEW_RE.match(norm) is None
+
+        conn = sqlite3.connect(":memory:")
+        try:
+            conn.execute("CREATE TABLE memories (id TEXT, other_id TEXT, tenant_id TEXT)")
+            conn.execute("CREATE TABLE other_memories (id TEXT, tenant_id TEXT)")
+            conn.create_function("tenant_id", 0, lambda: "tenant_a", deterministic=True)
+            conn.create_function("is_global", 0, lambda: 0, deterministic=True)
+            conn.create_function(
+                "tenant_id_global", 0, lambda: "tenant_a", deterministic=True
+            )
+            conn.execute(sql)
+            assert _inspect_tenant_view(conn) == (True, False)
+        finally:
+            conn.close()
+
+    def test_inspect_accepts_live_setup_tenant_view_in_mode(
+        self, tmp_path: Path
+    ) -> None:
+        db_path = tmp_path / "inspect_live.db"
+        _bootstrap_db(db_path)
+        conn = sqlite3.connect(str(db_path))
+        try:
+            infra_db.set_include_global(True)
+            infra_db._setup_tenant_view(conn, "tenant_a")
+            assert _inspect_tenant_view(conn) == (True, True)
+        finally:
+            infra_db.set_include_global(False)
             conn.close()
 
 

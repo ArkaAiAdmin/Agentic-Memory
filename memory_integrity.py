@@ -1350,8 +1350,11 @@ def find_orphan_files(
                 and _has_fallback_prefix(rel_lower, fallback_dirs_lower)
             )
             if not need_exists:
+                rel_native = (
+                    source_file if os.sep == "/" else source_file.replace("/", os.sep)
+                )
                 md_path_str = (
-                    source_file if root_is_empty else f"{root_prefix}{source_file}"
+                    rel_native if root_is_empty else f"{root_prefix}{rel_native}"
                 )
             else:
                 md_path = memory_root / source_file

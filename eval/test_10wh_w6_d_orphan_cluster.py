@@ -342,6 +342,37 @@ class TestFindOrphanFilesSkipRedundantExists(unittest.TestCase):
         finally:
             os.chdir(orig_cwd)
 
+    def test_md_path_normalizes_posix_sep_on_non_posix_os(self) -> None:
+        self._insert([("m1", "lessons/missing.md"), ("m2", "top.md")])
+
+        class _FakeRoot:
+            def __init__(self, raw: str) -> None:
+                self._raw = raw
+
+            def __fspath__(self) -> str:
+                return self._raw
+
+        with open_db(self.db_path) as db:
+            with (
+                mock.patch.object(
+                    memory_integrity,
+                    "_scan_existing_rel_paths_detail",
+                    return_value=(True, set(), set()),
+                ),
+                mock.patch.object(memory_integrity.os, "sep", "\\"),
+            ):
+                for root_raw, expected_sub, expected_top in (
+                    (r"C:\vault", r"C:\vault\lessons\missing.md", r"C:\vault\top.md"),
+                    (r"C:\vault\\", r"C:\vault\\lessons\missing.md", r"C:\vault\\top.md"),
+                    ("", r"lessons\missing.md", "top.md"),
+                ):
+                    with self.subTest(root_raw=root_raw):
+                        fake_root: Any = _FakeRoot(root_raw)
+                        rows = memory_integrity.find_orphan_files(db, fake_root)
+                        by_id = {r["memory_id"]: r["md_path"] for r in rows}
+                        self.assertEqual(by_id["m1"], expected_sub)
+                        self.assertEqual(by_id["m2"], expected_top)
+
 
 class TestClusterRelatedBucketedIndex(unittest.TestCase):
     def _make_conn(self, *, pk: bool = True) -> sqlite3.Connection:
@@ -472,6 +503,29 @@ class TestClusterRelatedBucketedIndex(unittest.TestCase):
             self.assertEqual(
                 _normalize_clusters(consolidation.cluster_related(conn, tag_threshold=0.5)),
                 _normalize_clusters(_ref_cluster_related(conn, tag_threshold=0.5)),
+            )
+        finally:
+            conn.close()
+
+    def test_nan_threshold_returns_empty_list(self) -> None:
+        conn = self._make_conn()
+        try:
+            conn.executemany(
+                "INSERT INTO memories (id, tags, deleted_at) VALUES (?, ?, NULL)",
+                [
+                    ("m1", json.dumps(["a", "b"])),
+                    ("m2", json.dumps(["a", "b"])),
+                    ("m3", json.dumps(["a", "b", "c"])),
+                ],
+            )
+            conn.commit()
+            self.assertEqual(
+                consolidation.cluster_related(conn, tag_threshold=float("nan")),
+                [],
+            )
+            self.assertEqual(
+                _ref_cluster_related(conn, tag_threshold=float("nan")),
+                [],
             )
         finally:
             conn.close()

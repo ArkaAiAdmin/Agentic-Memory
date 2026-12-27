@@ -154,6 +154,41 @@ def _parse_alter_table(sql: str) -> dict | None:
     return {"table": table_name, "full": col_def}
 
 
+def _strip_sql_comments(sql: str) -> str:
+    """Remove SQL ``--`` line comments while preserving single-quoted string literals."""
+    out: list[str] = []
+    i = 0
+    n = len(sql)
+    in_single = False
+    while i < n:
+        ch = sql[i]
+        if in_single:
+            out.append(ch)
+            if ch == "'":
+                if i + 1 < n and sql[i + 1] == "'":
+                    out.append("'")
+                    i += 2
+                    continue
+                in_single = False
+            i += 1
+            continue
+        if ch == "'":
+            in_single = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "-" and i + 1 < n and sql[i + 1] == "-":
+            newline = sql.find("\n", i + 2)
+            if newline == -1:
+                break
+            out.append("\n")
+            i = newline + 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
 def _parse_file(sql: str) -> dict[str, Any]:
     """Parse a SQL migration file.
 
@@ -166,11 +201,12 @@ def _parse_file(sql: str) -> dict[str, Any]:
     alters: list[dict] = []
     standalone_indices: list[dict] = []
 
-    # Split top-level statements
-    statements = re.split(r";\s*(?:--[^\n]*\n)*", sql)
+    # Strip `--` comments before splitting so semicolons inside comments do not
+    # swallow subsequent SQL statements.
+    statements = _strip_sql_comments(sql).split(";")
 
     for stmt in statements:
-        stmt = re.sub(r"^(?:\s*--[^\n]*(?:\n|$))+", "", stmt).strip()
+        stmt = stmt.strip()
         if not stmt:
             continue
         # CREATE TABLE
