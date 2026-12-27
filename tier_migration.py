@@ -24,11 +24,46 @@ import sys
 import json
 import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 sys.path.insert(0, str(Path.home() / ".config" / "agentic-memory"))
 from infra.memory_common import parse_frontmatter, atomic_write
 from infra.memory_config import get_memory_paths
+
+
+def _iter_markdown_files(memory_dir: Path) -> Iterator[Path]:
+    """Yield non-symlink ``*.md`` files under ``memory_dir`` deterministically.
+
+    Uses iterative ``os.scandir`` with ``follow_symlinks=False`` so directory
+    symlinks cannot cause traversal loops and symlinked files are skipped.
+    Skips ``MEMORY.md`` directly. Still descends into ``archive/`` and
+    ``global/`` without opening files so callers preserve skip counters.
+    """
+    stack: list[Path] = [memory_dir]
+    while stack:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as it:
+                entries = sorted(it, key=lambda e: e.name)
+        except OSError as exc:
+            logger.debug("tier_migration: cannot scan %s: %s", current, exc)
+            continue
+        subdirs: list[Path] = []
+        for entry in entries:
+            try:
+                if entry.is_dir(follow_symlinks=False):
+                    subdirs.append(Path(entry.path))
+                elif (
+                    entry.name.endswith(".md")
+                    and entry.name != "MEMORY.md"
+                    and entry.is_file(follow_symlinks=False)
+                ):
+                    yield Path(entry.path)
+            except OSError as exc:
+                logger.debug("tier_migration: cannot stat %s: %s", entry.path, exc)
+        # Push in reverse sorted order so stack.pop() yields ascending order.
+        if subdirs:
+            stack.extend(reversed(subdirs))
 
 
 def get_note_date(metadata: dict, file_path: Path) -> datetime.date:
@@ -494,9 +529,7 @@ def archive_cold_files(memory_dir: Path, dry_run: bool = False):
             logger.warning("archive_cold_files failed: %s", e)
             arc_cache = None
     try:
-        for md_file in memory_dir.rglob("*.md"):
-            if md_file.name == "MEMORY.md":
-                continue
+        for md_file in _iter_markdown_files(memory_dir):
             try:
                 rel = md_file.relative_to(memory_dir)
             except ValueError:
@@ -506,23 +539,20 @@ def archive_cold_files(memory_dir: Path, dry_run: bool = False):
                 stats["skipped"] += 1
                 stats["skip_reasons"]["archive_or_global"] += 1
                 continue
-            # Safety check: binary file detection (null bytes)
+            # Single binary open: check header for null bytes before reading rest.
             try:
                 with open(md_file, "rb") as f:
-                    chunk = f.read(1024)
-                    if b"\x00" in chunk:
+                    head = f.read(1024)
+                    if b"\x00" in head:
                         stats["skipped"] += 1
                         stats["skip_reasons"]["binary"] += 1
                         continue
+                    raw = head + f.read() if len(head) == 1024 else head
             except OSError as exc:
-                logger.debug("tier_migration: cannot stat %s: %s", md_file, exc)
+                logger.debug("tier_migration: cannot read %s: %s", md_file, exc)
                 stats["skipped"] += 1
                 continue
-            try:
-                content = md_file.read_text(encoding="utf-8", errors="ignore")
-            except (OSError, UnicodeDecodeError):
-                stats["skipped"] += 1
-                continue
+            content = raw.decode("utf-8", errors="ignore")
             metadata, body = parse_frontmatter(content)
             if is_pinned(metadata):
                 stats["pinned_protected"] += 1
@@ -822,9 +852,7 @@ def prune_superseded(
         "skip_reasons": {"not_old_enough": 0, "not_superseded": 0, "already_pruned": 0},
     }
     bundles: dict[str, Any] = {}
-    for md_file in memory_dir.rglob("*.md"):
-        if md_file.name == "MEMORY.md":
-            continue
+    for md_file in _iter_markdown_files(memory_dir):
         try:
             rel = md_file.relative_to(memory_dir)
         except ValueError:

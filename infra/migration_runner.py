@@ -281,7 +281,10 @@ def _migration_lock(conn: "AnyConnection | None" = None):
 # 2026-12-27: bumped to 88 — add 5 Wave-4 tenant-scoped covering/partial
 # indexes eliminating TEMP B-TREE sorts on 50k memories/audit/kg_facts
 # (10WH AM W4-D).
-SCHEMA_VERSION = 88
+# 2026-12-27: bumped to 89 — add 6 Wave-5 covering/partial/expression
+# indexes across kg_entities, file_locks, memory_skills, review_schedule,
+# and sessions (10WH AM W5-E).
+SCHEMA_VERSION = 89
 
 # Schema is locked at the version above. Set to False when a new
 # migration is intentionally added, then back to True once the
