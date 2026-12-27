@@ -144,6 +144,7 @@ except ImportError:  # FLAVOR_A: optional dependency guard
 
 # Cache for PRAGMA table_info results (per db_path)
 _pragma_cache: dict[str, set] = {}
+_fm_path_col_cache: dict[str, Optional[str]] = {}
 _pragma_cache_inodes: dict[str, int] = {}
 _pragma_cache_schema_versions: dict[str, int] = {}
 _pragma_cache_lock = threading.Lock()
@@ -162,15 +163,21 @@ def _invalidate_pragma_cache_if_replaced(db_path: Path | str, conn: Any = None) 
     ino = _db_inode(key)
     schema_ver: int | None = None
     if conn is not None:
-        try:
-            row = conn.execute("PRAGMA schema_version").fetchone()
-            if row is not None:
-                schema_ver = int(row[0])
-        except Exception:
-            schema_ver = None
+        init_sv = getattr(conn, "_initial_schema_version", None)
+        if type(init_sv) is int:
+            schema_ver = init_sv
+            conn._initial_schema_version = None
+        else:
+            try:
+                row = conn.execute("PRAGMA schema_version").fetchone()
+                if row is not None:
+                    schema_ver = int(row[0])
+            except Exception:
+                schema_ver = None
     with _pragma_cache_lock:
         if ino == 0:
             _pragma_cache.pop(key, None)
+            _fm_path_col_cache.pop(key, None)
             _pragma_cache_inodes.pop(key, None)
             _pragma_cache_schema_versions.pop(key, None)
             return
@@ -178,6 +185,7 @@ def _invalidate_pragma_cache_if_replaced(db_path: Path | str, conn: Any = None) 
         prev_ver = _pragma_cache_schema_versions.get(key)
         if prev is not None and prev != ino:
             _pragma_cache.pop(key, None)
+            _fm_path_col_cache.pop(key, None)
             _pragma_cache_inodes[key] = ino
             _pragma_cache_schema_versions.pop(key, None)
         elif prev is None:
@@ -185,6 +193,7 @@ def _invalidate_pragma_cache_if_replaced(db_path: Path | str, conn: Any = None) 
         if schema_ver is not None:
             if prev_ver is not None and prev_ver != schema_ver:
                 _pragma_cache.pop(key, None)
+                _fm_path_col_cache.pop(key, None)
             _pragma_cache_schema_versions[key] = schema_ver
 
 # Schema feature sets (B5 consolidation: one source of truth for what
@@ -358,6 +367,7 @@ def clear_pragma_cache():
     """Clear the PRAGMA table_info cache. Call when DB file is replaced or migrated."""
     with _pragma_cache_lock:
         _pragma_cache.clear()
+        _fm_path_col_cache.clear()
         _pragma_cache_inodes.clear()
         _pragma_cache_schema_versions.clear()
 
@@ -389,6 +399,7 @@ def _ensure_db_exists(db_path: Path):
             return False
         with _pragma_cache_lock:
             _pragma_cache.pop(str(db_path), None)
+            _fm_path_col_cache.pop(str(db_path), None)
             _pragma_cache_schema_versions.pop(str(db_path), None)
             ino = _db_inode(db_path)
             if ino:
@@ -597,24 +608,80 @@ def _upsert_memory_row(
         return sql, vals
 
     sql, vals = _mk_insert(temporal=has_temporal)
+    fm_cache_key = str(db_path)
+    with _pragma_cache_lock:
+        fm_cached = fm_cache_key in _fm_path_col_cache
+        fm_path_col = _fm_path_col_cache.get(fm_cache_key)
+    execute_batch_fn = getattr(type(db), "execute_batch", None)
+    if fm_cached and fm_path_col is not None and callable(execute_batch_fn):
+        fm_sql = (
+            f"INSERT INTO file_mtimes ({fm_path_col}, mtime, content_hash) "
+            f"VALUES (?, strftime('%s', 'now'), '') "
+            f"ON CONFLICT({fm_path_col}) DO UPDATE SET mtime = excluded.mtime"
+        )
+        # Note: saga-wrapped save_memory() calls _upsert_memory_row() with
+        # db.in_transaction already True. Wrap the batch in a SAVEPOINT when
+        # inside an outer txn so a best-effort file_mtimes failure rolls back
+        # cleanly without double-applying sql or aborting the caller's txn.
+        in_outer_txn = bool(getattr(db, "in_transaction", False))
+        batch_stmts: list[tuple[str, tuple[Any, ...]]]
+        if in_outer_txn:
+            batch_stmts = [
+                ("SAVEPOINT _am_upsert_fm", ()),
+                (sql, vals),
+                (fm_sql, (source_file,)),
+                ("RELEASE SAVEPOINT _am_upsert_fm", ()),
+            ]
+        else:
+            batch_stmts = [(sql, vals), (fm_sql, (source_file,))]
+        try:
+            execute_batch_fn(db, batch_stmts)
+            return
+        except sqlite3.Error as e:
+            if in_outer_txn:
+                try:
+                    execute_batch_fn(
+                        db,
+                        [
+                            ("ROLLBACK TO SAVEPOINT _am_upsert_fm", ()),
+                            ("RELEASE SAVEPOINT _am_upsert_fm", ()),
+                        ],
+                    )
+                except sqlite3.Error:
+                    pass
+            logger.debug(
+                "file_mtimes batched update failed for %s, falling back: %s",
+                source_file,
+                e,
+            )
+            with _pragma_cache_lock:
+                _fm_path_col_cache.pop(fm_cache_key, None)
+            fm_cached = False
+            fm_path_col = None
     db.execute(sql, vals)
     try:
-        fm_cols = {
-            row[1] for row in db.execute("PRAGMA table_info(file_mtimes)").fetchall()
-        }
-        fm_path_col = (
-            "path"
-            if "path" in fm_cols
-            else "file_path"
-            if "file_path" in fm_cols
-            else None
-        )
+        if not fm_cached:
+            fm_cols = {
+                row[1] for row in db.execute("PRAGMA table_info(file_mtimes)").fetchall()
+            }
+            fm_path_col = (
+                "path"
+                if "path" in fm_cols
+                else "file_path"
+                if "file_path" in fm_cols
+                else None
+            )
         if fm_path_col:
             db.execute(
                 f"INSERT INTO file_mtimes ({fm_path_col}, mtime, content_hash) VALUES (?, strftime('%s', 'now'), '') ON CONFLICT({fm_path_col}) DO UPDATE SET mtime = excluded.mtime",
                 (source_file,),
             )
+        if not fm_cached:
+            with _pragma_cache_lock:
+                _fm_path_col_cache[fm_cache_key] = fm_path_col
     except sqlite3.Error as e:
+        with _pragma_cache_lock:
+            _fm_path_col_cache[fm_cache_key] = None
         logger.debug("file_mtimes update skipped for %s: %s", source_file, e)
 
 
@@ -885,9 +952,8 @@ def _update_memory_index_incremental(
             conn = db
         else:
             from infra.db_write_queue import sqlite_write_queue
+            # start_session() already runs run_schema_setup() on the worker connection.
             conn = sqlite_write_queue.start_session(db_path)
-            from infra.db_migrations import run_schema_setup
-            run_schema_setup(conn)
             local_db = conn
         # B5 fix: use the centralized helper instead of duplicating the
         # PRAGMA walk + subset check that lived here.
@@ -1220,9 +1286,8 @@ def _acquire_db_connection(
     for _attempt in range(2):
         try:
             from infra.db_write_queue import sqlite_write_queue
+            # start_session() already runs run_schema_setup() on the worker connection.
             _conn_session = sqlite_write_queue.start_session(db_path_obj)
-            from infra.db_migrations import run_schema_setup
-            run_schema_setup(_conn_session)
             return _conn_session
         except Exception as e:
             last_err = e

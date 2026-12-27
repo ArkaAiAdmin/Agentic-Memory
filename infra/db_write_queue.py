@@ -22,6 +22,75 @@ from typing import Any, Callable, Optional, Union, cast
 logger = logging.getLogger(__name__)
 
 _MAX_PATH_CONNS = 32
+_COL_MAP_CACHE_MAX = 256
+_COL_MAP_CACHE: OrderedDict[tuple[str, ...], dict[str, int]] = OrderedDict()
+_COL_MAP_LOCK = threading.Lock()
+
+_RESP_TIMEOUT_SENTINEL = object()
+_resp_timeout_cache: tuple[Any, Optional[float]] = (_RESP_TIMEOUT_SENTINEL, None)
+
+_get_include_global_fn: Optional[Callable[[], bool]] = None
+_set_include_global_fn: Optional[Callable[[bool], None]] = None
+
+
+def _get_include_global_helpers() -> tuple[Callable[[], bool], Callable[[bool], None]]:
+    """Lazily resolve and cache ``infra.db`` include_global accessors once."""
+    global _get_include_global_fn, _set_include_global_fn
+    if _get_include_global_fn is None or _set_include_global_fn is None:
+        from infra.db import get_include_global, set_include_global
+
+        _get_include_global_fn = get_include_global
+        _set_include_global_fn = set_include_global
+    return _get_include_global_fn, _set_include_global_fn
+
+
+def _get_resp_timeout(default: float = 30.0) -> float:
+    """Return parsed ``MEMORY_WRITE_QUEUE_RESP_TIMEOUT_S``, caching float conversion.
+
+    Compares the raw environment variable string on every call so test
+    ``monkeypatch.setenv`` / ``os.environ`` mutations take effect immediately
+    while avoiding repeated ``float()`` parsing on the hot path.
+    """
+    global _resp_timeout_cache
+    raw = os.environ.get("MEMORY_WRITE_QUEUE_RESP_TIMEOUT_S")
+    cached_raw, parsed = _resp_timeout_cache
+    if raw == cached_raw:
+        return default if parsed is None else parsed
+    if raw is None:
+        _resp_timeout_cache = (None, None)
+        return default
+    parsed = float(raw)
+    _resp_timeout_cache = (raw, parsed)
+    return parsed
+
+
+def _get_col_map(cols: tuple[str, ...]) -> dict[str, int]:
+    """Return a cached lowercase column-name -> index mapping (bounded LRU)."""
+    with _COL_MAP_LOCK:
+        cached = _COL_MAP_CACHE.get(cols)
+        if cached is not None:
+            _COL_MAP_CACHE.move_to_end(cols)
+            return cached
+        col_map: dict[str, int] = {}
+        for i, name in enumerate(cols):
+            col_map.setdefault(name.lower(), i)
+        if len(_COL_MAP_CACHE) >= _COL_MAP_CACHE_MAX:
+            _COL_MAP_CACHE.popitem(last=False)
+        _COL_MAP_CACHE[cols] = col_map
+        return col_map
+
+
+def _begin_immediate_with_retry(conn: sqlite3.Connection) -> None:
+    """Execute ``BEGIN IMMEDIATE`` with bounded backoff on transient lock errors."""
+    for _retry in range(5):
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            return
+        except sqlite3.OperationalError as _oe:
+            if "locked" in str(_oe).lower() and _retry < 4:
+                time.sleep(0.05 * (2 ** _retry))
+            else:
+                raise
 
 
 def _leading_sql_keyword(sql: str) -> str:
@@ -231,13 +300,20 @@ class ProxyCursorObject:
 
 
 class ProxyConnection:
-    def __init__(self, cmd_queue: queue.Queue, resp_queue: queue.Queue, session_id: Optional[int] = None) -> None:
+    def __init__(
+        self,
+        cmd_queue: queue.Queue,
+        resp_queue: queue.Queue,
+        session_id: Optional[int] = None,
+        initial_schema_version: Optional[int] = None,
+    ) -> None:
         self._cmd_queue = cmd_queue
         self._resp_queue = resp_queue
         self._session_id = session_id
         self.row_factory: Optional[Any] = None
         self._closed = False
         self._in_txn = False
+        self._initial_schema_version = initial_schema_version
 
     def cursor(self) -> ProxyCursorObject:
         return ProxyCursorObject(self)
@@ -254,9 +330,22 @@ class ProxyConnection:
 
     @staticmethod
     def _caller_include_global() -> bool:
-        from infra.db import get_include_global
+        get_ig, _ = _get_include_global_helpers()
+        return get_ig()
 
-        return get_include_global()
+    def _wrap_rows(
+        self,
+        description: Optional[tuple],
+        fetchall_data: list,
+    ) -> list:
+        if self.row_factory and fetchall_data:
+            if self.row_factory is sqlite3.Row and description:
+                cols = tuple(d[0] for d in description)
+                col_map = _get_col_map(cols)
+                return [_FastRow(cols, col_map, tuple(r)) for r in fetchall_data]
+            dummy = _DummyCursor(description)
+            return [self.row_factory(dummy, r) for r in fetchall_data]
+        return fetchall_data
 
     def _recv_resp(self, timeout: float) -> tuple[str, Any]:
         try:
@@ -272,13 +361,14 @@ class ProxyConnection:
 
     def execute(self, sql: str, params: Any = ()) -> ProxyCursor:
         self._check_dead()
+        self._initial_schema_version = None
         lead_kw = _leading_sql_keyword(sql)
         if lead_kw == "BEGIN":
             self._in_txn = True
             return ProxyCursor(None, [], None, None)
         caller_tid = threading.get_ident()
         self._cmd_queue.put(("execute", (sql, params), self._caller_include_global(), caller_tid))
-        timeout = float(os.environ.get("MEMORY_WRITE_QUEUE_RESP_TIMEOUT_S", "30.0"))
+        timeout = _get_resp_timeout(30.0)
         status, res = self._recv_resp(timeout)
         if status == "error":
             raise res
@@ -286,23 +376,59 @@ class ProxyConnection:
             if res is None:
                 self._in_txn = False
         lastrowid, rowcount, fetchall_data, description = res
-        if self.row_factory and fetchall_data:
-            if self.row_factory is sqlite3.Row and description:
-                cols = tuple(d[0] for d in description)
-                col_map: dict[str, int] = {}
-                for i, name in enumerate(cols):
-                    col_map.setdefault(name.lower(), i)
-                fetchall_data = [_FastRow(cols, col_map, tuple(r)) for r in fetchall_data]
-            else:
-                dummy = _DummyCursor(description)
-                fetchall_data = [self.row_factory(dummy, r) for r in fetchall_data]
+        fetchall_data = self._wrap_rows(description, fetchall_data)
         return ProxyCursor(description, fetchall_data, lastrowid, rowcount)
+
+    def execute_batch(self, statements: Any) -> list[ProxyCursor]:
+        """Execute multiple statements in a single write-queue IPC round-trip.
+
+        Each element may be a SQL string or a ``(sql, params)`` 2-tuple.
+        Returns one ``ProxyCursor`` per statement with ``lastrowid``,
+        ``rowcount``, ``description``, and any fetched rows.
+
+        Transaction & error semantics:
+        - If the session is not in a transaction when the batch starts and a
+          statement fails mid-batch, any transaction auto-started by the batch
+          is rolled back before propagating the error.
+        - If the session is already inside an outer transaction or savepoint,
+          the outer transaction is preserved on error so the caller can issue
+          ``ROLLBACK TO SAVEPOINT`` or ``rollback()``.
+        """
+        self._check_dead()
+        normalized: list[tuple[str, Any]] = []
+        for stmt in statements:
+            if isinstance(stmt, str):
+                normalized.append((stmt, ()))
+            else:
+                sql, params = stmt
+                normalized.append((sql, params))
+        if not normalized:
+            return []
+        self._initial_schema_version = None
+        caller_tid = threading.get_ident()
+        self._cmd_queue.put(("execute_batch", normalized, self._caller_include_global(), caller_tid))
+        timeout = _get_resp_timeout(30.0)
+        status, res = self._recv_resp(timeout)
+        if status == "error":
+            raise res
+        cursors: list[ProxyCursor] = []
+        for lastrowid, rowcount, fetchall_data, description in res:
+            cursors.append(
+                ProxyCursor(
+                    description,
+                    self._wrap_rows(description, fetchall_data),
+                    lastrowid,
+                    rowcount,
+                )
+            )
+        return cursors
 
     def executemany(self, sql: str, params_seq: Any) -> ProxyCursor:
         self._check_dead()
+        self._initial_schema_version = None
         caller_tid = threading.get_ident()
         self._cmd_queue.put(("executemany", (sql, list(params_seq)), self._caller_include_global(), caller_tid))
-        timeout = float(os.environ.get("MEMORY_WRITE_QUEUE_RESP_TIMEOUT_S", "30.0"))
+        timeout = _get_resp_timeout(30.0)
         status, res = self._recv_resp(timeout)
         if status == "error":
             raise res
@@ -316,9 +442,10 @@ class ProxyConnection:
         executing script statements. Take care when calling on an active session.
         """
         self._check_dead()
+        self._initial_schema_version = None
         caller_tid = threading.get_ident()
         self._cmd_queue.put(("executescript", sql_script, self._caller_include_global(), caller_tid))
-        timeout = float(os.environ.get("MEMORY_WRITE_QUEUE_RESP_TIMEOUT_S", "30.0"))
+        timeout = _get_resp_timeout(30.0)
         status, res = self._recv_resp(timeout)
         if status == "error":
             raise res
@@ -335,7 +462,7 @@ class ProxyConnection:
         self._check_dead()
         caller_tid = threading.get_ident()
         self._cmd_queue.put(("create_function", (name, num_params, func, deterministic), False, caller_tid))
-        timeout = float(os.environ.get("MEMORY_WRITE_QUEUE_RESP_TIMEOUT_S", "30.0"))
+        timeout = _get_resp_timeout(30.0)
         status, res = self._recv_resp(timeout)
         if status == "error":
             raise res
@@ -346,7 +473,7 @@ class ProxyConnection:
         self._check_dead()
         caller_tid = threading.get_ident()
         self._cmd_queue.put(("commit", None, False, caller_tid))
-        timeout = float(os.environ.get("MEMORY_WRITE_QUEUE_RESP_TIMEOUT_S", "30.0"))
+        timeout = _get_resp_timeout(30.0)
         status, res = self._recv_resp(timeout)
         if status == "error":
             raise res
@@ -357,7 +484,7 @@ class ProxyConnection:
         self._check_dead()
         caller_tid = threading.get_ident()
         self._cmd_queue.put(("rollback", None, False, caller_tid))
-        timeout = float(os.environ.get("MEMORY_WRITE_QUEUE_RESP_TIMEOUT_S", "30.0"))
+        timeout = _get_resp_timeout(30.0)
         status, res = self._recv_resp(timeout)
         if status == "error":
             raise res
@@ -367,8 +494,9 @@ class ProxyConnection:
             return
         self._closed = True
         self._in_txn = False
+        self._initial_schema_version = None
         self._cmd_queue.put(("close", None))
-        timeout = float(os.environ.get("MEMORY_WRITE_QUEUE_RESP_TIMEOUT_S", "10.0"))
+        timeout = _get_resp_timeout(10.0)
         try:
             self._resp_queue.get(timeout=timeout)
         except Exception:
@@ -578,11 +706,17 @@ class SQLiteWriteQueue:
             else timeout
         )
         try:
-            future.result(timeout=session_timeout)
+            init_res = future.result(timeout=session_timeout)
         finally:
             with self._pending_lock:
                 self._pending_futures.discard(future)
-        return ProxyConnection(cmd_queue, resp_queue, session_id=session_id)
+        init_schema_ver = init_res if type(init_res) is int else None
+        return ProxyConnection(
+            cmd_queue,
+            resp_queue,
+            session_id=session_id,
+            initial_schema_version=init_schema_ver,
+        )
 
     def enqueue_write(
         self,
@@ -667,13 +801,20 @@ class SQLiteWriteQueue:
                     else:
                         cmd_queue, resp_queue = payload
                         session_id = id(cmd_queue)
+                    _sv_val: int | bool = True
                     with delegated_flock_owner(session_caller_tid):
                         with db_path_flock(db_path):
                             conn = self._get_or_create_session_conn(session_id, db_path)
+                            try:
+                                _sv_row = conn.execute("PRAGMA schema_version").fetchone()
+                                if _sv_row is not None:
+                                    _sv_val = int(_sv_row[0])
+                            except Exception:
+                                pass
                     self._session_cmd_queues[session_id] = cmd_queue
                     try:
                         if not future.done():
-                            future.set_result(True)
+                            future.set_result(_sv_val)
                     except Exception as e:
                         if not future.done():
                             future.set_exception(e)
@@ -779,11 +920,11 @@ class SQLiteWriteQueue:
 
                             try:
                                 with delegated_flock_owner(cmd_caller_tid):
-                                    if action in ("execute", "executemany", "executescript"):
-                                        from infra.db import get_include_global, set_include_global
+                                    if action in ("execute", "execute_batch", "executemany", "executescript"):
+                                        get_ig, set_ig = _get_include_global_helpers()
 
-                                        prev_include_global = get_include_global()
-                                        set_include_global(bool(req_include_global))
+                                        prev_include_global = get_ig()
+                                        set_ig(bool(req_include_global))
                                         pending_resp: tuple[str, Any, bool] | None = None
                                         try:
                                             if action == "execute":
@@ -805,15 +946,7 @@ class SQLiteWriteQueue:
                                                     if not conn.in_transaction and lead_kw not in _NON_TXN_START_KEYWORDS:
                                                         _acquire_txn_flock(cmd_caller_tid)
                                                         if lead_kw != "BEGIN":
-                                                            for _retry in range(5):
-                                                                try:
-                                                                    conn.execute("BEGIN IMMEDIATE")
-                                                                    break
-                                                                except sqlite3.OperationalError as _oe:
-                                                                    if "locked" in str(_oe).lower() and _retry < 4:
-                                                                        time.sleep(0.05 * (2 ** _retry))
-                                                                    else:
-                                                                        raise
+                                                            _begin_immediate_with_retry(conn)
                                                     cursor = conn.execute(sql, params)
                                                     res_rows = cursor.fetchall()
                                                 pending_resp = (
@@ -826,20 +959,74 @@ class SQLiteWriteQueue:
                                                     ),
                                                     bool(conn.in_transaction),
                                                 )
+                                            elif action == "execute_batch":
+                                                started_in_txn = bool(conn.in_transaction)
+                                                batch_results: list[tuple[Any, Any, list, Any]] = []
+                                                try:
+                                                    for sql, params in act_payload:
+                                                        lead_kw = _leading_sql_keyword(sql)
+                                                        if lead_kw == "PRAGMA":
+                                                            if txn_flock_held:
+                                                                cursor = conn.execute(sql, params)
+                                                                res_rows = cursor.fetchall() if cursor.description else []
+                                                            else:
+                                                                with db_path_flock(db_path):
+                                                                    cursor = conn.execute(sql, params)
+                                                                    res_rows = cursor.fetchall() if cursor.description else []
+                                                        elif lead_kw == "BEGIN":
+                                                            if not conn.in_transaction:
+                                                                _acquire_txn_flock(cmd_caller_tid)
+                                                                for _retry in range(5):
+                                                                    try:
+                                                                        cursor = conn.execute(sql, params)
+                                                                        break
+                                                                    except sqlite3.OperationalError as _oe:
+                                                                        if "locked" in str(_oe).lower() and _retry < 4:
+                                                                            time.sleep(0.05 * (2 ** _retry))
+                                                                        else:
+                                                                            raise
+                                                            else:
+                                                                cursor = conn.execute(sql, params)
+                                                            res_rows = []
+                                                        else:
+                                                            if not conn.in_transaction and lead_kw not in _NON_TXN_START_KEYWORDS:
+                                                                _acquire_txn_flock(cmd_caller_tid)
+                                                                _begin_immediate_with_retry(conn)
+                                                            cursor = conn.execute(sql, params)
+                                                            res_rows = cursor.fetchall() if cursor.description else []
+                                                        if (
+                                                            lead_kw in _TXN_END_KEYWORDS
+                                                            and not _is_rollback_to_savepoint(sql)
+                                                            and not conn.in_transaction
+                                                        ):
+                                                            _release_txn_flock()
+                                                            started_in_txn = False
+                                                        batch_results.append(
+                                                            (
+                                                                cursor.lastrowid,
+                                                                cursor.rowcount,
+                                                                res_rows,
+                                                                cursor.description,
+                                                            )
+                                                        )
+                                                except Exception:
+                                                    if not started_in_txn and conn.in_transaction:
+                                                        try:
+                                                            conn.rollback()
+                                                        except Exception:
+                                                            pass
+                                                    raise
+                                                pending_resp = (
+                                                    "success",
+                                                    batch_results,
+                                                    bool(conn.in_transaction),
+                                                )
                                             elif action == "executemany":
                                                 sql, params_seq = act_payload
                                                 lead_kw = _leading_sql_keyword(sql)
                                                 if not conn.in_transaction and lead_kw != "BEGIN":
                                                     _acquire_txn_flock(cmd_caller_tid)
-                                                    for _retry in range(5):
-                                                        try:
-                                                            conn.execute("BEGIN IMMEDIATE")
-                                                            break
-                                                        except sqlite3.OperationalError as _oe:
-                                                            if "locked" in str(_oe).lower() and _retry < 4:
-                                                                time.sleep(0.05 * (2 ** _retry))
-                                                            else:
-                                                                raise
+                                                    _begin_immediate_with_retry(conn)
                                                 cursor = conn.executemany(sql, params_seq)
                                                 pending_resp = (
                                                     "success",
@@ -861,7 +1048,7 @@ class SQLiteWriteQueue:
                                                     bool(conn.in_transaction),
                                                 )
                                         finally:
-                                            set_include_global(prev_include_global)
+                                            set_ig(prev_include_global)
                                             if not conn.in_transaction:
                                                 _release_txn_flock()
                                         if pending_resp is not None:

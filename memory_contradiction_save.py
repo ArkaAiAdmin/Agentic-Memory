@@ -481,17 +481,36 @@ def check_contradictions_on_save(
                     )
                     if isinstance(sim_results, list):
                         seen_ids = {r[0] for r in rows}
+                        candidate_ids: list[str] = []
+                        candidate_set: set[str] = set()
                         for sr in sim_results:
                             mid = sr.get("id", "")
-                            if mid and mid != new_id and mid not in seen_ids:
-                                mem_row = conn.execute(
-                                    "SELECT content, created_at FROM memories "
-                                    "WHERE id = ? AND deleted_at IS NULL",
-                                    (mid,),
-                                ).fetchone()
-                                if mem_row:
+                            if (
+                                mid
+                                and mid != new_id
+                                and mid not in seen_ids
+                                and mid not in candidate_set
+                            ):
+                                candidate_ids.append(mid)
+                                candidate_set.add(mid)
+                        if candidate_ids:
+                            fetched: dict[str, tuple[object, object]] = {}
+                            _chunk_size = 500
+                            for i in range(0, len(candidate_ids), _chunk_size):
+                                chunk = candidate_ids[i : i + _chunk_size]
+                                ph = ",".join("?" for _ in chunk)
+                                mem_rows = conn.execute(
+                                    f"SELECT id, content, created_at FROM memories "
+                                    f"WHERE id IN ({ph}) AND deleted_at IS NULL",
+                                    tuple(chunk),
+                                ).fetchall()
+                                for mrow in mem_rows:
+                                    fetched[mrow[0]] = (mrow[1], mrow[2])
+                            for mid in candidate_ids:
+                                mem_val = fetched.get(mid)
+                                if mem_val is not None:
                                     seen_ids.add(mid)
-                                    rows.append((mid, mem_row[0], mem_row[1]))
+                                    rows.append((mid, mem_val[0], mem_val[1]))
             except Exception:
                 logger.debug("embedding augmentation skipped (not available)")
     except Exception as e:
