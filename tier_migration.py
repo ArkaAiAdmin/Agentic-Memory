@@ -552,7 +552,11 @@ def archive_cold_files(memory_dir: Path, dry_run: bool = False):
                 logger.debug("tier_migration: cannot read %s: %s", md_file, exc)
                 stats["skipped"] += 1
                 continue
-            content = raw.decode("utf-8", errors="ignore")
+            content = (
+                raw.decode("utf-8", errors="ignore")
+                .replace("\r\n", "\n")
+                .replace("\r", "\n")
+            )
             metadata, body = parse_frontmatter(content)
             if is_pinned(metadata):
                 stats["pinned_protected"] += 1

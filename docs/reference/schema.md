@@ -4475,9 +4475,6 @@ Add Wave-4 covering/partial indexes for tenant-scoped sorts
 Add Wave-5 covering/partial/expression indexes (10WH AM W5-E)
 
 
-**Index:** `idx_kg_entities_lower_type`
-
-
 **Index:** `idx_kg_entities_mentions_pos`
 
 

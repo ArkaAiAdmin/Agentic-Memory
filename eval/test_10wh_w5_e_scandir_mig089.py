@@ -167,8 +167,8 @@ class TestMigration089:
         assert Path(migration_runner.__file__).resolve().parent.parent == PROJ
         assert Path(tier_migration.__file__).resolve().parent == PROJ
 
-    def test_schema_version_is_89(self) -> None:
-        assert SCHEMA_VERSION == 89
+    def test_schema_version_at_least_89(self) -> None:
+        assert SCHEMA_VERSION >= 89
 
     def test_sql_files_rule_19_safety(self) -> None:
         up_sql = (PROJ / "migrations" / "089_w5_covering_indexes.sql").read_text(
@@ -189,7 +189,7 @@ class TestMigration089:
         conn = sqlite3.connect(":memory:")
         try:
             run_migrations(conn)
-            assert _get_schema_version(conn) == 89
+            assert _get_schema_version(conn) == SCHEMA_VERSION
             indexes = _get_indexes(conn)
             for idx in EXPECTED_INDEXES:
                 assert idx in indexes, f"missing index {idx}"
@@ -208,23 +208,35 @@ class TestMigration089:
                 )
             }
 
-            # Roll back 89 -> 88
+            # Roll back 89 -> 88 and re-apply 88 -> SCHEMA_VERSION
             migrate_down(conn, 88)
             assert _get_schema_version(conn) == 88
             after_down = _get_indexes(conn)
             for idx in EXPECTED_INDEXES:
                 assert idx not in after_down, f"index {idx} survived rollback"
 
-            # Re-apply 88 -> 89
             run_migrations(conn)
-            assert _get_schema_version(conn) == 89
+            assert _get_schema_version(conn) == SCHEMA_VERSION
             after_reapply = _get_indexes(conn)
             for idx in EXPECTED_INDEXES:
                 assert idx in after_reapply, f"index {idx} missing after reapply"
 
             # Second run is a clean idempotent no-op
             run_migrations(conn)
-            assert _get_schema_version(conn) == 89
+            assert _get_schema_version(conn) == SCHEMA_VERSION
+
+            # Direct raw SQL idempotency checks (IF NOT EXISTS / IF EXISTS)
+            up_path = PROJ / "migrations" / "089_w5_covering_indexes.sql"
+            down_path = PROJ / "migrations" / "089_w5_covering_indexes.down.sql"
+            for stmt in migration_runner._parse_sql_file(down_path):
+                conn.execute(stmt)
+            assert not (set(EXPECTED_INDEXES) & _get_indexes(conn))
+            for stmt in migration_runner._parse_sql_file(up_path):
+                conn.execute(stmt)
+            for stmt in migration_runner._parse_sql_file(up_path):
+                conn.execute(stmt)
+            for idx in EXPECTED_INDEXES:
+                assert idx in _get_indexes(conn)
 
             counts_after = {
                 tbl: conn.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0]
@@ -250,13 +262,15 @@ class TestMigration089:
                     "WHERE LOWER(entity_type) = ? AND tenant_id = ? "
                     "ORDER BY mentions DESC LIMIT 500",
                     ("person", "default"),
-                    "USING INDEX idx_kg_entities_lower_type",
+                    "USING COVERING INDEX idx_kg_entities_lower_type",
+                    True,
                 ),
                 (
                     "idx_kg_entities_mentions_pos",
                     "SELECT id, name, entity_type FROM kg_entities WHERE mentions > 0",
                     (),
                     "USING COVERING INDEX idx_kg_entities_mentions_pos",
+                    False,
                 ),
                 (
                     "idx_file_locks_expires",
@@ -264,18 +278,21 @@ class TestMigration089:
                     "WHERE locked_by != ? AND expires_at > ?",
                     ("agent_0", now),
                     "USING COVERING INDEX idx_file_locks_expires",
+                    False,
                 ),
                 (
                     "idx_memory_skills_content_hash",
                     "SELECT id, content_hash FROM memory_skills WHERE content_hash = ?",
                     ("hash_200",),
                     "USING COVERING INDEX idx_memory_skills_content_hash",
+                    False,
                 ),
                 (
                     "idx_review_schedule_next_review (count)",
                     "SELECT COUNT(*) FROM review_schedule WHERE next_review <= ?",
                     ("2026-12-27",),
                     "USING COVERING INDEX idx_review_schedule_next_review",
+                    False,
                 ),
                 (
                     "idx_review_schedule_next_review (list)",
@@ -284,21 +301,35 @@ class TestMigration089:
                     "ORDER BY next_review LIMIT ?",
                     ("2026-12-27", 10),
                     "USING INDEX idx_review_schedule_next_review",
+                    True,
                 ),
                 (
-                    "idx_sessions_active",
+                    "idx_sessions_active (agent set)",
                     "SELECT id FROM sessions WHERE status='active' "
                     "AND (?='' OR agent_id=?) ORDER BY started_at DESC LIMIT 1",
                     ("agent_0", "agent_0"),
-                    "USING INDEX idx_sessions_active",
+                    "USING COVERING INDEX idx_sessions_active",
+                    True,
+                ),
+                (
+                    "idx_sessions_active (agent empty)",
+                    "SELECT id FROM sessions WHERE status='active' "
+                    "AND (?='' OR agent_id=?) ORDER BY started_at DESC LIMIT 1",
+                    ("", ""),
+                    "USING COVERING INDEX idx_sessions_active",
+                    True,
                 ),
             ]
-            for label, sql, params, expected_frag in cases:
+            for label, sql, params, expected_frag, forbid_temp_btree in cases:
                 eqp_rows = conn.execute(f"EXPLAIN QUERY PLAN {sql}", params).fetchall()
                 plan = " | ".join(str(r[3]) for r in eqp_rows)
                 assert expected_frag in plan, (
                     f"{label} (analyze={run_analyze}): expected {expected_frag!r} in {plan!r}"
                 )
+                if forbid_temp_btree:
+                    assert "TEMP B-TREE" not in plan, (
+                        f"{label} (analyze={run_analyze}): unexpected TEMP B-TREE in {plan!r}"
+                    )
         finally:
             conn.close()
 
@@ -444,6 +475,37 @@ class TestTierMigrationScandirAndSingleRead:
         assert bin_reads == [1024], f"expected single 1024B header read, got {bin_reads}"
         assert "External secret." in ext_md.read_text(encoding="utf-8")
         assert "archived: true" in bad_utf8.read_text(encoding="utf-8")
+
+    def test_archive_cold_files_normalizes_crlf_and_cr_newlines(
+        self, tmp_path: Path
+    ) -> None:
+        memdir = tmp_path / "memory"
+        created = (datetime.date.today() - datetime.timedelta(days=150)).isoformat()
+        crlf_note = memdir / "lessons" / "crlf.md"
+        cr_note = memdir / "lessons" / "cr_only.md"
+        crlf_note.parent.mkdir(parents=True, exist_ok=True)
+        crlf_note.write_bytes(
+            (
+                f"---\r\ncreated: {created}\r\ntags: [nl]\r\n---\r\n\r\n"
+                "# CRLF\r\n\r\nLine one.\r\nLine two.\r\n"
+            ).encode("utf-8")
+        )
+        cr_note.write_bytes(
+            (
+                f"---\rcreated: {created}\rtags: [nl]\r---\r\r"
+                "# CR\r\rLine alpha.\rLine beta.\r"
+            ).encode("utf-8")
+        )
+
+        stats = tier_migration.archive_cold_files(memdir, dry_run=False)
+        assert stats["archived"] == 2
+        bundles = list((memdir / "archive").glob("lessons_*.md.gz"))
+        assert len(bundles) == 1
+        raw_bundle = gzip.decompress(bundles[0].read_bytes())
+        assert b"\r" not in raw_bundle, f"raw CR survived in gzip bundle: {raw_bundle!r}"
+        text = raw_bundle.decode("utf-8")
+        assert "Line one.\nLine two." in text
+        assert "Line alpha.\nLine beta." in text
 
     def test_prune_superseded_parity_and_symlinks(self, tmp_path: Path) -> None:
         memdir = tmp_path / "memory"
