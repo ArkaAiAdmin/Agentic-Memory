@@ -166,6 +166,7 @@ def _invalidate_pragma_cache_if_replaced(db_path: Path | str, conn: Any = None) 
         init_sv = getattr(conn, "_initial_schema_version", None)
         if type(init_sv) is int:
             schema_ver = init_sv
+            conn._initial_schema_version = None
         else:
             try:
                 row = conn.execute("PRAGMA schema_version").fetchone()
@@ -618,8 +619,45 @@ def _upsert_memory_row(
             f"VALUES (?, strftime('%s', 'now'), '') "
             f"ON CONFLICT({fm_path_col}) DO UPDATE SET mtime = excluded.mtime"
         )
-        execute_batch_fn(db, [(sql, vals), (fm_sql, (source_file,))])
-        return
+        # Note: saga-wrapped save_memory() calls _upsert_memory_row() with
+        # db.in_transaction already True. Wrap the batch in a SAVEPOINT when
+        # inside an outer txn so a best-effort file_mtimes failure rolls back
+        # cleanly without double-applying sql or aborting the caller's txn.
+        in_outer_txn = bool(getattr(db, "in_transaction", False))
+        batch_stmts: list[tuple[str, tuple[Any, ...]]]
+        if in_outer_txn:
+            batch_stmts = [
+                ("SAVEPOINT _am_upsert_fm", ()),
+                (sql, vals),
+                (fm_sql, (source_file,)),
+                ("RELEASE SAVEPOINT _am_upsert_fm", ()),
+            ]
+        else:
+            batch_stmts = [(sql, vals), (fm_sql, (source_file,))]
+        try:
+            execute_batch_fn(db, batch_stmts)
+            return
+        except sqlite3.Error as e:
+            if in_outer_txn:
+                try:
+                    execute_batch_fn(
+                        db,
+                        [
+                            ("ROLLBACK TO SAVEPOINT _am_upsert_fm", ()),
+                            ("RELEASE SAVEPOINT _am_upsert_fm", ()),
+                        ],
+                    )
+                except sqlite3.Error:
+                    pass
+            logger.debug(
+                "file_mtimes batched update failed for %s, falling back: %s",
+                source_file,
+                e,
+            )
+            with _pragma_cache_lock:
+                _fm_path_col_cache.pop(fm_cache_key, None)
+            fm_cached = False
+            fm_path_col = None
     db.execute(sql, vals)
     try:
         if not fm_cached:
@@ -633,14 +671,17 @@ def _upsert_memory_row(
                 if "file_path" in fm_cols
                 else None
             )
-            with _pragma_cache_lock:
-                _fm_path_col_cache[fm_cache_key] = fm_path_col
         if fm_path_col:
             db.execute(
                 f"INSERT INTO file_mtimes ({fm_path_col}, mtime, content_hash) VALUES (?, strftime('%s', 'now'), '') ON CONFLICT({fm_path_col}) DO UPDATE SET mtime = excluded.mtime",
                 (source_file,),
             )
+        if not fm_cached:
+            with _pragma_cache_lock:
+                _fm_path_col_cache[fm_cache_key] = fm_path_col
     except sqlite3.Error as e:
+        with _pragma_cache_lock:
+            _fm_path_col_cache[fm_cache_key] = None
         logger.debug("file_mtimes update skipped for %s: %s", source_file, e)
 
 

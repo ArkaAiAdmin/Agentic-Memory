@@ -27,7 +27,7 @@ _COL_MAP_CACHE: OrderedDict[tuple[str, ...], dict[str, int]] = OrderedDict()
 _COL_MAP_LOCK = threading.Lock()
 
 _RESP_TIMEOUT_SENTINEL = object()
-_resp_timeout_cache: tuple[Any, float, float] = (_RESP_TIMEOUT_SENTINEL, 30.0, 10.0)
+_resp_timeout_cache: tuple[Any, Optional[float]] = (_RESP_TIMEOUT_SENTINEL, None)
 
 _get_include_global_fn: Optional[Callable[[], bool]] = None
 _set_include_global_fn: Optional[Callable[[bool], None]] = None
@@ -53,18 +53,14 @@ def _get_resp_timeout(default: float = 30.0) -> float:
     """
     global _resp_timeout_cache
     raw = os.environ.get("MEMORY_WRITE_QUEUE_RESP_TIMEOUT_S")
-    cached_raw, val_30, val_10 = _resp_timeout_cache
+    cached_raw, parsed = _resp_timeout_cache
     if raw == cached_raw:
-        if default == 30.0:
-            return val_30
-        if default == 10.0:
-            return val_10
-        return float(raw) if raw is not None else default
+        return default if parsed is None else parsed
     if raw is None:
-        _resp_timeout_cache = (None, 30.0, 10.0)
+        _resp_timeout_cache = (None, None)
         return default
     parsed = float(raw)
-    _resp_timeout_cache = (raw, parsed, parsed)
+    _resp_timeout_cache = (raw, parsed)
     return parsed
 
 
@@ -805,19 +801,19 @@ class SQLiteWriteQueue:
                     else:
                         cmd_queue, resp_queue = payload
                         session_id = id(cmd_queue)
+                    _sv_val: int | bool = True
                     with delegated_flock_owner(session_caller_tid):
                         with db_path_flock(db_path):
                             conn = self._get_or_create_session_conn(session_id, db_path)
-                    self._session_cmd_queues[session_id] = cmd_queue
-                    try:
-                        if not future.done():
-                            _sv_val: int | bool = True
                             try:
                                 _sv_row = conn.execute("PRAGMA schema_version").fetchone()
                                 if _sv_row is not None:
                                     _sv_val = int(_sv_row[0])
                             except Exception:
                                 pass
+                    self._session_cmd_queues[session_id] = cmd_queue
+                    try:
+                        if not future.done():
                             future.set_result(_sv_val)
                     except Exception as e:
                         if not future.done():
@@ -1004,6 +1000,7 @@ class SQLiteWriteQueue:
                                                             and not conn.in_transaction
                                                         ):
                                                             _release_txn_flock()
+                                                            started_in_txn = False
                                                         batch_results.append(
                                                             (
                                                                 cursor.lastrowid,

@@ -424,3 +424,133 @@ def test_save_memory_burst_skips_redundant_setup_and_batches_upsert(tmp_path: Pa
     assert not any(s == "PRAGMA schema_version" for s in exec_sqls)
     assert not any(s.startswith("SELECT version, checksums FROM schema_version") for s in exec_sqls)
     assert not any(s == "PRAGMA foreign_keys = ON" for s in exec_sqls)
+
+
+def test_save_memory_survives_broken_file_mtimes_cold_and_warm(tmp_path: Path, monkeypatch):
+    """Incompatible or dropped file_mtimes never poisons _fm_path_col_cache or rolls back saves."""
+    monkeypatch.setenv("AGENTIC_MEMORY_DISABLE_EMBED_DAEMON", "1")
+    monkeypatch.setenv("AGENTIC_MEMORY_EMBEDDING_ENABLED", "0")
+    monkeypatch.setenv("MEMORY_AUTH_FAIL_OPEN", "1")
+    monkeypatch.delenv("MEMORY_LLM_EXTRACTION", raising=False)
+
+    # Case 1: cold path with incompatible file_mtimes (missing content_hash & UNIQUE index)
+    mem_dir_cold = tmp_path / "cold"
+    mem_dir_cold.mkdir()
+    db_cold = mem_dir_cold / "memory.db"
+    with open_db(db_cold, write=True) as conn:
+        conn.execute("DROP TABLE IF EXISTS file_mtimes")
+        conn.execute("CREATE TABLE file_mtimes (path TEXT, mtime REAL)")
+        conn.commit()
+
+    for idx in range(3):
+        out = sp.save_memory(
+            f"Cold incompatible file_mtimes note {idx}.",
+            "lessons",
+            f"cold-{idx}",
+            tags=["w5b"],
+            db_path=str(db_cold),
+            tenant_id="default",
+        )
+        assert out == f"lessons/cold-{idx}"
+
+    with sp._pragma_cache_lock:
+        assert sp._fm_path_col_cache.get(str(db_cold)) is None
+    with open_db(db_cold, write=False) as conn:
+        ids = {r[0] for r in conn.execute("SELECT id FROM memories").fetchall()}
+    assert {"lessons/cold-0", "lessons/cold-1", "lessons/cold-2"}.issubset(ids)
+
+    # Case 2: warm path cached "path", then file_mtimes dropped in-place; consecutive saves succeed
+    mem_dir_warm = tmp_path / "warm"
+    mem_dir_warm.mkdir()
+    db_warm = mem_dir_warm / "memory.db"
+    with open_db(db_warm, write=True) as conn:
+        conn.commit()
+
+    assert sp.save_memory("Warm seed note.", "lessons", "warm-seed", tags=["w5b"], db_path=str(db_warm), tenant_id="default") == "lessons/warm-seed"
+    with sp._pragma_cache_lock:
+        assert sp._fm_path_col_cache.get(str(db_warm)) in ("path", "file_path")
+
+    # Drop file_mtimes directly while bypassing _invalidate_pragma_cache_if_replaced on upsert_row
+    with open_db(db_warm, write=True) as conn:
+        conn.execute("DROP TABLE file_mtimes")
+        conn.commit()
+
+    sess = sqlite_write_queue.start_session(db_warm)
+    try:
+        # Force stale cache entry with in_transaction=False to exercise batch fallback & eviction
+        with sp._pragma_cache_lock:
+            sp._fm_path_col_cache[str(db_warm)] = "path"
+        sp.upsert_row(sess, "warm-after-drop-1", "After drop 1", "lessons/warm-after-drop-1.md", ["w5b"], "lessons", db_path=db_warm)
+        sess.commit()
+        with sp._pragma_cache_lock:
+            assert sp._fm_path_col_cache.get(str(db_warm)) is None
+
+        # Outer-txn path with stale cache entry rolls back SAVEPOINT, evicts cache, keeps outer row
+        with sp._pragma_cache_lock:
+            sp._fm_path_col_cache[str(db_warm)] = "path"
+        sess.execute("INSERT INTO memories (id, content, category, tenant_id, tags, metadata, created_at, updated_at) VALUES ('outer-seed', 'seed', 'lessons', 'default', '[]', '{}', datetime('now'), datetime('now'))")
+        assert sess.in_transaction is True
+        sp.upsert_row(sess, "warm-after-drop-2", "After drop 2", "lessons/warm-after-drop-2.md", ["w5b"], "lessons", db_path=db_warm)
+        sess.commit()
+        with sp._pragma_cache_lock:
+            assert sp._fm_path_col_cache.get(str(db_warm)) is None
+    finally:
+        sess.close()
+
+    # Consecutive save_memory() calls after drop also succeed without rolling back
+    assert sp.save_memory("Warm after drop save 1.", "lessons", "warm-sm-1", tags=["w5b"], db_path=str(db_warm), tenant_id="default") == "lessons/warm-sm-1"
+    assert sp.save_memory("Warm after drop save 2.", "lessons", "warm-sm-2", tags=["w5b"], db_path=str(db_warm), tenant_id="default") == "lessons/warm-sm-2"
+
+    with open_db(db_warm, write=False) as conn:
+        ids = {r[0] for r in conn.execute("SELECT id FROM memories").fetchall()}
+    assert {
+        "lessons/warm-seed",
+        "warm-after-drop-1",
+        "outer-seed",
+        "warm-after-drop-2",
+        "lessons/warm-sm-1",
+        "lessons/warm-sm-2",
+    }.issubset(ids)
+
+
+def test_r1_nit_regressions(tmp_path: Path, monkeypatch):
+    """Verify one-shot _initial_schema_version, mid-batch COMMIT rollback, and generic timeout cache."""
+    # Nit #1: _initial_schema_version is cleared on consume
+    db_path = tmp_path / "nits.db"
+    _init_items_db(db_path)
+    sess = sqlite_write_queue.start_session(db_path)
+    try:
+        sess._initial_schema_version = 123
+        sp._invalidate_pragma_cache_if_replaced(db_path, conn=sess)
+        assert sess._initial_schema_version is None
+    finally:
+        sess.close()
+
+    # Nit #2: mid-batch COMMIT ending outer txn resets started_in_txn so later failure rolls back new txn
+    sess = sqlite_write_queue.start_session(db_path)
+    try:
+        sess.execute("INSERT INTO items (name) VALUES (?)", ("committed-outer",))
+        assert sess.in_transaction is True
+        with pytest.raises(sqlite3.IntegrityError):
+            sess.execute_batch(
+                [
+                    "COMMIT",
+                    ("INSERT INTO items (name) VALUES (?)", ("new-txn-row",)),
+                    ("INSERT INTO items (name) VALUES (?)", ("committed-outer",)),  # UNIQUE violation
+                ]
+            )
+        assert sess.in_transaction is False
+    finally:
+        sess.close()
+
+    with open_db(db_path, write=False) as conn:
+        got = [r[0] for r in conn.execute("SELECT name FROM items ORDER BY id").fetchall()]
+    assert got == ["committed-outer"]
+
+    # Nit #3: _get_resp_timeout caches (raw, parsed) for arbitrary defaults
+    monkeypatch.setenv("MEMORY_WRITE_QUEUE_RESP_TIMEOUT_S", "7.5")
+    assert dwq._get_resp_timeout(42.0) == 7.5
+    assert dwq._resp_timeout_cache == ("7.5", 7.5)
+    monkeypatch.delenv("MEMORY_WRITE_QUEUE_RESP_TIMEOUT_S", raising=False)
+    assert dwq._get_resp_timeout(42.0) == 42.0
+    assert dwq._resp_timeout_cache == (None, None)
