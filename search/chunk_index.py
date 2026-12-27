@@ -181,7 +181,7 @@ _CHUNK_TABLES_PROBED: tuple[str, ...] = (
     "memory_chunk_embeddings",
 )
 _CHUNK_SCHEMA_CACHE_MAX = 256
-_ChunkCacheKey = tuple[str, int, int]  # (resolved_path, st_ino, main_schema_version)
+_ChunkCacheKey = tuple[str, int, int, int]  # (resolved_path, st_dev, st_ino, main_schema_version)
 
 
 class _UnsetType:
@@ -189,6 +189,7 @@ class _UnsetType:
 
 
 _UNSET = _UnsetType()
+_LOCKED = object()
 
 
 class _ChunkSchemaMeta:
@@ -221,8 +222,19 @@ def clear_chunk_schema_cache() -> None:
         _chunk_schema_pending.clear()
 
 
+def _read_schema_version(db: Any) -> int | None:
+    """Return ``PRAGMA main.schema_version`` as an ``int``, or ``None`` on error."""
+    try:
+        sv_row = db.execute("PRAGMA main.schema_version").fetchone()
+        if sv_row is None or sv_row[0] is None:
+            return None
+        return int(sv_row[0])
+    except Exception:
+        return None
+
+
 def _resolve_chunk_cache_key(db: Any) -> _ChunkCacheKey | None:
-    """Return ``(resolved_path, st_ino, main_schema_version)`` or ``None`` (fail-closed)."""
+    """Return ``(resolved_path, st_dev, st_ino, main_schema_version)`` or ``None`` (fail-closed)."""
     try:
         raw_path = getattr(db, "db_path", None) or getattr(db, "_db_path", None)
         if not raw_path:
@@ -230,22 +242,25 @@ def _resolve_chunk_cache_key(db: Any) -> _ChunkCacheKey | None:
             db_file = ""
             for row in rows:
                 if len(row) >= 3 and row[1] == "main":
-                    db_file = str(row[2] or "")
+                    db_file = str(row[2] or "").strip()
                     break
+            if not db_file:
+                return None
             raw_path = db_file
         raw_str = str(raw_path).strip() if raw_path else ""
+        raw_low = raw_str.lower()
         if (
             not raw_str
-            or raw_str == ":memory:"
-            or raw_str.startswith("file:")
+            or raw_low == ":memory:"
+            or raw_low.startswith("file:")
         ):
             return None
         resolved = os.path.realpath(raw_str)
-        st_ino = int(os.stat(resolved).st_ino)
-        sv_row = db.execute("PRAGMA main.schema_version").fetchone()
-        if sv_row is None or sv_row[0] is None:
+        st = os.stat(resolved)
+        sv = _read_schema_version(db)
+        if sv is None:
             return None
-        return (resolved, st_ino, int(sv_row[0]))
+        return (resolved, int(st.st_dev), int(st.st_ino), sv)
     except Exception:
         return None
 
@@ -261,50 +276,79 @@ def _get_or_create_meta_unlocked(key: _ChunkCacheKey) -> _ChunkSchemaMeta:
     return meta
 
 
-def _read_committed_chunk_meta(key: _ChunkCacheKey) -> _ChunkSchemaMeta | None:
+def _inspect_committed_meta_on_conn(
+    conn: Any,
+    expected_sv: int,
+    *,
+    require_not_in_txn: bool = False,
+) -> _ChunkSchemaMeta | None:
+    """Inspect chunk schema metadata on *conn*, verifying ``schema_version`` stability."""
+    if require_not_in_txn and bool(getattr(conn, "in_transaction", False)):
+        return None
+    sv_row = conn.execute("PRAGMA main.schema_version").fetchone()
+    if sv_row is None or sv_row[0] is None or int(sv_row[0]) != expected_sv:
+        return None
+    placeholders = ",".join("?" for _ in _CHUNK_TABLES_PROBED)
+    present = {
+        str(r[0])
+        for r in conn.execute(
+            "SELECT name FROM sqlite_master "
+            f"WHERE type='table' AND name IN ({placeholders})",
+            _CHUNK_TABLES_PROBED,
+        ).fetchall()
+    }
+    meta = _ChunkSchemaMeta()
+    meta.ensured = "memory_chunks" in present
+    for tbl in _CHUNK_TABLES_PROBED:
+        exists = tbl in present
+        meta.tables[tbl] = exists
+        if exists:
+            cols = frozenset(
+                str(r[1])
+                for r in conn.execute(f"PRAGMA table_info({tbl})").fetchall()
+            )
+            meta.columns[tbl] = cols
+    # Verify schema_version (and txn state) did not change mid-inspection.
+    sv_after = conn.execute("PRAGMA main.schema_version").fetchone()
+    if sv_after is None or sv_after[0] is None or int(sv_after[0]) != expected_sv:
+        return None
+    if require_not_in_txn and bool(getattr(conn, "in_transaction", False)):
+        return None
+    return meta
+
+
+def _read_committed_chunk_meta(key: _ChunkCacheKey) -> _ChunkSchemaMeta | object | None:
     """Read committed chunk table metadata via a short-lived read-only connection.
 
     Never reads uncommitted transaction state, avoiding ABA schema_version reuse.
+    Uses ``timeout=0.0`` to avoid stalling on exclusive write locks in DELETE mode;
+    returns ``_LOCKED`` on lock contention so callers can leave the key pending.
     """
-    resolved_path, expected_ino, expected_sv = key
+    resolved_path, expected_dev, expected_ino, expected_sv = key
     try:
-        if int(os.stat(resolved_path).st_ino) != expected_ino:
+        st = os.stat(resolved_path)
+        if int(st.st_dev) != expected_dev or int(st.st_ino) != expected_ino:
             return None
     except OSError:
         return None
     uri = f"{Path(resolved_path).as_uri()}?mode=ro"
-    placeholders = ",".join("?" for _ in _CHUNK_TABLES_PROBED)
     try:
         with contextlib.closing(
-            sqlite3.connect(uri, uri=True, timeout=0.1)
+            sqlite3.connect(uri, uri=True, timeout=0.0)
         ) as ro_conn:
-            sv_row = ro_conn.execute("PRAGMA main.schema_version").fetchone()
-            if sv_row is None or sv_row[0] is None or int(sv_row[0]) != expected_sv:
+            meta = _inspect_committed_meta_on_conn(ro_conn, expected_sv)
+            if meta is None:
                 return None
-            present = {
-                str(r[0])
-                for r in ro_conn.execute(
-                    "SELECT name FROM sqlite_master "
-                    f"WHERE type='table' AND name IN ({placeholders})",
-                    _CHUNK_TABLES_PROBED,
-                ).fetchall()
-            }
-            meta = _ChunkSchemaMeta()
-            meta.ensured = "memory_chunks" in present
-            for tbl in _CHUNK_TABLES_PROBED:
-                exists = tbl in present
-                meta.tables[tbl] = exists
-                if exists:
-                    cols = frozenset(
-                        str(r[1])
-                        for r in ro_conn.execute(f"PRAGMA table_info({tbl})").fetchall()
-                    )
-                    meta.columns[tbl] = cols
-            # Verify schema_version did not change mid-inspection.
-            sv_after = ro_conn.execute("PRAGMA main.schema_version").fetchone()
-            if sv_after is None or sv_after[0] is None or int(sv_after[0]) != expected_sv:
+            # Re-verify file identity post-inspection against replacement races.
+            st_after = os.stat(resolved_path)
+            if int(st_after.st_dev) != expected_dev or int(st_after.st_ino) != expected_ino:
                 return None
             return meta
+    except sqlite3.OperationalError as exc:
+        msg = str(exc).lower()
+        if "locked" in msg or "busy" in msg:
+            return _LOCKED
+        return None
     except Exception:
         return None
 
@@ -319,13 +363,42 @@ def _get_or_promote_meta(
     with _chunk_schema_lock:
         gen = _chunk_schema_gen
         meta = _chunk_schema_cache.get(key)
-        if meta is not None:
+        is_pending = key in _chunk_schema_pending
+        if meta is not None and not is_pending:
             _chunk_schema_cache.move_to_end(key)
             return meta
-        is_pending = key in _chunk_schema_pending
     if is_pending:
-        ro_meta = _read_committed_chunk_meta(key)
-        if ro_meta is not None:
+        in_txn = bool(getattr(db, "in_transaction", False))
+        ro_meta: _ChunkSchemaMeta | object | None
+        if not in_txn:
+            # Outside a transaction, inspect directly on the primary connection
+            # to avoid URI lock contention while still seeing only committed state.
+            try:
+                resolved_path, expected_dev, expected_ino, expected_sv = key
+                st = os.stat(resolved_path)
+                if int(st.st_dev) != expected_dev or int(st.st_ino) != expected_ino:
+                    ro_meta = None
+                else:
+                    ro_meta = _inspect_committed_meta_on_conn(db, expected_sv)
+                    if ro_meta is not None:
+                        st_after = os.stat(resolved_path)
+                        if (
+                            int(st_after.st_dev) != expected_dev
+                            or int(st_after.st_ino) != expected_ino
+                        ):
+                            ro_meta = None
+            except Exception:
+                ro_meta = None
+            finally:
+                # Release any spurious BEGIN IMMEDIATE opened by ProxyConnection SELECT.
+                if bool(getattr(db, "in_transaction", False)):
+                    try:
+                        db.rollback()
+                    except Exception:
+                        pass
+        else:
+            ro_meta = _read_committed_chunk_meta(key)
+        if isinstance(ro_meta, _ChunkSchemaMeta):
             with _chunk_schema_lock:
                 if _chunk_schema_gen != gen:
                     return None
@@ -335,9 +408,11 @@ def _get_or_promote_meta(
                 while len(_chunk_schema_cache) > _CHUNK_SCHEMA_CACHE_MAX:
                     _chunk_schema_cache.popitem(last=False)
                 return ro_meta
-        with _chunk_schema_lock:
-            if _chunk_schema_gen == gen:
-                _chunk_schema_pending.pop(key, None)
+        if ro_meta is not _LOCKED:
+            with _chunk_schema_lock:
+                if _chunk_schema_gen == gen:
+                    _chunk_schema_pending.pop(key, None)
+        return meta
     return None
 
 
@@ -468,49 +543,10 @@ def _qw5_ensure_schema_impl(
     cache_key: _ChunkCacheKey | None,
     meta: _ChunkSchemaMeta | None,
 ) -> tuple[_ChunkCacheKey | None, _ChunkSchemaMeta | None]:
-    """Internal implementation returning post-DDL ``(cache_key, meta)``."""
-    in_outer = bool(getattr(db, "in_transaction", False))
-    if meta is not None and meta.ensured:
-        return cache_key, meta
-    with _chunk_schema_lock:
-        gen = _chunk_schema_gen
-    try:
-        exists = (
-            db.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_chunks'"
-            ).fetchone()
-            is not None
-        )
-        ran_ddl = False
-        if not exists:
-            for stmt in _QW5_CHUNKS_SCHEMA_STATEMENTS:
-                db.execute(stmt)
-            for stmt in _QW5_CHUNKS_TRIGGER_STATEMENTS:
-                db.execute(stmt)
-            ran_ddl = True
-            if not in_outer:
-                db.commit()
-    except Exception as e:
-        logger.warning("Failed to create memory_chunks schema: %s", e)
-        return cache_key, meta
-
-    if cache_key is None:
-        return None, None
-    if in_outer or bool(getattr(db, "in_transaction", False)):
-        if not ran_ddl:
-            _stage_pending_key(cache_key, gen)
-        return (_resolve_chunk_cache_key(db) if ran_ddl else cache_key), None
-
-    post_key = _resolve_chunk_cache_key(db) if ran_ddl else cache_key
-    if post_key is None:
-        return None, None
-    with _chunk_schema_lock:
-        if _chunk_schema_gen != gen:
-            return post_key, None
-        post_meta = _get_or_create_meta_unlocked(post_key)
-        post_meta.ensured = True
-        post_meta.tables["memory_chunks"] = True
-        return post_key, (None if ran_ddl else post_meta)
+    """Internal helper returning post-DDL ``(cache_key, meta)``."""
+    out: list[tuple[_ChunkCacheKey | None, _ChunkSchemaMeta | None]] = []
+    _qw5_ensure_schema(db, _cache_key=cache_key, _meta=meta, _out=out)
+    return out[0] if out else (cache_key, meta)
 
 
 def _qw5_ensure_schema(
@@ -518,20 +554,114 @@ def _qw5_ensure_schema(
     *,
     _cache_key: _ChunkCacheKey | None | _UnsetType = _UNSET,
     _meta: _ChunkSchemaMeta | None = None,
+    _out: list[tuple[_ChunkCacheKey | None, _ChunkSchemaMeta | None]] | None = None,
 ) -> None:
     """QW5: create the chunks schema if it doesn't exist. Idempotent.
 
     Uses ordered ``execute()`` statements instead of ``executescript()`` so
     active transactions/savepoints are never implicitly committed. Metadata
-    checks are cached per ``(resolved_db_path, st_ino, main_schema_version)``
-    with fail-closed behavior for ``:memory:``, unresolved paths, and active
-    transactions.
+    checks are cached per ``(resolved_db_path, st_dev, st_ino, main_schema_version)``
+    with fail-closed behavior for ``:memory:``, empty/URI/unresolved paths,
+    and active transactions.
     """
     key: _ChunkCacheKey | None = (
         _resolve_chunk_cache_key(db) if isinstance(_cache_key, _UnsetType) else _cache_key
     )
     meta = _meta if _meta is not None else _get_or_promote_meta(db, key)
-    _qw5_ensure_schema_impl(db, key, meta)
+    in_outer = bool(getattr(db, "in_transaction", False))
+    if meta is not None:
+        with _chunk_schema_lock:
+            already_ensured = meta.ensured
+        if already_ensured:
+            if _out is not None:
+                _out.append((key, meta))
+            return
+    with _chunk_schema_lock:
+        gen = _chunk_schema_gen
+    ran_ddl = False
+    sp_open = False
+    try:
+        exists = (
+            db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_chunks'"
+            ).fetchone()
+            is not None
+        )
+        if not exists:
+            # Always wrap DDL in a savepoint so partial failures roll back
+            # atomically on both plain sqlite3.Connection and ProxyConnection.
+            db.execute("SAVEPOINT qw5_chunk_ddl")
+            sp_open = True
+            for stmt in _QW5_CHUNKS_SCHEMA_STATEMENTS:
+                db.execute(stmt)
+            for stmt in _QW5_CHUNKS_TRIGGER_STATEMENTS:
+                db.execute(stmt)
+            ran_ddl = True
+            db.execute("RELEASE SAVEPOINT qw5_chunk_ddl")
+            sp_open = False
+            if not in_outer:
+                db.commit()
+    except Exception as e:
+        logger.warning("Failed to create memory_chunks schema: %s", e)
+        if sp_open:
+            try:
+                db.execute("ROLLBACK TO SAVEPOINT qw5_chunk_ddl")
+                db.execute("RELEASE SAVEPOINT qw5_chunk_ddl")
+            except Exception:
+                pass
+        if not in_outer and bool(getattr(db, "in_transaction", False)):
+            try:
+                db.rollback()
+            except Exception:
+                pass
+        if _out is not None:
+            _out.append((key, meta))
+        return
+
+    if not ran_ddl and not in_outer and bool(getattr(db, "in_transaction", False)):
+        # Release any read-triggered BEGIN IMMEDIATE opened by ProxyConnection.
+        try:
+            db.rollback()
+        except Exception:
+            pass
+
+    if key is None:
+        if _out is not None:
+            _out.append((None, None))
+        return
+    if in_outer or bool(getattr(db, "in_transaction", False)):
+        if not ran_ddl:
+            _stage_pending_key(key, gen)
+        if _out is not None:
+            _out.append(((_resolve_chunk_cache_key(db) if ran_ddl else key), None))
+        return
+
+    post_key = _resolve_chunk_cache_key(db) if ran_ddl else key
+    if post_key is None:
+        if _out is not None:
+            _out.append((None, None))
+        return
+    if not ran_ddl:
+        # Re-validate schema_version post-probe to prevent non-txn TOCTOU poisoning.
+        sv_after = _read_schema_version(db)
+        if (
+            sv_after is None
+            or sv_after != post_key[3]
+            or bool(getattr(db, "in_transaction", False))
+        ):
+            if _out is not None:
+                _out.append((post_key, None))
+            return
+    with _chunk_schema_lock:
+        if _chunk_schema_gen != gen:
+            if _out is not None:
+                _out.append((post_key, None))
+            return
+        post_meta = _get_or_create_meta_unlocked(post_key)
+        post_meta.ensured = True
+        post_meta.tables["memory_chunks"] = True
+        if _out is not None:
+            _out.append((post_key, (None if ran_ddl else post_meta)))
 
 
 def _table_exists(
@@ -547,8 +677,10 @@ def _table_exists(
         _resolve_chunk_cache_key(db) if isinstance(_cache_key, _UnsetType) else _cache_key
     )
     meta = _meta if _meta is not None else _get_or_promote_meta(db, key)
-    if meta is not None and table_name in meta.tables:
-        return meta.tables[table_name]
+    if meta is not None:
+        with _chunk_schema_lock:
+            if table_name in meta.tables:
+                return meta.tables[table_name]
     with _chunk_schema_lock:
         gen = _chunk_schema_gen
     try:
@@ -566,10 +698,17 @@ def _table_exists(
             if table_name in _CHUNK_TABLES_PROBED:
                 _stage_pending_key(key, gen)
         else:
-            with _chunk_schema_lock:
-                if _chunk_schema_gen == gen:
-                    target = _get_or_create_meta_unlocked(key)
-                    target.tables[table_name] = exists
+            # Re-validate schema_version post-inspection to prevent non-txn TOCTOU.
+            sv_after = _read_schema_version(db)
+            if (
+                sv_after is not None
+                and sv_after == key[3]
+                and not bool(getattr(db, "in_transaction", False))
+            ):
+                with _chunk_schema_lock:
+                    if _chunk_schema_gen == gen:
+                        target = _get_or_create_meta_unlocked(key)
+                        target.tables[table_name] = exists
     return exists
 
 
@@ -587,8 +726,11 @@ def _table_has_column(
         _resolve_chunk_cache_key(db) if isinstance(_cache_key, _UnsetType) else _cache_key
     )
     meta = _meta if _meta is not None else _get_or_promote_meta(db, key)
-    if meta is not None and table_name in meta.columns:
-        return column_name in meta.columns[table_name]
+    if meta is not None:
+        with _chunk_schema_lock:
+            cached_cols = meta.columns.get(table_name)
+        if cached_cols is not None:
+            return column_name in cached_cols
     with _chunk_schema_lock:
         gen = _chunk_schema_gen
     try:
@@ -602,10 +744,17 @@ def _table_has_column(
             if table_name in _CHUNK_TABLES_PROBED:
                 _stage_pending_key(key, gen)
         else:
-            with _chunk_schema_lock:
-                if _chunk_schema_gen == gen:
-                    target = _get_or_create_meta_unlocked(key)
-                    target.columns[table_name] = cols
+            # Re-validate schema_version post-inspection to prevent non-txn TOCTOU.
+            sv_after = _read_schema_version(db)
+            if (
+                sv_after is not None
+                and sv_after == key[3]
+                and not bool(getattr(db, "in_transaction", False))
+            ):
+                with _chunk_schema_lock:
+                    if _chunk_schema_gen == gen:
+                        target = _get_or_create_meta_unlocked(key)
+                        target.columns[table_name] = cols
     return column_name in cols
 
 

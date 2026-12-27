@@ -289,11 +289,13 @@ class TestDeferIndexingBatch:
             with mock.patch("infra._lazy_imports.get_config", return_value=cfg):
                 sess = sqlite_write_queue.start_session(db_path)
                 try:
+                    # Warm and commit task_queue initialization before measuring steady-state IPC.
                     sess.execute("BEGIN IMMEDIATE")
-                    # Warm task_queue init cache
                     _defer_indexing_background_tasks(
                         str(db_path), f"warm/{splade}", "warmup", "w.md", conn=sess  # type: ignore[arg-type]
                     )
+                    sess.commit()
+                    sess.execute("BEGIN IMMEDIATE")
                     orig_exec = ProxyConnection.execute
                     orig_many = ProxyConnection.executemany
                     counts = {"execute": 0, "executemany": 0}
@@ -649,7 +651,7 @@ class TestChunkSchemaGuard:
         # Bound check
         with ci._chunk_schema_lock:
             for i in range(_CHUNK_SCHEMA_CACHE_MAX + 25):
-                ci._get_or_create_meta_unlocked((f"/fake/{i}.db", i, 1))
+                ci._get_or_create_meta_unlocked((f"/fake/{i}.db", 0, i, 1))
             assert len(ci._chunk_schema_cache) <= _CHUNK_SCHEMA_CACHE_MAX
 
     def test_reexported_sql_constants_valid(self):
@@ -673,3 +675,220 @@ class TestChunkSchemaGuard:
             }.issubset(names)
         finally:
             conn.close()
+
+
+# ---------------------------------------------------------------------------
+# 3. R2 review remediation regressions
+# ---------------------------------------------------------------------------
+
+
+class TestR2RemediationRegressions:
+    def test_qw5_ensure_schema_retains_exception_capture_contract(self):
+        """Matches eval/test_production_hardening.py inspect.getsource contract."""
+        import inspect
+
+        source = inspect.getsource(_qw5_ensure_schema)
+        assert "except Exception as e" in source
+        lines = source.split("\n")
+        for i, line in enumerate(lines):
+            if line.strip().startswith("except Exception as e"):
+                for j in range(i + 1, min(i + 4, len(lines))):
+                    nxt = lines[j].strip()
+                    if nxt:
+                        assert nxt != "pass"
+                        break
+                break
+
+    def test_non_txn_schema_version_toctou_discards_stale_cache(self, tmp_path: Path):
+        """If schema_version changes between key resolve and probe, do not cache."""
+        db_path = tmp_path / "toctou.db"
+        raw = sqlite3.connect(str(db_path))
+        try:
+            _qw5_ensure_schema(raw)
+            clear_chunk_schema_cache()
+
+            class _BumpingConn:
+                in_transaction = False
+
+                def __init__(self, inner: sqlite3.Connection) -> None:
+                    self._inner = inner
+                    self._sv_calls = 0
+
+                def execute(self, sql: str, params=()):
+                    if "pragma main.schema_version" in sql.lower():
+                        self._sv_calls += 1
+                        cur_sv = self._inner.execute(sql, params).fetchone()[0]
+                        val = cur_sv if self._sv_calls == 1 else cur_sv + 1
+                        return SimpleNamespace(fetchone=lambda: (val,))
+                    return self._inner.execute(sql, params)
+
+            bconn = _BumpingConn(raw)
+            assert _table_exists(bconn, "memory_chunks") is True
+            assert len(ci._chunk_schema_cache) == 0
+
+            bconn._sv_calls = 0
+            assert _table_has_column(bconn, "memory_chunks", "tenant_id") is False
+            assert len(ci._chunk_schema_cache) == 0
+        finally:
+            raw.close()
+
+    def test_empty_and_case_insensitive_memory_paths_fail_closed(self, tmp_path: Path):
+        """Empty PRAGMA database_list paths, mixed-case :memory:/file: URIs return None."""
+        class _FakeDb:
+            in_transaction = False
+
+            def __init__(self, db_file: str) -> None:
+                self._db_file = db_file
+
+            def execute(self, sql: str, params=()):
+                if "database_list" in sql:
+                    return SimpleNamespace(fetchall=lambda: [(0, "main", self._db_file)])
+                return SimpleNamespace(fetchone=lambda: (1,))
+
+        for bad in ("", "   ", ":MEMORY:", "FILE::memory:?cache=shared", "file:memdb1?mode=memory&cache=shared"):
+            assert ci._resolve_chunk_cache_key(_FakeDb(bad)) is None
+
+        # Valid file DB key includes st_dev (4-tuple).
+        real_db = tmp_path / "devkey.db"
+        raw = sqlite3.connect(str(real_db))
+        try:
+            key = ci._resolve_chunk_cache_key(raw)
+            assert key is not None and len(key) == 4
+            assert key[1] == int(os.stat(os.path.realpath(real_db)).st_dev)
+        finally:
+            raw.close()
+
+    def test_uri_ro_timeout_zero_and_outside_txn_skips_uri(self, tmp_path: Path):
+        """Promotion outside txn uses primary conn (no sqlite3.connect); in-txn uses timeout=0.0."""
+        db_path = tmp_path / "ro_lock.db"
+        raw = sqlite3.connect(str(db_path))
+        try:
+            _qw5_ensure_schema(raw)
+            key = ci._resolve_chunk_cache_key(raw)
+            assert key is not None
+            clear_chunk_schema_cache()
+            ci._stage_pending_key(key, ci._chunk_schema_gen)
+
+            # Outside txn: must NOT call sqlite3.connect (URI connection).
+            with mock.patch("search.chunk_index.sqlite3.connect", side_effect=AssertionError("unexpected URI connect")):
+                meta = ci._get_or_promote_meta(raw, key)
+            assert meta is not None and meta.ensured is True
+
+            # Inside txn: _read_committed_chunk_meta must pass timeout=0.0.
+            clear_chunk_schema_cache()
+            ci._stage_pending_key(key, ci._chunk_schema_gen)
+            seen_timeouts: list[float | None] = []
+            real_connect = sqlite3.connect
+
+            def spy_connect(*args, **kwargs):
+                seen_timeouts.append(kwargs.get("timeout"))
+                return real_connect(*args, **kwargs)
+
+            raw.execute("BEGIN IMMEDIATE")
+            try:
+                with mock.patch("search.chunk_index.sqlite3.connect", side_effect=spy_connect):
+                    meta2 = ci._get_or_promote_meta(raw, key)
+                assert meta2 is not None and meta2.ensured is True
+                assert seen_timeouts == [0.0]
+            finally:
+                raw.rollback()
+        finally:
+            raw.close()
+
+    def test_task_queue_init_cache_no_rollback_poisoning(self, tmp_path: Path):
+        """In-txn init + rollback must never poison _task_queue_init_cache."""
+        from save import post_save_hooks as psh
+
+        db_path = tmp_path / "tq_rb.db"
+        _invalidate_task_queue_init_cache(db_path)
+        conn = sqlite3.connect(str(db_path))
+        try:
+            conn.execute("CREATE TABLE sentinel (id INTEGER PRIMARY KEY)")
+            conn.commit()
+            key = (str(db_path.resolve()), os.stat(db_path.resolve()).st_ino)
+
+            # 1. Init inside active txn + ROLLBACK -> must NOT populate init cache
+            conn.execute("BEGIN IMMEDIATE")
+            psh._ensure_task_queue_initialized(conn, db_path)
+            assert key not in psh._task_queue_init_cache
+            assert key in psh._task_queue_init_pending
+            conn.rollback()
+
+            assert (
+                conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_queue'"
+                ).fetchone()
+                is None
+            )
+
+            # 2. Next call inside txn must detect table absent and re-create it
+            conn.execute("BEGIN IMMEDIATE")
+            psh._ensure_task_queue_initialized(conn, db_path)
+            assert (
+                conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_queue'"
+                ).fetchone()
+                is not None
+            )
+            conn.commit()
+
+            # 3. Subsequent call inside txn promotes to _task_queue_init_cache
+            conn.execute("BEGIN IMMEDIATE")
+            psh._ensure_task_queue_initialized(conn, db_path)
+            conn.commit()
+            assert key in psh._task_queue_init_cache
+            assert key not in psh._task_queue_init_pending
+        finally:
+            conn.close()
+            _invalidate_task_queue_init_cache(db_path)
+
+    def test_qw5_ensure_schema_partial_ddl_failure_rolls_back(self, tmp_path: Path):
+        """Mid-DDL failure leaves zero partial tables and no stranded transaction."""
+        db_path = tmp_path / "partial_ddl.db"
+        raw = sqlite3.connect(str(db_path))
+        try:
+            class _FailOnFtsConn:
+                def __init__(self, inner: sqlite3.Connection) -> None:
+                    self._inner = inner
+
+                @property
+                def in_transaction(self) -> bool:
+                    return self._inner.in_transaction
+
+                def execute(self, sql: str, params=()):
+                    if "CREATE VIRTUAL TABLE" in sql:
+                        raise sqlite3.OperationalError("fts boom")
+                    return self._inner.execute(sql, params)
+
+                def commit(self) -> None:
+                    self._inner.commit()
+
+                def rollback(self) -> None:
+                    self._inner.rollback()
+
+            # Outside txn
+            _qw5_ensure_schema(_FailOnFtsConn(raw))
+            assert raw.in_transaction is False
+            assert (
+                raw.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_chunks'"
+                ).fetchone()
+                is None
+            )
+
+            # Inside outer txn (savepoint rollback preserves outer row)
+            raw.execute("CREATE TABLE outer_tbl (id INTEGER PRIMARY KEY)")
+            raw.commit()
+            raw.execute("BEGIN IMMEDIATE")
+            raw.execute("INSERT INTO outer_tbl (id) VALUES (42)")
+            _qw5_ensure_schema(_FailOnFtsConn(raw))
+            raw.commit()
+            assert raw.execute("SELECT COUNT(*) FROM outer_tbl").fetchone()[0] == 1
+            assert (
+                raw.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_chunks'"
+                ).fetchone()
+                is None
+            )
+        finally:
+            raw.close()
