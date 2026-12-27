@@ -31,10 +31,12 @@ from __future__ import annotations
 import logging
 logger = logging.getLogger(__name__)
 
+import importlib
 import json
 import os
 import re
 import sqlite3
+import sys
 import threading
 import time
 from pathlib import Path
@@ -320,16 +322,88 @@ PROCEDURAL_PATTERNS = _STRONG_PROCEDURAL_PATTERNS + _WEAK_PROCEDURAL_PATTERNS
 _CODE_BLOCK_RE = _STRONG_PROCEDURAL_PATTERNS[0]
 
 
+def _compile_combined_pattern(patterns: list[re.Pattern[str]]) -> re.Pattern[str]:
+    """Compile multiple patterns into one alternation while preserving per-pattern flags."""
+    parts: list[str] = []
+    for p in patterns:
+        flags = ""
+        if p.flags & re.ASCII:
+            flags += "a"
+        if p.flags & re.IGNORECASE:
+            flags += "i"
+        if p.flags & re.MULTILINE:
+            flags += "m"
+        if p.flags & re.DOTALL:
+            flags += "s"
+        if p.flags & re.VERBOSE:
+            flags += "x"
+        if flags:
+            body = (
+                f"{p.pattern}\n"
+                if "x" in flags and not p.pattern.endswith("\n")
+                else p.pattern
+            )
+            parts.append(f"(?{flags}:{body})")
+        else:
+            parts.append(f"(?:{p.pattern})")
+    return re.compile("|".join(parts))
+
+
+_STRONG_COMBINED_RE = _compile_combined_pattern(_STRONG_PROCEDURAL_PATTERNS)
+_NON_SKILL_COMBINED_RE = _compile_combined_pattern(NON_SKILL_PATTERNS)
+
+_MISSING_MODULE = object()
+# Replaced atomically as an immutable frozenset under _MISSING_OPTIONAL_IMPORTS_LOCK
+# so lock-free membership checks on the hot path always observe a consistent snapshot.
+_MISSING_OPTIONAL_IMPORTS: frozenset[str] = frozenset()
+_MISSING_OPTIONAL_IMPORTS_LOCK = threading.Lock()
+
+
+def _import_optional_module(name: str) -> Any | None:
+    """Import an optional dependency without repeated failing importlib/stat calls.
+
+    Checks ``sys.modules`` first so test overrides (including
+    ``monkeypatch.setitem(sys.modules, name, fake_mod)`` and
+    ``sys.modules[name] = None``) take effect immediately even after a prior
+    ``ImportError`` recorded *name* in ``_MISSING_OPTIONAL_IMPORTS``. Modules
+    still initializing on another thread (``__spec__._initializing is True``)
+    fall through to ``importlib.import_module`` so they wait on Python's import
+    lock instead of exposing a half-initialized module.
+    """
+    global _MISSING_OPTIONAL_IMPORTS
+    mod = sys.modules.get(name, _MISSING_MODULE)
+    if mod is not _MISSING_MODULE:
+        spec = getattr(mod, "__spec__", None)
+        if spec is None or getattr(spec, "_initializing", False) is not True:
+            return mod
+    elif name in _MISSING_OPTIONAL_IMPORTS:
+        return None
+    try:
+        return importlib.import_module(name)
+    except ImportError as exc:
+        failed_name = getattr(exc, "name", None)
+        if not (
+            isinstance(exc, ModuleNotFoundError)
+            and failed_name
+            and sys.modules.get(failed_name, _MISSING_MODULE) is None
+        ):
+            with _MISSING_OPTIONAL_IMPORTS_LOCK:
+                if name not in _MISSING_OPTIONAL_IMPORTS:
+                    _MISSING_OPTIONAL_IMPORTS = _MISSING_OPTIONAL_IMPORTS | {name}
+        return None
+
+
 def _is_skill_worthy_ast(content: str) -> Optional[bool]:
     """AST-based check using tree-sitter-markdown.
 
     Returns True if strong structural match found, False if non-skill structure,
     or None if tree-sitter is unavailable or match is ambiguous.
     """
-    try:
-        import tree_sitter
-        import tree_sitter_markdown
-    except ImportError:
+    tree_sitter = _import_optional_module("tree_sitter")
+    if tree_sitter is None:
+        return None
+    tree_sitter_markdown = _import_optional_module("tree_sitter_markdown")
+    if tree_sitter_markdown is None:
         return None
 
     try:
@@ -365,6 +439,10 @@ _ONNX_SKILL_VOCAB: dict[str, int] = {
     "build": 9,
     "deploy": 10,
 }
+
+_ONNX_VOCAB_RE = re.compile(
+    r"\b(?:" + "|".join(re.escape(w) for w in _ONNX_SKILL_VOCAB) + r")\b"
+)
 
 
 from collections import OrderedDict as _OrderedDict
@@ -482,10 +560,11 @@ def _is_skill_worthy_onnx(content: str) -> Optional[bool]:
 
     Returns True if score > 0.85, False if score <= 0.85, or None if unavailable.
     """
-    try:
-        import onnxruntime
-        import numpy
-    except ImportError:
+    onnxruntime = _import_optional_module("onnxruntime")
+    if onnxruntime is None:
+        return None
+    numpy = _import_optional_module("numpy")
+    if numpy is None:
         return None
 
     onnx_path = Path(__file__).resolve().parent / "models" / "skill_classifier_v1.onnx"
@@ -543,43 +622,37 @@ def is_skill_worthy(content: str, category: str = "") -> bool:
         return True
 
     # 3. Regex Heuristics fallback
-    strong = sum(1 for p in _STRONG_PROCEDURAL_PATTERNS if p.search(content))
-    weak = sum(1 for p in _WEAK_PROCEDURAL_PATTERNS if p.search(content))
+    # Category veto applies regardless of procedural signals once AST/ONNX
+    # checks have not returned True.
+    cat = (category or "").lower().strip()
+    if cat in ("decisions",):
+        # Decisions are observations about past calls, not skills.
+        return False
+    if cat in ("sessions", "auto_save") or cat.startswith("session"):
+        return False
+
+    if _STRONG_COMBINED_RE.search(content):
+        # One strong signal is enough (non-skill veto only fires when strong == 0).
+        return True
+
+    # Category-based bias: lessons/ and projects/ are procedurally
+    # skewed in this codebase, so they get a half-signal boost.
+    weak = 1 if cat in ("lessons", "projects", "procedures", "howto", "how-to") else 0
+    for p in _WEAK_PROCEDURAL_PATTERNS:
+        if p.search(content):
+            weak += 1
+            if weak >= 2:
+                return not _NON_SKILL_COMBINED_RE.search(content)
+
     # When ONNX runtime is unavailable, compensate by recognizing prose with
     # multiple distinct procedural keywords from the classifier vocabulary
     # (e.g., setup + run + docker + deploy) while keeping casual prose rejected.
-    if onnx_res is None:
-        onnx_vocab_hits = {
-            w
-            for w in re.findall(r"\b\w+\b", content.lower())
-            if w in _ONNX_SKILL_VOCAB
-        }
-        if len(onnx_vocab_hits) >= 3:
-            weak += 1
-    # Category-based bias: lessons/ and projects/ are procedurally
-    # skewed in this codebase, so they get a half-signal boost.
-    cat = (category or "").lower().strip()
-    if cat in ("lessons", "projects", "procedures", "howto", "how-to"):
-        weak += 1
-    elif cat in ("decisions",):
-        # Decisions are observations about past calls, not skills.
-        return False
-    elif cat in ("sessions", "auto_save") or cat.startswith("session"):
-        return False
-    if strong >= 1:
-        # One strong signal is enough.
-        pass
-    elif weak >= 2:
-        # Two weak signals also qualify.
-        pass
-    else:
-        return False
-    # Non-skill veto: a dominant decision/observation header blocks
-    # the result even with a strong signal.
-    non_skill = sum(1 for p in NON_SKILL_PATTERNS if p.search(content))
-    if non_skill > 0 and strong == 0:
-        return False
-    return True
+    # Only evaluate when weak == 1 (if 0, even +1 cannot reach threshold 2).
+    if weak == 1 and onnx_res is None:
+        if len(set(_ONNX_VOCAB_RE.findall(content.lower()))) >= 3:
+            return not _NON_SKILL_COMBINED_RE.search(content)
+
+    return False
 
 
 def _extract_topic_from_content(content: str) -> str:
