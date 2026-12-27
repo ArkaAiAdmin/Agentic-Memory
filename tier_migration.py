@@ -455,14 +455,169 @@ importance: 2
         )
 
 
+_FM_READ_CHUNK = 4096
+_PRUNED_TOP_DIRS = frozenset(("archive", "global"))
+_ASCII_WS_BYTES = frozenset((32, 9, 10, 13, 11, 12, 28, 29, 30, 31))
+_ASCII_HWS_BYTES = frozenset((32, 9, 11, 12, 28, 29, 30, 31))
+
+
+def _scan_frontmatter_end_bytes(
+    buf: bytes | bytearray, search_from: int = 0
+) -> tuple[int | None, int]:
+    """Scan ``buf`` for the closing frontmatter delimiter.
+
+    Returns ``(result, next_search_from)`` where:
+      * ``result > 0``: byte offset immediately past the closing delimiter line.
+      * ``result == 0``: definitely no frontmatter (caller should stop reading).
+      * ``result is None`` and ``next_search_from == -1``: ambiguous/edge case;
+        caller should read remaining bytes once and fall back to full parsing.
+      * ``result is None`` and ``next_search_from >= 0``: incomplete buffer;
+        caller should read another chunk and resume with ``search_from=next_search_from``.
+    """
+    n = len(buf)
+    if search_from > 0:
+        cur = search_from
+    else:
+        start_idx = 3 if buf.startswith(b"\xef\xbb\xbf") else 0
+        while start_idx < n and buf[start_idx] in _ASCII_WS_BYTES:
+            start_idx += 1
+        if start_idx >= n:
+            return None, 0
+        if buf[start_idx] >= 0x80:
+            # Decode a small prefix so emoji/CJK/em-dash notes bail out in O(1)
+            # instead of reading and rescanning the entire file.
+            prefix = bytes(buf[start_idx : start_idx + 64]).decode(
+                "utf-8", errors="ignore"
+            )
+            if not prefix:
+                return None, (-1 if n - start_idx >= 64 else 0)
+            if not prefix[0].isspace() and prefix[0] != "-":
+                return 0, 0
+            return None, -1
+        if start_idx + 3 > n:
+            return None, 0
+        if buf[start_idx : start_idx + 3] != b"---":
+            return 0, 0
+        pos = start_idx + 3
+        while pos < n and buf[pos] in _ASCII_HWS_BYTES:
+            pos += 1
+        if pos >= n:
+            return None, 0
+        if buf[pos] >= 0x80:
+            return None, -1
+        if buf[pos] == 13:
+            pos += 1
+            if pos >= n:
+                return None, 0
+            if buf[pos] >= 0x80 or (
+                buf[pos] in _ASCII_WS_BYTES and buf[pos] != 10
+            ):
+                return None, -1
+        if buf[pos] != 10:
+            return 0, 0
+        pos += 1
+        if pos >= n:
+            return None, 0
+        if buf[pos] in _ASCII_WS_BYTES or buf[pos] >= 0x80:
+            return None, -1
+        cur = pos
+
+    while True:
+        idx = buf.find(b"\n---", cur)
+        if idx == -1:
+            return None, max(cur, n - 4)
+        after = idx + 4
+        j = after
+        while j < n and buf[j] in _ASCII_HWS_BYTES:
+            j += 1
+        if j >= n:
+            return None, idx
+        b = buf[j]
+        if b >= 0x80:
+            return None, -1
+        if b == 10:
+            return j + 1, j + 1
+        if b == 13:
+            if j + 1 >= n:
+                return None, idx
+            if buf[j + 1] == 10:
+                return j + 2, j + 2
+            if buf[j + 1] >= 0x80 or buf[j + 1] in _ASCII_WS_BYTES:
+                return None, -1
+        cur = after
+
+
+def _find_frontmatter_end_bytes(
+    buf: bytes | bytearray, search_from: int = 0
+) -> int | None:
+    """Return byte offset past the closing frontmatter delimiter, 0 if no frontmatter, or None if incomplete/fallback."""
+    end, _ = _scan_frontmatter_end_bytes(buf, search_from)
+    return end
+
+
+def _scan_eligible_md_files(
+    memory_dir: Path,
+) -> tuple[list[tuple[str, str, str]], int]:
+    """Walk ``memory_dir`` via ``os.scandir``, pruning top-level ``archive`` and ``global``.
+
+    Returns ``(entries, pruned_top_dir_count)`` where each entry is
+    ``(abs_path, rel_posix, top_dir)`` in deterministic sorted order.
+    Symlinked directories are not followed (matching ``Path.rglob``).
+    """
+    root_str = os.fspath(memory_dir)
+    entries: list[tuple[str, str, str]] = []
+    pruned_top_dirs = 0
+    stack: list[tuple[str, str, str, int]] = [(root_str, "", "", 0)]
+
+    while stack:
+        cur_dir, prefix, top_dir, depth = stack.pop()
+        subdirs: list[tuple[str, str, str, int]] = []
+        files: list[tuple[str, str, str]] = []
+        try:
+            with os.scandir(cur_dir) as it:
+                for entry in it:
+                    name = entry.name
+                    try:
+                        is_dir = entry.is_dir(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if is_dir:
+                        if depth == 0 and name in _PRUNED_TOP_DIRS:
+                            pruned_top_dirs += 1
+                            continue
+                        rel = f"{prefix}{name}/" if prefix else f"{name}/"
+                        child_top = name if depth == 0 else top_dir
+                        subdirs.append((entry.path, rel, child_top, depth + 1))
+                        continue
+                    if name == "MEMORY.md" or not name.endswith(".md"):
+                        continue
+                    rel_posix = f"{prefix}{name}" if prefix else name
+                    files.append((entry.path, rel_posix, top_dir))
+        except OSError as exc:
+            logger.debug("tier_migration: cannot scan %s: %s", cur_dir, exc)
+            continue
+        if files:
+            files.sort(key=lambda item: item[1])
+            entries.extend(files)
+        if subdirs:
+            subdirs.sort(key=lambda item: item[1], reverse=True)
+            stack.extend(subdirs)
+
+    return entries, pruned_top_dirs
+
+
 def archive_cold_files(memory_dir: Path, dry_run: bool = False):
-    """Archive cold files (>90 days) to gzip bundles, replacing originals with stubs."""
+    """Archive cold files (>90 days) to gzip bundles, replacing originals with stubs.
+
+    Top-level ``archive/`` and ``global/`` directories are pruned during the
+    scan without descending into them. Each pruned top-level directory adds
+    ``+1`` to ``skipped`` and ``skip_reasons["archive_or_global"]`` even when
+    empty or containing only ``.md.gz`` bundles.
+    """
     import gzip
 
     today = datetime.date.today()
     archive_dir = memory_dir / "archive"
-    if not dry_run:
-        archive_dir.mkdir(parents=True, exist_ok=True)
     stats: dict[str, Any] = {
         "archived": 0,
         "skipped": 0,
@@ -494,66 +649,116 @@ def archive_cold_files(memory_dir: Path, dry_run: bool = False):
             logger.warning("archive_cold_files failed: %s", e)
             arc_cache = None
     try:
-        for md_file in memory_dir.rglob("*.md"):
-            if md_file.name == "MEMORY.md":
-                continue
+        md_entries, pruned_top_dirs = _scan_eligible_md_files(memory_dir)
+        if pruned_top_dirs:
+            stats["skipped"] += pruned_top_dirs
+            stats["skip_reasons"]["archive_or_global"] += pruned_top_dirs
+
+        for entry_path, rel_posix, top_dir in md_entries:
+            # Single-pass open: binary null-byte check + frontmatter header read
+            # in one file handle; read/decode body only when archiving (!dry_run).
             try:
-                rel = md_file.relative_to(memory_dir)
-            except ValueError:
-                stats["skipped"] += 1
-                continue
-            if rel.parts[0] in ("archive", "global"):
-                stats["skipped"] += 1
-                stats["skip_reasons"]["archive_or_global"] += 1
-                continue
-            # Safety check: binary file detection (null bytes)
-            try:
-                with open(md_file, "rb") as f:
-                    chunk = f.read(1024)
-                    if b"\x00" in chunk:
+                with open(entry_path, "rb") as f:
+                    raw_chunk = f.read(_FM_READ_CHUNK)
+                    if b"\x00" in raw_chunk[:1024]:
                         stats["skipped"] += 1
                         stats["skip_reasons"]["binary"] += 1
                         continue
+                    eof = len(raw_chunk) < _FM_READ_CHUNK
+                    raw = bytearray(raw_chunk)
+                    header_end, resume_at = _scan_frontmatter_end_bytes(raw, 0)
+                    while header_end is None and resume_at != -1 and not eof:
+                        chunk = f.read(_FM_READ_CHUNK)
+                        if not chunk:
+                            eof = True
+                            break
+                        raw.extend(chunk)
+                        header_end, resume_at = _scan_frontmatter_end_bytes(
+                            raw, resume_at
+                        )
+                    if header_end == 0:
+                        metadata: dict[str, Any] = {}
+                        body = ""
+                        need_full_parse = not dry_run
+                    elif header_end is not None:
+                        header_text = raw[:header_end].decode("utf-8", errors="ignore")
+                        metadata, body = parse_frontmatter(header_text)
+                        need_full_parse = not dry_run
+                    else:
+                        # Ambiguous opener/closer (e.g., blank line after opener,
+                        # non-ASCII whitespace, \r + whitespace) or EOF without a
+                        # trailing newline after closing '---': read once & full parse.
+                        if not eof:
+                            rest = f.read()
+                            if rest:
+                                raw.extend(rest)
+                            eof = True
+                        full_text = raw.decode("utf-8", errors="ignore")
+                        metadata, body = parse_frontmatter(full_text)
+                        need_full_parse = False
+
+                    if is_pinned(metadata):
+                        stats["pinned_protected"] += 1
+                        continue
+                    # Already archived?
+                    if metadata.get("archived"):
+                        stats["skipped"] += 1
+                        stats["skip_reasons"]["already_archived"] += 1
+                        continue
+                    md_file: Path | None = None
+                    created = metadata.get("created")
+                    note_date: datetime.date | None = None
+                    if created:
+                        try:
+                            exp_str = str(created)
+                            note_date = (
+                                datetime.datetime.fromisoformat(exp_str).date()
+                                if "T" in exp_str
+                                else datetime.date.fromisoformat(exp_str)
+                            )
+                        except (ValueError, TypeError):
+                            note_date = None
+                    if note_date is None:
+                        md_file = Path(entry_path)
+                        note_date = get_note_date(metadata, md_file)
+                    age_days = (today - note_date).days
+                    if age_days <= 90:
+                        stats["skipped"] += 1
+                        stats["skip_reasons"]["not_cold"] += 1
+                        continue
+                    if not dry_run and need_full_parse:
+                        if not eof:
+                            rest = f.read()
+                            if rest:
+                                raw.extend(rest)
+                        full_text = raw.decode("utf-8", errors="ignore")
+                        metadata, body = parse_frontmatter(full_text)
             except OSError as exc:
-                logger.debug("tier_migration: cannot stat %s: %s", md_file, exc)
+                logger.debug("tier_migration: cannot read %s: %s", entry_path, exc)
                 stats["skipped"] += 1
                 continue
-            try:
-                content = md_file.read_text(encoding="utf-8", errors="ignore")
-            except (OSError, UnicodeDecodeError):
+            except UnicodeDecodeError:
                 stats["skipped"] += 1
                 continue
-            metadata, body = parse_frontmatter(content)
-            if is_pinned(metadata):
-                stats["pinned_protected"] += 1
-                continue
-            # Already archived?
-            if metadata.get("archived"):
-                stats["skipped"] += 1
-                stats["skip_reasons"]["already_archived"] += 1
-                continue
-            note_date = get_note_date(metadata, md_file)
-            age_days = (today - note_date).days
-            if age_days <= 90:
-                stats["skipped"] += 1
-                stats["skip_reasons"]["not_cold"] += 1
-                continue
-            # Build bundle entry from original body
-            tags = metadata.get("tags", [])
-            tag_str = ", ".join(tags) if isinstance(tags, list) else str(tags)
-            entry = (
-                f"# {md_file.stem}\n\n"
-                f"Tags: {tag_str}\n"
-                f"{body}\n\n"
-                f"---\n"
-                f"Source: {rel}\n"
-                f"Archived: {today.isoformat()}\n"
-                f"Age: {age_days} days\n"
-            )
-            bundle_key = rel.parts[0] if len(rel.parts) > 1 else "misc"
-            bundles.setdefault(bundle_key, []).append(entry)
-            # Replace original with stub
+
+            # Replace original with stub and build gzip bundle entry when applying.
             if not dry_run:
+                tags = metadata.get("tags", [])
+                tag_str = ", ".join(tags) if isinstance(tags, list) else str(tags)
+                stem = rel_posix.rsplit("/", 1)[-1][:-3]
+                entry = (
+                    f"# {stem}\n\n"
+                    f"Tags: {tag_str}\n"
+                    f"{body}\n\n"
+                    f"---\n"
+                    f"Source: {rel_posix}\n"
+                    f"Archived: {today.isoformat()}\n"
+                    f"Age: {age_days} days\n"
+                )
+                bundle_key = top_dir if top_dir else "misc"
+                bundles.setdefault(bundle_key, []).append(entry)
+                if md_file is None:
+                    md_file = Path(entry_path)
                 stub = (
                     f"---\n"
                     f"archived: true\n"
@@ -569,13 +774,11 @@ def archive_cold_files(memory_dir: Path, dry_run: bool = False):
             # used by other memory subsystems (category/file_stem).
             if arc_cache is not None:
                 try:
-                    memory_id = (
-                        str(rel.with_suffix("")).replace("\\", "/").replace("/", "/")
-                    )
+                    memory_id = rel_posix[:-3]
                     # Use the bundle_key as the tier label (sessions,
                     # lessons, decisions, etc.) so the ARC stats can
                     # show which categories are getting archived.
-                    arc_cache.record_eviction(memory_id, bundle_key)
+                    arc_cache.record_eviction(memory_id, top_dir if top_dir else "misc")
                     stats["arc_evictions_recorded"] += 1
                 except Exception as e:
                     # ARC recording is best-effort; never break the
@@ -583,7 +786,8 @@ def archive_cold_files(memory_dir: Path, dry_run: bool = False):
                     logger.warning("archive_cold_files failed: %s", e)
             stats["archived"] += 1
         # Write gzip bundles
-        if not dry_run:
+        if not dry_run and bundles:
+            archive_dir.mkdir(parents=True, exist_ok=True)
             for bundle_key, entries in bundles.items():
                 bundle_file = (
                     archive_dir / f"{bundle_key}_{today.strftime('%Y%m%d')}.md.gz"
