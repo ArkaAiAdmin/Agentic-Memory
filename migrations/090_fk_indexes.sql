@@ -1,4 +1,4 @@
--- Migration 090: Add non-partial indexes for all 12 unindexed FOREIGN KEY columns (10WH AM W7-A)
+-- Migration 090: Add non-partial indexes for all 11 unindexed FOREIGN KEY columns (10WH AM W7-A)
 --
 -- SQLite ignores partial indexes during FOREIGN KEY enforcement, so every
 -- referenced FK column needs a non-partial index whose leading column matches
@@ -37,10 +37,6 @@ CREATE INDEX IF NOT EXISTS idx_sessions_summary_note_id
 -- sessions -> sessions(id) ON DELETE NO ACTION
 CREATE INDEX IF NOT EXISTS idx_sessions_parent_session_id
     ON sessions(parent_session_id);
-
--- shared_memories -> memories(id) ON DELETE SET NULL
-CREATE INDEX IF NOT EXISTS idx_shared_memories_source_note_id
-    ON shared_memories(source_note_id);
 
 -- shared_tasks -> shared_tasks(id) ON DELETE NO ACTION
 CREATE INDEX IF NOT EXISTS idx_shared_tasks_depends_on

@@ -363,7 +363,8 @@ class TestFindOrphanFilesSkipRedundantExists(unittest.TestCase):
             ):
                 for root_raw, expected_sub, expected_top in (
                     (r"C:\vault", r"C:\vault\lessons\missing.md", r"C:\vault\top.md"),
-                    (r"C:\vault\\", r"C:\vault\\lessons\missing.md", r"C:\vault\\top.md"),
+                    ("C:\\", "C:\\lessons\\missing.md", "C:\\top.md"),
+                    ("C:\\vault\\", "C:\\vault\\lessons\\missing.md", "C:\\vault\\top.md"),
                     ("", r"lessons\missing.md", "top.md"),
                 ):
                     with self.subTest(root_raw=root_raw):

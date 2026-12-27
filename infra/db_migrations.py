@@ -975,7 +975,7 @@ def _ensure_kg_facts_fts(conn) -> None:
             " VALUES('delete', old.id, old.subject, old.predicate, old.object, old.context); END"
         )
         conn.execute(
-            "CREATE TRIGGER IF NOT EXISTS kg_facts_fts_au AFTER UPDATE ON kg_facts BEGIN"
+            "CREATE TRIGGER IF NOT EXISTS kg_facts_fts_au AFTER UPDATE OF id, subject, predicate, object, context ON kg_facts BEGIN"
             " INSERT INTO kg_facts_fts(kg_facts_fts, rowid, subject, predicate, object, context)"
             " VALUES('delete', old.id, old.subject, old.predicate, old.object, old.context);"
             " INSERT INTO kg_facts_fts(rowid, subject, predicate, object, context)"
