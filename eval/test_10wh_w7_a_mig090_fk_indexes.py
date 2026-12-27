@@ -244,7 +244,7 @@ class TestMigration090FKIndexes:
             )
 
         for idx, (tbl, col) in EXPECTED_FK_INDEXES.items():
-            assert f"idx_" in idx
+            assert "idx_" in idx
             assert idx in up_sql
             assert f"ON {tbl}({col})" in up_sql
             assert f"DROP INDEX IF EXISTS {idx};" in down_sql
