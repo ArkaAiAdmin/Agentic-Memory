@@ -14,6 +14,7 @@ import json
 import logging
 import os
 import re
+import sqlite3
 import threading
 import time
 import zlib
@@ -71,7 +72,7 @@ def _is_memory_db_hint(db_path: str | None) -> bool:
     if not raw:
         return True
     low = raw.lower()
-    if low == ":memory:" or "mode=memory" in low:
+    if low == ":memory:" or low.startswith("file::memory:") or "mode=memory" in low:
         return True
     return False
 
@@ -103,7 +104,7 @@ def _get_tenant_scoped_tables(conn: Any, db_path: str | None) -> frozenset[str]:
     except OSError:
         return _probe_tenant_scoped_tables(conn)
 
-    sv_row = conn.execute("PRAGMA schema_version").fetchone()
+    sv_row = conn.execute("PRAGMA main.schema_version").fetchone()
     if not sv_row or sv_row[0] is None:
         return _probe_tenant_scoped_tables(conn)
     schema_version = int(sv_row[0])
@@ -119,7 +120,7 @@ def _get_tenant_scoped_tables(conn: Any, db_path: str | None) -> frozenset[str]:
 
     if not bool(getattr(conn, "in_transaction", False)):
         try:
-            sv_after = conn.execute("PRAGMA schema_version").fetchone()
+            sv_after = conn.execute("PRAGMA main.schema_version").fetchone()
             st_after = os.stat(main_file)
             if (
                 sv_after
@@ -133,7 +134,7 @@ def _get_tenant_scoped_tables(conn: Any, db_path: str | None) -> frozenset[str]:
                     _TENANT_SCHEMA_CACHE.move_to_end(cache_key)
                     while len(_TENANT_SCHEMA_CACHE) > _TENANT_SCHEMA_CACHE_MAXSIZE:
                         _TENANT_SCHEMA_CACHE.popitem(last=False)
-        except OSError:
+        except (OSError, sqlite3.Error):
             pass
 
     return result
@@ -1756,7 +1757,6 @@ class MemoriesMixin:
             min_age_days = int(body.get("min_age_days", 90))
             from infra.db import open_db
             from memory_integrity import repair_kg_orphans
-            from save.cleanup import cleanup_memory_relations
             db_path = Path(str(self.server.db_path))
             with open_db(db_path, write=True) as conn:
                 cols = conn.execute("PRAGMA table_info(memories)").fetchall()
@@ -1784,10 +1784,9 @@ class MemoriesMixin:
                     conn.executemany(insert_sql, stale_rows)
                     for row in stale_rows:
                         mid = row[id_idx]
-                        # Clean dependent rows (kg_facts/backlinks) the saga way
-                        # before removing the memory, so the KG stays consistent.
-                        cleanup_memory_relations(conn, mid)
-                        delete_memory_row(conn, mid)
+                        # Clean dependent rows (kg_facts/backlinks) and delete
+                        # scoped strictly to tenant_id inside one Rule-14 helper.
+                        delete_memory_row(conn, mid, tenant_id=tenant_id)
                         archived += 1
                 conn.commit()
             # Drop any KG rows orphaned by the archived memories.

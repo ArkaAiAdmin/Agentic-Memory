@@ -251,6 +251,8 @@ class TestTenantSchemaProbeCache(unittest.TestCase):
                 frozenset({"memories"}),
             )
 
+        self.assertTrue(api_memories._is_memory_db_hint("file::memory:"))
+        self.assertTrue(api_memories._is_memory_db_hint("file::memory:?cache=shared"))
         self.assertEqual(probe_spy.call_count, 6)
         with api_memories._TENANT_SCHEMA_CACHE_LOCK:
             self.assertEqual(len(api_memories._TENANT_SCHEMA_CACHE), 0)
@@ -311,7 +313,18 @@ class TestTenantSchemaProbeCache(unittest.TestCase):
     def test_bounded_lru_eviction_maxsize_128(self) -> None:
         conns: list[sqlite3.Connection] = []
         paths: list[Path] = []
-        for i in range(135):
+        for i in range(128):
+            p = self._make_db(f"lru_{i}.db", with_memories=True)
+            c = sqlite3.connect(str(p))
+            conns.append(c)
+            paths.append(p)
+            self.addCleanup(c.close)
+            api_memories._get_tenant_scoped_tables(c, str(p))
+
+        # Touch paths[0] so move_to_end promotes it to most-recently-used
+        api_memories._get_tenant_scoped_tables(conns[0], str(paths[0]))
+
+        for i in range(128, 135):
             p = self._make_db(f"lru_{i}.db", with_memories=True)
             c = sqlite3.connect(str(p))
             conns.append(c)
@@ -327,10 +340,12 @@ class TestTenantSchemaProbeCache(unittest.TestCase):
             self.assertEqual(api_memories._TENANT_SCHEMA_CACHE_MAXSIZE, 128)
             cached_paths = {k[2] for k in api_memories._TENANT_SCHEMA_CACHE}
 
-        # Oldest 7 DBs (0..6) evicted; newest kept
+        # paths[0] stayed cached due to LRU refresh; oldest untouched (paths[1]) evicted
         resolved_0 = str(paths[0].resolve())
+        resolved_1 = str(paths[1].resolve())
         resolved_134 = str(paths[134].resolve())
-        self.assertNotIn(resolved_0, cached_paths)
+        self.assertIn(resolved_0, cached_paths)
+        self.assertNotIn(resolved_1, cached_paths)
         self.assertIn(resolved_134, cached_paths)
 
     def test_thread_safe_concurrent_access(self) -> None:
@@ -507,7 +522,15 @@ class TestArchiveStaleBatch(unittest.TestCase):
             self._insert_memory(
                 conn, "lessons/stale-b1", tenant_id="tenant-b", fitness=0.1, days_old=150
             )
-            # Dependent backlinks to verify cleanup_memory_relations runs
+            # Slug collision across tenants: tenant-a archives lessons/shared-slug
+            # while tenant-b holds a live root note id='shared-slug' with a backlink
+            self._insert_memory(
+                conn, "lessons/shared-slug", tenant_id="tenant-a", fitness=0.1, days_old=150
+            )
+            self._insert_memory(
+                conn, "shared-slug", tenant_id="tenant-b", fitness=0.9, days_old=10
+            )
+            # Dependent backlinks to verify cleanup_memory_relations runs with tenant_id
             conn.execute(
                 "INSERT INTO backlinks (source_id, target_id, tenant_id) "
                 "VALUES ('lessons/stale-a1', 'lessons/keep-fit', 'tenant-a')"
@@ -515,6 +538,14 @@ class TestArchiveStaleBatch(unittest.TestCase):
             conn.execute(
                 "INSERT INTO backlinks (source_id, target_id, tenant_id) "
                 "VALUES ('lessons/stale-b1', 'lessons/keep-fit', 'tenant-b')"
+            )
+            conn.execute(
+                "INSERT INTO backlinks (source_id, target_id, tenant_id) "
+                "VALUES ('lessons/shared-slug', 'lessons/keep-fit', 'tenant-a')"
+            )
+            conn.execute(
+                "INSERT INTO backlinks (source_id, target_id, tenant_id) "
+                "VALUES ('shared-slug', 'lessons/keep-fit', 'tenant-b')"
             )
             conn.commit()
             expected_a1 = dict(
@@ -532,14 +563,17 @@ class TestArchiveStaleBatch(unittest.TestCase):
             tenant_id="tenant-a",
         )
         h._handle_archive_stale()
-        self.assertEqual(h.responses, [(200, {"archived": 2, "status": "ok"})])
+        self.assertEqual(h.responses, [(200, {"archived": 3, "status": "ok"})])
 
         with open_db(self.db_path) as conn:
             col_names = [c[1] for c in conn.execute("PRAGMA table_info(memory_archive)").fetchall()]
             archived_ids = {
                 r[0] for r in conn.execute("SELECT id FROM memory_archive").fetchall()
             }
-            self.assertEqual(archived_ids, {"lessons/stale-a1", "lessons/stale-a2"})
+            self.assertEqual(
+                archived_ids,
+                {"lessons/stale-a1", "lessons/stale-a2", "lessons/shared-slug"},
+            )
 
             # Full column/metadata fidelity
             a1_row = dict(
@@ -552,20 +586,20 @@ class TestArchiveStaleBatch(unittest.TestCase):
             )
             self.assertEqual(a1_row, expected_a1)
 
-            # Remaining memories strictly match non-stale + tenant-b
+            # Remaining memories strictly match non-stale + tenant-b (incl. shared-slug)
             remaining_ids = {
                 r[0] for r in conn.execute("SELECT id FROM memories").fetchall()
             }
             self.assertEqual(
                 remaining_ids,
-                {"lessons/keep-fit", "lessons/keep-new", "lessons/stale-b1"},
+                {"lessons/keep-fit", "lessons/keep-new", "lessons/stale-b1", "shared-slug"},
             )
 
-            # Dependent backlink cleaned for tenant-a archived note; tenant-b untouched
+            # Dependent backlinks cleaned for tenant-a archived notes; tenant-b untouched
             remaining_bl = {
                 r[0] for r in conn.execute("SELECT source_id FROM backlinks").fetchall()
             }
-            self.assertEqual(remaining_bl, {"lessons/stale-b1"})
+            self.assertEqual(remaining_bl, {"lessons/stale-b1", "shared-slug"})
 
     def test_archive_stale_over_500_rows_and_no_n_plus_one(self) -> None:
         total = 550
@@ -594,17 +628,32 @@ class TestArchiveStaleBatch(unittest.TestCase):
                 finally:
                     conn.set_trace_callback(None)
 
+        import save.cleanup as save_cleanup
+
+        cleanup_tenants: list[str | None] = []
+        real_cleanup = save_cleanup.cleanup_memory_relations
+
+        def spy_cleanup(conn, mid, tenant_id=None):
+            cleanup_tenants.append(tenant_id)
+            return real_cleanup(conn, mid, tenant_id=tenant_id)
+
         h = _FakeHandler(
             self.db_path,
             body={"min_fitness": 0.3, "min_age_days": 90},
             tenant_id="tenant-a",
         )
-        with patch("infra.db.open_db", side_effect=tracing_open_db):
+        with (
+            patch("infra.db.open_db", side_effect=tracing_open_db),
+            patch("save.cleanup.cleanup_memory_relations", side_effect=spy_cleanup),
+        ):
             h._handle_archive_stale()
 
         self.assertEqual(h.responses, [(200, {"archived": total, "status": "ok"})])
         # Strictly 1 SELECT from memories (zero N+1 per-row SELECT *)
         self.assertEqual(len(traced_selects), 1, f"Unexpected SELECTs: {traced_selects[:5]}")
+        # Strictly 1 cleanup_memory_relations call per row, always scoped to tenant-a
+        self.assertEqual(len(cleanup_tenants), total)
+        self.assertTrue(all(t == "tenant-a" for t in cleanup_tenants))
 
         with open_db(self.db_path) as conn:
             self.assertEqual(
@@ -614,18 +663,30 @@ class TestArchiveStaleBatch(unittest.TestCase):
             self.assertEqual(remaining, ["lessons/keep-other"])
 
     def test_archive_stale_rolls_back_on_error(self) -> None:
+        import save.cleanup as save_cleanup
+
         with open_db(self.db_path, write=True) as conn:
             self._insert_memory(conn, "lessons/rb-1", fitness=0.1, days_old=120)
             self._insert_memory(conn, "lessons/rb-2", fitness=0.1, days_old=120)
             conn.commit()
 
+        real_cleanup = save_cleanup.cleanup_memory_relations
         call_count = 0
+        raised_runtime = False
+        row1_deleted_before_fail = False
+        seen_tenants: list[str | None] = []
 
-        def boom(_conn, _mid):
-            nonlocal call_count
+        def boom(conn, mid, tenant_id=None):
+            nonlocal call_count, raised_runtime, row1_deleted_before_fail
             call_count += 1
-            if call_count == 2:
-                raise RuntimeError("injected mid-archive failure")
+            seen_tenants.append(tenant_id)
+            if call_count == 1:
+                return real_cleanup(conn, mid, tenant_id=tenant_id)
+            row1_deleted_before_fail = (
+                conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0] == 1
+            )
+            raised_runtime = True
+            raise RuntimeError("injected mid-archive failure")
 
         h = _FakeHandler(
             self.db_path,
@@ -636,6 +697,13 @@ class TestArchiveStaleBatch(unittest.TestCase):
             h._handle_archive_stale()
 
         self.assertEqual(h.responses[0][0], 500)
+        self.assertEqual(call_count, 2)
+        self.assertTrue(raised_runtime)
+        self.assertTrue(
+            row1_deleted_before_fail,
+            "Row 1 was not actually deleted from memories before row 2 raised",
+        )
+        self.assertEqual(seen_tenants, ["tenant-a", "tenant-a"])
         with open_db(self.db_path) as conn:
             self.assertEqual(
                 conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0], 2
