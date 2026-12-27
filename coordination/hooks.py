@@ -82,6 +82,19 @@ def _find_active_pool_path(connection_pool: object, resolved: Path) -> str:
                     return k_path
             except OSError:
                 continue
+        pool_map = getattr(connection_pool, "_pool", None)
+        if isinstance(pool_map, dict):
+            for cand in candidates:
+                if (cand, tid, "default") in pool_map:
+                    return cand
+            for k_path, k_tid, _k_tenant in pool_map:
+                if k_tid != tid or k_path == ":memory:":
+                    continue
+                try:
+                    if str(Path(k_path).resolve()) == canon_str:
+                        return k_path
+                except OSError:
+                    continue
         return None
 
     lock = getattr(connection_pool, "_lock", None)

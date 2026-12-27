@@ -58,6 +58,14 @@ class TestMigration083IndexesAndEQP:
             }
             conn.execute("CREATE INDEX IF NOT EXISTS idx_task_queue_type ON task_queue(task_type)")
             run_migrations(conn)
+            latest_indexes = {
+                r[0]
+                for r in conn.execute("SELECT name FROM sqlite_master WHERE type='index'").fetchall()
+            }
+            assert "idx_task_queue_type" not in latest_indexes
+
+            # Measure v82 -> v83 net index shrink at v83 specifically (later migrations add covering indexes).
+            migrate_down(conn, target_version=83)
             v83_indexes = {
                 r[0]
                 for r in conn.execute("SELECT name FROM sqlite_master WHERE type='index'").fetchall()
@@ -66,6 +74,9 @@ class TestMigration083IndexesAndEQP:
             assert len(v83_indexes) < len(v82_indexes), (
                 f"Expected net index shrink: v83={len(v83_indexes)} vs v82={len(v82_indexes)}"
             )
+
+            # Return to latest schema for the covering-index EQP checks below.
+            run_migrations(conn)
 
             # Seed enough rows so ANALYZE produces realistic plans.
             for i in range(60):

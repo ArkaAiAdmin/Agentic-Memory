@@ -15,7 +15,7 @@ from .kg_extract import (
     _MARKDOWN_STOPWORDS,
     extract_entities,
 )
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from infra.db import AnyConnection
@@ -52,6 +52,43 @@ def _jaccard_similarity(s1: str, s2: str) -> float:
     return len(g1.intersection(g2)) / len(g1.union(g2))
 
 
+def _bump_entity_mentions(
+    conn: AnyConnection,
+    updates: list[tuple[int, int, str]],
+) -> None:
+    """Increment ``kg_entities.mentions`` for ``(delta, entity_id, tenant_id)`` rows."""
+    conn.executemany(
+        "UPDATE kg_entities SET mentions = mentions + ?, updated_at = datetime('now') "
+        "WHERE id = ? AND tenant_id = ?",
+        updates,
+    )
+
+
+def _bump_entity_mentions_and_fp(
+    conn: AnyConnection,
+    updates: list[tuple[int, str, int, str]],
+) -> None:
+    """Increment ``mentions`` and backfill ``fingerprint`` for ``(delta, fp, entity_id, tenant_id)`` rows."""
+    conn.executemany(
+        "UPDATE kg_entities SET mentions = mentions + ?, updated_at = datetime('now'), "
+        "fingerprint = COALESCE(fingerprint, ?) WHERE id = ? AND tenant_id = ?",
+        updates,
+    )
+
+
+def _insert_entities_ignore(
+    conn: AnyConnection,
+    rows: list[tuple[str, str, str, str]],
+) -> Any:
+    """Insert ``(name, entity_type, fingerprint, tenant_id)`` rows into ``kg_entities`` ignoring duplicates."""
+    return conn.executemany(
+        "INSERT OR IGNORE INTO kg_entities "
+        "(name, entity_type, fingerprint, created_at, updated_at, tenant_id) "
+        "VALUES (?, ?, ?, datetime('now'), datetime('now'), ?)",
+        rows,
+    )
+
+
 def _upsert_entity(
     conn: AnyConnection, name: str, entity_type: str, now: float,
     description: str = "",
@@ -81,11 +118,7 @@ def _upsert_entity(
         entity_id = row[0]
         if entity_id is None:
             raise RuntimeError(f"NULL entity id for {normalized!r}")
-        conn.execute(
-            "UPDATE kg_entities SET mentions = mentions + 1, updated_at = datetime('now') "
-            "WHERE id = ? AND tenant_id = ?",
-            (entity_id, tenant_id),
-        )
+        _bump_entity_mentions(conn, [(1, int(entity_id), tenant_id)])
         return int(entity_id)
     
     # 1. Exact match on name (case-insensitive on entity_type for backward
@@ -151,11 +184,7 @@ def _upsert_entity(
         if entity_id is None:
             raise RuntimeError(f"NULL entity id for {normalized!r}")
         # Backfill fingerprint if the existing row lacks one (pre-migration-041 rows)
-        conn.execute(
-            "UPDATE kg_entities SET mentions = mentions + 1, updated_at = datetime('now'), "
-            "fingerprint = COALESCE(fingerprint, ?) WHERE id = ? AND tenant_id = ?",
-            (_fp, entity_id, tenant_id),
-        )
+        _bump_entity_mentions_and_fp(conn, [(1, _fp, int(entity_id), tenant_id)])
         return int(entity_id)
     else:
         try:
@@ -177,11 +206,7 @@ def _upsert_entity(
                 raw_id = row[0]
                 if raw_id is None:
                     raise RuntimeError(f"NULL entity id for {normalized!r}")
-                conn.execute(
-                    "UPDATE kg_entities SET mentions = mentions + 1, updated_at = datetime('now'), "
-                    "fingerprint = COALESCE(fingerprint, ?) WHERE id = ? AND tenant_id = ?",
-                    (_fp, raw_id, tenant_id),
-                )
+                _bump_entity_mentions_and_fp(conn, [(1, _fp, int(raw_id), tenant_id)])
                 return int(raw_id)
             raise
 
@@ -387,12 +412,7 @@ def _upsert_entities_batch(
         except sqlite3.OperationalError:
             use_sp = False
         try:
-            ins_cur = conn.executemany(
-                "INSERT OR IGNORE INTO kg_entities "
-                "(name, entity_type, fingerprint, created_at, updated_at, tenant_id) "
-                "VALUES (?, ?, ?, datetime('now'), datetime('now'), ?)",
-                insert_rows,
-            )
+            ins_cur = _insert_entities_ignore(conn, insert_rows)
             rowcount = getattr(ins_cur, "rowcount", -1)
             all_inserted = rowcount == len(insert_rows)
             all_ignored = rowcount == 0
@@ -400,12 +420,7 @@ def _upsert_entities_batch(
             if use_sp and not all_inserted and not all_ignored:
                 conn.execute("ROLLBACK TO SAVEPOINT kg_batch_ins")
                 for row, fp in zip(insert_rows, unique_fps):
-                    rc = conn.execute(
-                        "INSERT OR IGNORE INTO kg_entities "
-                        "(name, entity_type, fingerprint, created_at, updated_at, tenant_id) "
-                        "VALUES (?, ?, ?, datetime('now'), datetime('now'), ?)",
-                        row,
-                    )
+                    rc = _insert_entities_ignore(conn, [row])
                     per_row_inserted[fp] = getattr(rc, "rowcount", 0) > 0
                 conn.execute("RELEASE SAVEPOINT kg_batch_ins")
             elif use_sp:
@@ -502,17 +517,9 @@ def _upsert_entities_batch(
                     logger.warning("_upsert_entities_batch queued alias insert failed: %s", e)
 
     if fp_updates:
-        conn.executemany(
-            "UPDATE kg_entities SET mentions = mentions + ?, updated_at = datetime('now') "
-            "WHERE id = ? AND tenant_id = ?",
-            fp_updates,
-        )
+        _bump_entity_mentions(conn, fp_updates)
     if backfill_updates:
-        conn.executemany(
-            "UPDATE kg_entities SET mentions = mentions + ?, updated_at = datetime('now'), "
-            "fingerprint = COALESCE(fingerprint, ?) WHERE id = ? AND tenant_id = ?",
-            backfill_updates,
-        )
+        _bump_entity_mentions_and_fp(conn, backfill_updates)
 
     return {entries[k][0]: eid for k, eid in resolved_ids.items()}
 
