@@ -457,56 +457,102 @@ importance: 2
 
 _FM_READ_CHUNK = 4096
 _PRUNED_TOP_DIRS = frozenset(("archive", "global"))
-_ASCII_WS_BYTES = frozenset((32, 9, 10, 13, 11, 12))
-_ASCII_HWS_BYTES = frozenset((32, 9, 11, 12))
+_ASCII_WS_BYTES = frozenset((32, 9, 10, 13, 11, 12, 28, 29, 30, 31))
+_ASCII_HWS_BYTES = frozenset((32, 9, 11, 12, 28, 29, 30, 31))
 
 
-def _find_frontmatter_end_bytes(buf: bytes) -> int | None:
-    """Return byte offset past the closing frontmatter delimiter, 0 if no frontmatter, or None if incomplete."""
-    start_idx = 3 if buf.startswith(b"\xef\xbb\xbf") else 0
+def _scan_frontmatter_end_bytes(
+    buf: bytes | bytearray, search_from: int = 0
+) -> tuple[int | None, int]:
+    """Scan ``buf`` for the closing frontmatter delimiter.
+
+    Returns ``(result, next_search_from)`` where:
+      * ``result > 0``: byte offset immediately past the closing delimiter line.
+      * ``result == 0``: definitely no frontmatter (caller should stop reading).
+      * ``result is None`` and ``next_search_from == -1``: ambiguous/edge case;
+        caller should read remaining bytes once and fall back to full parsing.
+      * ``result is None`` and ``next_search_from >= 0``: incomplete buffer;
+        caller should read another chunk and resume with ``search_from=next_search_from``.
+    """
     n = len(buf)
-    while start_idx < n and buf[start_idx] in _ASCII_WS_BYTES:
-        start_idx += 1
-    if start_idx >= n:
-        return None
-    if buf[start_idx] >= 0x80:
-        return None
-    if start_idx + 3 > n:
-        return None
-    if buf[start_idx : start_idx + 3] != b"---":
-        return 0
-    pos = start_idx + 3
-    while pos < n and buf[pos] in _ASCII_HWS_BYTES:
-        pos += 1
-    if pos >= n:
-        return None
-    if buf[pos] == 13:
+    if search_from > 0:
+        cur = search_from
+    else:
+        start_idx = 3 if buf.startswith(b"\xef\xbb\xbf") else 0
+        while start_idx < n and buf[start_idx] in _ASCII_WS_BYTES:
+            start_idx += 1
+        if start_idx >= n:
+            return None, 0
+        if buf[start_idx] >= 0x80:
+            # Decode a small prefix so emoji/CJK/em-dash notes bail out in O(1)
+            # instead of reading and rescanning the entire file.
+            prefix = bytes(buf[start_idx : start_idx + 64]).decode(
+                "utf-8", errors="ignore"
+            )
+            if not prefix:
+                return None, (-1 if n - start_idx >= 64 else 0)
+            if not prefix[0].isspace() and prefix[0] != "-":
+                return 0, 0
+            return None, -1
+        if start_idx + 3 > n:
+            return None, 0
+        if buf[start_idx : start_idx + 3] != b"---":
+            return 0, 0
+        pos = start_idx + 3
+        while pos < n and buf[pos] in _ASCII_HWS_BYTES:
+            pos += 1
+        if pos >= n:
+            return None, 0
+        if buf[pos] >= 0x80:
+            return None, -1
+        if buf[pos] == 13:
+            pos += 1
+            if pos >= n:
+                return None, 0
+            if buf[pos] >= 0x80 or (
+                buf[pos] in _ASCII_WS_BYTES and buf[pos] != 10
+            ):
+                return None, -1
+        if buf[pos] != 10:
+            return 0, 0
         pos += 1
         if pos >= n:
-            return None
-    if buf[pos] != 10:
-        return 0
-    pos += 1
-    search_from = pos
+            return None, 0
+        if buf[pos] in _ASCII_WS_BYTES or buf[pos] >= 0x80:
+            return None, -1
+        cur = pos
+
     while True:
-        idx = buf.find(b"\n---", search_from)
+        idx = buf.find(b"\n---", cur)
         if idx == -1:
-            return None
+            return None, max(cur, n - 4)
         after = idx + 4
         j = after
         while j < n and buf[j] in _ASCII_HWS_BYTES:
             j += 1
         if j >= n:
-            return None
+            return None, idx
         b = buf[j]
+        if b >= 0x80:
+            return None, -1
         if b == 10:
-            return j + 1
+            return j + 1, j + 1
         if b == 13:
             if j + 1 >= n:
-                return None
+                return None, idx
             if buf[j + 1] == 10:
-                return j + 2
-        search_from = after
+                return j + 2, j + 2
+            if buf[j + 1] >= 0x80 or buf[j + 1] in _ASCII_WS_BYTES:
+                return None, -1
+        cur = after
+
+
+def _find_frontmatter_end_bytes(
+    buf: bytes | bytearray, search_from: int = 0
+) -> int | None:
+    """Return byte offset past the closing frontmatter delimiter, 0 if no frontmatter, or None if incomplete/fallback."""
+    end, _ = _scan_frontmatter_end_bytes(buf, search_from)
+    return end
 
 
 def _scan_eligible_md_files(
@@ -561,7 +607,13 @@ def _scan_eligible_md_files(
 
 
 def archive_cold_files(memory_dir: Path, dry_run: bool = False):
-    """Archive cold files (>90 days) to gzip bundles, replacing originals with stubs."""
+    """Archive cold files (>90 days) to gzip bundles, replacing originals with stubs.
+
+    Top-level ``archive/`` and ``global/`` directories are pruned during the
+    scan without descending into them. Each pruned top-level directory adds
+    ``+1`` to ``skipped`` and ``skip_reasons["archive_or_global"]`` even when
+    empty or containing only ``.md.gz`` bundles.
+    """
     import gzip
 
     today = datetime.date.today()
@@ -607,20 +659,23 @@ def archive_cold_files(memory_dir: Path, dry_run: bool = False):
             # in one file handle; read/decode body only when archiving (!dry_run).
             try:
                 with open(entry_path, "rb") as f:
-                    raw = f.read(_FM_READ_CHUNK)
-                    if b"\x00" in raw[:1024]:
+                    raw_chunk = f.read(_FM_READ_CHUNK)
+                    if b"\x00" in raw_chunk[:1024]:
                         stats["skipped"] += 1
                         stats["skip_reasons"]["binary"] += 1
                         continue
-                    eof = len(raw) < _FM_READ_CHUNK
-                    header_end = _find_frontmatter_end_bytes(raw)
-                    while header_end is None and not eof:
+                    eof = len(raw_chunk) < _FM_READ_CHUNK
+                    raw = bytearray(raw_chunk)
+                    header_end, resume_at = _scan_frontmatter_end_bytes(raw, 0)
+                    while header_end is None and resume_at != -1 and not eof:
                         chunk = f.read(_FM_READ_CHUNK)
                         if not chunk:
                             eof = True
                             break
-                        raw += chunk
-                        header_end = _find_frontmatter_end_bytes(raw)
+                        raw.extend(chunk)
+                        header_end, resume_at = _scan_frontmatter_end_bytes(
+                            raw, resume_at
+                        )
                     if header_end == 0:
                         metadata: dict[str, Any] = {}
                         body = ""
@@ -630,7 +685,14 @@ def archive_cold_files(memory_dir: Path, dry_run: bool = False):
                         metadata, body = parse_frontmatter(header_text)
                         need_full_parse = not dry_run
                     else:
-                        # EOF reached without a trailing newline after closing '---'
+                        # Ambiguous opener/closer (e.g., blank line after opener,
+                        # non-ASCII whitespace, \r + whitespace) or EOF without a
+                        # trailing newline after closing '---': read once & full parse.
+                        if not eof:
+                            rest = f.read()
+                            if rest:
+                                raw.extend(rest)
+                            eof = True
                         full_text = raw.decode("utf-8", errors="ignore")
                         metadata, body = parse_frontmatter(full_text)
                         need_full_parse = False
@@ -668,7 +730,7 @@ def archive_cold_files(memory_dir: Path, dry_run: bool = False):
                         if not eof:
                             rest = f.read()
                             if rest:
-                                raw += rest
+                                raw.extend(rest)
                         full_text = raw.decode("utf-8", errors="ignore")
                         metadata, body = parse_frontmatter(full_text)
             except OSError as exc:

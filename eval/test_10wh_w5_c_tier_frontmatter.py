@@ -238,6 +238,13 @@ class TestFrontmatterParity(unittest.TestCase):
             "2026-12-27T10:30:00",
             "2026-12-27T10:30:00Z",
             "0x10",
+            "9" * 5000,
+            "nan ",
+            "NaN\t",
+            "inf ",
+            "INF\n",
+            "infinity ",
+            "INFINITY  ",
             "plain text",
             "hello-world",
             '"quoted"',
@@ -303,6 +310,16 @@ class TestFrontmatterParity(unittest.TestCase):
             "---\ntitle: inline-dict\ncfg: {a: 1, b: two}\n---\nbody",
             "---\ntitle: empty\nnot_a_kv_line\nnext: 2\n---\nbody",
             "---\n  only_indented: x\n---\nbody",
+            "---\ntitle: hi\n---\x1c\nbody\n---\nmore",
+            "---\n\x1c\n---\nfoo: bar\n---\nbody",
+            "---\n\x1d\n---\nfoo: bar\n---\nbody",
+            "---\n\x1e\n---\nfoo: bar\n---\nbody",
+            "---\n\x1f\n---\nfoo: bar\n---\nbody",
+            "\x1c---\ntitle: fs-sep\n---\nbody",
+            "---\x1c\ntitle: fs-open\n---\nbody",
+            "---\r \ntitle: cr-space\n---\nbody",
+            "---\r\xc2\xa0\ntitle: cr-nbsp\n---\nbody",
+            f"---\nbigint: {'9' * 5000}\nitems:\n  - score: \"inf \"\n    note: ok\n  - score: \"nan \"\n---\nbody",
         ]
         for idx, doc in enumerate(corpus):
             got = fm.parse_frontmatter(doc)
@@ -543,6 +560,166 @@ class TestTierMigrationSinglePassAndPrune(unittest.TestCase):
         os.symlink(ext_dir, link_dir)
         stats = tm.archive_cold_files(self.memdir, dry_run=True)
         self.assertEqual(stats["archived"], 0)
+
+    def test_r1_regression_oversized_int_does_not_crash_migration(self):
+        p = self.memdir / "lessons" / "huge_int.md"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        huge = "9" * 5000
+        p.write_text(
+            f"---\ncreated: 2020-01-01\nvalue: {huge}\n---\n\nhuge int note\n",
+            encoding="utf-8",
+        )
+        got_meta, _ = fm.parse_frontmatter(p.read_text(encoding="utf-8"))
+        self.assertTrue(math.isinf(got_meta["value"]))
+        stats = tm.archive_cold_files(self.memdir, dry_run=True)
+        self.assertEqual(stats["archived"], 1)
+
+    def test_r1_regression_blank_line_and_opener_edge_cases_protect_pinned(self):
+        cases = {
+            "blank_then_dashes.md": b"---\n\n---\ncreated: 2020-01-01\npinned: true\n---\nbody\n",
+            "nbsp_after_opener.md": b"---\xc2\xa0\ncreated: 2020-01-01\npinned: true\n---\nbody\n",
+            "cr_space_after_opener.md": b"---\r \ncreated: 2020-01-01\npinned: true\n---\nbody\n",
+            "cr_cr_after_opener.md": b"---\r\r\ncreated: 2020-01-01\npinned: true\n---\nbody\n",
+            "x1c_before_opener.md": b"\x1c---\ncreated: 2020-01-01\npinned: true\n---\nbody\n",
+            "x1c_after_opener.md": b"---\x1c\ncreated: 2020-01-01\npinned: true\n---\nbody\n",
+            "x1f_after_closer.md": b"---\ncreated: 2020-01-01\npinned: true\n---\x1f\nbody\n",
+            "nbsp_after_closer.md": b"---\ncreated: 2020-01-01\npinned: true\n---\xc2\xa0\nbody\n",
+        }
+        for name, raw in cases.items():
+            p = self.memdir / "lessons" / name
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(raw)
+            old_ts = datetime.datetime(2020, 1, 1).timestamp()
+            os.utime(p, (old_ts, old_ts))
+
+        # Verify direct _find_frontmatter_end_bytes contract for Blocker #2
+        self.assertIsNone(tm._find_frontmatter_end_bytes(cases["blank_then_dashes.md"]))
+        self.assertIsNone(tm._find_frontmatter_end_bytes(cases["nbsp_after_opener.md"]))
+        self.assertIsNone(tm._find_frontmatter_end_bytes(cases["cr_space_after_opener.md"]))
+        self.assertIsNone(tm._find_frontmatter_end_bytes(cases["cr_cr_after_opener.md"]))
+        self.assertIsNone(tm._find_frontmatter_end_bytes(cases["nbsp_after_closer.md"]))
+        self.assertGreater(tm._find_frontmatter_end_bytes(cases["x1c_before_opener.md"]), 0)
+        self.assertGreater(tm._find_frontmatter_end_bytes(cases["x1c_after_opener.md"]), 0)
+        self.assertGreater(tm._find_frontmatter_end_bytes(cases["x1f_after_closer.md"]), 0)
+
+        dry = tm.archive_cold_files(self.memdir, dry_run=True)
+        self.assertEqual(dry["pinned_protected"], len(cases))
+        self.assertEqual(dry["archived"], 0)
+
+        live = tm.archive_cold_files(self.memdir, dry_run=False)
+        self.assertEqual(live, dry)
+        for name, raw in cases.items():
+            self.assertEqual((self.memdir / "lessons" / name).read_bytes(), raw)
+
+    def test_r1_regression_non_ascii_leading_and_unclosed_fm_linear(self):
+        # 1) Multi-KB emoji/CJK notes must bail out on chunk 1 without reading the whole file
+        emoji_p = self.memdir / "lessons" / "emoji_big.md"
+        cjk_p = self.memdir / "lessons" / "cjk_big.md"
+        emoji_p.parent.mkdir(parents=True, exist_ok=True)
+        emoji_p.write_text("📝 " + ("a" * 32768), encoding="utf-8")
+        cjk_p.write_text("日本語タイトル\n" + ("b" * 32768), encoding="utf-8")
+        nbsp_big_p = self.memdir / "lessons" / "nbsp_big.md"
+        nbsp_big_p.write_text(
+            "\u00a0---\ncreated: 2020-01-01\npinned: true\n---\n" + ("c" * 32768),
+            encoding="utf-8",
+        )
+        old_ts = datetime.datetime(2020, 1, 1).timestamp()
+        os.utime(nbsp_big_p, (old_ts, old_ts))
+
+        self.assertEqual(tm._find_frontmatter_end_bytes(emoji_p.read_bytes()), 0)
+        self.assertEqual(tm._find_frontmatter_end_bytes(cjk_p.read_bytes()), 0)
+        self.assertEqual(tm._scan_frontmatter_end_bytes(nbsp_big_p.read_bytes(), 0), (None, -1))
+
+        read_sizes: dict[str, list[int]] = {}
+        real_open = builtins.open
+
+        class _SpyFile:
+            def __init__(self, f, path):
+                self._f = f
+                self._path = path
+
+            def read(self, size=-1):
+                data = self._f.read(size)
+                read_sizes.setdefault(self._path, []).append(len(data))
+                return data
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return self._f.__exit__(*exc)
+
+        def spy_open(file, mode="r", *args, **kwargs):
+            f = real_open(file, mode, *args, **kwargs)
+            p_str = str(file)
+            if p_str.endswith((".md",)) and "rb" in str(mode):
+                return _SpyFile(f, p_str)
+            return f
+
+        with mock.patch.object(builtins, "open", side_effect=spy_open):
+            stats = tm.archive_cold_files(self.memdir, dry_run=True)
+
+        self.assertEqual(len(read_sizes[str(emoji_p)]), 1)
+        self.assertEqual(read_sizes[str(emoji_p)][0], tm._FM_READ_CHUNK)
+        self.assertEqual(len(read_sizes[str(cjk_p)]), 1)
+        self.assertEqual(read_sizes[str(cjk_p)][0], tm._FM_READ_CHUNK)
+        # NBSP-leading note reads chunk 1 + single f.read() remainder (2 calls total, not 9)
+        self.assertEqual(len(read_sizes[str(nbsp_big_p)]), 2)
+        self.assertEqual(stats["pinned_protected"], 1)
+
+        # 2) Unclosed '---' multi-KB note must advance search_from monotonically (O(N))
+        unclosed_dir = self.tmpdir / "single_unclosed"
+        (unclosed_dir / "lessons").mkdir(parents=True)
+        unclosed_p = unclosed_dir / "lessons" / "unclosed_big.md"
+        unclosed_p.write_text("---\ntitle: unclosed\n" + ("x" * 65536), encoding="utf-8")
+        seen_offsets: list[int] = []
+        real_scan = tm._scan_frontmatter_end_bytes
+
+        def spy_scan(buf, search_from=0):
+            seen_offsets.append(search_from)
+            return real_scan(buf, search_from)
+
+        with mock.patch.object(tm, "_scan_frontmatter_end_bytes", side_effect=spy_scan):
+            tm.archive_cold_files(unclosed_dir, dry_run=True)
+
+        self.assertGreater(len(seen_offsets), 10)
+        self.assertEqual(seen_offsets[0], 0)
+        for prev, nxt in zip(seen_offsets, seen_offsets[1:]):
+            self.assertGreater(nxt, prev, f"Non-advancing search_from: {seen_offsets[:10]}")
+
+        # 3) Closing '---' followed by spaces spanning the 4096-byte chunk boundary
+        space_pad = " " * 20
+        prefix = "---\ncreated: 2020-01-01\npad: "
+        fill = "z" * (4096 - len(prefix) - 6)  # puts '\n---' + spaces across byte 4096
+        span_p = self.memdir / "lessons" / "closer_spaces_span.md"
+        span_p.write_bytes(
+            (prefix + fill + "\n---" + space_pad + "\nSPAN_BODY_OK\n").encode("utf-8")
+        )
+        # Verify archive_cold_files finds the closer and reads SPAN_BODY_OK cleanly
+        single_dir = self.tmpdir / "single_span"
+        (single_dir / "lessons").mkdir(parents=True)
+        shutil.copy2(span_p, single_dir / "lessons" / "span.md")
+        span_stats = tm.archive_cold_files(single_dir, dry_run=False)
+        self.assertEqual(span_stats["archived"], 1)
+        bundle = next((single_dir / "archive").glob("lessons_*.md.gz"))
+        with gzip.open(bundle, "rt", encoding="utf-8") as gz:
+            self.assertIn("SPAN_BODY_OK", gz.read())
+
+    def test_r1_regression_float_words_trailing_ws_and_sep_chars(self):
+        self.assertTrue(math.isnan(fm._coerce("nan ")))
+        self.assertTrue(math.isinf(fm._coerce("inf ")))
+        self.assertTrue(math.isinf(fm._coerce("infinity ")))
+        meta, _ = fm.parse_frontmatter(
+            '---\nscores:\n  - val: "inf "\n  - val: "nan "\n  - val: "infinity "\n---\nbody\n'
+        )
+        self.assertTrue(math.isinf(meta["scores"][0]["val"]))
+        self.assertTrue(math.isnan(meta["scores"][1]["val"]))
+        self.assertTrue(math.isinf(meta["scores"][2]["val"]))
+        for sep in ("\x1c", "\x1d", "\x1e", "\x1f"):
+            doc = f"---\ntitle: hi\n---{sep}\nbody\n---\nmore"
+            self.assertEqual(fm.parse_frontmatter(doc), _ref_parse_frontmatter(doc))
+            doc2 = f"---\n{sep}\n---\nfoo: bar\n---\nbody"
+            self.assertEqual(fm.parse_frontmatter(doc2), _ref_parse_frontmatter(doc2))
 
 
 if __name__ == "__main__":

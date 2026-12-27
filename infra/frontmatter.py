@@ -21,8 +21,8 @@ _BOOL_TRUE = frozenset(('true', '1', 'yes', 'on'))
 _BOOL_FALSE = frozenset(('false', '0', 'no', 'off'))
 _FLOAT_WORDS = frozenset(('nan', 'inf', 'infinity'))
 _NON_WS_NUMERIC_START = frozenset('0123456789+-.')
-_WS_CHARS = frozenset(' \t\r\n\f\v')
-_HWS_CHARS = frozenset(' \t\r\f\v')
+_WS_CHARS = frozenset(' \t\r\n\f\v\x1c\x1d\x1e\x1f')
+_HWS_CHARS = frozenset(' \t\r\f\v\x1c\x1d\x1e\x1f')
 
 
 def _coerce(val):
@@ -60,8 +60,14 @@ def _coerce(val):
     elif n == 8 and (ch == 'i' or ch == 'I'):
         if val.lower() == 'infinity':
             return float(val)
+    if (ch == 'n' or ch == 'N' or ch == 'i' or ch == 'I') and val[-1].isspace():
+        if val.rstrip().lower() in _FLOAT_WORDS:
+            try:
+                return float(val)
+            except ValueError:
+                pass
     if ch in _NON_WS_NUMERIC_START:
-        if val.isdigit() and val.isascii():
+        if n <= 640 and val.isdigit() and val.isascii():
             return int(val)
         if ':' not in val and ('-' not in val[1:] or 'e' in val or 'E' in val):
             try:
@@ -87,10 +93,9 @@ def _coerce(val):
 def _split_frontmatter_fast(content: str) -> tuple[str, str] | None:
     """Zero-regex O(header) split for standard ``---\\n...\\n---`` frontmatter.
 
-    Returns ``(yaml_text, body)`` when cleanly matched, ``None`` if the caller
-    should fall back to ``_FRONTMATTER_RE`` (BOM, leading whitespace, blank
-    line immediately after opening ``---``, etc.), or ``('', '')`` sentinel is
-    NOT used — returns ``False`` (no match) vs ``tuple`` (matched).
+    Returns ``(yaml_text, body)`` when cleanly matched, or ``None`` if the
+    caller should fall back to ``_FRONTMATTER_RE`` (BOM, leading whitespace,
+    blank line immediately after opening ``---``, non-ASCII whitespace, etc.).
     """
     if content.startswith('---\n'):
         start = 4
