@@ -48,7 +48,6 @@ def _resolve_principal_for_rbac() -> tuple[str | None, str | None]:
         except Exception:
             tenant_id = principal_id
     return principal_id, tenant_id
-from save_pipeline import SaveValidationError
 
 
 @with_audit("memory_save")
@@ -124,6 +123,8 @@ def memory_save(
             )
     except ImportError:
         pass
+
+    from save_pipeline import SaveValidationError
 
     # Coordination: acquire file lock + update project state before save
     _coord_lock_path = None

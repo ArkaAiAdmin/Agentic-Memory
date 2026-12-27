@@ -21,8 +21,12 @@ from __future__ import annotations
 import json
 import logging
 import os
+import sys
 from pathlib import Path
-from typing import Any, Dict
+from typing import TYPE_CHECKING, Any, Dict
+
+if TYPE_CHECKING:
+    from infra.authlib_sso import SsoProviderConfig
 
 from mcp_surface.mcp_instance import mcp
 
@@ -62,17 +66,50 @@ def _toml_dump(data: Dict[str, Any], fh) -> None:
                 fh.write(f"{indent}{key} = {_scalar(value)}\n")
 
     _emit(data, "")
-from infra.authlib_sso import (
-    IdPMetadataCache,
-    KeyManager,
-    SsoConfigError,
-    SsoError,
-    SsoProviderConfig,
-    SsoSession,
-    resolve_or_create_principal,
-    sign_token,
-    verify_token,
-)
+
+
+_SSO_EXPORTS = frozenset({
+    "IdPMetadataCache",
+    "KeyManager",
+    "SsoConfigError",
+    "SsoError",
+    "SsoProviderConfig",
+    "SsoSession",
+    "resolve_or_create_principal",
+    "sign_token",
+    "verify_token",
+})
+
+
+def _load_sso() -> Any:
+    """Lazily import ``infra.authlib_sso`` on first SSO operation."""
+    from infra import authlib_sso
+
+    return authlib_sso
+
+
+def _sso_attr(name: str) -> Any:
+    """Resolve an SSO symbol, honoring module-level patches before ``_load_sso()``."""
+    if name in globals():
+        return globals()[name]
+    return getattr(_load_sso(), name)
+
+
+def _is_sso_error(exc: BaseException) -> bool:
+    """Return True if *exc* is an ``SsoError`` without triggering lazy import."""
+    sso_err = globals().get("SsoError")
+    if sso_err is None:
+        sso_mod = sys.modules.get("infra.authlib_sso")
+        sso_err = getattr(sso_mod, "SsoError", None)
+    return sso_err is not None and isinstance(exc, sso_err)
+
+
+def __getattr__(name: str) -> Any:
+    if name in _SSO_EXPORTS:
+        return getattr(_load_sso(), name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 from infra.audit import enqueue_audit
 from infra.infrastructure import ErrorCode, _err
 from infra.infrastructure import resolve_active_memory_dir
@@ -117,16 +154,16 @@ def _load_sso_config() -> Dict[str, Any]:
 
 def _build_provider_config(name: str) -> SsoProviderConfig:
     """Build a :class:`SsoProviderConfig` from memory.toml by IdP name."""
-    sso = _load_sso_config()
-    idps = sso.get("idps", {}) or {}
+    sso_cfg = _load_sso_config()
+    idps = sso_cfg.get("idps", {}) or {}
     entry = idps.get(name)
     if not entry:
-        raise SsoConfigError(
+        raise _sso_attr("SsoConfigError")(
             f"Unknown SSO provider '{name}'. Known: {', '.join(sorted(idps)) or '<none>'}"
         )
     entry = dict(entry)
     kind = entry.pop("kind", "oidc")
-    return SsoProviderConfig(name=name, kind=kind, **entry)
+    return _sso_attr("SsoProviderConfig")(name=name, kind=kind, **entry)
 
 
 # ---------------------------------------------------------------------------
@@ -144,12 +181,12 @@ def memory_login_url(provider: str, redirect_uri: str = "", db_path: str = "") -
     """
     try:
         cfg = _build_provider_config(provider)
-        session = SsoSession(cfg)
+        session = _sso_attr("SsoSession")(cfg)
         url = session.authorization_url(redirect_uri or cfg.entity_id or "", state=provider)
         return json.dumps({"provider": provider, "login_url": url})
-    except SsoError as exc:
-        return _err(ErrorCode.AUTHORIZATION_DENIED, str(exc))
     except Exception as exc:  # noqa: BLE001
+        if _is_sso_error(exc):
+            return _err(ErrorCode.AUTHORIZATION_DENIED, str(exc))
         logger.warning("memory_login_url failed: %s", exc)
         return _err(ErrorCode.INVALID_PARAMS, str(exc))
 
@@ -171,16 +208,15 @@ def memory_callback(
     resolved_db = _resolve_db_path(db_path)
     try:
         cfg = _build_provider_config(provider)
-        session = SsoSession(cfg)
+        session = _sso_attr("SsoSession")(cfg)
         cert = getattr(cfg, "signing_cert_pem", None) or cfg.__dict__.get("signing_cert_pem") or None
         metadata_xml = None
         if cfg.kind == "saml" and saml_response and not cert:
-            from infra.authlib_sso import IdPMetadataCache
-
+            idp_cache = _sso_attr("IdPMetadataCache")
             with open_db(Path(resolved_db), write=False) as _meta_conn:
-                metadata_xml = IdPMetadataCache.get(_meta_conn, provider)
+                metadata_xml = idp_cache.get(_meta_conn, provider)
             if metadata_xml:
-                cert = IdPMetadataCache.parse_saml_signing_cert(metadata_xml)
+                cert = idp_cache.parse_saml_signing_cert(metadata_xml)
         identity = session.parse_callback(
             code=code or None,
             id_token=id_token or None,
@@ -191,18 +227,18 @@ def memory_callback(
         if cfg.kind == "saml" and saml_response:
             # Cryptographic signature verification is required and fails
             # closed when pyxmlsec is unavailable (no silent acceptance).
-            from infra.authlib_sso import verify_saml_signature
-
-            verify_saml_signature(
+            _load_sso().verify_saml_signature(
                 saml_response,
                 cert_pem=cert,
                 expected_audience=cfg.entity_id or None,
             )
         with open_db(Path(resolved_db)) as conn:
-            principal_id = resolve_or_create_principal(
+            principal_id = _sso_attr("resolve_or_create_principal")(
                 conn, identity, tenant_id=cfg.tenant_id or "default"
             )
-            token, kid = sign_token(conn, {"sub": identity.external_sub, "provider": provider})
+            token, kid = _sso_attr("sign_token")(
+                conn, {"sub": identity.external_sub, "provider": provider}
+            )
         enqueue_audit(
             db_path=resolved_db,
             tool="sso_callback",
@@ -216,9 +252,9 @@ def memory_callback(
             "token": token,
             "kid": kid,
         })
-    except SsoError as exc:
-        return _err(ErrorCode.AUTHORIZATION_DENIED, str(exc))
     except Exception as exc:  # noqa: BLE001
+        if _is_sso_error(exc):
+            return _err(ErrorCode.AUTHORIZATION_DENIED, str(exc))
         logger.warning("memory_callback failed: %s", exc)
         return _err(ErrorCode.INVALID_PARAMS, str(exc))
 
@@ -229,11 +265,11 @@ def memory_whoami(token: str, db_path: str = "") -> str:
     resolved_db = _resolve_db_path(db_path)
     try:
         with open_db(Path(resolved_db)) as conn:
-            claims = verify_token(conn, token)
+            claims = _sso_attr("verify_token")(conn, token)
         return json.dumps({"valid": True, "claims": claims})
-    except SsoError as exc:
-        return _err(ErrorCode.AUTHORIZATION_DENIED, str(exc))
     except Exception as exc:  # noqa: BLE001
+        if _is_sso_error(exc):
+            return _err(ErrorCode.AUTHORIZATION_DENIED, str(exc))
         logger.warning("memory_whoami failed: %s", exc)
         return _err(ErrorCode.INVALID_PARAMS, str(exc))
 
@@ -243,20 +279,21 @@ def memory_rotate_key(db_path: str = "") -> str:
     """Rotate the SSO signing key: revoke the current active key, mint a new one."""
     resolved_db = _resolve_db_path(db_path)
     try:
+        key_manager = _sso_attr("KeyManager")
         with open_db(Path(resolved_db)) as conn:
-            old = KeyManager.get_active(conn)
+            old = key_manager.get_active(conn)
             old_kid = old["kid"] if old else None
             if old_kid:
-                KeyManager.revoke(conn, old_kid)
-            new_kid = KeyManager.generate(conn)
+                key_manager.revoke(conn, old_kid)
+            new_kid = key_manager.generate(conn)
         return json.dumps({
             "previous_kid": old_kid,
             "new_kid": new_kid,
             "rotated_at": _now_iso(),
         })
-    except SsoError as exc:
-        return _err(ErrorCode.AUTHORIZATION_DENIED, str(exc))
     except Exception as exc:  # noqa: BLE001
+        if _is_sso_error(exc):
+            return _err(ErrorCode.AUTHORIZATION_DENIED, str(exc))
         logger.warning("memory_rotate_key failed: %s", exc)
         return _err(ErrorCode.INVALID_PARAMS, str(exc))
 
@@ -278,22 +315,25 @@ def memory_sso_sync_metadata(
         cfg = _load_sso_config().get("idps", {}).get(idp_id, {})
         url = metadata_url or cfg.get("metadata_url", "")
         if not url:
-            raise SsoConfigError(f"No metadata_url for IdP '{idp_id}'")
+            raise _sso_attr("SsoConfigError")(f"No metadata_url for IdP '{idp_id}'")
+        idp_cache = _sso_attr("IdPMetadataCache")
         with open_db(Path(resolved_db)) as conn:
-            xml_text = IdPMetadataCache.fetch(
+            xml_text = idp_cache.fetch(
                 conn, idp_id, url, force=force, timeout=10.0
             )
             try:
-                sso_url = IdPMetadataCache.parse_saml_sso_url(xml_text)
-            except SsoError:
+                sso_url = idp_cache.parse_saml_sso_url(xml_text)
+            except Exception as _parse_exc:
+                if not _is_sso_error(_parse_exc):
+                    raise
                 sso_url = ""
         cache_dir = resolve_active_memory_dir() / ".auth_cache"
         cache_dir.mkdir(parents=True, exist_ok=True)
         (cache_dir / f"{idp_id}.xml").write_text(xml_text, encoding="utf-8")
         return json.dumps({"idp_id": idp_id, "sso_url": sso_url, "cached": True})
-    except SsoError as exc:
-        return _err(ErrorCode.AUTHORIZATION_DENIED, str(exc))
     except Exception as exc:  # noqa: BLE001
+        if _is_sso_error(exc):
+            return _err(ErrorCode.AUTHORIZATION_DENIED, str(exc))
         logger.warning("memory_sso_sync_metadata failed: %s", exc)
         return _err(ErrorCode.INVALID_PARAMS, str(exc))
 
@@ -342,9 +382,11 @@ def memory_sso_idp_add(
             tenant_id=tenant_id,
         )
         return json.dumps({"added": True, "name": name, "kind": kind})
-    except SsoError as exc:
-        return _err(ErrorCode.AUTHORIZATION_DENIED, str(exc))
     except Exception as exc:  # noqa: BLE001
+        _sso_mod = sys.modules.get("infra.authlib_sso")
+        _sso_err = getattr(_sso_mod, "SsoError", None)
+        if _sso_err is not None and isinstance(exc, _sso_err):
+            return _err(ErrorCode.AUTHORIZATION_DENIED, str(exc))
         logger.warning("memory_sso_idp_add failed: %s", exc)
         return _err(ErrorCode.INVALID_PARAMS, str(exc))
 
