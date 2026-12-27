@@ -280,6 +280,7 @@ def test_memory_save_handles_save_validation_error(
 ) -> None:
     """memory_save catches lazily-imported SaveValidationError and returns its message."""
     import coordination.hooks as coord_hooks
+    import save.pipeline as real_save_pipeline
     import save_pipeline
     from infra import audit, authorizer, infrastructure
     from infra.infrastructure import ErrorCode
@@ -298,7 +299,10 @@ def test_memory_save_handles_save_validation_error(
     monkeypatch.setattr(authorizer, "mcp_authorize", lambda *a, **kw: True)
     monkeypatch.setattr(mcp_verbs, "_resolve_tenant_for_verb", lambda tid: ("default", None))
     exc = save_pipeline.SaveValidationError(ErrorCode.INVALID_PARAMS, "validation rejected")
-    monkeypatch.setattr(save_pipeline, "save_memory_auto", mock.Mock(side_effect=exc))
+    # Patch the backing module: save_pipeline is a _ShimModule whose __dict__ lacks
+    # save_memory_auto, so monkeypatch.setattr(save_pipeline, ...) sees notset and
+    # delattrs it from save.pipeline during teardown.
+    monkeypatch.setattr(real_save_pipeline, "save_memory_auto", mock.Mock(side_effect=exc))
 
     result = mcp_memory.memory_save(content="hello world", category="lessons", title_slug="w6c_test")
     assert result == str(exc)

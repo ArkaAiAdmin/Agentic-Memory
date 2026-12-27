@@ -149,7 +149,7 @@ _KG_DERIVED_TABLE_MODULES: dict[str, int] = {
     "knowledge_graph/graph_communities.py": 1,
     "knowledge_graph/kg_crdt.py": 2,
     "knowledge_graph/kg_db.py": 12,
-    "knowledge_graph/kg_dedup.py": 9,
+    "knowledge_graph/kg_dedup.py": 7,
     "memory_integrity.py": 3,
     "paper_pipeline/ck_crdt.py": 4,
     "paper_pipeline/crdt_projection.py": 4,
