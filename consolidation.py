@@ -210,49 +210,170 @@ def cluster_related(
     if not rows:
         return []
 
-    # Parse tags for each note
-    tag_sets = {}
+    # Parse tags for each note (preserve insertion order for exact member ordering).
+    tag_sets: dict[Any, frozenset[Any]] = {}
+    empty_fset: frozenset[Any] = frozenset()
     for mid, tags_str in rows:
         try:
             if tags_str:
                 tags = json.loads(tags_str) if isinstance(tags_str, str) else tags_str
-                tag_sets[mid] = set(tags) if isinstance(tags, list) else set()
+                tag_sets[mid] = frozenset(tags) if isinstance(tags, list) else empty_fset
             else:
-                tag_sets[mid] = set()
+                tag_sets[mid] = empty_fset
         except (json.JSONDecodeError, TypeError):
-            logger.warning("consolidation: failed to parse tags for %s, defaulting to empty set", mid)
-            tag_sets[mid] = set()
+            logger.warning(
+                "consolidation: failed to parse tags for %s, defaulting to empty set",
+                mid,
+            )
+            tag_sets[mid] = empty_fset
 
-    # Build clusters: group notes that share tags
+    if tag_threshold > 1.0:
+        return []
+
+    # Fallback for non-positive threshold where empty-tag notes can match.
+    if tag_threshold <= 0.0:
+        clusters = []
+        assigned = set()
+        for mid, tags in sorted(tag_sets.items()):
+            if mid in assigned or not tags:
+                continue
+            members = [mid]
+            shared = set(tags)
+            for other_mid, other_tags in tag_sets.items():
+                if other_mid == mid or other_mid in assigned:
+                    continue
+                overlap = len(tags & other_tags) / max(len(tags | other_tags), 1)
+                if overlap >= tag_threshold:
+                    members.append(other_mid)
+                    shared &= other_tags
+                    assigned.add(other_mid)
+            if len(members) > 1:
+                assigned.update(members)
+                clusters.append(
+                    {
+                        "centroid": mid,
+                        "members": members,
+                        "shared_tags": list(shared),
+                        "size": len(members),
+                    }
+                )
+        clusters.sort(key=lambda x: x["size"], reverse=True)
+        return clusters[:limit]
+
+    # Group non-empty tag sets into distinct buckets and index tags -> bucket indices.
+    bucket_idx_by_tags: dict[frozenset[Any], int] = {}
+    bucket_tags: list[frozenset[Any]] = []
+    bucket_lens: list[int] = []
+    bucket_entries: list[list[tuple[int, Any]]] = []
+    inverted: dict[Any, list[int]] = {}
+
+    for pos, (mid, tags) in enumerate(tag_sets.items()):
+        if not tags:
+            continue
+        b_idx = bucket_idx_by_tags.get(tags)
+        if b_idx is None:
+            b_idx = len(bucket_tags)
+            bucket_idx_by_tags[tags] = b_idx
+            bucket_tags.append(tags)
+            bucket_lens.append(len(tags))
+            bucket_entries.append([(pos, mid)])
+            for t in tags:
+                postings = inverted.get(t)
+                if postings is None:
+                    inverted[t] = [b_idx]
+                else:
+                    postings.append(b_idx)
+        else:
+            bucket_entries[b_idx].append((pos, mid))
+
+    if not bucket_tags:
+        return []
+
+    n_buckets = len(bucket_tags)
+    active = [True] * n_buckets
+    # Order buckets by their smallest member ID to match sorted(tag_sets.items()).
+    bucket_min_mids = [min(m for _, m in entries) for entries in bucket_entries]
+    bucket_order = sorted(range(n_buckets), key=bucket_min_mids.__getitem__)
+    safe_thresh = tag_threshold - 1e-12
+    use_len_bound = safe_thresh > 0.0
+
     clusters = []
-    assigned = set()
+    for b_idx in bucket_order:
+        if not active[b_idx]:
+            continue
+        active[b_idx] = False
+        tags = bucket_tags[b_idx]
+        len_t = bucket_lens[b_idx]
+        min_len_bound = len_t * safe_thresh if use_len_bound else 0.0
+        max_len_bound = len_t / safe_thresh if use_len_bound else float("inf")
 
-    for mid, tags in sorted(tag_sets.items()):
-        if mid in assigned or not tags:
+        inter_counts: dict[int, int] = {}
+        for t in tags:
+            postings = inverted[t]
+            live: list[int] | None = None
+            for idx, ob_idx in enumerate(postings):
+                if not active[ob_idx]:
+                    if live is None:
+                        live = postings[:idx]
+                    continue
+                if live is not None:
+                    live.append(ob_idx)
+                ob_len = bucket_lens[ob_idx]
+                if ob_len < min_len_bound or ob_len > max_len_bound:
+                    continue
+                prev = inter_counts.get(ob_idx)
+                if prev is None:
+                    inter_counts[ob_idx] = 1
+                else:
+                    inter_counts[ob_idx] = prev + 1
+            if live is not None:
+                inverted[t] = live
+
+        matched_buckets: list[int] = []
+        for ob_idx, inter in inter_counts.items():
+            union_len = len_t + bucket_lens[ob_idx] - inter
+            if inter / union_len >= tag_threshold:
+                matched_buckets.append(ob_idx)
+
+        own_entries = bucket_entries[b_idx]
+        if not matched_buckets and len(own_entries) < 2:
+            # Singleton bucket with no active neighbors can never join any future cluster.
             continue
 
-        # Find all notes that share at least one tag
-        members = [mid]
-        shared = set(tags)
-        for other_mid, other_tags in tag_sets.items():
-            if other_mid == mid or other_mid in assigned:
-                continue
-            overlap = len(tags & other_tags) / max(len(tags | other_tags), 1)
-            if overlap >= tag_threshold:
-                members.append(other_mid)
-                shared &= other_tags
-                assigned.add(other_mid)
-
-        if len(members) > 1:
-            assigned.update(members)
+        centroid = bucket_min_mids[b_idx]
+        if not matched_buckets:
+            members = [centroid]
+            members.extend(m for _, m in own_entries if m != centroid)
             clusters.append(
                 {
-                    "centroid": mid,
+                    "centroid": centroid,
                     "members": members,
-                    "shared_tags": list(shared),
+                    "shared_tags": list(tags),
                     "size": len(members),
                 }
             )
+            continue
+
+        shared = set(tags)
+        matched_entries: list[tuple[int, Any]] = [
+            entry for entry in own_entries if entry[1] != centroid
+        ]
+        for ob_idx in matched_buckets:
+            active[ob_idx] = False
+            shared &= bucket_tags[ob_idx]
+            matched_entries.extend(bucket_entries[ob_idx])
+
+        matched_entries.sort(key=lambda entry: entry[0])
+        members = [centroid]
+        members.extend(m for _, m in matched_entries)
+        clusters.append(
+            {
+                "centroid": centroid,
+                "members": members,
+                "shared_tags": list(shared),
+                "size": len(members),
+            }
+        )
 
     clusters.sort(key=lambda x: x["size"], reverse=True)
     return clusters[:limit]

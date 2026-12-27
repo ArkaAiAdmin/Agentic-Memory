@@ -1156,39 +1156,39 @@ from memory_integrity_repair import (
 # ---------------------------------------------------------------------------
 
 
-def _scan_existing_rel_paths(
+def _scan_existing_rel_paths_detail(
     memory_root: Path,
     *,
     include_broken_symlinks: bool = False,
     max_depth: int | None = None,
-) -> tuple[bool, set[str]]:
-    """Collect existing relative POSIX paths under ``memory_root`` via ``os.scandir``.
+    strict_errors: bool = False,
+) -> tuple[bool, set[str], set[str]]:
+    """Collect existing relative POSIX paths and fallback dirs under ``memory_root``.
 
-    Returns ``(scan_ok, existing)``:
+    Returns ``(scan_ok, existing, fallback_dirs)``:
     - ``scan_ok`` is False when ``memory_root`` cannot be traversed/listed (or an
-      entry cannot be inspected), telling the caller to fall back to ``Path.exists()``
-      or ``Path.rglob()``.
+      entry cannot be inspected).  When ``strict_errors`` is True, any nested
+      ``os.scandir`` / ``entry.is_dir`` / symlink ``stat`` ``OSError`` also
+      returns ``scan_ok=False`` so callers never falsely treat unreadable
+      subtree entries as missing.
     - ``existing`` holds exact-case relative POSIX paths for every entry in
       searchable directories and symlinks encountered directly.  When
       ``include_broken_symlinks`` is False (default), broken symlinks are omitted
       so ``find_orphan_files`` treats them as missing; when True, broken symlinks
       are included to match ``Path.rglob("*.md")`` parity for
       ``find_forward_orphan_files``.
-    - ``max_depth`` bounds directory descent (``None`` for unlimited). Depth 1
-      collects direct children of ``memory_root``; depth 2 also descends into
-      immediate subdirectories (matching ``category/*.md``) without walking
-      deeper trees like ``.git/`` or ``backups/``.
-      Callers of ``find_orphan_files`` treat ``existing`` strictly as a positive
-      fast-path and verify any miss with ``Path.exists()`` to preserve full OS
-      semantics (case/Unicode normalization, symlinked directories,
-      ``..``/``.``/trailing slashes, etc.).
+    - ``fallback_dirs`` holds relative POSIX paths of directories that were not
+      descended into (live symlinked directories, or non-searchable directories
+      when ``strict_errors`` is True).  Callers of ``find_orphan_files`` must
+      fall back to ``Path.exists()`` for any candidate under a fallback dir.
     """
     existing: set[str] = set()
+    fallback_dirs: set[str] = set()
     root_str = os.fspath(memory_root)
     if not os.access(root_str, os.X_OK):
-        return False, set()
+        return False, set(), set()
     if max_depth is not None and max_depth <= 0:
-        return True, existing
+        return True, existing, fallback_dirs
     stack: list[tuple[str, str, int]] = [(root_str, "", 0)]
 
     while stack:
@@ -1201,10 +1201,22 @@ def _scan_existing_rel_paths(
                     try:
                         is_link = entry.is_symlink()
                     except OSError:
-                        return False, set()
+                        return False, set(), set()
                     if is_link:
-                        if include_broken_symlinks or os.path.exists(entry.path):
+                        if include_broken_symlinks:
                             existing.add(rel)
+                            continue
+                        try:
+                            st = os.stat(entry.path)
+                        except (FileNotFoundError, NotADirectoryError):
+                            continue
+                        except OSError:
+                            if strict_errors:
+                                return False, set(), set()
+                            continue
+                        existing.add(rel)
+                        if (st.st_mode & 0o170000) == 0o040000:
+                            fallback_dirs.add(rel)
                         continue
                     existing.add(rel)
                     if not can_descend:
@@ -1212,14 +1224,63 @@ def _scan_existing_rel_paths(
                     try:
                         is_dir = entry.is_dir(follow_symlinks=False)
                     except OSError:
+                        if strict_errors:
+                            return False, set(), set()
                         continue
-                    if is_dir and os.access(entry.path, os.X_OK):
-                        stack.append((entry.path, f"{rel}/", depth + 1))
+                    if is_dir:
+                        if os.access(entry.path, os.X_OK):
+                            stack.append((entry.path, f"{rel}/", depth + 1))
+                        elif strict_errors:
+                            fallback_dirs.add(rel)
         except OSError:
-            if not prefix:
-                return False, set()
+            if not prefix or strict_errors:
+                return False, set(), set()
 
-    return True, existing
+    return True, existing, fallback_dirs
+
+
+def _scan_existing_rel_paths(
+    memory_root: Path,
+    *,
+    include_broken_symlinks: bool = False,
+    max_depth: int | None = None,
+) -> tuple[bool, set[str]]:
+    """Collect existing relative POSIX paths under ``memory_root`` via ``os.scandir``."""
+    scan_ok, existing, _fallback_dirs = _scan_existing_rel_paths_detail(
+        memory_root,
+        include_broken_symlinks=include_broken_symlinks,
+        max_depth=max_depth,
+        strict_errors=False,
+    )
+    return scan_ok, existing
+
+
+def _is_normal_rel_path(source_file: str) -> bool:
+    """Return True when ``source_file`` is a simple normalized ASCII POSIX relpath."""
+    return (
+        not source_file.startswith("/")
+        and not source_file.endswith("/")
+        and "\\" not in source_file
+        and ":" not in source_file
+        and ".." not in source_file
+        and "//" not in source_file
+        and "\x00" not in source_file
+        and source_file != "."
+        and not source_file.startswith("./")
+        and "/./" not in source_file
+        and not source_file.endswith("/.")
+        and source_file.isascii()
+    )
+
+
+def _has_fallback_prefix(rel_lower: str, fallback_dirs_lower: set[str]) -> bool:
+    """Return True if any directory prefix of ``rel_lower`` needs Path.exists()."""
+    idx = rel_lower.find("/")
+    while idx != -1:
+        if rel_lower[:idx] in fallback_dirs_lower:
+            return True
+        idx = rel_lower.find("/", idx + 1)
+    return False
 
 
 def find_orphan_files(
@@ -1255,7 +1316,14 @@ def find_orphan_files(
     if not rows:
         return findings
 
-    scan_ok, existing = _scan_existing_rel_paths(memory_root)
+    scan_ok, existing, fallback_dirs = _scan_existing_rel_paths_detail(
+        memory_root, strict_errors=True
+    )
+    root_str = os.fspath(memory_root)
+    root_is_empty = root_str in ("", ".")
+    root_prefix = root_str if root_str.endswith(os.sep) else f"{root_str}{os.sep}"
+    existing_lower: set[str] | None = None
+    fallback_dirs_lower: set[str] = set()
 
     for r in rows:
         (
@@ -1271,9 +1339,30 @@ def find_orphan_files(
         ) = r
         if scan_ok and source_file in existing:
             continue
-        md_path = memory_root / source_file
-        if md_path.exists():
-            continue
+        if scan_ok and _is_normal_rel_path(source_file):
+            if existing_lower is None:
+                existing_lower = {p.lower() for p in existing}
+                if fallback_dirs:
+                    fallback_dirs_lower = {d.lower() for d in fallback_dirs}
+            rel_lower = source_file.lower()
+            need_exists = rel_lower in existing_lower or (
+                bool(fallback_dirs_lower)
+                and _has_fallback_prefix(rel_lower, fallback_dirs_lower)
+            )
+            if not need_exists:
+                md_path_str = (
+                    source_file if root_is_empty else f"{root_prefix}{source_file}"
+                )
+            else:
+                md_path = memory_root / source_file
+                if md_path.exists():
+                    continue
+                md_path_str = str(md_path)
+        else:
+            md_path = memory_root / source_file
+            if md_path.exists():
+                continue
+            md_path_str = str(md_path)
 
         findings.append(
             {
@@ -1286,7 +1375,7 @@ def find_orphan_files(
                 "observed_at": observed_at,
                 "pinned": bool(pinned),
                 "importance": importance,
-                "md_path": str(md_path),
+                "md_path": md_path_str,
             }
         )
     return findings
