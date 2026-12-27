@@ -1124,9 +1124,19 @@ def _enforce_compaction_pin_limit():
         sessions_dir = MEMORY_DIR
 
         with open_db(db_path, write=True) as conn:
+            # Prefix-bounds seek on BINARY PK (sqlite_autoindex_memories_1):
+            # ord('-') == 45, ord('.') == 46, so >= 'sessions/compaction-save-'
+            # AND < 'sessions/compaction-save.' matches every string with exact
+            # prefix 'sessions/compaction-save-'. SQLite LIKE is ASCII
+            # case-insensitive by default and cannot use the BINARY PK index;
+            # all compaction-save IDs are generated strictly lowercase below.
+            # Unary `+` on `pinned` disqualifies `idx_memories_pinned` with
+            # identical semantics so SQLite deterministically picks the PK range
+            # even without ANALYZE, under analysis_limit=400, or with NULLs.
             rows = conn.execute(
                 "SELECT id FROM memories "
-                "WHERE category='sessions' AND pinned=1 AND id LIKE 'sessions/compaction-save-%' "
+                "WHERE category='sessions' AND +pinned=1 "
+                "AND id >= 'sessions/compaction-save-' AND id < 'sessions/compaction-save.' "
                 "ORDER BY created_at DESC"
             ).fetchall()
             to_unpin = [r[0] for r in rows[COMPACTION_PIN_LIMIT:]]
@@ -1141,7 +1151,8 @@ def _enforce_compaction_pin_limit():
 
             all_rows = conn.execute(
                 "SELECT id FROM memories "
-                "WHERE category='sessions' AND id LIKE 'sessions/compaction-save-%'"
+                "WHERE category='sessions' "
+                "AND id >= 'sessions/compaction-save-' AND id < 'sessions/compaction-save.'"
             ).fetchall()
             to_delete = []
             for (note_id,) in all_rows:
@@ -1164,7 +1175,8 @@ def _enforce_compaction_pin_limit():
 
             valid_ids = set()
             for (nid,) in conn.execute(
-                "SELECT id FROM memories WHERE id LIKE 'sessions/compaction-save-%'"
+                "SELECT id FROM memories "
+                "WHERE id >= 'sessions/compaction-save-' AND id < 'sessions/compaction-save.'"
             ).fetchall():
                 valid_ids.add(nid)
 
