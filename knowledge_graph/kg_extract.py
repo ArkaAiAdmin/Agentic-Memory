@@ -652,14 +652,99 @@ def _extract_dates(text: str) -> list[tuple[str, str]]:
     return entities
 
 
+_CONCEPT_WORD_RE = re.compile(r"\w+")
+_SIMPLE_CONCEPT_RE = re.compile(r"[a-z0-9_]+")
+_ConceptPartition = tuple[
+    tuple[str, ...],
+    frozenset[str],
+    Optional[re.Pattern[str]],
+    Optional[tuple[tuple[str, re.Pattern[str]], ...]],
+]
+
+
+def _compile_concept_partition(
+    keywords: set[str] | frozenset[str] | tuple[str, ...],
+) -> _ConceptPartition:
+    """Partition concept keywords into single-word tokens and lookahead regex.
+
+    Single-word ASCII ``[a-z0-9_]+`` concepts match iff they equal a ``\\w+``
+    token under Python 3 default Unicode ``\\b`` semantics.  Multi-word and
+    punctuation concepts use a zero-width lookahead alternation so overlapping
+    hits (e.g. ``"embedding"`` inside ``"embedding vector"``) are preserved.
+    If a dynamic mutation introduces special concepts where one is a substring
+    of another, those concepts are checked individually so the longest-first
+    lookahead branch cannot shadow the shorter match.
+    """
+    snapshot = tuple(keywords)
+    single_words: set[str] = set()
+    special: list[str] = []
+    for concept in snapshot:
+        if _SIMPLE_CONCEPT_RE.fullmatch(concept):
+            single_words.add(concept)
+        else:
+            special.append(concept)
+    special.sort(key=len, reverse=True)
+    overlapping = [
+        k for k in special if any(other != k and k in other for other in special)
+    ]
+    if overlapping:
+        overlap_set = set(overlapping)
+        non_overlapping = [k for k in special if k not in overlap_set]
+        overlap_patterns: Optional[tuple[tuple[str, re.Pattern[str]], ...]] = tuple(
+            (k, re.compile(rf"\b{re.escape(k)}\b")) for k in overlapping
+        )
+    else:
+        non_overlapping = special
+        overlap_patterns = None
+    special_re: Optional[re.Pattern[str]] = (
+        re.compile(
+            "(?=(" + "|".join(rf"\b{re.escape(k)}\b" for k in non_overlapping) + "))"
+        )
+        if non_overlapping
+        else None
+    )
+    return snapshot, frozenset(single_words), special_re, overlap_patterns
+
+
+_CONCEPT_PARTITION_CACHE: _ConceptPartition = _compile_concept_partition(
+    _CONCEPT_KEYWORDS
+)
+
+
+def _get_concept_partition(
+    keywords: set[str] | frozenset[str] | tuple[str, ...],
+) -> tuple[
+    frozenset[str],
+    Optional[re.Pattern[str]],
+    Optional[tuple[tuple[str, re.Pattern[str]], ...]],
+]:
+    """Return cached concept partition, rebuilding if keywords changed."""
+    global _CONCEPT_PARTITION_CACHE
+    cache = _CONCEPT_PARTITION_CACHE
+    if tuple(keywords) != cache[0]:
+        cache = _compile_concept_partition(keywords)
+        _CONCEPT_PARTITION_CACHE = cache
+    return cache[1], cache[2], cache[3]
+
+
 def _extract_concepts(text: str) -> list[tuple[str, str]]:
     """Extract technical concepts from keyword list."""
-    entities = []
+    if not text:
+        return []
+    keywords = _CONCEPT_KEYWORDS
+    single_words, special_re, overlap_patterns = _get_concept_partition(keywords)
     text_lower = text.lower()
-    for concept in _CONCEPT_KEYWORDS:
-        if re.search(rf"\b{re.escape(concept)}\b", text_lower):
-            entities.append((concept, "concept"))
-    return entities
+    matched = set(_CONCEPT_WORD_RE.findall(text_lower))
+    matched.intersection_update(single_words)
+    if special_re is not None:
+        matched.update(special_re.findall(text_lower))
+    if overlap_patterns is not None:
+        for concept, pattern in overlap_patterns:
+            if pattern.search(text_lower):
+                matched.add(concept)
+    if not matched:
+        return []
+    return [(concept, "concept") for concept in keywords if concept in matched]
 
 
 def _extract_emails(text: str) -> list[tuple[str, str]]:
