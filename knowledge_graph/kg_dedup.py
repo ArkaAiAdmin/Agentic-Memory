@@ -51,22 +51,22 @@ def _load_incident_edges(
     entity_ids: list[int],
 ) -> tuple[
     dict[int, list[Any]],
-    dict[int, tuple[int, int]],
+    dict[int, tuple[int | None, int | None]],
     dict[int, set[int]],
     dict[int, set[int]],
-    dict[tuple[int, int, str], int],
+    dict[tuple[int | None, int | None, str], int],
 ]:
     """Load all outgoing and incoming kg_edges for *entity_ids* in bulk queries."""
     edges: dict[int, list[Any]] = {}
-    orig_endpoints: dict[int, tuple[int, int]] = {}
+    orig_endpoints: dict[int, tuple[int | None, int | None]] = {}
     out_by_node: dict[int, set[int]] = {}
     in_by_node: dict[int, set[int]] = {}
-    edge_key_to_id: dict[tuple[int, int, str], int] = {}
+    edge_key_to_id: dict[tuple[int | None, int | None, str], int] = {}
 
     if not entity_ids:
         return edges, orig_endpoints, out_by_node, in_by_node, edge_key_to_id
 
-    rows_seen: dict[int, tuple[int, int, int, str]] = {}
+    rows_seen: dict[int, tuple[int, int | None, int | None, str]] = {}
     for start in range(0, len(entity_ids), _IN_CHUNK_SIZE):
         chunk = entity_ids[start : start + _IN_CHUNK_SIZE]
         ph = ",".join("?" for _ in chunk)
@@ -85,8 +85,10 @@ def _load_incident_edges(
         _, src, tgt, rel = rows_seen[eid]
         edges[eid] = [src, tgt, rel]
         orig_endpoints[eid] = (src, tgt)
-        out_by_node.setdefault(src, set()).add(eid)
-        in_by_node.setdefault(tgt, set()).add(eid)
+        if src is not None:
+            out_by_node.setdefault(src, set()).add(eid)
+        if tgt is not None:
+            in_by_node.setdefault(tgt, set()).add(eid)
         edge_key_to_id.setdefault((src, tgt, rel), eid)
 
     return edges, orig_endpoints, out_by_node, in_by_node, edge_key_to_id
@@ -98,7 +100,7 @@ def _plan_pair_merge(
     edges: dict[int, list[Any]],
     out_by_node: dict[int, set[int]],
     in_by_node: dict[int, set[int]],
-    edge_key_to_id: dict[tuple[int, int, str], int],
+    edge_key_to_id: dict[tuple[int | None, int | None, str], int],
     deleted_eids: set[int],
     weight_bumps: dict[int, int],
 ) -> int:
@@ -115,7 +117,7 @@ def _plan_pair_merge(
         if eid in deleted_eids:
             continue
         src, tgt, rel = edges[eid]
-        if src != merge_id or tgt == merge_id:
+        if src != merge_id or tgt is None or tgt == merge_id:
             continue
         old_key = (src, tgt, rel)
         new_key = (keep_id, tgt, rel)
@@ -141,7 +143,7 @@ def _plan_pair_merge(
         if eid in deleted_eids:
             continue
         src, tgt, rel = edges[eid]
-        if tgt != merge_id or src == merge_id:
+        if tgt != merge_id or src is None or src == merge_id:
             continue
         old_key = (src, tgt, rel)
         new_key = (src, keep_id, rel)
@@ -188,7 +190,7 @@ def _plan_pair_merge(
 def _apply_edge_plan(
     conn: AnyConnection,
     edges: dict[int, list[Any]],
-    orig_endpoints: dict[int, tuple[int, int]],
+    orig_endpoints: dict[int, tuple[int | None, int | None]],
     deleted_eids: set[int],
     weight_bumps: dict[int, int],
 ) -> None:

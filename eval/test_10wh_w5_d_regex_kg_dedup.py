@@ -12,9 +12,16 @@ from pathlib import Path
 
 import pytest
 
+import knowledge_graph.kg_dedup as kg_dedup_mod
 from consolidation import compact_episodic_traces
-from knowledge_graph.kg_dedup import dedup_entities, merge_entities
+from knowledge_graph.kg_dedup import (
+    dedup_entities,
+    dedup_entities_semantic,
+    merge_entities,
+)
 from search.phases.math_aggregator import (
+    _get_unit_conj_patterns,
+    _get_unit_diff_re,
     extract_and_aggregate_quantities,
     extract_query_unit,
 )
@@ -84,8 +91,8 @@ def _insert_entity(
 
 def _insert_edge(
     conn: sqlite3.Connection,
-    src: int,
-    tgt: int,
+    src: int | None,
+    tgt: int | None,
     relation: str,
     weight: float = 1.0,
 ) -> int:
@@ -176,6 +183,39 @@ class TestMathAggregatorPrecompiledParity:
     def test_non_numeric_intents_return_none(self, query: str) -> None:
         candidates = [("m1", "I bought 3 items for $50."), ("m2", "Spent $20 more.")]
         assert extract_and_aggregate_quantities(query, candidates) is None
+
+    def test_currency_queries_skip_unit_regex_caches(self) -> None:
+        _get_unit_diff_re.cache_clear()
+        _get_unit_conj_patterns.cache_clear()
+
+        price_cands = [
+            ("m1", "My winter jacket cost $180."),
+            ("m2", "My hiking boots cost $115."),
+        ]
+        assert (
+            extract_and_aggregate_quantities(
+                "What is the price difference between my jacket and boots?",
+                price_cands,
+            )
+            == "$65"
+        )
+        assert (
+            extract_and_aggregate_quantities(
+                "What is the total cost of 'jacket' and 'boots'?",
+                price_cands,
+            )
+            == "$295"
+        )
+        dur_cands = [
+            ("m1", "I finished reading Dune in 2 weeks."),
+            ("m2", "I finished reading Foundation in 3 weeks."),
+        ]
+        extract_and_aggregate_quantities(
+            "How long did 'Dune' and 'Foundation' take?",
+            dur_cands,
+        )
+        assert _get_unit_diff_re.cache_info().currsize == 0
+        assert _get_unit_conj_patterns.cache_info().currsize == 0
 
     def test_extract_query_unit_variants(self) -> None:
         assert extract_query_unit("How many miles did I run?") == ("miles", False)
@@ -819,5 +859,177 @@ class TestKgDedupBatched:
             assert wrapped.commits == 1
             assert wrapped.execute_calls <= 10
             assert wrapped.executemany_calls >= 1
+        finally:
+            conn.close()
+
+    def test_nullable_half_null_edges_deleted_without_redirect(self) -> None:
+        conn = _make_kg_db(unique_edges=True)
+        try:
+            keep = _insert_entity(conn, "Node", "thing", mentions=5)
+            merge = _insert_entity(conn, "Node", "thing", mentions=2)
+            other = _insert_entity(conn, "Other", "thing", mentions=1)
+            # Surviving half-NULL edges on keep_id must not collide or bump weight
+            _insert_edge(conn, keep, None, "dangling_out", weight=1.0)
+            _insert_edge(conn, None, keep, "dangling_in", weight=1.0)
+            # Half-NULL edges on merge_id must be deleted without incrementing count
+            _insert_edge(conn, merge, None, "dangling_out", weight=3.0)
+            _insert_edge(conn, None, merge, "dangling_in", weight=4.0)
+            # Non-NULL edge should still redirect cleanly and count as 1
+            _insert_edge(conn, merge, other, "links", weight=1.5)
+            conn.commit()
+
+            stats = dedup_entities(conn)
+            assert stats == {
+                "groups_found": 1,
+                "entities_merged": 1,
+                "edges_redirected": 1,
+                "dry_run": False,
+            }
+            edges = conn.execute(
+                "SELECT source_id, target_id, relation, weight "
+                "FROM kg_edges ORDER BY relation, source_id, target_id"
+            ).fetchall()
+            assert edges == [
+                (None, keep, "dangling_in", 1.0),
+                (keep, None, "dangling_out", 1.0),
+                (keep, other, "links", 1.5),
+            ]
+        finally:
+            conn.close()
+
+    def test_nullable_half_null_only_merge_entities_returns_zero(self) -> None:
+        conn = _make_kg_db(unique_edges=True)
+        try:
+            keep = _insert_entity(conn, "Node", "thing", mentions=4)
+            merge = _insert_entity(conn, "Node", "thing", mentions=1)
+            _insert_edge(conn, merge, None, "r", weight=1.0)
+            _insert_edge(conn, None, merge, "r", weight=1.0)
+            conn.commit()
+
+            stats = merge_entities(conn, keep, merge)
+            assert stats == {"edges_redirected": 0}
+            assert conn.execute("SELECT COUNT(*) FROM kg_edges").fetchone()[0] == 0
+        finally:
+            conn.close()
+
+    def test_load_incident_edges_multi_chunk_boundary(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(kg_dedup_mod, "_IN_CHUNK_SIZE", 4)
+        conn = _make_kg_db(unique_edges=True)
+        try:
+            keeps: list[int] = []
+            merges: list[int] = []
+            for g in range(10):
+                keeps.append(_insert_entity(conn, f"ChunkEnt_{g}", "org", mentions=5))
+                merges.append(_insert_entity(conn, f"ChunkEnt_{g}", "org", mentions=2))
+            # Cross-chunk edges: merge[0] -> merge[9] and keep[0] -> keep[9] (collides),
+            # plus ring edges linking adjacent chunks.
+            _insert_edge(conn, keeps[0], keeps[9], "cross", weight=1.0)
+            _insert_edge(conn, merges[0], merges[9], "cross", weight=1.0)
+            for g in range(10):
+                nxt = (g + 1) % 10
+                _insert_edge(conn, merges[g], keeps[nxt], "next", weight=1.0)
+            conn.commit()
+
+            stats = dedup_entities(conn)
+            # (merges[0], merges[9]) redirects twice across groups 0 and 9; 10 ring edges redirect once
+            assert stats == {
+                "groups_found": 10,
+                "entities_merged": 10,
+                "edges_redirected": 12,
+                "dry_run": False,
+            }
+            assert conn.execute("SELECT COUNT(*) FROM kg_entities").fetchone()[0] == 10
+            cross = conn.execute(
+                "SELECT source_id, target_id, weight FROM kg_edges WHERE relation = 'cross'"
+            ).fetchall()
+            assert len(cross) == 1
+            assert cross[0][:2] == (keeps[0], keeps[9])
+            assert abs(cross[0][2] - 1.1) < 1e-9
+            assert (
+                conn.execute(
+                    "SELECT COUNT(*) FROM kg_edges WHERE relation = 'next'"
+                ).fetchone()[0]
+                == 10
+            )
+        finally:
+            conn.close()
+
+    def test_semantic_dedup_commit_rollback_and_outer_tx(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def _setup_db():
+            conn = _make_kg_db(unique_edges=True)
+            k = _insert_entity(conn, "OpenAI", "org", mentions=5)
+            m = _insert_entity(conn, "Open AI", "org", mentions=2)
+            o = _insert_entity(conn, "Anchor", "org", mentions=1)
+            _insert_edge(conn, m, o, "builds", weight=1.0)
+            conn.commit()
+            return conn, k, m, o
+
+        # 1. Standalone commit
+        conn, k, m, o = _setup_db()
+        try:
+            monkeypatch.setattr(
+                kg_dedup_mod,
+                "compute_semantic_merge_candidates",
+                lambda *_a, **_kw: [{"keep_id": k, "merge_id": m}],
+            )
+            wrapped = _CountingConn(conn)
+            stats = dedup_entities_semantic(wrapped)
+            assert stats == {
+                "semantic_groups_found": 1,
+                "semantic_entities_merged": 1,
+                "semantic_edges_redirected": 1,
+                "dry_run": False,
+            }
+            assert wrapped.begins == 1
+            assert wrapped.commits == 1
+            assert wrapped.rollbacks == 0
+            assert conn.execute("SELECT COUNT(*) FROM kg_entities").fetchone()[0] == 2
+        finally:
+            conn.close()
+
+        # 2. Standalone rollback on error leaves zero partial state
+        conn, k, m, o = _setup_db()
+        try:
+            monkeypatch.setattr(
+                kg_dedup_mod,
+                "compute_semantic_merge_candidates",
+                lambda *_a, **_kw: [{"keep_id": k, "merge_id": m}],
+            )
+            wrapped = _CountingConn(conn)
+            wrapped.fail_on_executemany_substring = "UPDATE kg_edges"
+            with pytest.raises(sqlite3.IntegrityError, match="injected batch failure"):
+                dedup_entities_semantic(wrapped)
+            assert wrapped.begins == 1
+            assert wrapped.rollbacks == 1
+            assert wrapped.commits == 0
+            assert conn.execute("SELECT COUNT(*) FROM kg_entities").fetchone()[0] == 3
+            assert conn.execute("SELECT mentions FROM kg_entities WHERE id = ?", (k,)).fetchone()[0] == 5
+            assert conn.execute("SELECT source_id, target_id FROM kg_edges").fetchone() == (m, o)
+        finally:
+            conn.close()
+
+        # 3. Respects caller-owned outer transaction
+        conn, k, m, o = _setup_db()
+        try:
+            monkeypatch.setattr(
+                kg_dedup_mod,
+                "compute_semantic_merge_candidates",
+                lambda *_a, **_kw: [{"keep_id": k, "merge_id": m}],
+            )
+            conn.execute("BEGIN IMMEDIATE")
+            wrapped = _CountingConn(conn)
+            stats = dedup_entities_semantic(wrapped)
+            assert stats["semantic_entities_merged"] == 1
+            assert wrapped.begins == 0
+            assert wrapped.commits == 0
+            assert wrapped.rollbacks == 0
+            assert conn.in_transaction is True
+            conn.rollback()
+            assert conn.execute("SELECT COUNT(*) FROM kg_entities").fetchone()[0] == 3
+            assert conn.execute("SELECT mentions FROM kg_entities WHERE id = ?", (k,)).fetchone()[0] == 5
         finally:
             conn.close()

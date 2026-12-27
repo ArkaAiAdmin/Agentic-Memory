@@ -451,7 +451,9 @@ def _compute_difference_delta(query: str, candidates: list) -> str | None:
         ent2_words = [w.lower() for w in _WORD_RE.findall(comp_match.group(2)) if len(w) > 2 and w.lower() not in _STOP_C]
         if ent1_words and ent2_words:
             p1, p2 = None, None
-            unit_diff_re = _get_unit_diff_re(unit_name) if unit_name else None
+            unit_diff_re = (
+                _get_unit_diff_re(unit_name) if unit_name and not is_curr else None
+            )
             for c in candidates[:20]:
                 cnt = _get_item_content(c)
                 for s in _SENTENCE_SPLIT_RE.split(cnt):
@@ -841,7 +843,13 @@ def extract_and_aggregate_quantities(query: str, candidates: list) -> str | None
         unit_half_a_re: re.Pattern[str] | None = None
         unit_half_n_re: re.Pattern[str] | None = None
         unit_syn_word_re: re.Pattern[str] | None = None
-        if unit_name and unit_name not in ("day", "week", "weeks", "days", "month", "months", "year", "years"):
+        if (
+            not is_curr
+            and unit_name
+            and unit_name not in ("day", "week", "weeks", "days", "month", "months", "year", "years")
+            and "how long" not in query_lower
+            and "took" not in query_lower
+        ):
             unit_half_a_re, unit_half_n_re, unit_syn_word_re = _get_unit_conj_patterns(unit_name)
         for ent in entity_list:
             ent_words = [w for w in ent.split() if len(w) > 2]
