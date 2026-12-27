@@ -1397,17 +1397,29 @@ def _graph_rag_expand(query: str, db_path: Path, conn=None) -> list[str]:
     try:
         combined_query = " ".join(name for name, _ in query_entities[:5])
 
-        query_entity_ids: set[int] = set()
-        for name, _ in query_entities[:3]:
+        query_names_lower = list(
+            dict.fromkeys(name.lower() for name, _ in query_entities[:3])
+        )
+        query_community_ids: set[int] = set()
+        if query_names_lower:
             try:
+                placeholders = ",".join("?" * len(query_names_lower))
                 rows = conn.execute(
-                    "SELECT id, community_id FROM kg_entities WHERE lower(name) = ? AND community_id IS NOT NULL AND community_id != 0 LIMIT 1",
-                    (name.lower(),),
+                    f"SELECT lower(name), community_id FROM kg_entities "
+                    f"WHERE lower(name) IN ({placeholders}) "
+                    f"AND community_id IS NOT NULL AND community_id != 0",
+                    tuple(query_names_lower),
                 ).fetchall()
-                if rows:
-                     query_entity_ids.add(int(rows[0][0]))
+                seen_query_names: set[str] = set()
+                for row in rows:
+                    row_name = row[0]
+                    if row_name not in seen_query_names:
+                        seen_query_names.add(row_name)
+                        query_community_ids.add(int(row[1]))
             except Exception as exc:
-                logger.debug("kg_entities lookup failed for %r: %s", name, exc)
+                logger.debug(
+                    "kg_entities lookup failed for %r: %s", query_names_lower, exc
+                )
 
         results = _graph_search(
             conn,
@@ -1415,33 +1427,20 @@ def _graph_rag_expand(query: str, db_path: Path, conn=None) -> list[str]:
             limit=10,
             max_hops=getattr(search_pipeline, "_GRAPH_RAG_MAX_HOPS", 3),
         )
-        entity_communities: dict[str, int] = {}
-        for entity in results.get("entities", []):
-            eid = entity.get("id")
-            comm = entity.get("community_id")
-            if eid is not None and comm:
-                entity_communities[str(eid)] = int(comm)
-
+        query_entity_names_lower = {n.lower() for n, _ in query_entities}
         same_community_terms: list[str] = []
         other_terms: list[str] = []
         for entity in results.get("entities", []):
             display = entity.get("name", "")
-            if not display or display.lower() in {n.lower() for n, _ in query_entities}:
+            if not display or display.lower() in query_entity_names_lower:
                 continue
             eid = entity.get("id")
             comm = entity.get("community_id")
-            if query_entity_ids and eid is not None and comm:
-                eid_int = int(eid)
+            if query_community_ids and eid is not None and comm:
                 try:
-                    in_same_community = any(
-                        conn.execute(
-                            "SELECT 1 FROM kg_entities WHERE id = ? AND community_id = (SELECT community_id FROM kg_entities WHERE id = ? LIMIT 1)",
-                            (eid_int, qid),
-                        ).fetchone()
-                        for qid in query_entity_ids
-                     )
-                except Exception as exc:
-                    logger.debug("community check failed for entity %s: %s", eid_int, exc)
+                    in_same_community = int(comm) in query_community_ids
+                except (TypeError, ValueError) as exc:
+                    logger.debug("community check failed for entity %s: %s", eid, exc)
                     in_same_community = False
                 if in_same_community:
                     same_community_terms.append(display)
