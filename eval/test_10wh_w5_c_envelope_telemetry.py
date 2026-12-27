@@ -21,6 +21,7 @@ import json
 import os
 import sqlite3
 import sys
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
@@ -221,6 +222,8 @@ class TestEnvelopeBuildResultItems:
                 ("m13", "c13", "m.md", " [] ", "2026-01-13T00:00:00", -1.0, 0.5, 0.5, 3, 0, "la13"),
                 # Empty containers already passed as Python objects
                 ("m14", "c14", "n.md", {}, "2026-01-14T00:00:00", -1.0, 0.5, 0.5, 3, 0, None, [], None),
+                # Exotic non-SQLite types: memoryview tags + metadata whose .get raises TypeError
+                ("m15", "c15", "o.md", memoryview(b"{}"), "2026-01-15T00:00:00", -1.0, 0.5, 0.5, 3, 0, None, type("_BadMeta", (), {"get": staticmethod(lambda _k: (_ for _ in ()).throw(TypeError("bad get")))})(), None),
             ]
             expected_items, expected_bl = _reference_build_items(conn, rows)
             got_items, got_out, got_bl = envelope._build_result_items(
@@ -471,15 +474,25 @@ class TestTelemetryPathCacheAndBatching:
         assert r2 == str(db2.resolve())
         assert ino2 == os.stat(db2).st_ino
 
-        # Case B: symlink swapped while old target stays live -> flush invalidates immediately
+        # Case B: symlink swapped while old target stays live -> detected IMMEDIATELY
+        # without requiring flush_telemetry_buffer() (prevents cross-DB misrouting).
         db3 = tmp_path / "target3.db"
         _init_telemetry_tables(db3)
         link.unlink()
         link.symlink_to(db3)
-        telemetry.flush_telemetry_buffer(link)  # even with empty buffer
         r3, ino3 = telemetry._resolve_path_and_inode(link)
         assert r3 == str(db3.resolve())
         assert ino3 == os.stat(db3).st_ino
+
+        # Case B2: flush_telemetry_buffer(real_path) invalidates cached symlink alias,
+        # and flush_telemetry_buffer("") clears the entire cache.
+        telemetry.flush_telemetry_buffer(db3)
+        with telemetry._path_inode_lock:
+            assert os.path.abspath(str(link)) not in telemetry._realpath_cache
+        telemetry._resolve_path_and_inode(link)
+        telemetry.flush_telemetry_buffer("")
+        with telemetry._path_inode_lock:
+            assert len(telemetry._realpath_cache) == 0
 
         # Case C: deleted DB returns None and is NOT cached negatively
         db3.unlink()
@@ -488,6 +501,75 @@ class TestTelemetryPathCacheAndBatching:
         assert ino_gone is None
         with telemetry._path_inode_lock:
             assert os.path.abspath(str(link)) not in telemetry._realpath_cache
+
+    def test_realpath_cache_generation_toctou_and_no_fallback_cache(self, tmp_path: Path) -> None:
+        telemetry.clear_path_inode_cache()
+        db_path = tmp_path / "gen.db"
+        _init_telemetry_tables(db_path)
+
+        # 1. Failed Path.resolve() (OSError) must NOT cache the fallback abs_key
+        with patch.object(telemetry.Path, "resolve", side_effect=OSError("eloop")):
+            resolved, ino = telemetry._resolve_path_and_inode(db_path)
+        assert resolved == os.path.abspath(str(db_path))
+        assert ino == os.stat(db_path).st_ino
+        with telemetry._path_inode_lock:
+            assert os.path.abspath(str(db_path)) not in telemetry._realpath_cache
+
+        # 2. Concurrent invalidation during Path.resolve() blocks stale cache write-back
+        orig_resolve = Path.resolve
+
+        def _racy_resolve(self: Path, *args: object, **kwargs: object) -> Path:
+            telemetry.clear_path_inode_cache()
+            return orig_resolve(self, *args, **kwargs)  # type: ignore[arg-type]
+
+        with patch.object(telemetry.Path, "resolve", _racy_resolve):
+            telemetry._resolve_path_and_inode(db_path)
+        with telemetry._path_inode_lock:
+            assert os.path.abspath(str(db_path)) not in telemetry._realpath_cache
+
+        # 3. Cross-device (st_dev) change with identical st_ino invalidates immediately
+        r_first, ino_first = telemetry._resolve_path_and_inode(db_path)
+        assert ino_first is not None
+        orig_stat = os.stat
+        fake_st = os.stat_result((0o100644, ino_first, 999999, 1, 0, 0, 0, 0, 0, 0))
+        with patch.object(telemetry.os, "stat", side_effect=[fake_st, orig_stat(db_path)]):
+            with patch.object(
+                telemetry.Path, "resolve", wraps=Path(db_path).resolve
+            ) as mock_res:
+                r_second, ino_second = telemetry._resolve_path_and_inode(db_path)
+        assert mock_res.call_count == 1
+        assert r_second == r_first
+        assert ino_second == ino_first
+
+        # 4. OSError in Path.resolve() during flush_telemetry_buffer falls back safely
+        telemetry._enqueue_batch(
+            [("phase_stats", ("q-err", "fts", 1.0, 100.0))],
+            str(db_path),
+            "default",
+        )
+        with patch.object(telemetry.Path, "resolve", side_effect=OSError("bad link")):
+            assert telemetry.flush_telemetry_buffer(db_path) == 1
+
+    def test_nonexistent_paths_do_not_evict_valid_cache_entries(self, tmp_path: Path) -> None:
+        telemetry.clear_path_inode_cache()
+        with patch.object(telemetry, "_REALPATH_CACHE_MAX", 2):
+            live_a = tmp_path / "live_a.db"
+            live_b = tmp_path / "live_b.db"
+            _init_telemetry_tables(live_a)
+            _init_telemetry_tables(live_b)
+            telemetry._resolve_path_and_inode(live_a)
+            telemetry._resolve_path_and_inode(live_b)
+
+            # Probing nonexistent paths must return inode=None and NOT evict live entries
+            for i in range(5):
+                missing = tmp_path / f"missing_{i}.db"
+                _, ino = telemetry._resolve_path_and_inode(missing)
+                assert ino is None
+
+            with telemetry._path_inode_lock:
+                assert os.path.abspath(str(live_a)) in telemetry._realpath_cache
+                assert os.path.abspath(str(live_b)) in telemetry._realpath_cache
+                assert len(telemetry._realpath_cache) == 2
 
     def test_empty_flush_skips_resolve_and_nonempty_stats_once(self, tmp_path: Path) -> None:
         telemetry.flush_telemetry_buffer()
@@ -571,6 +653,60 @@ class TestTelemetryPathCacheAndBatching:
             )
             assert mock_batch.call_count == 1
         assert telemetry.flush_telemetry_buffer(db_path) == 4
+
+    def test_enqueue_batch_overflow_fifo_and_concurrency(self, tmp_path: Path) -> None:
+        telemetry.flush_telemetry_buffer()
+        db_path = tmp_path / "overflow.db"
+        _init_telemetry_tables(db_path)
+
+        max_cap = telemetry._MAX_BUFFER_SIZE
+        # Batch larger than ring maxlen drops oldest entries, keeping newest max_cap in FIFO order
+        overflow_records = [
+            ("phase_stats", (f"ov-{i}", "fts", float(i), 100.0))
+            for i in range(max_cap + 25)
+        ]
+        telemetry._enqueue_batch(overflow_records, str(db_path), "default")
+        assert telemetry.get_buffered_count() == max_cap
+        assert telemetry.flush_telemetry_buffer(db_path) == max_cap
+
+        conn = sqlite3.connect(str(db_path))
+        try:
+            qids = [
+                row[0]
+                for row in conn.execute(
+                    "SELECT query_id FROM search_phase_stats ORDER BY rowid"
+                ).fetchall()
+            ]
+            assert qids == [f"ov-{i}" for i in range(25, max_cap + 25)]
+        finally:
+            conn.close()
+
+        # Concurrent multi-thread _enqueue_batch stays consistent and loses no events under cap
+        threads_n = 8
+        per_thread = 25
+        errors: list[BaseException] = []
+        barrier = threading.Barrier(threads_n)
+
+        def _worker(tid: int) -> None:
+            try:
+                recs = [
+                    ("phase_stats", (f"t{tid}-{j}", "vec", float(j), 200.0))
+                    for j in range(per_thread)
+                ]
+                barrier.wait()
+                telemetry._enqueue_batch(recs, str(db_path), "default")
+            except BaseException as exc:
+                errors.append(exc)
+
+        workers = [threading.Thread(target=_worker, args=(i,)) for i in range(threads_n)]
+        for w in workers:
+            w.start()
+        for w in workers:
+            w.join()
+
+        assert not errors
+        assert telemetry.get_buffered_count() == threads_n * per_thread
+        assert telemetry.flush_telemetry_buffer(db_path) == threads_n * per_thread
 
 
 class TestTimestampParseCache:

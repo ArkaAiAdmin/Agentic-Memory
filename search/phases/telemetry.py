@@ -54,81 +54,112 @@ _flusher_stop = threading.Event()
 _REALPATH_CACHE_MAX = 128
 _REALPATH_CACHE_TTL_SEC = 5.0
 _path_inode_lock = threading.Lock()
-_realpath_cache: collections.OrderedDict[str, tuple[str, float]] = collections.OrderedDict()
+# Maps abspath(db_path) -> (resolved_path, st_dev, st_ino, expires_at).
+_realpath_cache: collections.OrderedDict[str, tuple[str, int, int, float]] = (
+    collections.OrderedDict()
+)
+_cache_generation = 0
 
 
 def clear_path_inode_cache() -> None:
     """Clear the bounded ``realpath`` memo used by :func:`_resolve_path_and_inode`."""
+    global _cache_generation
     with _path_inode_lock:
+        _cache_generation += 1
         _realpath_cache.clear()
 
 
-def _invalidate_path_inode_cache_entry(db_path: str | Path) -> None:
-    """Drop a single ``realpath`` memo entry so the next lookup re-resolves."""
+def _invalidate_path_inode_cache_entry(db_path: str | Path) -> str | None:
+    """Drop memo entries for *db_path* (and cached symlink aliases) so the next lookup re-resolves."""
+    global _cache_generation
     abs_key = os.path.abspath(str(db_path))
     with _path_inode_lock:
-        _realpath_cache.pop(abs_key, None)
+        _cache_generation += 1
+        removed = _realpath_cache.pop(abs_key, None)
+        target_resolved = removed[0] if removed is not None else abs_key
+        stale_keys = [
+            k for k, v in _realpath_cache.items() if v[0] == target_resolved or v[0] == abs_key
+        ]
+        for k in stale_keys:
+            _realpath_cache.pop(k, None)
+        return removed[0] if removed is not None else None
+
+
+def _store_realpath_entry(
+    abs_key: str, resolved: str, st_dev: int, st_ino: int, expected_gen: int
+) -> None:
+    """Insert a resolved path entry iff no invalidation raced with resolution."""
+    expires_at = time.monotonic() + _REALPATH_CACHE_TTL_SEC
+    with _path_inode_lock:
+        if _cache_generation != expected_gen:
+            return
+        _realpath_cache[abs_key] = (resolved, st_dev, st_ino, expires_at)
+        _realpath_cache.move_to_end(abs_key)
+        while len(_realpath_cache) > _REALPATH_CACHE_MAX:
+            _realpath_cache.popitem(last=False)
 
 
 def _resolve_path_and_inode(db_path: str | Path) -> tuple[str, int | None]:
     """Resolve filesystem path (bounded TTL) and capture a fresh st_ino.
 
     Caches only ``realpath`` keyed strictly by ``os.path.abspath(str(db_path))``
-    with a short bounded TTL (never caching ``inode`` or ``inode=None``) so DB
-    replacements at the same path are always detected immediately and symlink
-    replacements/deletions expire cleanly. On ``OSError`` from a cached entry,
-    invalidates and re-resolves once immediately. Callers enqueueing multiple
-    telemetry records for one search hoist the returned pair once per search.
+    alongside the last observed ``(st_dev, st_ino)`` with a short bounded TTL
+    (never caching ``inode=None`` or failed ``resolve()`` fallbacks). On cache
+    hit, stats ``abs_key`` directly so both DB replacements and live-target
+    symlink swaps (leaf or parent directory) invalidate immediately on the next
+    call without routing telemetry to the previous target. A monotonic
+    generation counter prevents in-flight resolutions from repopulating entries
+    invalidated concurrently. Callers enqueueing multiple telemetry records for
+    one search hoist the returned pair once per search.
     """
+    global _cache_generation
     abs_key = os.path.abspath(str(db_path))
     now = time.monotonic()
-    resolved: str | None = None
-    from_cache = False
+    cached: tuple[str, int, int] | None = None
     with _path_inode_lock:
+        gen = _cache_generation
         entry = _realpath_cache.get(abs_key)
         if entry is not None:
-            cached_path, expires_at = entry
+            cached_path, cached_dev, cached_ino, expires_at = entry
             if now < expires_at:
-                resolved = cached_path
-                from_cache = True
+                cached = (cached_path, cached_dev, cached_ino)
                 _realpath_cache.move_to_end(abs_key)
             else:
                 _realpath_cache.pop(abs_key, None)
-    if resolved is None:
+    if cached is not None:
+        cached_path, cached_dev, cached_ino = cached
         try:
-            resolved = str(Path(abs_key).resolve())
+            st = os.stat(abs_key)
         except OSError:
-            resolved = abs_key
-        with _path_inode_lock:
-            _realpath_cache[abs_key] = (resolved, now + _REALPATH_CACHE_TTL_SEC)
-            _realpath_cache.move_to_end(abs_key)
-            while len(_realpath_cache) > _REALPATH_CACHE_MAX:
-                _realpath_cache.popitem(last=False)
-    try:
-        inode: int | None = os.stat(resolved).st_ino
-    except OSError:
-        if from_cache:
             with _path_inode_lock:
+                _cache_generation += 1
                 _realpath_cache.pop(abs_key, None)
             try:
                 resolved = str(Path(abs_key).resolve())
             except OSError:
                 resolved = abs_key
-            try:
-                inode = os.stat(resolved).st_ino
-            except OSError:
-                inode = None
-            else:
-                with _path_inode_lock:
-                    _realpath_cache[abs_key] = (resolved, now + _REALPATH_CACHE_TTL_SEC)
-                    _realpath_cache.move_to_end(abs_key)
-                    while len(_realpath_cache) > _REALPATH_CACHE_MAX:
-                        _realpath_cache.popitem(last=False)
-        else:
-            with _path_inode_lock:
-                _realpath_cache.pop(abs_key, None)
-            inode = None
-    return resolved, inode
+            return resolved, None
+        if st.st_dev == cached_dev and st.st_ino == cached_ino:
+            return cached_path, st.st_ino
+        with _path_inode_lock:
+            _cache_generation += 1
+            _realpath_cache.pop(abs_key, None)
+            gen = _cache_generation
+    resolve_ok = False
+    try:
+        resolved = str(Path(abs_key).resolve())
+        resolve_ok = True
+    except OSError:
+        resolved = abs_key
+    try:
+        st = os.stat(resolved)
+    except OSError:
+        with _path_inode_lock:
+            _realpath_cache.pop(abs_key, None)
+        return resolved, None
+    if resolve_ok:
+        _store_realpath_entry(abs_key, resolved, st.st_dev, st.st_ino, gen)
+    return resolved, st.st_ino
 
 
 def _record_phase_latency(name: str, start_time: float) -> None:
@@ -231,12 +262,11 @@ def _enqueue_batch(
         _resolved if _resolved is not None else _resolve_path_and_inode(db_path)
     )
     tid = tenant_id or "default"
+    items = [(kind, resolved_path, inode, tid, payload) for kind, payload in records]
     if not _flusher_started:
         _ensure_flusher_started()
     with _buffer_lock:
-        _telemetry_ring.extend(
-            (kind, resolved_path, inode, tid, payload) for kind, payload in records
-        )
+        _telemetry_ring.extend(items)
 
 
 def _re_enqueue_front(items: list[tuple[str, str, int | None, str, tuple[Any, ...]]]) -> None:
@@ -282,14 +312,21 @@ def flush_telemetry_buffer(db_path: str | Path | None = None) -> int:
     Returns:
         Number of telemetry events drained and persisted.
     """
-    if db_path is None:
+    if not db_path:
         clear_path_inode_cache()
+        cached_resolved: str | None = None
     else:
-        _invalidate_path_inode_cache_entry(db_path)
+        cached_resolved = _invalidate_path_inode_cache_entry(db_path)
     with _buffer_lock:
         if not _telemetry_ring:
             return 0
-    target_filter = str(Path(db_path).resolve()) if db_path else None
+    if db_path:
+        try:
+            target_filter: str | None = str(Path(db_path).resolve())
+        except OSError:
+            target_filter = cached_resolved or os.path.abspath(str(db_path))
+    else:
+        target_filter = None
     batch: list[tuple[str, str, int | None, str, tuple[Any, ...]]] = []
     kept: list[tuple[str, str, int | None, str, tuple[Any, ...]]] = []
     with _buffer_lock:

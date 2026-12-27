@@ -116,9 +116,15 @@ def _build_result_items(
         metadata_json = r[11] if r_len > 11 else None
         supersedes = r[12] if r_len > 12 else None
         tags: Any
-        if not tags_json or tags_json == "[]" or tags_json == b"[]":
+        if not tags_json or (
+            isinstance(tags_json, str) and tags_json == "[]"
+        ) or (
+            isinstance(tags_json, (bytes, bytearray)) and tags_json == b"[]"
+        ):
             tags = []
-        elif tags_json == "{}" or tags_json == b"{}":
+        elif (isinstance(tags_json, str) and tags_json == "{}") or (
+            isinstance(tags_json, (bytes, bytearray)) and tags_json == b"{}"
+        ):
             tags = {}
         else:
             try:
@@ -147,7 +153,7 @@ def _build_result_items(
             try:
                 if meta and meta.get("auto_summary"):
                     auto_summary = meta["auto_summary"]
-            except AttributeError:
+            except (TypeError, AttributeError):
                 pass
         _append_item(
             {
