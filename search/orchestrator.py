@@ -977,13 +977,17 @@ def search_memories(
 
     db = None
     _entered_pipeline = False
+    _prev_include_global: bool | None = None
     try:
         try:
             from infra._lazy_imports import connection_pool
-            from infra.db import set_include_global
-            # Set thread-local include_global flag BEFORE checkout so
-            # tenant_memories binds in the requested mode with zero DDL rebuild.
-            set_include_global(include_global)
+            from infra.db import get_include_global, set_include_global
+            # Save caller's include_global flag and only switch when changed so
+            # we avoid redundant rebinds and never stomp outer callers on exit.
+            _req_include_global = bool(include_global)
+            _prev_include_global = get_include_global()
+            if _prev_include_global != _req_include_global:
+                set_include_global(_req_include_global)
             db = connection_pool.get(str(db_path), timeout=30.0, tenant_id=effective_tenant)
         except Exception as exc:
             _phase_inc("search.orchestrator", exc)
@@ -1141,8 +1145,13 @@ def search_memories(
                     safe_close_db(db)
                 except Exception as _early_close_exc:
                     logger.warning("safe_close_db failed on early exit: %s", _early_close_exc)
-            from infra.db import set_include_global as _reset_include_global
-            _reset_include_global(False)
+            if _prev_include_global is not None:
+                from infra.db import (
+                    get_include_global as _get_include_global,
+                    set_include_global as _reset_include_global,
+                )
+                if _get_include_global() != _prev_include_global:
+                    _reset_include_global(_prev_include_global)
 
     try:
         from search.enrichment import _enrichment_maps_local
@@ -1404,10 +1413,13 @@ def search_memories(
                 )
 
                 def _fts_worker() -> list:
-                    from infra.db import set_include_global
+                    from infra.db import get_include_global, set_include_global
+                    _w_prev_ig = get_include_global()
+                    _w_req_ig = bool(include_global)
                     conn = None
                     try:
-                        set_include_global(include_global)
+                        if _w_prev_ig != _w_req_ig:
+                            set_include_global(_w_req_ig)
                         conn = connection_pool.get(str(db_path), timeout=10.0, tenant_id=effective_tenant)
                         return _fts_search(
                             conn, fts_query,
@@ -1429,13 +1441,17 @@ def search_memories(
                     finally:
                         if conn is not None:
                             connection_pool.put(conn)
-                        set_include_global(False)
+                        if get_include_global() != _w_prev_ig:
+                            set_include_global(_w_prev_ig)
 
                 def _kg_worker() -> list:
-                    from infra.db import set_include_global
+                    from infra.db import get_include_global, set_include_global
+                    _w_prev_ig = get_include_global()
+                    _w_req_ig = bool(include_global)
                     conn = None
                     try:
-                        set_include_global(include_global)
+                        if _w_prev_ig != _w_req_ig:
+                            set_include_global(_w_req_ig)
                         conn = connection_pool.get(str(db_path), timeout=10.0, tenant_id=effective_tenant)
                         return _search_kg_facts(
                             conn, fts_query, fact_limit, include_invalid,
@@ -1454,7 +1470,8 @@ def search_memories(
                     finally:
                         if conn is not None:
                             connection_pool.put(conn)
-                        set_include_global(False)
+                        if get_include_global() != _w_prev_ig:
+                            set_include_global(_w_prev_ig)
 
                 fts_future = _EXECUTOR.submit(_fts_worker)
                 kg_future = _EXECUTOR.submit(_kg_worker)
@@ -2218,8 +2235,10 @@ def search_memories(
                 safe_close_db(db)
             except Exception as e:
                 logger.warning("safe_close_db failed: %s", e)
-        from infra.db import set_include_global
-        set_include_global(False)
+        if _prev_include_global is not None:
+            from infra.db import get_include_global, set_include_global
+            if get_include_global() != _prev_include_global:
+                set_include_global(_prev_include_global)
 
 
 # Backward-compatible phase latency helper for test_observability.py.
