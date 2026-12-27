@@ -86,6 +86,72 @@ def clear_vec_cache() -> None:
     with _vec_cache_lock:
         _vec_cache.clear()
     clear_unindexed_check_cache()
+    clear_full_scan_cache()
+
+
+_FULL_SCAN_CACHE_MAX_ENTRIES = 4
+_FULL_SCAN_CACHE_MAX_ROWS = 50_000
+_FULL_SCAN_CACHE_MAX_BYTES = 256 * 1024 * 1024
+_full_scan_cache_lock = _threading.Lock()
+_full_scan_cache: _OrderedDict[
+    tuple[str, int, str, bool, str, int],
+    tuple[tuple, Any, tuple[str, ...], tuple[Any, ...], tuple[Any, ...], tuple[str, ...], int],
+] = _OrderedDict()
+_full_scan_cache_bytes = 0
+
+
+def clear_full_scan_cache() -> None:
+    """Clear the cached fp32 full-scan embedding matrices."""
+    global _full_scan_cache_bytes
+    with _full_scan_cache_lock:
+        _full_scan_cache.clear()
+        _full_scan_cache_bytes = 0
+
+
+def _full_scan_cache_get(
+    cache_key: tuple[str, int, str, bool, str, int],
+    disk_sig: tuple,
+) -> tuple[Any, tuple[str, ...], tuple[Any, ...], tuple[Any, ...], tuple[str, ...]] | None:
+    global _full_scan_cache_bytes
+    with _full_scan_cache_lock:
+        entry = _full_scan_cache.get(cache_key)
+        if entry is None:
+            return None
+        if entry[0] != disk_sig:
+            _full_scan_cache.pop(cache_key, None)
+            _full_scan_cache_bytes = max(0, _full_scan_cache_bytes - entry[6])
+            return None
+        _full_scan_cache.move_to_end(cache_key)
+        return (entry[1], entry[2], entry[3], entry[4], entry[5])
+
+
+def _full_scan_cache_put(
+    cache_key: tuple[str, int, str, bool, str, int],
+    disk_sig: tuple,
+    mat: Any,
+    ids: tuple[str, ...],
+    sources: tuple[Any, ...],
+    tags_raw: tuple[Any, ...],
+    previews: tuple[str, ...],
+) -> None:
+    global _full_scan_cache_bytes
+    nbytes = int(getattr(mat, "nbytes", 0))
+    if nbytes <= 0 or nbytes > _FULL_SCAN_CACHE_MAX_BYTES:
+        return
+    entry = (disk_sig, mat, ids, sources, tags_raw, previews, nbytes)
+    with _full_scan_cache_lock:
+        old = _full_scan_cache.pop(cache_key, None)
+        if old is not None:
+            _full_scan_cache_bytes = max(0, _full_scan_cache_bytes - old[6])
+        _full_scan_cache[cache_key] = entry
+        _full_scan_cache_bytes += nbytes
+        _full_scan_cache.move_to_end(cache_key)
+        while _full_scan_cache and (
+            len(_full_scan_cache) > _FULL_SCAN_CACHE_MAX_ENTRIES
+            or _full_scan_cache_bytes > _FULL_SCAN_CACHE_MAX_BYTES
+        ):
+            _, evicted = _full_scan_cache.popitem(last=False)
+            _full_scan_cache_bytes = max(0, _full_scan_cache_bytes - evicted[6])
 
 
 _UNINDEXED_CHECK_CACHE_MAX = 64
@@ -177,6 +243,7 @@ def reset_embedding_search() -> None:
     """
     global _es_singleton
     _es_singleton = None
+    clear_full_scan_cache()
 
 
 __all__ = [
@@ -241,7 +308,7 @@ _SCAN_CHUNK_SIZE = 2048
 def _push_top_k(
     heap: list[tuple[float, int]],
     scores: Any,
-    row_indices: list[int],
+    row_indices: Any,
     limit: int,
     np_mod: Any,
 ) -> None:
@@ -2258,6 +2325,56 @@ class EmbeddingSearch:
         # explicit parameterized tenant + include_global filtering without
         # conflicting with the thread-local tenant_memories view.
         effective_tenant = _resolve_tenant_id(db, tenant_id)
+        include_global_flag = bool(include_global)
+        model_rev = self._effective_model_revision()
+        expected_bytes = model_dim * 4
+
+        from infra.db_cache_guard import db_cache_guard_signature
+
+        guard_before = db_cache_guard_signature(db)
+        fs_cache_key: tuple[str, int, str, bool, str, int] | None = None
+        if guard_before is not None and model_dim > 0:
+            resolved_db, disk_sig_before, _tc_before = guard_before
+            fs_cache_key = (
+                resolved_db,
+                disk_sig_before[0],
+                effective_tenant,
+                include_global_flag,
+                model_rev,
+                model_dim,
+            )
+            cached_scan = _full_scan_cache_get(fs_cache_key, disk_sig_before)
+            if cached_scan is not None:
+                c_mat, c_ids, c_sources, c_tags_raw, c_previews = cached_scan
+                if query_vec is None:
+                    query_vec = self._embed_query(
+                        query, category=category, tags=tags, source_file=source_file
+                    )
+                if query_vec is None:
+                    return "Embedding model not loaded."
+                if limit <= 0:
+                    return []
+                q_vec = np_mod.asarray(query_vec).reshape(-1)
+                if q_vec.dtype != np_mod.float64:
+                    q_vec = q_vec.astype(np_mod.float32, copy=False)
+                top_heap_cached: list[tuple[float, int]] = []
+                scores_cached = c_mat @ q_vec
+                _push_top_k(top_heap_cached, scores_cached, range(len(c_ids)), limit, np_mod)
+                if not top_heap_cached:
+                    return []
+                top_heap_cached.sort(key=lambda x: (-x[0], -x[1]))
+                return [
+                    {
+                        "id": c_ids[idx],
+                        "source": c_sources[idx],
+                        "tags": json.loads(c_tags_raw[idx]) if c_tags_raw[idx] else [],
+                        "score": score,
+                        "preview": c_previews[idx],
+                    }
+                    for score, neg_idx in top_heap_cached
+                    for idx in (-neg_idx,)
+                ]
+
         tenant_clause, tenant_params = _tenant_where_clause(
             "", effective_tenant, include_global
         )
@@ -2285,15 +2402,20 @@ class EmbeddingSearch:
         q_vec = np_mod.asarray(query_vec).reshape(-1)
         if q_vec.dtype != np_mod.float64:
             q_vec = q_vec.astype(np_mod.float32, copy=False)
-        expected_bytes = model_dim * 4
 
         to_save: list[tuple[str, str, Any, int, str]] = []
         miss_meta: list[tuple[int, str, str, str]] = []
         miss_texts: list[str] = []
-        model_rev = self._effective_model_revision()
         top_heap: list[tuple[float, int]] = []
         can_query_cache = True
         total_rows = len(rows)
+        can_cache_scan = (
+            fs_cache_key is not None
+            and guard_before is not None
+            and total_rows <= _FULL_SCAN_CACHE_MAX_ROWS
+            and total_rows * expected_bytes <= _FULL_SCAN_CACHE_MAX_BYTES
+        )
+        cache_blobs: list[bytes] | None = [] if can_cache_scan else None
 
         for chunk_start in range(0, total_rows, _SCAN_CHUNK_SIZE):
             chunk_rows = rows[chunk_start : chunk_start + _SCAN_CHUNK_SIZE]
@@ -2313,6 +2435,7 @@ class EmbeddingSearch:
                 except sqlite3.OperationalError:
                     chunk_cached = {}
                     can_query_cache = False
+                    cache_blobs = None
 
             hit_blobs: list[bytes] = []
             hit_indices: list[int] = []
@@ -2330,8 +2453,12 @@ class EmbeddingSearch:
                         hit_blobs.append(blob if isinstance(blob, bytes) else bytes(blob))
                         hit_indices.append(row_idx)
                         continue
+                cache_blobs = None
                 miss_meta.append((row_idx, mid, chash, row_tenant))
                 miss_texts.append(text)
+
+            if cache_blobs is not None and hit_blobs:
+                cache_blobs.extend(hit_blobs)
 
             if hit_blobs and limit > 0:
                 _score_blob_chunk(
@@ -2437,6 +2564,34 @@ class EmbeddingSearch:
                     logger.debug("failed to write embeddings back (database busy/locked): %s", e)
                 else:
                     logger.warning("failed to write embeddings back: %s", e)
+
+        if (
+            not miss_texts
+            and not to_save
+            and cache_blobs is not None
+            and fs_cache_key is not None
+            and guard_before is not None
+            and len(cache_blobs) == total_rows
+        ):
+            guard_after = db_cache_guard_signature(db)
+            if (
+                guard_after is not None
+                and guard_after[1] == guard_before[1]
+                and guard_after[2] == guard_before[2]
+            ):
+                cache_mat = np_mod.frombuffer(
+                    b"".join(cache_blobs), dtype=np_mod.float32
+                ).reshape(total_rows, model_dim)
+                cache_mat.setflags(write=False)
+                _full_scan_cache_put(
+                    fs_cache_key,
+                    guard_before[1],
+                    cache_mat,
+                    tuple(r[0] for r in rows),
+                    tuple(r[2] for r in rows),
+                    tuple(r[3] for r in rows),
+                    tuple(r[1][:200] if r[1] else "" for r in rows),
+                )
 
         if not top_heap:
             return []
