@@ -371,6 +371,7 @@ def _check_fk_violations(db: AnyConnection) -> list[dict[str, Any]]:
 
 def _check_supersession_health(
     db_path: str | Path,
+    tables: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     """T3.5: surface fact-level supersession health (temporal KG).
 
@@ -397,11 +398,13 @@ def _check_supersession_health(
     db_path = Path(db_path)
     if not db_path.exists():
         return findings
+    if tables is not None and "kg_facts" not in tables:
+        return findings
     try:
         ro_uri = f"file:{db_path}?mode=ro"
         with sqlite3.connect(ro_uri, uri=True) as db:
-            tables = _get_table_names(db)
-            if "kg_facts" not in tables:
+            resolved_tables = _get_table_names(db) if tables is None else tables
+            if "kg_facts" not in resolved_tables:
                 return findings
 
             total_superseded = db.execute(
@@ -990,7 +993,7 @@ def check_index_integrity(db_path: str | Path, deep: bool = False) -> dict[str, 
             if tenant_finding:
                 findings.append(tenant_finding)
 
-            kg_orphans = find_kg_orphans(db)
+            kg_orphans = find_kg_orphans(db, tables=tables)
             if kg_orphans.get("kg_entities"):
                 findings.append(
                     {
@@ -1026,7 +1029,7 @@ def check_index_integrity(db_path: str | Path, deep: bool = False) -> dict[str, 
             # ``--recover-orphan-files`` CLI option re-creates them.
             memory_root = db_path.resolve().parent
             if memory_root.exists():
-                for orphan in find_orphan_files(db, memory_root):
+                for orphan in find_orphan_files(db, memory_root, tables=tables):
                     findings.append(
                         {
                             "id": f"missing-md-{orphan['memory_id']}",
@@ -1042,7 +1045,7 @@ def check_index_integrity(db_path: str | Path, deep: bool = False) -> dict[str, 
                     )
                 # Forward orphans (vec_keys without memories) — should
                 # be impossible under the FK, but scan defensively.
-                for orphan in find_orphan_vec_keys(db):
+                for orphan in find_orphan_vec_keys(db, tables=tables):
                     findings.append(
                         {
                             "id": f"orphan-vec-key-{orphan['key']}",
@@ -1061,7 +1064,7 @@ def check_index_integrity(db_path: str | Path, deep: bool = False) -> dict[str, 
             # Pass db_path (not db) so this check opens its own read-only
             # connection and works even when the live auto-save daemon
             # holds the flock on the main DB.
-            findings.extend(_check_supersession_health(db_path))
+            findings.extend(_check_supersession_health(db_path, tables=tables))
 
             if deep:
                 findings.extend(_check_pragma_integrity(db))
@@ -1220,7 +1223,9 @@ def _scan_existing_rel_paths(
 
 
 def find_orphan_files(
-    db: AnyConnection, memory_root: Path
+    db: AnyConnection,
+    memory_root: Path,
+    tables: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Return memories rows whose .md file is missing on disk.
 
@@ -1229,7 +1234,8 @@ def find_orphan_files(
     The DB content is included so the caller can recover the file
     without a second SELECT.
     """
-    if "memories" not in _get_table_names(db):
+    resolved_tables = _get_table_names(db) if tables is None else tables
+    if "memories" not in resolved_tables:
         return []
     findings: list[dict[str, Any]] = []
     try:
@@ -1286,16 +1292,18 @@ def find_orphan_files(
     return findings
 
 
-def find_orphan_vec_keys(db: AnyConnection) -> list[dict[str, Any]]:
+def find_orphan_vec_keys(
+    db: AnyConnection,
+    tables: set[str] | None = None,
+) -> list[dict[str, Any]]:
     """Defensive: return memory_vec_keys rows whose memory_id is gone.
 
     The FK constraint ``memory_id REFERENCES memories(id) ON DELETE
     CASCADE`` should make this impossible.  We scan defensively to
     surface schema-migration bugs or manual DB edits.
     """
-    if "memory_vec_keys" not in _get_table_names(db):
-        return []
-    if "memories" not in _get_table_names(db):
+    resolved_tables = _get_table_names(db) if tables is None else tables
+    if "memory_vec_keys" not in resolved_tables or "memories" not in resolved_tables:
         return []
     try:
         rows = db.execute(
@@ -1315,7 +1323,9 @@ def find_orphan_vec_keys(db: AnyConnection) -> list[dict[str, Any]]:
 
 
 def find_forward_orphan_files(
-    db: AnyConnection, memory_root: Path
+    db: AnyConnection,
+    memory_root: Path,
+    tables: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Return .md files on disk whose memories row no longer exists.
 
@@ -1329,7 +1339,8 @@ def find_forward_orphan_files(
     MEMORY.md (the human index) and ``.conflict-*`` / ``.flock`` files
     are never reported.
     """
-    if "memories" not in _get_table_names(db):
+    resolved_tables = _get_table_names(db) if tables is None else tables
+    if "memories" not in resolved_tables:
         return []
     findings: list[dict[str, Any]] = []
     try:
@@ -1406,7 +1417,10 @@ def find_forward_orphan_files(
 # ---------------------------------------------------------------------------
 
 
-def find_kg_orphans(db: AnyConnection) -> dict[str, list[dict[str, Any]]]:
+def find_kg_orphans(
+    db: AnyConnection,
+    tables: set[str] | None = None,
+) -> dict[str, list[dict[str, Any]]]:
     """Return orphan rows in kg_edges, kg_entities, and backlinks.
 
     Returns a dict with three keys:
@@ -1423,7 +1437,7 @@ def find_kg_orphans(db: AnyConnection) -> dict[str, list[dict[str, Any]]]:
     Each list contains the rows that would be deleted by
     ``repair_kg_orphans``.  Pure read-only — no side effects.
     """
-    tables = _get_table_names(db)
+    resolved_tables = _get_table_names(db) if tables is None else tables
     out: dict[str, list[dict[str, Any]]] = {
         "kg_edges": [],
         "kg_entities": [],
@@ -1431,7 +1445,12 @@ def find_kg_orphans(db: AnyConnection) -> dict[str, list[dict[str, Any]]]:
         "backlinks": [],
     }
 
-    if "kg_edges" in tables and "kg_entities" in tables and "kg_facts" in tables:
+    has_kg_core = (
+        "kg_edges" in resolved_tables
+        and "kg_entities" in resolved_tables
+        and "kg_facts" in resolved_tables
+    )
+    if has_kg_core:
         try:
             rows = db.execute(
                 """
@@ -1471,7 +1490,7 @@ def find_kg_orphans(db: AnyConnection) -> dict[str, list[dict[str, Any]]]:
             for r in rows
         ]
 
-    if "kg_entities" in tables and "kg_facts" in tables and "kg_edges" in tables:
+    if has_kg_core:
         try:
             rows = db.execute(
                 """
@@ -1497,7 +1516,7 @@ def find_kg_orphans(db: AnyConnection) -> dict[str, list[dict[str, Any]]]:
             {"id": r[0], "name": r[1], "entity_type": r[2]} for r in rows
         ]
 
-    if "kg_facts" in tables:
+    if "kg_facts" in resolved_tables:
         try:
             rows = db.execute(
                 "SELECT id, subject, predicate, object FROM kg_facts WHERE source_memory IS NULL"
@@ -1508,7 +1527,7 @@ def find_kg_orphans(db: AnyConnection) -> dict[str, list[dict[str, Any]]]:
         except sqlite3.DatabaseError as exc:
             logger.warning("find_kg_orphans: kg_facts null source SELECT failed: %s", exc)
 
-    if "backlinks" in tables and "memories" in tables:
+    if "backlinks" in resolved_tables and "memories" in resolved_tables:
         try:
             rows = db.execute(
                 """
