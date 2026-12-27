@@ -484,7 +484,8 @@ def _auto_backlink_multi_part(
             "UPDATE memories SET content = ? WHERE id = ? AND tenant_id = ?",
             (nc, pid, row_tenant),
         )
-        return bool(cur.rowcount)
+        rc = cur.rowcount
+        return isinstance(rc, int) and not isinstance(rc, bool) and rc > 0
 
     if conn is not None:
         parts = _query(conn)

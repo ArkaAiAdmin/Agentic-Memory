@@ -748,21 +748,35 @@ def delete_memory_row(
     return int(cur.rowcount or 0)
 
 
+def _positive_rowcount(rc: object) -> int:
+    """Normalize DB-API cursor ``rowcount`` to a non-negative integer."""
+    if isinstance(rc, int) and not isinstance(rc, bool) and rc > 0:
+        return rc
+    return 0
+
+
 def _prefix_to_range(prefix: str) -> tuple[str, str] | None:
-    """Convert a simple trailing-``%`` prefix to a binary ``[low, high)`` range.
+    """Convert a simple ASCII-letter-free trailing-``%`` prefix to ``[low, high)``.
 
     Returns ``None`` when ``prefix`` is empty, does not end with ``%``, contains
-    inner ``%``/``_``/``\\`` characters, or when incrementing the final code
-    point would overflow Unicode or land in the UTF-16 surrogate range
-    (``U+D800``..``U+DFFF``).  Callers fall back to ``LIKE`` in those cases.
-
-    Note: ``id >= low AND id < high`` uses SQLite's binary PK collation (case-
-    sensitive), matching canonical lowercase memory IDs (``category/slug``).
+    inner ``%``/``_``/``\\`` characters, contains ASCII letters (``A``-``Z`` /
+    ``a``-``z``) whose SQLite ``LIKE`` matching is case-insensitive by default,
+    contains any UTF-16 surrogate code point (``U+D800``..``U+DFFF``, including
+    lone ``U+DFFF``), or when incrementing the final code point would overflow
+    Unicode or enter the surrogate range.  Callers fall back to ``LIKE`` in
+    those cases for 100% behavioral parity.
     """
     if not prefix or not prefix.endswith("%"):
         return None
     base = prefix[:-1]
     if not base or "%" in base or "_" in base or "\\" in base:
+        return None
+    if any(
+        ("a" <= ch <= "z")
+        or ("A" <= ch <= "Z")
+        or (0xD800 <= ord(ch) <= 0xDFFF)
+        for ch in base
+    ):
         return None
     next_cp = ord(base[-1]) + 1
     if next_cp > 0x10FFFF or (0xD800 <= next_cp <= 0xDFFF):
@@ -771,16 +785,28 @@ def _prefix_to_range(prefix: str) -> tuple[str, str] | None:
 
 
 def delete_memories_by_id_prefix(
-    conn: AnyConnection, prefix: str, *, tenant_id: str | None = None
+    conn: AnyConnection,
+    prefix: str,
+    *,
+    tenant_id: str | None = None,
+    escape: str | None = None,
 ) -> int:
     """Delete memories whose ``id`` starts with ``prefix`` and clean dependent rows (Rule 14).
 
-    Uses a primary-key range seek (``id >= ? AND id < ?``) for simple trailing-
-    ``%`` prefixes (case-sensitive binary collation, matching canonical memory
-    IDs), and falls back to ``LIKE`` for wildcards, escapes, or Unicode edge
-    cases.
+    Uses a primary-key range seek (``id >= ? AND id < ?``) only when
+    :func:`_prefix_to_range` guarantees 100% behavioral parity with SQLite's
+    default ASCII case-insensitive ``LIKE`` (and ``escape`` is ``None``).
+    All other patterns fall back to ``LIKE`` (with optional ``ESCAPE``).
+
+    After cleaning dependent rows for matched IDs, deletes strictly those
+    ``(id, tenant_id)`` tuples in chunked primary-key ``IN (...)`` batches —
+    returning ``0`` immediately on a miss to avoid a redundant second scan and
+    close the SELECT-to-DELETE TOCTOU window.
     """
-    id_range = _prefix_to_range(prefix)
+    if escape is not None and (not isinstance(escape, str) or len(escape) != 1):
+        raise ValueError("escape must be a single character string or None")
+
+    id_range = _prefix_to_range(prefix) if escape is None else None
     if id_range is not None:
         low, high = id_range
         if tenant_id is not None:
@@ -793,6 +819,17 @@ def delete_memories_by_id_prefix(
                 "SELECT id, tenant_id FROM memories WHERE id >= ? AND id < ?",
                 (low, high),
             ).fetchall()
+    elif escape is not None:
+        if tenant_id is not None:
+            target_rows = conn.execute(
+                "SELECT id, tenant_id FROM memories WHERE id LIKE ? ESCAPE ? AND tenant_id = ?",
+                (prefix, escape, tenant_id),
+            ).fetchall()
+        else:
+            target_rows = conn.execute(
+                "SELECT id, tenant_id FROM memories WHERE id LIKE ? ESCAPE ?",
+                (prefix, escape),
+            ).fetchall()
     elif tenant_id is not None:
         target_rows = conn.execute(
             "SELECT id, tenant_id FROM memories WHERE id LIKE ? AND tenant_id = ?",
@@ -803,30 +840,49 @@ def delete_memories_by_id_prefix(
             "SELECT id, tenant_id FROM memories WHERE id LIKE ?",
             (prefix,),
         ).fetchall()
+
+    if not target_rows:
+        return 0
+
     for row_id, row_tenant in target_rows:
         eff_t = tenant_id if tenant_id is not None else row_tenant
         cleanup_memory_relations(conn, row_id, tenant_id=eff_t)
         remove_chunks_and_embeddings_for_note(conn, row_id, tenant_id=eff_t)
-    if id_range is not None:
-        low, high = id_range
-        if tenant_id is not None:
+
+    # Delete strictly the cleaned (id, tenant_id) rows via PK IN (...) batches
+    # (no redundant second range/LIKE scan, no SELECT->DELETE TOCTOU window).
+    deleted = 0
+    chunk_size = 500
+    if tenant_id is not None:
+        ids = [row_id for row_id, _ in target_rows]
+        for i in range(0, len(ids), chunk_size):
+            batch = ids[i : i + chunk_size]
+            ph = ",".join("?" for _ in batch)
             cur = conn.execute(
-                "DELETE FROM memories WHERE id >= ? AND id < ? AND tenant_id = ?",
-                (low, high, tenant_id),
+                f"DELETE FROM memories WHERE id IN ({ph}) AND tenant_id = ?",
+                (*batch, tenant_id),
             )
-        else:
-            cur = conn.execute(
-                "DELETE FROM memories WHERE id >= ? AND id < ?",
-                (low, high),
-            )
-    elif tenant_id is not None:
-        cur = conn.execute(
-            "DELETE FROM memories WHERE id LIKE ? AND tenant_id = ?",
-            (prefix, tenant_id),
-        )
+            deleted += _positive_rowcount(cur.rowcount)
     else:
-        cur = conn.execute("DELETE FROM memories WHERE id LIKE ?", (prefix,))
-    return int(cur.rowcount or 0)
+        by_tenant: dict[str | None, list[str]] = {}
+        for row_id, row_tenant in target_rows:
+            by_tenant.setdefault(row_tenant, []).append(row_id)
+        for row_tenant, ids in by_tenant.items():
+            for i in range(0, len(ids), chunk_size):
+                batch = ids[i : i + chunk_size]
+                ph = ",".join("?" for _ in batch)
+                if row_tenant is None:
+                    cur = conn.execute(
+                        f"DELETE FROM memories WHERE id IN ({ph}) AND tenant_id IS NULL",
+                        batch,
+                    )
+                else:
+                    cur = conn.execute(
+                        f"DELETE FROM memories WHERE id IN ({ph}) AND tenant_id = ?",
+                        (*batch, row_tenant),
+                    )
+                deleted += _positive_rowcount(cur.rowcount)
+    return deleted
 
 
 def delete_memories_by_source_prefix(
