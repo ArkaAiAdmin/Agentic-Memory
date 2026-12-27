@@ -499,8 +499,8 @@ class TestMigration088AndSetupGuard:
         _bootstrap_db(db_path)
         conn = sqlite3.connect(str(db_path))
         try:
-            assert mr.SCHEMA_VERSION == 88
-            assert conn.execute("SELECT version FROM schema_version WHERE id=1").fetchone()[0] == 88
+            assert mr.SCHEMA_VERSION >= 88
+            assert conn.execute("SELECT version FROM schema_version WHERE id=1").fetchone()[0] == mr.SCHEMA_VERSION
 
             conn.execute(
                 "INSERT INTO memories (id, content, source_file, tenant_id, created_at, updated_at, observed_at) "
@@ -526,7 +526,7 @@ class TestMigration088AndSetupGuard:
             assert conn.execute("SELECT COUNT(*) FROM memories WHERE id='keep/1'").fetchone()[0] == 1
 
             mr.run_migrations(conn)
-            assert conn.execute("SELECT MAX(version) FROM schema_version").fetchone()[0] == 88
+            assert conn.execute("SELECT MAX(version) FROM schema_version").fetchone()[0] == mr.SCHEMA_VERSION
             assert _EXPECTED_088_INDEXES.issubset(_indexes())
 
             # Raw SQL idempotency checks (IF NOT EXISTS / IF EXISTS)

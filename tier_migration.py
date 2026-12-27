@@ -24,11 +24,46 @@ import sys
 import json
 import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 sys.path.insert(0, str(Path.home() / ".config" / "agentic-memory"))
 from infra.memory_common import parse_frontmatter, atomic_write
 from infra.memory_config import get_memory_paths
+
+
+def _iter_markdown_files(memory_dir: Path) -> Iterator[Path]:
+    """Yield non-symlink ``*.md`` files under ``memory_dir`` deterministically.
+
+    Uses iterative ``os.scandir`` with ``follow_symlinks=False`` so directory
+    symlinks cannot cause traversal loops and symlinked files are skipped.
+    Skips ``MEMORY.md`` directly. Still descends into ``archive/`` and
+    ``global/`` without opening files so callers preserve skip counters.
+    """
+    stack: list[Path] = [memory_dir]
+    while stack:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as it:
+                entries = sorted(it, key=lambda e: e.name)
+        except OSError as exc:
+            logger.debug("tier_migration: cannot scan %s: %s", current, exc)
+            continue
+        subdirs: list[Path] = []
+        for entry in entries:
+            try:
+                if entry.is_dir(follow_symlinks=False):
+                    subdirs.append(Path(entry.path))
+                elif (
+                    entry.name.endswith(".md")
+                    and entry.name != "MEMORY.md"
+                    and entry.is_file(follow_symlinks=False)
+                ):
+                    yield Path(entry.path)
+            except OSError as exc:
+                logger.debug("tier_migration: cannot stat %s: %s", entry.path, exc)
+        # Push in reverse sorted order so stack.pop() yields ascending order.
+        if subdirs:
+            stack.extend(reversed(subdirs))
 
 
 def get_note_date(metadata: dict, file_path: Path) -> datetime.date:
@@ -455,7 +490,7 @@ importance: 2
         )
 
 
-_FM_READ_CHUNK = 4096
+_FM_READ_CHUNK = 1024
 _PRUNED_TOP_DIRS = frozenset(("archive", "global"))
 _ASCII_WS_BYTES = frozenset((32, 9, 10, 13, 11, 12, 28, 29, 30, 31))
 _ASCII_HWS_BYTES = frozenset((32, 9, 11, 12, 28, 29, 30, 31))
@@ -509,9 +544,7 @@ def _scan_frontmatter_end_bytes(
             pos += 1
             if pos >= n:
                 return None, 0
-            if buf[pos] >= 0x80 or (
-                buf[pos] in _ASCII_WS_BYTES and buf[pos] != 10
-            ):
+            if buf[pos] != 10:
                 return None, -1
         if buf[pos] != 10:
             return 0, 0
@@ -590,6 +623,11 @@ def _scan_eligible_md_files(
                         subdirs.append((entry.path, rel, child_top, depth + 1))
                         continue
                     if name == "MEMORY.md" or not name.endswith(".md"):
+                        continue
+                    try:
+                        if not entry.is_file(follow_symlinks=False):
+                            continue
+                    except OSError:
                         continue
                     rel_posix = f"{prefix}{name}" if prefix else name
                     files.append((entry.path, rel_posix, top_dir))
@@ -682,6 +720,8 @@ def archive_cold_files(memory_dir: Path, dry_run: bool = False):
                         need_full_parse = not dry_run
                     elif header_end is not None:
                         header_text = raw[:header_end].decode("utf-8", errors="ignore")
+                        if "\r" in header_text:
+                            header_text = header_text.replace("\r\n", "\n").replace("\r", "\n")
                         metadata, body = parse_frontmatter(header_text)
                         need_full_parse = not dry_run
                     else:
@@ -694,6 +734,8 @@ def archive_cold_files(memory_dir: Path, dry_run: bool = False):
                                 raw.extend(rest)
                             eof = True
                         full_text = raw.decode("utf-8", errors="ignore")
+                        if "\r" in full_text:
+                            full_text = full_text.replace("\r\n", "\n").replace("\r", "\n")
                         metadata, body = parse_frontmatter(full_text)
                         need_full_parse = False
 
@@ -732,6 +774,8 @@ def archive_cold_files(memory_dir: Path, dry_run: bool = False):
                             if rest:
                                 raw.extend(rest)
                         full_text = raw.decode("utf-8", errors="ignore")
+                        if "\r" in full_text:
+                            full_text = full_text.replace("\r\n", "\n").replace("\r", "\n")
                         metadata, body = parse_frontmatter(full_text)
             except OSError as exc:
                 logger.debug("tier_migration: cannot read %s: %s", entry_path, exc)
@@ -1026,9 +1070,7 @@ def prune_superseded(
         "skip_reasons": {"not_old_enough": 0, "not_superseded": 0, "already_pruned": 0},
     }
     bundles: dict[str, Any] = {}
-    for md_file in memory_dir.rglob("*.md"):
-        if md_file.name == "MEMORY.md":
-            continue
+    for md_file in _iter_markdown_files(memory_dir):
         try:
             rel = md_file.relative_to(memory_dir)
         except ValueError:
