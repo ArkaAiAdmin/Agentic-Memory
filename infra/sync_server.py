@@ -30,6 +30,7 @@ The server runs in a daemon thread managed by ``SyncServer``. Call
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from datetime import datetime, timedelta, timezone
 import json
 import logging
@@ -38,6 +39,7 @@ import re
 import socket
 import sqlite3
 import ssl
+import stat
 import threading
 import time
 from http.server import HTTPServer, BaseHTTPRequestHandler
@@ -46,7 +48,7 @@ from typing import TYPE_CHECKING, Any, Callable, Optional
 
 if TYPE_CHECKING:
     from infra.mdns_discovery import MDNSAdvertiser, MDNSBrowser
-from urllib.parse import parse_qs, quote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
 
 logger = logging.getLogger(__name__)
 
@@ -488,6 +490,162 @@ def _build_query_authorizer(
         return sqlite3.SQLITE_OK
 
     return _authorize
+
+
+_MAX_QUERY_SCHEMA_CACHE_ENTRIES = 128
+_QUERY_SCHEMA_CACHE_LOCK = threading.Lock()
+_QUERY_SCHEMA_CACHE_GEN = 0
+_DbIdentity = tuple[int, int, str, int, int, int]
+_SchemaCacheKey = tuple[int, int, str, int, int, int, int]
+_QUERY_SCHEMA_CACHE: (
+    OrderedDict[_SchemaCacheKey, tuple[frozenset[str], frozenset[str]]]
+) = OrderedDict()
+
+
+def _clear_query_tenant_schema_cache() -> None:
+    """Clear the bounded tenant-table schema probe cache."""
+    global _QUERY_SCHEMA_CACHE_GEN
+    with _QUERY_SCHEMA_CACHE_LOCK:
+        _QUERY_SCHEMA_CACHE_GEN += 1
+        _QUERY_SCHEMA_CACHE.clear()
+
+
+def _stat_db_identity(raw_path: str) -> Optional[_DbIdentity]:
+    """Return ``(st_dev, st_ino, resolved_path, st_ctime_ns, st_mtime_ns, st_size)``."""
+    try:
+        resolved_path = os.path.realpath(raw_path)
+        st = os.stat(resolved_path)
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode):
+        return None
+    return (
+        int(st.st_dev),
+        int(st.st_ino),
+        resolved_path,
+        int(st.st_ctime_ns),
+        int(st.st_mtime_ns),
+        int(st.st_size),
+    )
+
+
+def _get_main_db_identity(conn: sqlite3.Connection) -> Optional[_DbIdentity]:
+    """Return full stat fingerprint for persistent ``main`` DB, or ``None``.
+
+    Tuple layout: ``(st_dev, st_ino, resolved_path, st_ctime_ns, st_mtime_ns, st_size)``.
+    ``resolved_path`` stays at index 2 for compatibility. Rejects empty paths,
+    in-memory DBs (``:memory:``, ``file::memory:``, ``mode=memory``),
+    non-regular files, and un-stat-able paths so callers bypass caching and
+    probe fresh.
+    """
+    rows = conn.execute("PRAGMA database_list").fetchall()
+    raw_path = ""
+    for row in rows:
+        if len(row) >= 3 and str(row[1]).lower() == "main":
+            raw_path = str(row[2] or "")
+            break
+    if not raw_path:
+        return None
+    lowered = raw_path.lower()
+    if raw_path == ":memory:" or ":memory:" in lowered or "mode=memory" in lowered:
+        return None
+    if lowered.startswith("file:"):
+        parsed = urlparse(raw_path)
+        qs = parse_qs(parsed.query)
+        if any(v.lower() == "memory" for v in qs.get("mode", [])):
+            return None
+        candidate = unquote(parsed.path)
+        if not candidate or ":memory:" in candidate.lower():
+            return None
+        raw_path = candidate
+    return _stat_db_identity(raw_path)
+
+
+def _read_main_schema_version(conn: sqlite3.Connection) -> Optional[int]:
+    """Return ``PRAGMA main.schema_version`` as an int, or ``None`` if unavailable."""
+    row = conn.execute("PRAGMA main.schema_version").fetchone()
+    if row is None or row[0] is None:
+        return None
+    return int(row[0])
+
+
+def _probe_query_tenant_tables(
+    conn: sqlite3.Connection,
+) -> tuple[frozenset[str], frozenset[str]]:
+    """Inspect persistent ``main`` tables for ``tenant_id`` column presence."""
+    existing_tables = {
+        r[0].lower()
+        for r in conn.execute(
+            "SELECT name FROM main.sqlite_master WHERE type='table'"
+        ).fetchall()
+    }
+    scoped_tables: set[str] = set()
+    unmapped_tenant_tables: set[str] = set()
+    for tbl in sorted(_QUERY_TENANT_TABLES & existing_tables):
+        cols = {
+            r[1].lower()
+            for r in conn.execute(f"PRAGMA main.table_info({tbl})").fetchall()
+        }
+        if "tenant_id" in cols:
+            scoped_tables.add(tbl)
+        else:
+            unmapped_tenant_tables.add(tbl)
+    return (frozenset(scoped_tables), frozenset(unmapped_tenant_tables))
+
+
+def _resolve_query_tenant_tables(
+    conn: sqlite3.Connection,
+    *,
+    expected_identity: Optional[_DbIdentity] = None,
+) -> tuple[frozenset[str], frozenset[str]]:
+    """Return ``(scoped_tables, unmapped_tenant_tables)`` for ``main`` DB.
+
+    Caches persistent ``main`` table metadata in a thread-safe bounded LRU
+    dict keyed by ``(st_dev, st_ino, resolved_path, st_ctime_ns, st_mtime_ns,
+    st_size, schema_version)``. Bypasses caching for in-memory/un-stat-able
+    DBs, when ``conn.in_transaction`` is true or unavailable (fail-closed
+    against uncommitted/rolled-back DDL), and when ``expected_identity`` does
+    not match the current file identity (preventing ``connect()``-vs-``stat()``
+    TOCTOU cache poisoning).
+
+    Callers that omit ``expected_identity`` must pass freshly opened
+    connections so the path stat matches the open file descriptor.
+    """
+    if bool(getattr(conn, "in_transaction", True)):
+        return _probe_query_tenant_tables(conn)
+
+    identity = _get_main_db_identity(conn)
+    if identity is None:
+        return _probe_query_tenant_tables(conn)
+    if expected_identity is not None and identity != expected_identity:
+        return _probe_query_tenant_tables(conn)
+
+    sv_before = _read_main_schema_version(conn)
+    if sv_before is None:
+        return _probe_query_tenant_tables(conn)
+
+    key: _SchemaCacheKey = (*identity, sv_before)
+    with _QUERY_SCHEMA_CACHE_LOCK:
+        gen = _QUERY_SCHEMA_CACHE_GEN
+        cached = _QUERY_SCHEMA_CACHE.get(key)
+        if cached is not None:
+            _QUERY_SCHEMA_CACHE.move_to_end(key)
+            return cached
+
+    result = _probe_query_tenant_tables(conn)
+
+    if not bool(getattr(conn, "in_transaction", True)):
+        sv_after = _read_main_schema_version(conn)
+        identity_after = _get_main_db_identity(conn)
+        if sv_after == sv_before and identity_after == identity:
+            with _QUERY_SCHEMA_CACHE_LOCK:
+                if _QUERY_SCHEMA_CACHE_GEN != gen:
+                    return result
+                _QUERY_SCHEMA_CACHE[key] = result
+                _QUERY_SCHEMA_CACHE.move_to_end(key)
+                while len(_QUERY_SCHEMA_CACHE) > _MAX_QUERY_SCHEMA_CACHE_ENTRIES:
+                    _QUERY_SCHEMA_CACHE.popitem(last=False)
+    return result
 
 
 class _BodyReadError(Exception):
@@ -1124,36 +1282,28 @@ class _SyncHandler(BaseHTTPRequestHandler):
 
         conn: Optional[sqlite3.Connection] = None
         try:
-            db_uri = f"file:{quote(str(db.resolve()), safe='/:')}?mode=ro"
+            resolved_db = os.path.realpath(str(db.resolve()))
+            pre_identity = _stat_db_identity(resolved_db)
+            db_uri = f"file:{quote(resolved_db, safe='/:')}?mode=ro"
             conn = sqlite3.connect(db_uri, uri=True, timeout=10.0)
+            if pre_identity is None:
+                scoped_tables, unmapped_tenant_tables = _probe_query_tenant_tables(conn)
+            else:
+                scoped_tables, unmapped_tenant_tables = _resolve_query_tenant_tables(
+                    conn, expected_identity=pre_identity
+                )
             conn.execute("DROP TABLE IF EXISTS temp._sync_query_ctx")
             conn.execute("CREATE TEMP TABLE _sync_query_ctx (tenant_id TEXT NOT NULL)")
             conn.execute(
                 "INSERT INTO temp._sync_query_ctx (tenant_id) VALUES (?)",
                 (self.server_tenant_id,),
             )
-            existing_tables = {
-                r[0].lower()
-                for r in conn.execute(
-                    "SELECT name FROM sqlite_master WHERE type='table'"
-                ).fetchall()
-            }
-            scoped_tables: set[str] = set()
-            unmapped_tenant_tables: set[str] = set()
-            for tbl in sorted(_QUERY_TENANT_TABLES & existing_tables):
-                cols = {
-                    r[1].lower()
-                    for r in conn.execute(f"PRAGMA table_info({tbl})").fetchall()
-                }
-                if "tenant_id" in cols:
-                    conn.execute(
-                        f"CREATE TEMP VIEW {tbl} AS "
-                        f"SELECT * FROM main.{tbl} "
-                        "WHERE tenant_id = (SELECT tenant_id FROM temp._sync_query_ctx LIMIT 1)"
-                    )
-                    scoped_tables.add(tbl)
-                else:
-                    unmapped_tenant_tables.add(tbl)
+            for tbl in sorted(scoped_tables):
+                conn.execute(
+                    f"CREATE TEMP VIEW {tbl} AS "
+                    f"SELECT * FROM main.{tbl} "
+                    "WHERE tenant_id = (SELECT tenant_id FROM temp._sync_query_ctx LIMIT 1)"
+                )
 
             deadline = time.monotonic() + _QUERY_TIMEOUT_S
 
@@ -1163,8 +1313,8 @@ class _SyncHandler(BaseHTTPRequestHandler):
             conn.set_progress_handler(_progress, 1000)
             conn.set_authorizer(
                 _build_query_authorizer(
-                    frozenset(scoped_tables),
-                    frozenset(unmapped_tenant_tables),
+                    scoped_tables,
+                    unmapped_tenant_tables,
                 )
             )
             cur = conn.execute(single_sql, params)
