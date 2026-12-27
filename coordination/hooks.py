@@ -29,6 +29,7 @@ import logging
 import os
 import re
 import sqlite3
+import threading
 import time
 from pathlib import Path
 
@@ -51,6 +52,47 @@ def _resolve_db_path(db_path: Path | str | None = None) -> Path | None:
     return resolved
 
 
+def _find_active_pool_path(connection_pool: object, resolved: Path) -> str:
+    """Return an active pool path key matching *resolved* on this thread, else canonical path.
+
+    ``connection_pool.get()`` does not canonicalize symlink/relative paths on all
+    revisions. Checking both raw/abs/resolved spellings and resolving active keys
+    for the current thread keeps hook checkouts aligned with outer callers
+    without modifying ``infra/db.py``.
+    """
+    raw_str = str(resolved)
+    abs_str = os.path.abspath(raw_str)
+    canon_str = str(resolved.resolve())
+    active_map = getattr(connection_pool, "_active_by_path_thread", None)
+    if not isinstance(active_map, dict):
+        return canon_str
+
+    tid = threading.current_thread().ident or 0
+    candidates = tuple(dict.fromkeys((canon_str, raw_str, abs_str)))
+
+    def _match_locked() -> str | None:
+        for cand in candidates:
+            if active_map.get((cand, tid)):
+                return cand
+        for (k_path, k_tid), tenants in active_map.items():
+            if k_tid != tid or not tenants or k_path == ":memory:":
+                continue
+            try:
+                if str(Path(k_path).resolve()) == canon_str:
+                    return k_path
+            except OSError:
+                continue
+        return None
+
+    lock = getattr(connection_pool, "_lock", None)
+    if lock is not None:
+        with lock:
+            matched = _match_locked()
+    else:
+        matched = _match_locked()
+    return matched if matched is not None else canon_str
+
+
 def _acquire_conn(db_path: Path | str | None = None) -> tuple[sqlite3.Connection | None, bool]:
     """Acquire a pooled DB connection (preferred) or raw sqlite3 fallback.
 
@@ -66,7 +108,7 @@ def _acquire_conn(db_path: Path | str | None = None) -> tuple[sqlite3.Connection
         fallback_timeout = 30.0
         try:
             from infra._lazy_imports import connection_pool
-            pool_path = str(resolved.resolve())
+            pool_path = _find_active_pool_path(connection_pool, resolved)
             pconn = connection_pool.get(pool_path, timeout=30.0)
             if (
                 connection_pool.get_depth(pconn) > 1

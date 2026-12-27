@@ -784,7 +784,7 @@ def test_r2_release_conn_and_renew_lock_rollback_uncommitted_txn(tmp_path, monke
 
 
 def test_r2_pool_get_resolves_symlink_and_avoids_self_deadlock(tmp_path):
-    """connection_pool.get() resolves symlinks so re-entrant hooks use the 0.2s fallback cleanly."""
+    """_acquire_conn() matches active symlink pool keys so hooks use the 0.2s fallback cleanly."""
     import time
 
     real_dir = tmp_path / "real"
@@ -810,6 +810,7 @@ def test_r2_pool_get_resolves_symlink_and_avoids_self_deadlock(tmp_path):
         assert res["acquired"] is True  # fail-open on 0.2s busy timeout
         assert elapsed < 3.0, f"expected fast 0.2s fallback instead of 30s deadlock, took {elapsed:.2f}s"
         assert outer.in_transaction is True
+        assert connection_pool.get_depth(outer) == 1
         outer.rollback()
     finally:
         connection_pool.put(outer)
