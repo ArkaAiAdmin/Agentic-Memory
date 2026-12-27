@@ -52,8 +52,9 @@ _flusher_stop = threading.Event()
 
 
 _REALPATH_CACHE_MAX = 128
+_REALPATH_CACHE_TTL_SEC = 5.0
 _path_inode_lock = threading.Lock()
-_realpath_cache: collections.OrderedDict[str, str] = collections.OrderedDict()
+_realpath_cache: collections.OrderedDict[str, tuple[str, float]] = collections.OrderedDict()
 
 
 def clear_path_inode_cache() -> None:
@@ -62,33 +63,71 @@ def clear_path_inode_cache() -> None:
         _realpath_cache.clear()
 
 
-def _resolve_path_and_inode(db_path: str | Path) -> tuple[str, int | None]:
-    """Resolve filesystem path and always capture a fresh st_ino to detect DB replacement.
-
-    Caches only ``realpath`` keyed strictly by ``os.path.abspath(str(db_path))``
-    (never caching ``inode`` or ``inode=None``) so DB replacements at the same
-    path are always detected immediately. Callers enqueueing multiple telemetry
-    records for one search hoist the returned pair once per search call.
-    """
+def _invalidate_path_inode_cache_entry(db_path: str | Path) -> None:
+    """Drop a single ``realpath`` memo entry so the next lookup re-resolves."""
     abs_key = os.path.abspath(str(db_path))
     with _path_inode_lock:
-        resolved = _realpath_cache.get(abs_key)
-        if resolved is not None:
-            _realpath_cache.move_to_end(abs_key)
+        _realpath_cache.pop(abs_key, None)
+
+
+def _resolve_path_and_inode(db_path: str | Path) -> tuple[str, int | None]:
+    """Resolve filesystem path (bounded TTL) and capture a fresh st_ino.
+
+    Caches only ``realpath`` keyed strictly by ``os.path.abspath(str(db_path))``
+    with a short bounded TTL (never caching ``inode`` or ``inode=None``) so DB
+    replacements at the same path are always detected immediately and symlink
+    replacements/deletions expire cleanly. On ``OSError`` from a cached entry,
+    invalidates and re-resolves once immediately. Callers enqueueing multiple
+    telemetry records for one search hoist the returned pair once per search.
+    """
+    abs_key = os.path.abspath(str(db_path))
+    now = time.monotonic()
+    resolved: str | None = None
+    from_cache = False
+    with _path_inode_lock:
+        entry = _realpath_cache.get(abs_key)
+        if entry is not None:
+            cached_path, expires_at = entry
+            if now < expires_at:
+                resolved = cached_path
+                from_cache = True
+                _realpath_cache.move_to_end(abs_key)
+            else:
+                _realpath_cache.pop(abs_key, None)
     if resolved is None:
         try:
             resolved = str(Path(abs_key).resolve())
         except OSError:
             resolved = abs_key
         with _path_inode_lock:
-            _realpath_cache[abs_key] = resolved
+            _realpath_cache[abs_key] = (resolved, now + _REALPATH_CACHE_TTL_SEC)
             _realpath_cache.move_to_end(abs_key)
             while len(_realpath_cache) > _REALPATH_CACHE_MAX:
                 _realpath_cache.popitem(last=False)
     try:
         inode: int | None = os.stat(resolved).st_ino
     except OSError:
-        inode = None
+        if from_cache:
+            with _path_inode_lock:
+                _realpath_cache.pop(abs_key, None)
+            try:
+                resolved = str(Path(abs_key).resolve())
+            except OSError:
+                resolved = abs_key
+            try:
+                inode = os.stat(resolved).st_ino
+            except OSError:
+                inode = None
+            else:
+                with _path_inode_lock:
+                    _realpath_cache[abs_key] = (resolved, now + _REALPATH_CACHE_TTL_SEC)
+                    _realpath_cache.move_to_end(abs_key)
+                    while len(_realpath_cache) > _REALPATH_CACHE_MAX:
+                        _realpath_cache.popitem(last=False)
+        else:
+            with _path_inode_lock:
+                _realpath_cache.pop(abs_key, None)
+            inode = None
     return resolved, inode
 
 
@@ -172,9 +211,32 @@ def _enqueue(
     resolved_path, inode = (
         _resolved if _resolved is not None else _resolve_path_and_inode(db_path)
     )
-    _ensure_flusher_started()
+    if not _flusher_started:
+        _ensure_flusher_started()
     with _buffer_lock:
         _telemetry_ring.append((kind, resolved_path, inode, tenant_id or "default", payload))
+
+
+def _enqueue_batch(
+    records: list[tuple[str, tuple[Any, ...]]],
+    db_path: str,
+    tenant_id: str,
+    *,
+    _resolved: tuple[str, int | None] | None = None,
+) -> None:
+    """Push multiple telemetry records for one ``(db_path, tenant_id)`` under one lock."""
+    if not db_path or not records:
+        return
+    resolved_path, inode = (
+        _resolved if _resolved is not None else _resolve_path_and_inode(db_path)
+    )
+    tid = tenant_id or "default"
+    if not _flusher_started:
+        _ensure_flusher_started()
+    with _buffer_lock:
+        _telemetry_ring.extend(
+            (kind, resolved_path, inode, tid, payload) for kind, payload in records
+        )
 
 
 def _re_enqueue_front(items: list[tuple[str, str, int | None, str, tuple[Any, ...]]]) -> None:
@@ -220,6 +282,13 @@ def flush_telemetry_buffer(db_path: str | Path | None = None) -> int:
     Returns:
         Number of telemetry events drained and persisted.
     """
+    if db_path is None:
+        clear_path_inode_cache()
+    else:
+        _invalidate_path_inode_cache_entry(db_path)
+    with _buffer_lock:
+        if not _telemetry_ring:
+            return 0
     target_filter = str(Path(db_path).resolve()) if db_path else None
     batch: list[tuple[str, str, int | None, str, tuple[Any, ...]]] = []
     kept: list[tuple[str, str, int | None, str, tuple[Any, ...]]] = []
@@ -258,8 +327,6 @@ def flush_telemetry_buffer(db_path: str | Path | None = None) -> int:
     # connection_pool.clear() or another thread.
     with _flush_exec_lock:
         for (path_str, expected_inode, tenant_id), raw_entries in grouped.items():
-            if not Path(path_str).exists():
-                continue
             try:
                 current_inode: int | None = os.stat(path_str).st_ino
             except OSError:
@@ -499,11 +566,13 @@ def _record_search_phase_latencies(
     _resolved_pair = _resolve_path_and_inode(resolved_path)
     effective_tenant = _infer_tenant_id(db, tenant_id)
     now_ts = time.time()
-    for name, latency_ms in phase_latencies.items():
-        _enqueue(
-            "phase_stats",
-            resolved_path,
-            effective_tenant,
-            (query_id, name, latency_ms, now_ts),
-            _resolved=_resolved_pair,
-        )
+    records = [
+        ("phase_stats", (query_id, name, latency_ms, now_ts))
+        for name, latency_ms in phase_latencies.items()
+    ]
+    _enqueue_batch(
+        records,
+        resolved_path,
+        effective_tenant,
+        _resolved=_resolved_pair,
+    )
