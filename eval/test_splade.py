@@ -282,27 +282,29 @@ class TestSpladeDisabledGuard:
         from unittest import mock
         from save.pipeline import _defer_indexing_background_tasks
 
-        db = tmp_path / "memory.db"
-        conn = sqlite3.connect(str(db))
-
         for flag, expect_enqueued in ((False, False), (True, True)):
-            cfg = SimpleNamespace(
-                search=SimpleNamespace(splade_enabled=flag),
-                background_max_queue_size=500,
-                background_reject_policy="reject_new",
-            )
-            with mock.patch("infra._lazy_imports.get_config", return_value=cfg), \
-                 mock.patch("background.background_queue.init_task_queue"), \
-                 mock.patch("background.background_queue.enqueue_task") as mock_enq:
-                _defer_indexing_background_tasks(
-                    db, "lessons/t1", "hello world", "lessons/t1.md", conn=conn
+            db = tmp_path / f"memory_{flag}.db"
+            conn = sqlite3.connect(str(db))
+            try:
+                cfg = SimpleNamespace(
+                    search=SimpleNamespace(splade_enabled=flag),
+                    background_max_queue_size=500,
+                    background_reject_policy="reject_new",
                 )
-            task_types = [call.args[1] for call in mock_enq.call_args_list]
+                with mock.patch("infra._lazy_imports.get_config", return_value=cfg):
+                    _defer_indexing_background_tasks(
+                        db, "lessons/t1", "hello world", "lessons/t1.md", conn=conn
+                    )
+                task_types = [
+                    r[0]
+                    for r in conn.execute("SELECT task_type FROM task_queue").fetchall()
+                ]
+            finally:
+                conn.close()
             if expect_enqueued:
                 assert "splade_index" in task_types
             else:
                 assert "splade_index" not in task_types
-        conn.close()
 
     def test_sync_indexer_skips_when_disabled(self):
         from types import SimpleNamespace

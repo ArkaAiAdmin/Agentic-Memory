@@ -654,27 +654,77 @@ def _run_post_save_hooks(
 
 _task_queue_init_lock = threading.Lock()
 _task_queue_init_cache: set[tuple[str, int]] = set()
+_task_queue_init_pending: set[tuple[str, int]] = set()
 _TASK_QUEUE_INIT_CACHE_MAX = 256
 
 
+def _is_task_queue_committed_ro(resolved_path: str, expected_ino: int) -> bool | None:
+    """Return True if ``task_queue`` is committed on disk, False if absent, None on lock/error."""
+    import contextlib
+    import sqlite3
+
+    try:
+        if os.stat(resolved_path).st_ino != expected_ino:
+            return None
+    except OSError:
+        return None
+    uri = f"{Path(resolved_path).as_uri()}?mode=ro"
+    try:
+        with contextlib.closing(sqlite3.connect(uri, uri=True, timeout=0.0)) as ro_conn:
+            row = ro_conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_queue'"
+            ).fetchone()
+            return row is not None
+    except Exception:
+        return None
+
+
 def _ensure_task_queue_initialized(conn, db_path_obj: Path) -> None:
-    """Initialize task_queue once per (resolved_path, st_ino) to avoid DDL/executescript per save."""
+    """Initialize task_queue once per (resolved_path, st_ino) to avoid DDL/executescript per save.
+
+    Never populates ``_task_queue_init_cache`` while ``conn`` is inside an
+    active transaction (preventing cache poisoning on rollback). Uncommitted
+    initializations are staged in ``_task_queue_init_pending`` and promoted
+    only after verifying committed state on disk via ``?mode=ro``.
+    """
     from background.background_queue import init_task_queue
 
     try:
-        st_ino = os.stat(db_path_obj).st_ino
-        key = (str(db_path_obj.resolve()), st_ino)
+        resolved = str(db_path_obj.resolve())
+        st_ino = os.stat(resolved).st_ino
+        key = (resolved, st_ino)
     except OSError:
         init_task_queue(conn)
         return
     with _task_queue_init_lock:
         if key in _task_queue_init_cache:
             return
+        is_pending = key in _task_queue_init_pending
+    in_txn_before = bool(getattr(conn, "in_transaction", False))
+    if in_txn_before and is_pending:
+        committed = _is_task_queue_committed_ro(resolved, st_ino)
+        if committed is True:
+            with _task_queue_init_lock:
+                _task_queue_init_pending.discard(key)
+                if len(_task_queue_init_cache) >= _TASK_QUEUE_INIT_CACHE_MAX:
+                    _task_queue_init_cache.clear()
+                _task_queue_init_cache.add(key)
+            return
+        if committed is False:
+            with _task_queue_init_lock:
+                _task_queue_init_pending.discard(key)
     init_task_queue(conn)
+    in_txn_after = bool(getattr(conn, "in_transaction", False))
     with _task_queue_init_lock:
-        if len(_task_queue_init_cache) >= _TASK_QUEUE_INIT_CACHE_MAX:
-            _task_queue_init_cache.clear()
-        _task_queue_init_cache.add(key)
+        if not in_txn_before and not in_txn_after:
+            _task_queue_init_pending.discard(key)
+            if len(_task_queue_init_cache) >= _TASK_QUEUE_INIT_CACHE_MAX:
+                _task_queue_init_cache.clear()
+            _task_queue_init_cache.add(key)
+        else:
+            if len(_task_queue_init_pending) >= _TASK_QUEUE_INIT_CACHE_MAX:
+                _task_queue_init_pending.clear()
+            _task_queue_init_pending.add(key)
 
 
 def _batch_task_enqueue_enabled() -> bool:
@@ -699,6 +749,9 @@ def _invalidate_task_queue_init_cache(db_path_obj: Path) -> None:
         stale = [k for k in _task_queue_init_cache if k[0] == resolved]
         for k in stale:
             _task_queue_init_cache.discard(k)
+        stale_pending = [k for k in _task_queue_init_pending if k[0] == resolved]
+        for k in stale_pending:
+            _task_queue_init_pending.discard(k)
 
 
 def _enqueue_background_tasks(db_path_obj: Path, note_id: str, conn=None) -> None:
