@@ -326,6 +326,16 @@ def _setup_tenant_view(
     (``stored_conn is conn``). Any temp schema change or missing object fails
     closed and runs a full DDL rebuild.
 
+    When ``view_only=True`` and ``include_global`` changed on a pooled
+    connection with ``MEMORY_POOL_FAST_TENANT_SWITCH`` enabled, the swap skips
+    ``_GUARDED_TABLES_QUERY`` and ``_guard_tenant_*`` trigger DDL only if the
+    exact ``(saved_main_sv, saved_temp_sv)`` tuple matches before the swap and
+    ``main.schema_version`` remains unchanged (``post_sv[0] == saved_main_sv``)
+    after the swap. If ``view_only=False``, either schema version diverges,
+    ``post_sv`` is ``None``, or the swap raises, it clears the cached cell
+    (when failing closed on drift/error) and falls back to a full guard-trigger
+    rebuild.
+
     The view respects thread-local ``set_include_global()``: when enabled,
     it returns the active tenant's memories plus global (``'default'``)
     memories, never another tenant's private rows.
@@ -405,7 +415,8 @@ def _setup_tenant_view(
                                 _POOL_BIND_LOCAL.post_sv = cur_sv
                             return cur_sv
                 elif (
-                    cur_sv is not None
+                    view_only
+                    and cur_sv is not None
                     and cur_sv == (saved_main_sv, saved_temp_sv)
                 ):
                     # W5-A view_only fast path: guard triggers and UDFs are
@@ -430,7 +441,12 @@ def _setup_tenant_view(
                             )
                         conn.execute(_TENANT_MEMORIES_UPDATE_SQL)
                         post_sv = _get_schema_versions(conn)
-                        if post_sv is not None:
+                        if post_sv is None:
+                            active_pool._clear_tenant_cell(conn_id)
+                            if bind_ctx is not None:
+                                _POOL_BIND_LOCAL.post_sv = None
+                            return None
+                        if post_sv[0] == saved_main_sv:
                             active_pool._set_tenant_cell(
                                 conn_id,
                                 (
@@ -444,11 +460,20 @@ def _setup_tenant_view(
                                 ),
                                 expected_entry=entry,
                             )
-                        else:
-                            active_pool._clear_tenant_cell(conn_id)
-                        if bind_ctx is not None:
-                            _POOL_BIND_LOCAL.post_sv = post_sv
-                        return post_sv
+                            if bind_ctx is not None:
+                                _POOL_BIND_LOCAL.post_sv = post_sv
+                            return post_sv
+                        # Concurrent main.schema_version drift between cur_sv
+                        # capture and post_sv read: clear the stale cell and
+                        # fall through to the full rebuild path below so newly
+                        # added guarded tables receive _guard_tenant_* triggers.
+                        active_pool._clear_tenant_cell(conn_id)
+                        logger.debug(
+                            "_setup_tenant_view view_only detected concurrent "
+                            "main schema drift (%s -> %s); falling back to full rebuild",
+                            saved_main_sv,
+                            post_sv[0],
+                        )
                     except Exception as exc:
                         active_pool._clear_tenant_cell(conn_id)
                         logger.warning(
@@ -1300,7 +1325,7 @@ class _ConnectionPool:
 
                     def _idle_rank(ok: tuple[str, int, str]) -> int:
                         vs = self._get_view_state(id(self._pool[ok]))
-                        if vs is not None and vs[1] is want_ig:
+                        if vs is not None and vs[1] == want_ig:
                             return 0 if vs[0] == effective_tenant else 1
                         return 2
 
@@ -1407,7 +1432,10 @@ class _ConnectionPool:
             ):
                 try:
                     post_sv = self._bind_tenant_view_from_pool(
-                        bind_conn, bind_tenant, cur_sv
+                        bind_conn,
+                        bind_tenant,
+                        cur_sv,
+                        view_only=(prev_state is not None),
                     )
                     if post_sv is not None:
                         self._set_view_state(
@@ -1666,7 +1694,12 @@ class _ConnectionPool:
                 or reset_view_state != ("default", cur_ig, cur_sv[0], cur_sv[1])
             ):
                 try:
-                    post_sv = self._bind_tenant_view_from_pool(conn, "default", cur_sv)
+                    post_sv = self._bind_tenant_view_from_pool(
+                        conn,
+                        "default",
+                        cur_sv,
+                        view_only=(reset_view_state is not None),
+                    )
                     if post_sv is not None:
                         self._set_view_state(
                             conn_id, ("default", cur_ig, post_sv[0], post_sv[1])

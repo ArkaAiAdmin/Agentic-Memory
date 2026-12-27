@@ -290,6 +290,110 @@ class TestViewOnlyIncludeGlobalSwap:
             infra_db.set_include_global(False)
             pool.close_all()
 
+    def test_explicit_view_only_false_forces_full_rebuild_on_warm_conn(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("MEMORY_POOL_FAST_TENANT_SWITCH", "1")
+        db_path = tmp_path / "w5a_force_full.db"
+        _bootstrap_db(db_path)
+        _seed_multi_tenant(db_path, per_tenant=2)
+
+        pool = infra_db._ConnectionPool(max_size=1)
+        try:
+            infra_db.set_include_global(False)
+            c0 = pool.get(str(db_path), tenant_id="tenant_a")
+            try:
+                cur_sv = infra_db._get_schema_versions(c0)
+                assert cur_sv is not None
+                seen = _capture_sql(c0)
+                infra_db._tenant_local.include_global = True
+                pool._bind_tenant_view_from_pool(
+                    c0, "tenant_a", cur_sv, view_only=False
+                )
+                c0.set_trace_callback(None)
+                assert _count_guard_ddls(seen) == len(infra_db._GUARDED_TENANT_TABLES) * 2
+                assert _count_guarded_table_queries(seen) == 1
+            finally:
+                infra_db._tenant_local.include_global = False
+                pool.put(c0)
+        finally:
+            infra_db.set_include_global(False)
+            pool.close_all()
+
+    def test_concurrent_main_schema_drift_falls_through_to_full_rebuild(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("MEMORY_POOL_FAST_TENANT_SWITCH", "1")
+        db_path = tmp_path / "w5a_concurrent_ddl.db"
+        _bootstrap_db(db_path)
+        _seed_multi_tenant(db_path, per_tenant=2)
+
+        # Remove one guarded table before warming the pooled connection so we
+        # can verify the concurrent CREATE TABLE receives _guard_tenant_* triggers.
+        setup_conn = sqlite3.connect(str(db_path))
+        try:
+            setup_conn.execute("DROP TABLE IF EXISTS belief_assertions")
+            setup_conn.commit()
+        finally:
+            setup_conn.close()
+
+        pool = infra_db._ConnectionPool(max_size=1)
+        try:
+            infra_db.set_include_global(False)
+            c0 = pool.get(str(db_path), tenant_id="tenant_a")
+            try:
+                stale_sv = infra_db._get_schema_versions(c0)
+                assert stale_sv is not None
+
+                # Simulate concurrent main DDL committed on a second connection
+                # after cur_sv capture and before view_only swap finishes.
+                ddl_conn = sqlite3.connect(str(db_path))
+                try:
+                    ddl_conn.execute(
+                        "CREATE TABLE belief_assertions "
+                        "(id TEXT PRIMARY KEY, tenant_id TEXT)"
+                    )
+                    ddl_conn.commit()
+                finally:
+                    ddl_conn.close()
+
+                seen = _capture_sql(c0)
+                infra_db._tenant_local.include_global = True
+                post_sv = pool._bind_tenant_view_from_pool(
+                    c0, "tenant_a", stale_sv, view_only=True
+                )
+                c0.set_trace_callback(None)
+
+                assert post_sv is not None
+                assert post_sv[0] > stale_sv[0]
+                assert _count_guard_ddls(seen) == len(infra_db._GUARDED_TENANT_TABLES) * 2
+                assert _count_guarded_table_queries(seen) == 1
+
+                trigs = {
+                    r[0]
+                    for r in c0.execute(
+                        "SELECT name FROM sqlite_temp_master WHERE type='trigger'"
+                    ).fetchall()
+                }
+                assert "_guard_tenant_insert_belief_assertions" in trigs
+                assert "_guard_tenant_update_belief_assertions" in trigs
+
+                entry = pool._get_tenant_cell(id(c0))
+                assert entry is not None
+                assert entry[2] == post_sv[0]
+                assert "belief_assertions" in entry[5]
+
+                with pytest.raises(sqlite3.IntegrityError, match="tenant_id isolation violation"):
+                    c0.execute(
+                        "INSERT INTO belief_assertions (id, tenant_id) VALUES ('bad/ba', '')"
+                    )
+            finally:
+                infra_db._tenant_local.include_global = False
+                pool.put(c0)
+        finally:
+            infra_db.set_include_global(False)
+            pool.close_all()
+
     def test_transaction_rollback_clears_state_and_rebuilds_full(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -474,6 +578,81 @@ class TestSearchOrchestratorIncludeGlobalRestore:
             finally:
                 infra_db.connection_pool.put(outer_conn)
                 orig_set(False)
+        finally:
+            orig_set(False)
+            infra_db.connection_pool.close_all()
+
+    def test_search_memories_early_exit_paths_restore_prev_ig(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("MEMORY_DISABLE_EMBEDDINGS", "1")
+        monkeypatch.setenv("MEMORY_LLM_EXTRACTION", "0")
+        monkeypatch.setenv("MEMORY_DRIFT_ENFORCEMENT", "off")
+        monkeypatch.setenv("MEMORY_POOL_FAST_TENANT_SWITCH", "1")
+        import infra.config_drift_policy as cdp
+
+        monkeypatch.setattr(cdp, "enforce", lambda *a, **k: None)
+
+        db_path = tmp_path / "w5a_early_exit.db"
+        _bootstrap_db(db_path)
+        _seed_multi_tenant(db_path, per_tenant=3)
+
+        calls: list[bool] = []
+        orig_set = infra_db.set_include_global
+
+        def spy_set(enabled: bool) -> None:
+            calls.append(bool(enabled))
+            orig_set(enabled)
+
+        monkeypatch.setattr(infra_db, "set_include_global", spy_set)
+
+        try:
+            # 1) Phase-3 cache hit: populate cache with "sqlite wal", then query
+            #    "the sqlite wal" so it misses the pre-DB raw alias cache, opens
+            #    DB with include_global=False, hits Phase-3 cache on the identical
+            #    normalized fts_query, closes DB, and restores outer True.
+            orig_set(False)
+            search_orch.search_memories(
+                db_path, "sqlite wal", mode="fts", limit=5, include_global=False
+            )
+            orig_set(True)
+            calls.clear()
+            hit = search_orch.search_memories(
+                db_path, "the sqlite wal", mode="fts", limit=5, include_global=False
+            )
+            assert "query_id" in hit
+            assert infra_db.get_include_global() is True
+            assert calls == [False, True]
+
+            # 2) Empty terms after stop-word stripping returns early and restores outer True.
+            orig_set(True)
+            calls.clear()
+            empty = search_orch.search_memories(
+                db_path, "the and is", mode="fts", limit=5, include_global=False
+            )
+            assert empty["count"] == 0
+            assert infra_db.get_include_global() is True
+            assert calls == [False, True]
+
+            # 3) DB-open failure after set_include_global restores outer True.
+            orig_pool_get = infra_db.connection_pool.get
+
+            def fail_get(*a, **k):
+                raise RuntimeError("simulated pool.get failure")
+
+            orig_set(True)
+            calls.clear()
+            monkeypatch.setattr(infra_db.connection_pool, "get", fail_get)
+            try:
+                err_res = search_orch.search_memories(
+                    db_path, "sqlite wal cache failure", mode="fts", limit=5, include_global=False
+                )
+            finally:
+                monkeypatch.setattr(infra_db.connection_pool, "get", orig_pool_get)
+            assert err_res["count"] == 0
+            assert "simulated pool.get failure" in err_res["output"]
+            assert infra_db.get_include_global() is True
+            assert calls == [False, True]
         finally:
             orig_set(False)
             infra_db.connection_pool.close_all()
