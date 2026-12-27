@@ -7,6 +7,7 @@ content-table SQL writes.
 from __future__ import annotations
 
 import base64
+from collections import OrderedDict
 import gzip
 import hashlib
 import json
@@ -28,6 +29,114 @@ logger = logging.getLogger(__name__)
 def _srv():
     from infra import api_server as _mod
     return _mod
+
+
+_TENANT_TABLES: frozenset[str] = frozenset({
+    "memories", "memory_chunks", "memory_embeddings", "chunks",
+    "kg_entities", "kg_edges", "kg_facts", "facts",
+    "sessions", "decision_threads", "thread_events",
+    "belief_assertions", "entailment_chains", "memory_skills",
+    "shared_memories", "agent_messages",
+})
+_TENANT_SCHEMA_CACHE_MAXSIZE = 128
+_TENANT_SCHEMA_CACHE_LOCK = threading.Lock()
+_TENANT_SCHEMA_CACHE: OrderedDict[tuple[int, int, str, int], frozenset[str]] = OrderedDict()
+
+
+def _probe_tenant_scoped_tables(conn: Any) -> frozenset[str]:
+    """Return the subset of ``_TENANT_TABLES`` present in ``main`` with a ``tenant_id`` column."""
+    existing_tables = {
+        r[0].lower()
+        for r in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'"
+        ).fetchall()
+    }
+    found: set[str] = set()
+    for tbl in _TENANT_TABLES:
+        if tbl in existing_tables:
+            cols = {
+                r[1].lower()
+                for r in conn.execute(f"PRAGMA main.table_info({tbl})").fetchall()
+            }
+            if "tenant_id" in cols:
+                found.add(tbl)
+    return frozenset(found)
+
+
+def _is_memory_db_hint(db_path: str | None) -> bool:
+    """Return True when *db_path* is empty or refers to an in-memory SQLite DB."""
+    if not db_path:
+        return True
+    raw = str(db_path).strip()
+    if not raw:
+        return True
+    low = raw.lower()
+    if low == ":memory:" or "mode=memory" in low:
+        return True
+    return False
+
+
+def _get_tenant_scoped_tables(conn: Any, db_path: str | None) -> frozenset[str]:
+    """Return tenant-scoped tables using a bounded cache invalidated by file identity and schema version.
+
+    Bypasses the cache (probes fresh, never populates) when ``db_path`` is empty,
+    in-memory, un-stat-able, or when ``conn.in_transaction`` is True (preventing
+    rolled-back DDL from poisoning the cache).
+    """
+    if bool(getattr(conn, "in_transaction", False)) or _is_memory_db_hint(db_path):
+        return _probe_tenant_scoped_tables(conn)
+
+    main_file = ""
+    try:
+        for _seq, db_name, db_file in conn.execute("PRAGMA database_list").fetchall():
+            if db_name == "main":
+                main_file = db_file or ""
+                break
+    except Exception:
+        return _probe_tenant_scoped_tables(conn)
+
+    if _is_memory_db_hint(main_file):
+        return _probe_tenant_scoped_tables(conn)
+
+    try:
+        st = os.stat(main_file)
+    except OSError:
+        return _probe_tenant_scoped_tables(conn)
+
+    sv_row = conn.execute("PRAGMA schema_version").fetchone()
+    if not sv_row or sv_row[0] is None:
+        return _probe_tenant_scoped_tables(conn)
+    schema_version = int(sv_row[0])
+    cache_key = (int(st.st_dev), int(st.st_ino), main_file, schema_version)
+
+    with _TENANT_SCHEMA_CACHE_LOCK:
+        cached = _TENANT_SCHEMA_CACHE.get(cache_key)
+        if cached is not None:
+            _TENANT_SCHEMA_CACHE.move_to_end(cache_key)
+            return cached
+
+    result = _probe_tenant_scoped_tables(conn)
+
+    if not bool(getattr(conn, "in_transaction", False)):
+        try:
+            sv_after = conn.execute("PRAGMA schema_version").fetchone()
+            st_after = os.stat(main_file)
+            if (
+                sv_after
+                and sv_after[0] is not None
+                and int(sv_after[0]) == schema_version
+                and int(st_after.st_dev) == cache_key[0]
+                and int(st_after.st_ino) == cache_key[1]
+            ):
+                with _TENANT_SCHEMA_CACHE_LOCK:
+                    _TENANT_SCHEMA_CACHE[cache_key] = result
+                    _TENANT_SCHEMA_CACHE.move_to_end(cache_key)
+                    while len(_TENANT_SCHEMA_CACHE) > _TENANT_SCHEMA_CACHE_MAXSIZE:
+                        _TENANT_SCHEMA_CACHE.popitem(last=False)
+        except OSError:
+            pass
+
+    return result
 
 
 
@@ -1509,13 +1618,6 @@ class MemoriesMixin:
                 principal_id = getattr(self, "_principal_id", None)
                 is_admin = bool(principal_id and self._is_global_rbac_admin(conn, principal_id))
 
-                _TENANT_TABLES = {
-                    "memories", "memory_chunks", "memory_embeddings", "chunks",
-                    "kg_entities", "kg_edges", "kg_facts", "facts",
-                    "sessions", "decision_threads", "thread_events",
-                    "belief_assertions", "entailment_chains", "memory_skills",
-                    "shared_memories", "agent_messages",
-                }
                 _BLOCKED_FUNCTIONS = frozenset({
                     "load_extension", "fts3_tokenizer", "fts5_source_id",
                     "sqlite_version", "sqlite_source_id",
@@ -1539,29 +1641,19 @@ class MemoriesMixin:
                     if not _srv()._TENANT_ID_RE.fullmatch(tenant_id):
                         self._error("Invalid tenant ID format", 400)
                         return
+                    tenant_scoped_tables = _get_tenant_scoped_tables(conn, str(self.server.db_path))
                     conn.execute("DROP TABLE IF EXISTS temp._api_query_ctx")
                     conn.execute("CREATE TEMP TABLE _api_query_ctx (tenant_id TEXT NOT NULL)")
                     conn.execute("INSERT INTO temp._api_query_ctx (tenant_id) VALUES (?)", (tenant_id,))
                     created_ctx_table = True
-                    existing_tables = {
-                        r[0].lower() for r in conn.execute(
-                            "SELECT name FROM sqlite_master WHERE type='table'"
-                        ).fetchall()
-                    }
-                    for tbl in _TENANT_TABLES:
-                        if tbl in existing_tables:
-                            cols = {
-                                r[1].lower()
-                                for r in conn.execute(f"PRAGMA table_info({tbl})").fetchall()
-                            }
-                            if "tenant_id" in cols:
-                                conn.execute(
-                                    f"CREATE TEMP VIEW {tbl} AS "
-                                    f"SELECT * FROM main.{tbl} "
-                                    "WHERE tenant_id = (SELECT tenant_id FROM temp._api_query_ctx LIMIT 1)"
-                                )
-                                created_views.append(tbl)
-                                scoped_tables.add(tbl)
+                    for tbl in tenant_scoped_tables:
+                        conn.execute(
+                            f"CREATE TEMP VIEW {tbl} AS "
+                            f"SELECT * FROM main.{tbl} "
+                            "WHERE tenant_id = (SELECT tenant_id FROM temp._api_query_ctx LIMIT 1)"
+                        )
+                        created_views.append(tbl)
+                        scoped_tables.add(tbl)
 
                 def _query_authorizer(action, arg1, arg2, dbname, source):
                     if action not in (sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ, sqlite3.SQLITE_FUNCTION):
@@ -1668,33 +1760,33 @@ class MemoriesMixin:
             db_path = Path(str(self.server.db_path))
             with open_db(db_path, write=True) as conn:
                 cols = conn.execute("PRAGMA table_info(memories)").fetchall()
+                col_names = [c[1] for c in cols]
                 col_defs = ", ".join(f"{c[1]} {c[2]}" for c in cols)
                 conn.execute(f"CREATE TABLE IF NOT EXISTS memory_archive ({col_defs})")
-                stale = conn.execute(
-                    "SELECT id FROM memories "
+                col_list = ",".join(col_names)
+                stale_rows = conn.execute(
+                    f"SELECT {col_list} FROM memories "
                     "WHERE tenant_id = ? "
                     "AND COALESCE(fitness_score, 0.5) < ? "
                     "AND created_at < datetime('now', ?)",
                     (tenant_id, min_fitness, f"-{min_age_days} days"),
                 ).fetchall()
                 archived = 0
-                for (mid,) in stale:
-                    row = conn.execute(
-                        "SELECT * FROM memories WHERE id=? AND tenant_id=?",
-                        (mid, tenant_id),
-                    ).fetchone()
-                    if row:
+                if stale_rows:
+                    from save.cleanup import delete_memory_row
+
+                    id_idx = next(i for i, name in enumerate(col_names) if name.lower() == "id")
+                    placeholders = ",".join("?" for _ in col_names)
+                    insert_sql = (
+                        f"INSERT OR IGNORE INTO memory_archive ({col_list}) "
+                        f"VALUES ({placeholders})"
+                    )
+                    conn.executemany(insert_sql, stale_rows)
+                    for row in stale_rows:
+                        mid = row[id_idx]
                         # Clean dependent rows (kg_facts/backlinks) the saga way
                         # before removing the memory, so the KG stays consistent.
                         cleanup_memory_relations(conn, mid)
-                        col_names = [c[1] for c in cols]
-                        placeholders = ",".join("?" for _ in col_names)
-                        conn.execute(
-                            f"INSERT OR IGNORE INTO memory_archive ({','.join(col_names)}) VALUES ({placeholders})",
-                            row,
-                        )
-                        from save.cleanup import delete_memory_row
-
                         delete_memory_row(conn, mid)
                         archived += 1
                 conn.commit()
