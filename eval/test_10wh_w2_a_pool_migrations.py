@@ -558,22 +558,11 @@ class TestZeroDdlTenantSwitching:
             proceed = threading.Event()
             real_setup = infra_db._setup_tenant_view
 
-            def blocking_setup(
-                conn,
-                tenant_id,
-                *,
-                fail_closed=None,
-                _from_pool=False,
-                view_only=False,
-            ):
+            def blocking_setup(conn, tenant_id, *, fail_closed=None, _from_pool=False):
                 entered.set()
                 assert proceed.wait(timeout=5)
                 return real_setup(
-                    conn,
-                    tenant_id,
-                    fail_closed=fail_closed,
-                    _from_pool=_from_pool,
-                    view_only=view_only,
+                    conn, tenant_id, fail_closed=fail_closed, _from_pool=_from_pool
                 )
 
             with mock.patch("infra.db._setup_tenant_view", side_effect=blocking_setup):

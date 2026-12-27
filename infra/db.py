@@ -310,7 +310,7 @@ def _setup_tenant_view(
     *,
     fail_closed: bool | None = None,
     _from_pool: bool = False,
-    view_only: bool = False,
+    view_only: bool | None = None,
 ) -> tuple[int, int] | None:
     """Register tenant_id() UDF and create the tenant_memories view.
 
@@ -326,12 +326,14 @@ def _setup_tenant_view(
     (``stored_conn is conn``). Any temp schema change or missing object fails
     closed and runs a full DDL rebuild.
 
-    When ``view_only=True`` and ``include_global`` changed on a pooled
-    connection with ``MEMORY_POOL_FAST_TENANT_SWITCH`` enabled, the swap skips
-    ``_GUARDED_TABLES_QUERY`` and ``_guard_tenant_*`` trigger DDL only if the
-    exact ``(saved_main_sv, saved_temp_sv)`` tuple matches before the swap and
-    ``main.schema_version`` remains unchanged (``post_sv[0] == saved_main_sv``)
-    after the swap. If ``view_only=False``, either schema version diverges,
+    When ``view_only=True`` (or omitted while ``_bind_tenant_view_from_pool``
+    sets ``view_only=True`` on ``_POOL_BIND_LOCAL``) and ``include_global``
+    changed on a pooled connection with ``MEMORY_POOL_FAST_TENANT_SWITCH``
+    enabled, the swap skips ``_GUARDED_TABLES_QUERY`` and ``_guard_tenant_*``
+    trigger DDL only if the exact ``(saved_main_sv, saved_temp_sv)`` tuple
+    matches before the swap and ``main.schema_version`` remains unchanged
+    (``post_sv[0] == saved_main_sv``) after the swap. If ``view_only=False``
+    (explicitly or via ``_POOL_BIND_LOCAL``), either schema version diverges,
     ``post_sv`` is ``None``, or the swap raises, it clears the cached cell
     (when failing closed on drift/error) and falls back to a full guard-trigger
     rebuild.
@@ -347,6 +349,8 @@ def _setup_tenant_view(
     bind_ctx = getattr(_POOL_BIND_LOCAL, "active", None) if _from_pool else None
     active_pool = bind_ctx[0] if bind_ctx is not None else None
     supplied_sv: Any = bind_ctx[1] if bind_ctx is not None else _UNSET_SV
+    pool_view_only = bool(bind_ctx[2]) if bind_ctx is not None else False
+    use_view_only = bool(view_only) if view_only is not None else pool_view_only
 
     if not _from_pool:
         _pool_ref = globals().get("connection_pool")
@@ -415,7 +419,7 @@ def _setup_tenant_view(
                                 _POOL_BIND_LOCAL.post_sv = cur_sv
                             return cur_sv
                 elif (
-                    view_only
+                    use_view_only
                     and cur_sv is not None
                     and cur_sv == (saved_main_sv, saved_temp_sv)
                 ):
@@ -1012,7 +1016,7 @@ class _ConnectionPool:
     ) -> tuple[int, int] | None:
         prev_active = getattr(_POOL_BIND_LOCAL, "active", None)
         prev_post_sv = getattr(_POOL_BIND_LOCAL, "post_sv", _UNSET_SV)
-        _POOL_BIND_LOCAL.active = (self, cur_sv)
+        _POOL_BIND_LOCAL.active = (self, cur_sv, bool(view_only))
         _POOL_BIND_LOCAL.post_sv = _UNSET_SV
         try:
             _setup_tenant_view(
@@ -1020,7 +1024,6 @@ class _ConnectionPool:
                 tenant_id,
                 fail_closed=True,
                 _from_pool=True,
-                view_only=view_only,
             )
             post_sv = getattr(_POOL_BIND_LOCAL, "post_sv", _UNSET_SV)
             if post_sv is _UNSET_SV:
