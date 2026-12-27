@@ -49,6 +49,17 @@ _ASCII_NON_WORD_TABLE = str.maketrans(
     {chr(i): " " for i in range(128) if not re.match(r"\w", chr(i))}
 )
 
+# Precompiled regexes for compact_episodic_traces
+_TRAJ_SESSION_TAG_RE = re.compile(
+    r"\[(?:Trajectory|Session)\s+([a-zA-Z0-9_-]+)\]", re.IGNORECASE
+)
+_STEP_HEADER_RE = re.compile(r"^\[([a-zA-Z0-9_-]+)\]\s+Step\s+")
+_GOAL_RE = re.compile(r"Goal:\s*([^\n]+)", re.IGNORECASE)
+_GOAL_SUFFIX_RE = re.compile(r"\s*\[(?:STATUS|OUTCOME):[^\]]+\]\s*$")
+_STATUS_RE = re.compile(r"\[STATUS:\s*([A-Z_]+)\]")
+_OUTCOME_RE = re.compile(r"\[OUTCOME:\s*([A-Z_]+)\]")
+_STEP_OBS_RE = re.compile(r"Step\s+\d+\s+Observation:\s*([^\n]+)")
+
 
 def _normalize_text(text: str) -> str:
     """Lowercase, strip punctuation, normalize whitespace."""
@@ -552,11 +563,11 @@ def compact_episodic_traces(
 
             # 1. Prefer explicit session/trajectory tag in content header
             if content:
-                m = re.search(r"\[(?:Trajectory|Session)\s+([a-zA-Z0-9_-]+)\]", content, re.IGNORECASE)
+                m = _TRAJ_SESSION_TAG_RE.search(content)
                 if m:
                     sess_key = f"traj_{m.group(1)}"
-                else:
-                    m2 = re.search(r"^\[([a-zA-Z0-9_-]+)\]\s+Step\s+", content)
+                elif content.startswith("["):
+                    m2 = _STEP_HEADER_RE.search(content)
                     if m2:
                         tok = m2.group(1)
                         sess_key = tok if (tok.startswith("traj_") or tok.startswith("session_")) else f"traj_{tok}"
@@ -621,21 +632,21 @@ def compact_episodic_traces(
             for s in steps:
                 text = s["content"]
                 if not goal:
-                    gm = re.search(r"Goal:\s*([^\n]+)", text, re.IGNORECASE)
+                    gm = _GOAL_RE.search(text)
                     if gm:
                         g_str = gm.group(1).strip()
-                        g_str = re.sub(r"\s*\[(?:STATUS|OUTCOME):[^\]]+\]\s*$", "", g_str).strip()
+                        g_str = _GOAL_SUFFIX_RE.sub("", g_str).strip()
                         goal = g_str
                 if "[STATUS:" in text:
-                    sm = re.search(r"\[STATUS:\s*([A-Z_]+)\]", text)
+                    sm = _STATUS_RE.search(text)
                     if sm:
                         status = sm.group(1).strip()
                 elif "[OUTCOME:" in text:
-                    sm = re.search(r"\[OUTCOME:\s*([A-Z_]+)\]", text)
+                    sm = _OUTCOME_RE.search(text)
                     if sm:
                         status = sm.group(1).strip()
 
-                obs_m = re.search(r"Step\s+\d+\s+Observation:\s*([^\n]+)", text)
+                obs_m = _STEP_OBS_RE.search(text) if "Observation:" in text else None
                 if obs_m:
                     obs_raw = obs_m.group(1).strip()
                     # Extract primary sentence / informative summary (up to 150 chars)

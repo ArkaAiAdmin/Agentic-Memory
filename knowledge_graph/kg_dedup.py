@@ -43,6 +43,186 @@ except Exception as e:
 # Core merge logic (shared by exact and semantic dedup)
 # ---------------------------------------------------------------------------
 
+_IN_CHUNK_SIZE = 900
+
+
+def _load_incident_edges(
+    conn: AnyConnection,
+    entity_ids: list[int],
+) -> tuple[
+    dict[int, list[Any]],
+    dict[int, tuple[int | None, int | None]],
+    dict[int, set[int]],
+    dict[int, set[int]],
+    dict[tuple[int | None, int | None, str], int],
+]:
+    """Load all outgoing and incoming kg_edges for *entity_ids* in bulk queries."""
+    edges: dict[int, list[Any]] = {}
+    orig_endpoints: dict[int, tuple[int | None, int | None]] = {}
+    out_by_node: dict[int, set[int]] = {}
+    in_by_node: dict[int, set[int]] = {}
+    edge_key_to_id: dict[tuple[int | None, int | None, str], int] = {}
+
+    if not entity_ids:
+        return edges, orig_endpoints, out_by_node, in_by_node, edge_key_to_id
+
+    rows_seen: dict[int, tuple[int, int | None, int | None, str]] = {}
+    for start in range(0, len(entity_ids), _IN_CHUNK_SIZE):
+        chunk = entity_ids[start : start + _IN_CHUNK_SIZE]
+        ph = ",".join("?" for _ in chunk)
+        for eid, src, tgt, rel in conn.execute(
+            f"SELECT id, source_id, target_id, relation FROM kg_edges WHERE source_id IN ({ph})",
+            chunk,
+        ).fetchall():
+            rows_seen[eid] = (eid, src, tgt, rel)
+        for eid, src, tgt, rel in conn.execute(
+            f"SELECT id, source_id, target_id, relation FROM kg_edges WHERE target_id IN ({ph})",
+            chunk,
+        ).fetchall():
+            rows_seen[eid] = (eid, src, tgt, rel)
+
+    for eid in sorted(rows_seen):
+        _, src, tgt, rel = rows_seen[eid]
+        edges[eid] = [src, tgt, rel]
+        orig_endpoints[eid] = (src, tgt)
+        if src is not None:
+            out_by_node.setdefault(src, set()).add(eid)
+        if tgt is not None:
+            in_by_node.setdefault(tgt, set()).add(eid)
+        edge_key_to_id.setdefault((src, tgt, rel), eid)
+
+    return edges, orig_endpoints, out_by_node, in_by_node, edge_key_to_id
+
+
+def _plan_pair_merge(
+    keep_id: int,
+    merge_id: int,
+    edges: dict[int, list[Any]],
+    out_by_node: dict[int, set[int]],
+    in_by_node: dict[int, set[int]],
+    edge_key_to_id: dict[tuple[int | None, int | None, str], int],
+    deleted_eids: set[int],
+    weight_bumps: dict[int, int],
+) -> int:
+    """Apply a single (merge_id -> keep_id) edge merge plan in memory.
+
+    Returns the number of redirected/merged edges (matching sequential SQL behavior:
+    self-loops on merge_id are dropped without incrementing the count; merge->keep
+    becomes a keep->keep self-loop; colliding edges bump existing weight by +0.1).
+    """
+    edges_redirected = 0
+
+    # Redirect outgoing edges (skip self-loops on merge entity)
+    for eid in sorted(out_by_node.get(merge_id, ())):
+        if eid in deleted_eids:
+            continue
+        src, tgt, rel = edges[eid]
+        if src != merge_id or tgt is None or tgt == merge_id:
+            continue
+        old_key = (src, tgt, rel)
+        new_key = (keep_id, tgt, rel)
+        if edge_key_to_id.get(old_key) == eid:
+            del edge_key_to_id[old_key]
+        out_by_node[merge_id].discard(eid)
+        existing_id = edge_key_to_id.get(new_key)
+        if existing_id is not None and existing_id != eid:
+            weight_bumps[existing_id] = weight_bumps.get(existing_id, 0) + 1
+            deleted_eids.add(eid)
+            weight_bumps.pop(eid, None)
+            edges.pop(eid, None)
+            if tgt in in_by_node:
+                in_by_node[tgt].discard(eid)
+        else:
+            edges[eid][0] = keep_id
+            edge_key_to_id[new_key] = eid
+            out_by_node.setdefault(keep_id, set()).add(eid)
+        edges_redirected += 1
+
+    # Redirect incoming edges (skip self-loops on merge entity)
+    for eid in sorted(in_by_node.get(merge_id, ())):
+        if eid in deleted_eids:
+            continue
+        src, tgt, rel = edges[eid]
+        if tgt != merge_id or src is None or src == merge_id:
+            continue
+        old_key = (src, tgt, rel)
+        new_key = (src, keep_id, rel)
+        if edge_key_to_id.get(old_key) == eid:
+            del edge_key_to_id[old_key]
+        in_by_node[merge_id].discard(eid)
+        existing_id = edge_key_to_id.get(new_key)
+        if existing_id is not None and existing_id != eid:
+            weight_bumps[existing_id] = weight_bumps.get(existing_id, 0) + 1
+            deleted_eids.add(eid)
+            weight_bumps.pop(eid, None)
+            edges.pop(eid, None)
+            if src in out_by_node:
+                out_by_node[src].discard(eid)
+        else:
+            edges[eid][1] = keep_id
+            edge_key_to_id[new_key] = eid
+            in_by_node.setdefault(keep_id, set()).add(eid)
+        edges_redirected += 1
+
+    # Drop any remaining self-loops / orphaned edges referencing merge_id
+    remaining_ids = list(out_by_node.pop(merge_id, ())) + list(
+        in_by_node.pop(merge_id, ())
+    )
+    for eid in remaining_ids:
+        if eid in deleted_eids:
+            continue
+        row = edges.pop(eid, None)
+        if row is not None:
+            r_src, r_tgt, r_rel = row
+            r_key = (r_src, r_tgt, r_rel)
+            if edge_key_to_id.get(r_key) == eid:
+                del edge_key_to_id[r_key]
+            if r_src in out_by_node:
+                out_by_node[r_src].discard(eid)
+            if r_tgt in in_by_node:
+                in_by_node[r_tgt].discard(eid)
+        weight_bumps.pop(eid, None)
+        deleted_eids.add(eid)
+
+    return edges_redirected
+
+
+def _apply_edge_plan(
+    conn: AnyConnection,
+    edges: dict[int, list[Any]],
+    orig_endpoints: dict[int, tuple[int | None, int | None]],
+    deleted_eids: set[int],
+    weight_bumps: dict[int, int],
+) -> None:
+    """Apply planned edge deletes, endpoint redirects, and weight bumps via executemany."""
+    if deleted_eids:
+        conn.executemany(
+            "DELETE FROM kg_edges WHERE id = ?",
+            [(eid,) for eid in sorted(deleted_eids)],
+        )
+
+    redirect_rows: list[tuple[int, int, int]] = []
+    for eid, (cur_src, cur_tgt, _) in edges.items():
+        if (cur_src, cur_tgt) != orig_endpoints[eid]:
+            redirect_rows.append((cur_src, cur_tgt, eid))
+    if redirect_rows:
+        conn.executemany(
+            "UPDATE kg_edges SET source_id = ?, target_id = ? WHERE id = ?",
+            redirect_rows,
+        )
+
+    if weight_bumps:
+        bump_rows = [
+            (0.1 * count, eid)
+            for eid, count in weight_bumps.items()
+            if count > 0 and eid not in deleted_eids
+        ]
+        if bump_rows:
+            conn.executemany(
+                "UPDATE kg_edges SET weight = weight + ? WHERE id = ?",
+                bump_rows,
+            )
+
 
 def merge_entities(
     conn: AnyConnection,
@@ -54,74 +234,42 @@ def merge_entities(
 
     Returns {"edges_redirected": N} (always — even in dry_run for reporting).
     """
-    keep_row = conn.execute(
-        "SELECT mentions FROM kg_entities WHERE id = ?", (keep_id,)
-    ).fetchone()
-    merge_row = conn.execute(
-        "SELECT mentions FROM kg_entities WHERE id = ?", (merge_id,)
-    ).fetchone()
-    if not keep_row or not merge_row:
+    if keep_id == merge_id:
+        return {"edges_redirected": 0}
+
+    mention_rows = conn.execute(
+        "SELECT id, mentions FROM kg_entities WHERE id IN (?, ?)",
+        (keep_id, merge_id),
+    ).fetchall()
+    mentions_by_id = {row[0]: row[1] for row in mention_rows}
+    if keep_id not in mentions_by_id or merge_id not in mentions_by_id:
         return {"edges_redirected": 0}
 
     edges_redirected = 0
     if not dry_run:
         # Sum mentions
-        total = (keep_row[0] or 0) + (merge_row[0] or 0)
+        total = (mentions_by_id[keep_id] or 0) + (mentions_by_id[merge_id] or 0)
         conn.execute(
             "UPDATE kg_entities SET mentions = ?, updated_at = datetime('now') WHERE id = ?",
             (total, keep_id),
         )
-        # Redirect source edges (skip self-loops on merge entity — they're meaningless)
-        for eid, target_id, relation in conn.execute(
-            "SELECT id, target_id, relation FROM kg_edges "
-            "WHERE source_id = ? AND target_id != ?",
-            (merge_id, merge_id),
-        ).fetchall():
-            existing = conn.execute(
-                "SELECT id FROM kg_edges "
-                "WHERE source_id = ? AND target_id = ? AND relation = ?",
-                (keep_id, target_id, relation),
-            ).fetchone()
-            if existing:
-                conn.execute(
-                    "UPDATE kg_edges SET weight = weight + 0.1 WHERE id = ?",
-                    (existing[0],),
-                )
-                conn.execute("DELETE FROM kg_edges WHERE id = ?", (eid,))
-            else:
-                conn.execute(
-                    "UPDATE kg_edges SET source_id = ? WHERE id = ?",
-                    (keep_id, eid),
-                )
-            edges_redirected += 1
-        # Redirect target edges (skip self-loops on merge entity)
-        for eid, source_id, relation in conn.execute(
-            "SELECT id, source_id, relation FROM kg_edges "
-            "WHERE target_id = ? AND source_id != ?",
-            (merge_id, merge_id),
-        ).fetchall():
-            existing = conn.execute(
-                "SELECT id FROM kg_edges "
-                "WHERE source_id = ? AND target_id = ? AND relation = ?",
-                (source_id, keep_id, relation),
-            ).fetchone()
-            if existing:
-                conn.execute(
-                    "UPDATE kg_edges SET weight = weight + 0.1 WHERE id = ?",
-                    (existing[0],),
-                )
-                conn.execute("DELETE FROM kg_edges WHERE id = ?", (eid,))
-            else:
-                conn.execute(
-                    "UPDATE kg_edges SET target_id = ? WHERE id = ?",
-                    (keep_id, eid),
-                )
-            edges_redirected += 1
-        # Delete stale entity and any orphaned edges
-        conn.execute(
-            "DELETE FROM kg_edges WHERE source_id = ? OR target_id = ?",
-            (merge_id, merge_id),
+        # Load all outgoing and incoming edges for keep_id & merge_id in 2 bulk queries
+        edges, orig_endpoints, out_by_node, in_by_node, edge_key_to_id = (
+            _load_incident_edges(conn, [keep_id, merge_id])
         )
+        deleted_eids: set[int] = set()
+        weight_bumps: dict[int, int] = {}
+        edges_redirected = _plan_pair_merge(
+            keep_id,
+            merge_id,
+            edges,
+            out_by_node,
+            in_by_node,
+            edge_key_to_id,
+            deleted_eids,
+            weight_bumps,
+        )
+        _apply_edge_plan(conn, edges, orig_endpoints, deleted_eids, weight_bumps)
         conn.execute("DELETE FROM kg_entities WHERE id = ?", (merge_id,))
 
     return {"edges_redirected": edges_redirected}
@@ -142,12 +290,9 @@ def dedup_entities(conn: AnyConnection, dry_run: bool = False) -> dict:
 
     Returns: {"groups_found": N, "entities_merged": N, "edges_redirected": N}
     """
-    tables = [
-        r[0]
-        for r in conn.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name='kg_entities'"
-        ).fetchall()
-    ]
+    tables = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='kg_entities'"
+    ).fetchone()
     if not tables:
         return {
             "groups_found": 0,
@@ -156,53 +301,109 @@ def dedup_entities(conn: AnyConnection, dry_run: bool = False) -> dict:
             "dry_run": dry_run,
         }
 
-    dupes = conn.execute("""
-        SELECT name, entity_type, COUNT(*) as cnt
-        FROM kg_entities
-        GROUP BY name, entity_type
-        HAVING cnt > 1
+    # Fetch all duplicate groups and their member rows in a single query,
+    # preserving exact keep order (highest mentions, lowest id).
+    dup_rows = conn.execute("""
+        SELECT e.id, e.name, e.entity_type, e.mentions
+        FROM kg_entities e
+        JOIN (
+            SELECT name, entity_type
+            FROM kg_entities
+            GROUP BY name, entity_type
+            HAVING COUNT(*) > 1
+        ) d ON e.name IS d.name AND e.entity_type IS d.entity_type
+        ORDER BY e.name, e.entity_type, COALESCE(e.mentions, 0) DESC, e.id ASC
     """).fetchall()
 
-    groups_found = len(dupes)
+    groups: dict[tuple[Any, Any], list[tuple[int, int]]] = {}
+    for eid, name, etype, mentions in dup_rows:
+        groups.setdefault((name, etype), []).append((eid, mentions or 0))
+
+    groups_found = len(groups)
     entities_merged = 0
     edges_redirected = 0
 
-    for name, etype, count in dupes:
-        rows = conn.execute(
-            "SELECT id, mentions FROM kg_entities "
-            "WHERE name = ? AND entity_type = ? ORDER BY COALESCE(mentions, 0) DESC, id ASC",
-            (name, etype),
-        ).fetchall()
+    if not groups:
+        return {
+            "groups_found": 0,
+            "entities_merged": 0,
+            "edges_redirected": 0,
+            "dry_run": dry_run,
+        }
 
+    merge_plans: list[tuple[int, list[int], int]] = []
+    all_entity_ids: list[int] = []
+    for rows in groups.values():
         if len(rows) < 2:
             continue
-
         keep_id = rows[0][0]
         delete_ids = [r[0] for r in rows[1:]]
+        total_mentions = sum(r[1] for r in rows)
+        merge_plans.append((keep_id, delete_ids, total_mentions))
+        all_entity_ids.append(keep_id)
+        all_entity_ids.extend(delete_ids)
 
-        # Wrap each group's merge loop in an explicit transaction for
-        # atomicity on raw connections.  Proxy connections (already in
-        # a session transaction) have BEGIN swallowed, so the guard
-        # skips the explicit BEGIN for them.
-        if not dry_run and not getattr(conn, "in_transaction", False):
-            conn.execute("BEGIN IMMEDIATE")
-        try:
+    if dry_run:
+        entities_merged = sum(len(delete_ids) for _, delete_ids, _ in merge_plans)
+        return {
+            "groups_found": groups_found,
+            "entities_merged": entities_merged,
+            "edges_redirected": 0,
+            "dry_run": True,
+        }
+
+    # Wrap all group merges in a single transaction for atomicity on raw
+    # connections.  Proxy connections already inside a session transaction
+    # keep started_tx=False so caller transaction ownership is preserved.
+    started_tx = False
+    if not getattr(conn, "in_transaction", False):
+        conn.execute("BEGIN IMMEDIATE")
+        started_tx = True
+    try:
+        edges, orig_endpoints, out_by_node, in_by_node, edge_key_to_id = (
+            _load_incident_edges(conn, all_entity_ids)
+        )
+        deleted_eids: set[int] = set()
+        weight_bumps: dict[int, int] = {}
+        mention_updates: list[tuple[int, int]] = []
+        delete_entity_rows: list[tuple[int]] = []
+
+        for keep_id, delete_ids, total_mentions in merge_plans:
+            mention_updates.append((total_mentions, keep_id))
             for did in delete_ids:
-                result = merge_entities(conn, keep_id, did, dry_run=dry_run)
-                edges_redirected += result["edges_redirected"]
+                edges_redirected += _plan_pair_merge(
+                    keep_id,
+                    did,
+                    edges,
+                    out_by_node,
+                    in_by_node,
+                    edge_key_to_id,
+                    deleted_eids,
+                    weight_bumps,
+                )
+                delete_entity_rows.append((did,))
                 entities_merged += 1
-            if not dry_run and not getattr(conn, "in_transaction", False):
-                conn.commit()
-        except Exception:
-            if not dry_run and not getattr(conn, "in_transaction", False):
-                try:
-                    conn.rollback()
-                except Exception:
-                    pass
-            raise
 
-    if not dry_run and not getattr(conn, "in_transaction", False):
-        conn.commit()
+        if mention_updates:
+            conn.executemany(
+                "UPDATE kg_entities SET mentions = ?, updated_at = datetime('now') WHERE id = ?",
+                mention_updates,
+            )
+        _apply_edge_plan(conn, edges, orig_endpoints, deleted_eids, weight_bumps)
+        if delete_entity_rows:
+            conn.executemany(
+                "DELETE FROM kg_entities WHERE id = ?",
+                delete_entity_rows,
+            )
+        if started_tx:
+            conn.commit()
+    except Exception:
+        if started_tx:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
 
     return {
         "groups_found": groups_found,
@@ -340,8 +541,10 @@ def dedup_entities_semantic(
     edges_redirected = 0
     merged_ids: set[int] = set()  # Prevent double-merge
 
+    started_tx = False
     if not dry_run and not getattr(conn, "in_transaction", False):
         conn.execute("BEGIN IMMEDIATE")
+        started_tx = True
     try:
         for c in candidates:
             keep_id = c["keep_id"]
@@ -354,10 +557,10 @@ def dedup_entities_semantic(
             entities_merged += 1
             merged_ids.add(merge_id)
             merged_ids.add(keep_id)  # M27: also track keep_id
-        if not dry_run and not getattr(conn, "in_transaction", False):
+        if started_tx:
             conn.commit()
     except Exception:
-        if not dry_run and not getattr(conn, "in_transaction", False):
+        if started_tx:
             try:
                 conn.rollback()
             except Exception:
