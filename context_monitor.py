@@ -1130,9 +1130,12 @@ def _enforce_compaction_pin_limit():
             # prefix 'sessions/compaction-save-'. SQLite LIKE is ASCII
             # case-insensitive by default and cannot use the BINARY PK index;
             # all compaction-save IDs are generated strictly lowercase below.
+            # Unary `+` on `pinned` disqualifies `idx_memories_pinned` with
+            # identical semantics so SQLite deterministically picks the PK range
+            # even without ANALYZE, under analysis_limit=400, or with NULLs.
             rows = conn.execute(
                 "SELECT id FROM memories "
-                "WHERE category='sessions' AND pinned=1 "
+                "WHERE category='sessions' AND +pinned=1 "
                 "AND id >= 'sessions/compaction-save-' AND id < 'sessions/compaction-save.' "
                 "ORDER BY created_at DESC"
             ).fetchall()

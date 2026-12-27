@@ -7,8 +7,6 @@ import sqlite3
 import time
 from pathlib import Path
 
-import pytest
-
 import context_monitor
 import infra.memory_common as memory_common
 from infra.db import open_db
@@ -37,7 +35,7 @@ def _extract_compaction_queries() -> list[str]:
 
     for node in ast.walk(tree):
         if isinstance(node, ast.FunctionDef) and node.name == "_enforce_compaction_pin_limit":
-            for inner in ast.walk(inner_node := node):
+            for inner in ast.walk(node):
                 if (
                     isinstance(inner, ast.Call)
                     and isinstance(inner.func, ast.Attribute)
@@ -129,17 +127,7 @@ def test_explain_query_plan_uses_pk_range_seek(tmp_path):
     conn = sqlite3.connect(db_path)
     try:
         _seed_memories_db(conn, row_count=5000)
-        for sql in queries:
-            plan_rows = conn.execute(f"EXPLAIN QUERY PLAN {sql}").fetchall()
-            details = [row[3] for row in plan_rows]
-            joined = " | ".join(details)
-            assert not any(
-                d.startswith("SCAN memories") for d in details
-            ), f"Unexpected full scan for {sql!r}: {joined}"
-            assert any(
-                "SEARCH memories USING" in d and "sqlite_autoindex_memories_1" in d
-                for d in details
-            ), f"Expected PK range seek for {sql!r}: {joined}"
+        _assert_pk_range_plans(conn, queries, "seeded DB")
     finally:
         conn.close()
 
@@ -171,18 +159,105 @@ def test_explain_query_plan_on_full_migrated_db(tmp_path):
             rows,
         )
         conn.execute("ANALYZE")
+        _assert_pk_range_plans(conn, queries, "analyzed migrated DB")
 
-        for sql in queries:
-            plan_rows = conn.execute(f"EXPLAIN QUERY PLAN {sql}").fetchall()
-            details = [row[3] for row in plan_rows]
-            joined = " | ".join(details)
-            assert not any(
-                d.startswith("SCAN memories") for d in details
-            ), f"Unexpected full scan on migrated DB for {sql!r}: {joined}"
-            assert any(
-                "SEARCH memories USING" in d and "sqlite_autoindex_memories_1" in d
-                for d in details
-            ), f"Expected PK range seek on migrated DB for {sql!r}: {joined}"
+
+def _bulk_memory_rows(row_count: int, *, include_null_pinned: bool = False) -> list[tuple]:
+    rows = [
+        (
+            f"lessons/note-{i:06d}",
+            "body",
+            f"lessons/note-{i:06d}.md",
+            "[]",
+            f"2026-01-{(i % 28) + 1:02d}T00:00:00Z",
+            f"2026-01-{(i % 28) + 1:02d}T00:00:00Z",
+            f"2026-01-{(i % 28) + 1:02d}T00:00:00Z",
+            1 if i % 100 == 0 else 0,
+            "lessons",
+            "default",
+        )
+        for i in range(row_count)
+    ]
+    rows.extend(
+        (
+            f"sessions/compaction-save-2026-06-{(i % 28) + 1:02d}_12-00-00",
+            "compaction body",
+            f"sessions/compaction-save-2026-06-{(i % 28) + 1:02d}_12-00-00.md",
+            "[]",
+            f"2026-06-{(i % 28) + 1:02d}T12:00:00Z",
+            f"2026-06-{(i % 28) + 1:02d}T12:00:00Z",
+            f"2026-06-{(i % 28) + 1:02d}T12:00:00Z",
+            1,
+            "sessions",
+            "default",
+        )
+        for i in range(15)
+    )
+    if include_null_pinned:
+        rows.append(
+            (
+                "lessons/note-null-pinned",
+                "body",
+                "lessons/note-null-pinned.md",
+                "[]",
+                "2026-01-01T00:00:00Z",
+                "2026-01-01T00:00:00Z",
+                "2026-01-01T00:00:00Z",
+                None,
+                "lessons",
+                "default",
+            )
+        )
+    return rows
+
+
+def _assert_pk_range_plans(conn: sqlite3.Connection, queries: list[str], label: str) -> None:
+    for sql in queries:
+        plan_rows = conn.execute(f"EXPLAIN QUERY PLAN {sql}").fetchall()
+        details = [row[3] for row in plan_rows]
+        joined = " | ".join(details)
+        assert not any(
+            d.startswith("SCAN memories") for d in details
+        ), f"Unexpected full scan ({label}) for {sql!r}: {joined}"
+        assert "idx_memories_pinned" not in joined, (
+            f"Unexpected idx_memories_pinned fallback ({label}) for {sql!r}: {joined}"
+        )
+        assert any(
+            "SEARCH memories USING" in d and "sqlite_autoindex_memories_1" in d
+            for d in details
+        ), f"Expected PK range seek ({label}) for {sql!r}: {joined}"
+
+
+def test_explain_query_plan_unanalyzed_migrated_db(tmp_path):
+    """Real hook subprocesses hit unanalyzed DBs; all 3 queries must still PK-seek."""
+    db_path = tmp_path / "unanalyzed.db"
+    queries = _extract_compaction_queries()
+    assert len(queries) == 3
+
+    with open_db(db_path, write=True) as conn:
+        conn.executemany(
+            "INSERT INTO memories (id, content, source_file, tags, created_at, updated_at, "
+            "observed_at, pinned, category, tenant_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            _bulk_memory_rows(20000),
+        )
+        # Intentionally omit ANALYZE.
+        _assert_pk_range_plans(conn, queries, "unanalyzed migrated DB")
+
+
+def test_explain_query_plan_with_null_pinned_and_analyze(tmp_path):
+    """With analysis_limit=400 and a NULL pinned row, ANALYZE must not flip Q1 to idx_memories_pinned."""
+    db_path = tmp_path / "null_pinned.db"
+    queries = _extract_compaction_queries()
+    assert len(queries) == 3
+
+    with open_db(db_path, write=True) as conn:
+        conn.executemany(
+            "INSERT INTO memories (id, content, source_file, tags, created_at, updated_at, "
+            "observed_at, pinned, category, tenant_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            _bulk_memory_rows(20000, include_null_pinned=True),
+        )
+        conn.execute("ANALYZE")
+        _assert_pk_range_plans(conn, queries, "null-pinned analyzed migrated DB")
 
 
 def test_prefix_bounds_exact_parity_and_boundaries():
@@ -246,7 +321,7 @@ def test_prefix_bounds_exact_parity_and_boundaries():
         conn.close()
 
 
-def test_multitenant_isolation_preserved(tmp_path):
+def test_tenant_memories_view_pushes_down_pk_range(tmp_path):
     db_path = tmp_path / "mt.db"
     with open_db(db_path, write=True, tenant_id="tenant_a") as conn:
         bulk_rows = [
@@ -330,11 +405,14 @@ def test_enforce_compaction_pin_limit_end_to_end(tmp_path, monkeypatch):
 
     now = time.time()
     recent_ids = []
+    recent_md_paths = []
     for idx in range(context_monitor.COMPACTION_PIN_LIMIT + 2):
         ts = time.strftime("%Y-%m-%d_%H-%M-%S", time.gmtime(now - idx * 3600))
         nid = f"sessions/compaction-save-{ts}"
         recent_ids.append((nid, time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - idx * 3600))))
-        (sessions_dir / f"compaction-save-{ts}.md").write_text(f"# {idx}")
+        md_path = sessions_dir / f"compaction-save-{ts}.md"
+        md_path.write_text(f"# {idx}")
+        recent_md_paths.append(md_path)
 
     old_ts = time.strftime(
         "%Y-%m-%d_%H-%M-%S",
@@ -414,6 +492,12 @@ def test_enforce_compaction_pin_limit_end_to_end(tmp_path, monkeypatch):
     # Boundary and non-compaction rows stayed pinned and untouched.
     for uid in untouched_ids:
         assert pinned_map[uid] == 1, f"Expected boundary/non-compaction {uid} untouched"
+
+    # Live compaction .md files and exact-prefix DB row must survive Query 3's orphan sweep.
+    assert all(p.exists() for p in recent_md_paths), (
+        f"Missing live compaction .md files: {[str(p) for p in recent_md_paths if not p.exists()]}"
+    )
+    assert "sessions/compaction-save-" in pinned_map
 
     # Orphan .md removed; boundary .md kept.
     assert not orphan_md.exists()
