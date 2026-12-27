@@ -131,22 +131,26 @@ def _enrich_context(db, note_id: str, content: str, category: str, tags: list):
 
         # Update the memory's metadata with related notes
         try:
-            # Get current metadata
+            # Get current metadata and owning tenant (already view-scoped)
             row = db.execute(
-                "SELECT metadata FROM tenant_memories WHERE id = ?", (note_id,)
+                "SELECT metadata, tenant_id FROM tenant_memories WHERE id = ?",
+                (note_id,),
             ).fetchone()
 
             if row:
+                row_tenant = row[1]
+                if not isinstance(row_tenant, str) or not row_tenant.strip():
+                    return
                 metadata = json.loads(row[0]) if row[0] else {}
                 metadata["contextual_related"] = top_related
                 metadata["contextual_enriched_at"] = datetime.now(
                     timezone.utc
                 ).isoformat()
 
-                # Update the metadata
+                # Direct tenant-scoped PK seek avoids tenant_memories INSTEAD OF UPDATE scan
                 db.execute(
-                    "UPDATE tenant_memories SET metadata = ? WHERE id = ?",
-                    (json.dumps(metadata), note_id),
+                    "UPDATE memories SET metadata = ? WHERE id = ? AND tenant_id = ?",
+                    (json.dumps(metadata), note_id, row_tenant),
                 )
 
                 logger.debug(
@@ -204,12 +208,14 @@ def _recalculate_fitness_scores(
         w_r, w_f, w_s = (0.4, 0.3, 0.3)
         for mid in memory_ids:
             row = db.execute(
-                "SELECT access_count, success_score, updated_at, decay, pinned\n                   FROM tenant_memories WHERE id = ?",
+                "SELECT access_count, success_score, updated_at, decay, pinned, tenant_id\n                   FROM tenant_memories WHERE id = ?",
                 (mid,),
             ).fetchone()
             if not row:
                 continue
-            access_count, success_score, updated_at, decay_setting, pinned = row
+            access_count, success_score, updated_at, decay_setting, pinned, row_tenant = row
+            if not isinstance(row_tenant, str) or not row_tenant.strip():
+                continue
             access_count = access_count or 1
             success_score = success_score or 0.0
             decay_setting = str(decay_setting or "none").lower()
@@ -234,9 +240,10 @@ def _recalculate_fitness_scores(
                     + w_s * success_score,
                 ),
             )
+            # Direct tenant-scoped PK seek avoids tenant_memories INSTEAD OF UPDATE scan
             db.execute(
-                "UPDATE tenant_memories SET fitness_score = ? WHERE id = ?",
-                (fitness_score, mid),
+                "UPDATE memories SET fitness_score = ? WHERE id = ? AND tenant_id = ?",
+                (fitness_score, mid, row_tenant),
             )
         if owns_connection:
             db.commit()

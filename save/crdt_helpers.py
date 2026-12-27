@@ -127,20 +127,23 @@ def _crdt_bump_version(db, note_id: str, cols: set) -> None:
         return
     try:
         row = db.execute(
-            "SELECT version_vector, logical_clock FROM tenant_memories WHERE id=?",
+            "SELECT version_vector, logical_clock, tenant_id FROM tenant_memories WHERE id=?",
             (note_id,),
         ).fetchone()
         if row is None:
             return
-        existing_vv_str = row[0]
+        existing_vv_str, _logical_clock, row_tenant = row
+        if not isinstance(row_tenant, str) or not row_tenant.strip():
+            return
         vv = parse_version_vector(existing_vv_str)
         agent = _crdt_agent_id()
         vv[agent] = vv.get(agent, 0) + 1
         new_vv_str = json.dumps(vv, sort_keys=True)
         new_clock = vv[agent]
+        # Direct tenant-scoped PK seek avoids tenant_memories INSTEAD OF UPDATE scan
         db.execute(
-            "UPDATE tenant_memories SET version_vector=?, logical_clock=? WHERE id=?",
-            (new_vv_str, new_clock, note_id),
+            "UPDATE memories SET version_vector=?, logical_clock=? WHERE id=? AND tenant_id=?",
+            (new_vv_str, new_clock, note_id, row_tenant),
         )
     except Exception:
         logger.debug("CRDT bump_version failed for %s (benign)", note_id)
