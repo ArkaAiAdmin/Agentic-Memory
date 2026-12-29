@@ -7,13 +7,13 @@ You maintain **agentic-memory**. Run commands from repo root. Users (not maintai
 | # | When | Action |
 |---|---|---|
 | 1 | Session start | `agentic-memory_memory_session_start(query="<subsystem>")` — writes `.current_session.json` + returns briefing (hook runs automatically when wired; verb is fallback). |
-| 2 | Before task | `agentic-memory_memory_search(query="<topic>")` |
+| 2 | Before task | `agentic-memory_memory_search(query="<topic>", light=true)` — triage with `light=true` first, then `memory_note(action="read")` only on matching IDs; skip `#1`/`#5` when `.current_session.json` is already active. |
 | 3 | After fix/decision | `agentic-memory_memory_save(category="lessons" or "decisions")`; if contradicting an existing note, search first and call `memory_note(note_id, action="supersede", rationale="...")` instead. |
 | 4 | After test/index/cron op | `agentic-memory_memory_advanced(operation="auto_save_status")` — only when cron is down or immediate results are needed (Rule 21) |
 | 5 | Session end | `agentic-memory_memory_save(category="sessions")`, then `memory_session_end(summary=...)` (no handle needed; falls back to state file / active session / no-op). |
 
 Minimum every session: #1 + #5. Save context-rich `projects` notes (`importance=4`) at milestones. `[session_memory] enabled = true` required; skill extraction vetoes eval residue (`skill_extractor.is_junk_memory_id`) & strips frontmatter (sweep: `scripts/purge_junk_skills.py`).
-**Self-editing (ON by default):** procedural `memory_save` auto-extracts skills into `memory_skills`. Explicit CORE paths: `memory_learn(content=..., as_skill=True, skill_name=...)`, `memory_list_skills`, `memory_extract_skills`.
+**Self-editing (ON by default):** procedural `memory_save` auto-extracts skills into `memory_skills`.
 
 ## Hard Rules
 
@@ -51,26 +51,19 @@ Markers: 🔍 CI test (`eval/test_rule_enforcement.py`) · ⚙️ pre-commit hoo
 
 **Priority on conflict (higher wins):** (1) Data safety/preservation (1, 8, 13, 14, 19) > (2) Security (18) > (3) Read/write contract (5, 7, 11) > (4) Operability/hygiene (3, 9, 10, 12, 15, 20, 21, 24) > (5) Workflow/judgment (16, 17, 22, 23). Rule 17 bug fixes still require Rule 24 `make update-docs`.
 **Message contract:** CORE tools return user-facing JSON. Writes use `save_memory` (direct) or `save_memory_journal` (CQRS, `MEMORY_WRITE_JOURNAL_ENABLED`), crash-safe via saga; `defer_expensive=True` (<200ms).
+**API boundary contract:** Clients validate required inputs locally (rejecting blank, wrong-type, or over-length payloads—including Python `bool` for `int`—without sending doomed HTTP 400s) and clamp out-of-range numeric bounds (e.g. pagination limits) into the server's valid range; servers still fail closed with structured 400 JSON and bounded audit queues counting dropped entries under error bursts.
 
 ## Workflow & Sub-Agents
 
 **Branch-first (non-negotiable):** Significant changes (schema, migration, write-path, search pipeline, 3+ source files) start with `git checkout -b feat/<name>` off clean pulled `main` **before** planning reads or sub-agent dispatch (read-only pure analysis is exempt). Flow: branch → dispatch 2+ independent streams (don't hold >10 file contexts inline) → validate affected → `make test` (`0 failures`) → merge to `main`, push, delete branch.
 **Ask vs Act:** **Act** on unambiguous bug fixes, behavior-matching docs, behavior-preserving refactors, listed commands, reverting your own break. **Stop and ask (with 2–4 named options):** behavior/default/output changes, architecture, adding/removing features/hooks/cron/MCP tools, irreversible user data ops, spend/external sends, tied valid choices.
 
-**Sub-Agents (`.opencode/agents/<name>.md`, dispatch via `Task` when scoped to 1 domain / >10 files; don't call Python hooks directly):**
-- `drift-investigator`: config/vec/doc/KG drift, integrity, escape-hatch triage
-- `kg-engineer`: KG entity/fact extraction, contradiction, temporal KG, graph analytics, dedup
-- `migration-builder`: migrations, schema checksums, migration test gaps
-- `search-optimizer`: hybrid search, reranker, quality stats, phase errors, FTS5
-- `security-auditor`: OWASP, injection, permissions, drift enforcement, config integrity
-- `test-writer`: `eval/` tests, patterns, flaky triage, safety wiring
-
-Sub-agents fix obvious one-liners (escalate >10L/2 files) and return structured reports (changed, tested, next).
+**Specialist scopes (when delegating >10 files):** drift/integrity, KG/temporal dedup, migrations, hybrid search/FTS5, security/OWASP, and `eval/` safety tests.
 
 ## Pointers & Emergency
 
 - **Tool registry:** `tool_registry.py` (`CORE_TOOLS`/`ADMIN_TOOLS`/`DEPRECATED`) is SSOT; `memory_mcp.py` strips ADMIN from MCP (reachable only via `memory_advanced` / CLI `memory_maintenance`). Runbook: `docs/runbooks/maintenance-operations.md`.
-- **Hooks:** `opencode.jsonc` wires `plugin/index.ts` + `plugin/agentic-memory-hooks.ts` → Python subprocesses (don't call `hooks/*.py` directly). Map: `docs/MCP_SURFACE.md`.
+- **Hooks:** `plugin/index.ts` + `plugin/agentic-memory-hooks.ts` → Python subprocesses (don't call `hooks/*.py` directly). Map: `docs/MCP_SURFACE.md`.
 - **Flags (`memory.toml`, 52+ toggles):** key ones `MEMORY_WRITE_JOURNAL_ENABLED` (ON; needs `background_worker`), `MEMORY_TEMPORAL_KG` (ON), `MEMORY_TOML_HOT_RELOAD` (OFF).
 - **Entry points:** Start via `memory_mcp.py` or `cli.py` (never `mcp_tools.py`).
 - **Emergency:** (1) `.rebuild.lock`/`.vec_rebuild.lock` use `fcntl.flock` (auto-release on death; verify via `ps aux | grep python` / `lsof | grep rebuild.lock`, never `rm` live locks). (2) Logs: `memory/{worker,heartbeat,integrity}.log`. (3) `venv/bin/python memory_integrity.py memory/memory.db` (0 critical = OK). (4) Regression net: `eval/test_*.py`.
