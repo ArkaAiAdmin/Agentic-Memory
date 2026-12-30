@@ -2,15 +2,14 @@
 """Operations tab — Scheduled Jobs, Backups, Multi-Agent Sync, Runbook."""
 from __future__ import annotations
 
-import gzip
+import html
 import logging
 import os
-import sqlite3
 import shutil
 import subprocess
 import sys
 from collections import Counter
-from datetime import date, datetime, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pandas as pd
@@ -19,10 +18,7 @@ import plotly.graph_objects as go
 import streamlit as st
 
 import dashboard
-from dashboard import (
-    DARK,
-    get_conn,
-)
+from dashboard import DARK
 from dashboard.api_client import (
     _api,
     _query_api,
@@ -32,6 +28,10 @@ from dashboard.api_client import (
 
 logger = logging.getLogger(__name__)
 ROOT = dashboard._REPO_ROOT
+
+
+def _esc(val: object) -> str:
+    return html.escape(str(val), quote=True)
 
 
 def render_operations() -> None:
@@ -132,46 +132,43 @@ def _render_scheduled_jobs() -> None:
 
     all_jobs = _KNOWN_JOBS + extra_jobs
 
-    def _get_task_status(_client, task_type: str) -> dict:
-        try:
-            r = _client.query(
-                "SELECT status, completed_at, error, attempts "
-                "FROM task_queue WHERE task_type = ? ORDER BY id DESC LIMIT 1",
-                [task_type],
-            )
-            rows = r.get("results", [])
-            if not rows:
-                return {"status": "unknown", "last_run": None, "error": None, "attempts": 0}
-            row = rows[0]
-            return {
-                "status": row.get("status") or "unknown",
-                "last_run": row.get("completed_at"),
-                "error": row.get("error"),
-                "attempts": row.get("attempts") or 0,
-            }
-        except Exception:
-            return {"status": "unknown", "last_run": None, "error": None, "attempts": 0}
-
-    def _get_pending_count(_client, task_type: str) -> int:
-        try:
-            r = _client.query(
-                "SELECT COUNT(*) as cnt FROM task_queue WHERE task_type = ? AND status = 'pending'",
-                [task_type],
-            )
-            rows = r.get("results", [])
-            return rows[0].get("cnt", 0) if rows else 0
-        except Exception:
-            return 0
-
     _client = _api()
+    jobs_by_type: dict[str, dict] = {}
+    if _client is not None and hasattr(_client, "operations_jobs"):
+        try:
+            _jresp = _client.operations_jobs(limit=250)
+            for _item in (_jresp.get("items", []) if isinstance(_jresp, dict) else []):
+                _jt = _item.get("task_type") or _item.get("name")
+                if _jt:
+                    jobs_by_type[str(_jt)] = _item
+        except Exception:
+            jobs_by_type = {}
+
+    def _get_task_status(_job_map: dict[str, dict], task_type: str) -> dict:
+        row = _job_map.get(task_type)
+        if not row:
+            return {"status": "unknown", "last_run": None, "error": None, "attempts": 0}
+        return {
+            "status": row.get("last_status") or row.get("status") or "unknown",
+            "last_run": row.get("last_run") or row.get("completed_at"),
+            "error": row.get("last_error") or row.get("error"),
+            "attempts": row.get("attempts") or 0,
+        }
+
+    def _get_pending_count(_job_map: dict[str, dict], task_type: str) -> int:
+        row = _job_map.get(task_type)
+        if not row:
+            return 0
+        return int(row.get("pending_count") or row.get("pending") or 0)
+
     status_counts: Counter[str] = Counter()
     job_data: list[dict] = []
     now = datetime.now(timezone.utc).timestamp()
 
     for name, task_type, desc, trigger, emoji in all_jobs:
         if _client:
-            info = _get_task_status(_client, task_type)
-            pending = _get_pending_count(_client, task_type)
+            info = _get_task_status(jobs_by_type, task_type)
+            pending = _get_pending_count(jobs_by_type, task_type)
         else:
             info = {"status": "unknown", "last_run": None, "error": None, "attempts": 0}
             pending = 0
@@ -283,45 +280,21 @@ def _render_scheduled_jobs() -> None:
                 st.checkbox("Drain immediately", key=_drain_key, value=_drain_on)
                 if st.button("\u25b6\ufe0f Run now", key=f"run_{job['name']}", type="primary"):
                     try:
-                        from infra.db_write_queue import sqlite_write_queue
-                        from background.background_queue import init_task_queue, enqueue_task as _enqueue
-
-                        _conn = sqlite_write_queue.start_session(dashboard.MEM_DIR / "memory.db")
-                        _task_id = None
-                        try:
-                            init_task_queue(_conn)
-                            _task_id = _enqueue(_conn, job["task_type"], payload={"source": "dashboard"})
-                            if isinstance(_task_id, dict):
-                                st.warning(f"Rejected: {_task_id.get('reason', '?')}")
+                        if not _client or not hasattr(_client, "enqueue_operation_job"):
+                            st.error("Job enqueue requires the REST API to be running.")
+                            continue
+                        resp = _client.enqueue_operation_job(
+                            job["task_type"], params={"source": "dashboard"}
+                        )
+                        _task_id = resp.get("task_id", resp.get("id")) if isinstance(resp, dict) else None
+                        if isinstance(resp, dict) and resp.get("rejected"):
+                            st.warning(f"Rejected: {resp.get('reason', '?')}")
+                        else:
+                            msg = f"Enqueued (id={_task_id})."
+                            if st.session_state.get(_drain_key, False):
+                                st.info(f"{msg} Worker drain requested via background worker.")
                             else:
-                                msg = f"Enqueued (id={_task_id})."
-                                if st.session_state.get(_drain_key, False):
-                                    st.info(f"{msg} Draining worker...")
-                                else:
-                                    st.success(f"{msg} Worker will process it.")
-                        finally:
-                            _conn.close()
-                        if not isinstance(_task_id, dict) and st.session_state.get(_drain_key, False):
-                            _worker_script = str(dashboard.MEM_DIR.parent / "background_worker.py")
-                            if not os.path.isfile(_worker_script):
-                                _worker_script = str(ROOT / "background_worker.py")
-                            _env = os.environ.copy()
-                            _env.setdefault("MEMORY_DB_PATH", str(dashboard.MEM_DIR / "memory.db"))
-                            _result = subprocess.run(
-                                [sys.executable, _worker_script, "--once", "--task-type", job["task_type"]],
-                                capture_output=True,
-                                text=True,
-                                timeout=120,
-                                env=_env,
-                            )
-                            if _result.returncode == 0:
-                                _out = _result.stdout.strip()
-                                st.success(f"Drained task {_task_id}. Output:\n```\n{_out[:300]}\n```")
-                            else:
-                                _err = (_result.stdout + "\n" + _result.stderr).strip()[:500]
-                                st.error(f"Drain failed:\n```\n{_err}\n```")
-                    except subprocess.TimeoutExpired:
-                        st.warning("Worker drain timed out (120s). The task may still complete.")
+                                st.success(f"{msg} Worker will process it.")
                     except Exception as _e:
                         st.error(f"Failed: {_e}")
 
@@ -334,40 +307,36 @@ def _render_scheduled_jobs() -> None:
 
 
 def _render_backups() -> None:
-    """Backup management with stats, timeline, per-backup cards, and retention."""
-    backup_dir = dashboard.MEM_DIR / "backups"
-    backup_dir.mkdir(parents=True, exist_ok=True)
+    """Backup management routed through typed Wave 4 REST API endpoints."""
+    client = _api()
+    if client is None or not hasattr(client, "operations_backups"):
+        st.warning("Backup management requires the REST API to be running.")
+        return
 
-    backups: list[Path] = sorted(
-        [p for p in backup_dir.glob("*") if p.suffix in (".db", ".gz", ".db.gz") and not p.name.startswith(".")],
-        key=lambda p: p.stat().st_mtime,
-        reverse=True,
-    )
+    try:
+        resp = client.operations_backups(limit=100)
+        backups = resp.get("items", resp.get("backups", [])) if isinstance(resp, dict) else []
+    except Exception as exc:
+        st.error(f"Could not load backups: {exc}")
+        return
 
     if backups:
-        total_size = sum(bp.stat().st_size for bp in backups)
-        oldest = datetime.fromtimestamp(backups[-1].stat().st_mtime, tz=timezone.utc) if backups else None
-        newest = datetime.fromtimestamp(backups[0].stat().st_mtime, tz=timezone.utc) if backups else None
-
-        c1, c2, c3, c4 = st.columns(4)
+        total_bytes = sum(int(b.get("size_bytes", 0) or 0) for b in backups)
+        c1, c2, c3 = st.columns(3)
         c1.metric("Total Backups", len(backups))
-        c2.metric("Total Size", f"{total_size / 1024 / 1024:.1f} MB")
-        c3.metric("Newest", newest.strftime("%Y-%m-%d") if newest else "\u2014")
-        c4.metric("Oldest", oldest.strftime("%Y-%m-%d") if oldest else "\u2014")
+        c2.metric("Total Size", f"{total_bytes / 1024 / 1024:.1f} MB")
+        c3.metric("Newest", str(backups[0].get("created_at", "\u2014"))[:10])
 
         st.divider()
 
-        bp_data = []
-        bp: Path
-        for bp in backups:
-            bp_mtime = datetime.fromtimestamp(bp.stat().st_mtime, tz=timezone.utc)
-            bp_data.append({
-                "name": bp.name,
-                "size_mb": bp.stat().st_size / 1024 / 1024,
-                "date": bp_mtime,
-            })
-        bp_df = pd.DataFrame(bp_data)
-
+        bp_df = pd.DataFrame([
+            {
+                "name": str(b.get("id") or b.get("name") or "?"),
+                "size_mb": float(b.get("size_bytes", 0) or 0) / 1024 / 1024,
+                "date": b.get("created_at", ""),
+            }
+            for b in backups
+        ])
         fig_bp = px.bar(
             bp_df,
             x="date",
@@ -386,104 +355,58 @@ def _render_backups() -> None:
         )
         st.plotly_chart(fig_bp, width="stretch")
 
-        def _validate_backup(path: Path) -> bool:
-            for opener in (gzip.open, open):
-                try:
-                    inner = opener(path, "rb")
-                    sig = inner.read(16)
-                    inner.close()
-                    return sig == b"SQLite format 3\x00" or sig == b""
-                except Exception:
-                    continue
-            return False
-
-        for bp in backups:
-            bp_mtime = datetime.fromtimestamp(bp.stat().st_mtime, tz=timezone.utc)
-            age_days = (datetime.now(timezone.utc) - bp_mtime).days
-            valid = _validate_backup(bp)
-            valid_badge = "\u2705 OK" if valid else "\u274c Corrupt"
-            valid_color = "#10b981" if valid else "#ef4444"
-            restore_key = f"restore_op_{bp.name}"
-
+        for b in backups:
+            bid = str(b.get("id") or b.get("name") or "")
+            v_status = str(b.get("validation_status") or "")
+            if v_status == "verified_checksum" or b.get("valid") is True:
+                valid_badge, valid_color = "\u2705 OK", "#10b981"
+            elif v_status == "unvalidated" or (not v_status and b.get("valid") is None):
+                valid_badge, valid_color = "\u26a0\ufe0f Unvalidated", "#f59e0b"
+            else:
+                valid_badge, valid_color = "\u274c Corrupt", "#ef4444"
+            size_mb = float(b.get("size_bytes", 0) or 0) / 1024 / 1024
+            created = str(b.get("created_at", ""))[:19]
             st.html(
                 f"<div style='display:flex;align-items:center;gap:10px;background:#1a1d23;"
                 f"border:1px solid #2d3139;border-radius:8px;padding:8px 12px;margin:3px 0;'>"
-                f"<span style='flex:2;color:#d1d5db;font-size:0.78rem;'>{bp.name}</span>"
-                f"<span style='color:#6b7280;font-size:0.7rem;'>{bp.stat().st_size / 1024 / 1024:.1f} MB</span>"
-                f"<span style='color:#6b7280;font-size:0.7rem;'>{bp_mtime.strftime('%Y-%m-%d')} ({age_days}d)</span>"
-                f"<span style='background:{valid_color}22;color:{valid_color};padding:0.1rem 0.4rem;"
-                f"border-radius:999px;font-size:0.65rem;font-weight:600;'>{valid_badge}</span>"
+                f"<span style='flex:2;color:#d1d5db;font-size:0.78rem;'>{_esc(bid)}</span>"
+                f"<span style='color:#6b7280;font-size:0.7rem;'>{_esc(f'{size_mb:.1f} MB')}</span>"
+                f"<span style='color:#6b7280;font-size:0.7rem;'>{_esc(created)}</span>"
+                f"<span style='background:{_esc(valid_color)}22;color:{_esc(valid_color)};padding:0.1rem 0.4rem;"
+                f"border-radius:999px;font-size:0.65rem;font-weight:600;'>{_esc(valid_badge)}</span>"
                 f"</div>",
             )
-            col_r1, col_r2 = st.columns([1, 8])
-            with col_r1:
-                if st.button("\U0001f504 Restore", key=restore_key):
-                    pre_name = f"pre-restore-{date.today().isoformat()}.db.gz"
-                    pre_path = backup_dir / pre_name
-                    with open(dashboard.DB, "rb") as fin, gzip.open(pre_path, "wb") as fout:
-                        shutil.copyfileobj(fin, fout)
-                    with gzip.open(bp, "rb") as gfin, open(dashboard.DB, "wb") as gfout:
-                        shutil.copyfileobj(gfin, gfout)
-                    st.success(f"Restored from {bp.name}. Pre-restore backup saved.")
-                    st.rerun()
+            col_v, col_r = st.columns([1, 1])
+            with col_v:
+                if st.button("Validate", key=f"validate_op_{bid}"):
+                    try:
+                        vres = client.validate_backup(bid)
+                        if vres.get("valid", vres.get("ok")):
+                            st.success(f"Backup {bid} validated.")
+                        else:
+                            st.error(f"Backup {bid} failed validation.")
+                    except Exception as exc:
+                        st.error(f"Validation failed: {exc}")
+            with col_r:
+                if st.button("\U0001f504 Restore", key=f"restore_op_{bid}"):
+                    try:
+                        client.restore_backup(bid, confirm_id=bid, confirm=True)
+                        st.success(f"Restored from {bid}.")
+                        st.rerun()
+                    except Exception as exc:
+                        st.error(f"Restore failed: {exc}")
     else:
         st.info("No backups yet")
 
     st.divider()
-
     st.markdown("#### Create Backup")
-    col_create, col_manage = st.columns([1, 1])
-
-    with col_create:
-        if st.button("\U0001f4e4 Create Backup Now", width="stretch", type="primary"):
-            backup_name = f"memory-{date.today().isoformat()}-{datetime.now().strftime('%H%M')}.db.gz"
-            backup_path = backup_dir / backup_name
-            with open(dashboard.DB, "rb") as fin, gzip.open(backup_path, "wb") as fout:
-                shutil.copyfileobj(fin, fout)
-            st.success(f"Created {backup_name} ({backup_path.stat().st_size / 1024:.0f} KB)")
+    if st.button("\U0001f4e4 Create Backup Now", width="stretch", type="primary"):
+        try:
+            created = client.create_backup()
+            st.success(f"Created backup {created.get('id', created.get('backup_id', ''))}")
             st.rerun()
-
-    with col_manage:
-        if backups:
-            restore_name = st.selectbox(
-                "Select backup to restore",
-                [bp.name for bp in backups],
-                key="restore_select_op",
-            )
-            if st.button("Restore this backup", type="primary"):
-                st.warning(
-                    "This will replace the active database with backup contents. "
-                    "A pre-restore snapshot will be saved."
-                )
-                col1, col2 = st.columns(2)
-                with col1:
-                    if st.button("Cancel", key=f"cancel_restore_op_{restore_name}"):
-                        st.rerun()
-                with col2:
-                    if st.button("Confirm Restore", key=f"confirm_restore_op_{restore_name}"):
-                        restore_path = backup_dir / restore_name
-                        if restore_path.exists():
-                            pre_restore_name = f"pre-restore-{date.today().isoformat()}.db.gz"
-                            pre_restore_path = backup_dir / pre_restore_name
-                            with open(dashboard.DB, "rb") as fin, gzip.open(pre_restore_path, "wb") as fout:
-                                shutil.copyfileobj(fin, fout)
-                            with gzip.open(restore_path, "rb") as _fin, open(dashboard.DB, "wb") as fout2:
-                                shutil.copyfileobj(_fin, fout2)  # type: ignore[arg-type]
-                            st.success(
-                                f"Restored from {restore_name}. "
-                                f"Pre-restore backup saved as {pre_restore_name}"
-                            )
-                            st.rerun()
-
-    if backups and len(backups) > 7:
-        st.divider()
-        st.markdown("#### Backup Retention")
-        st.caption(f"You have {len(backups)} backups. Consider keeping only the last 7.")
-        if st.button("\U0001f5d1\ufe0f Clean Old Backups (keep last 7)", width="stretch"):
-            for bp in backups[7:]:
-                bp.unlink()
-            st.success(f"Deleted {len(backups) - 7} old backups")
-            st.rerun()
+        except Exception as exc:
+            st.error(f"Backup failed: {exc}")
 
 
 # ── 3. Multi-Agent Sync ──────────────────────────────────────────────────
@@ -511,23 +434,6 @@ def _render_multi_agent() -> None:
 
     partner_shared = 0
     partner_rows: list[tuple] = []
-    _partner_db = None
-    try:
-        _partner_db = dashboard.DB.parent / dashboard.DB.name.replace("memory.db", "memory-agent-b.db")
-        if _partner_db.exists():
-            _pc = sqlite3.connect(f"file:{_partner_db}?mode=ro", uri=True)
-            if _pc.execute(
-                "SELECT name FROM sqlite_master WHERE type='table' AND name='shared_memories'"
-            ).fetchone():
-                partner_shared = _pc.execute("SELECT COUNT(*) FROM shared_memories").fetchone()[0]
-                partner_rows = _pc.execute(
-                    "SELECT source_note_id, agent_id, category, shared_with, "
-                    "datetime(shared_at, 'unixepoch') as shared "
-                    "FROM shared_memories ORDER BY shared_at DESC"
-                ).fetchall()
-            _pc.close()
-    except Exception as _e:
-        logger.warning("partner shared pool read failed: %s", _e)
 
     cols = st.columns(3)
     cols[0].metric("Shared memories", shared_total + partner_shared)
@@ -547,27 +453,6 @@ def _render_multi_agent() -> None:
         "error_message, duration_ms FROM sync_log"
     )
     df = _query_api(_sync_sql + " ORDER BY started_at DESC LIMIT 200")
-
-    _partner_sync = None
-    try:
-        if _partner_db is not None and _partner_db.exists():
-            _psc = sqlite3.connect(f"file:{_partner_db}?mode=ro", uri=True)
-            if _psc.execute(
-                "SELECT name FROM sqlite_master WHERE type='table' AND name='sync_log'"
-            ).fetchone():
-                _partner_sync = pd.read_sql_query(
-                    _sync_sql + " ORDER BY started_at DESC LIMIT 200", _psc
-                )
-            _psc.close()
-    except Exception as _e:
-        logger.warning("partner sync_log read failed: %s", _e)
-
-    if _partner_sync is not None and not _partner_sync.empty:
-        df = (
-            pd.concat([df, _partner_sync], ignore_index=True)
-            if df is not None and not df.empty
-            else _partner_sync
-        )
 
     if df is not None and not df.empty:
         st.markdown("#### Recent sync cycles")
@@ -673,7 +558,7 @@ def _render_runbook() -> None:
     with st.expander("\U0001f6e1\ufe0f System not healthy?", expanded=True):
         st.caption("Ordered checklist — diagnose and fix common system issues.")
 
-        # 1. Check DB
+        # 1. Check DB via API
         _db_ok = False
         _db_detail = ""
         try:
@@ -683,9 +568,7 @@ def _render_runbook() -> None:
                 _db_ok = True
                 _db_detail = "DB accessible"
             else:
-                get_conn().execute("SELECT 1")
-                _db_ok = True
-                _db_detail = "DB accessible"
+                _db_detail = "API client not available"
         except Exception as e:
             _db_detail = f"DB error: {str(e)[:80]}"
 
@@ -693,9 +576,9 @@ def _render_runbook() -> None:
         _color_db = "#10b981" if _db_ok else "#ef4444"
         st.html(
             f"<div class='health-check'>"
-            f"<span class='hc-icon'>{_icon_db}</span>"
+            f"<span class='hc-icon'>{_esc(_icon_db)}</span>"
             f"<span class='hc-name'>1. Check Database</span>"
-            f"<span class='hc-detail' style='color:{_color_db};'>{_db_detail}</span>"
+            f"<span class='hc-detail' style='color:{_esc(_color_db)};'>{_esc(_db_detail)}</span>"
             f"</div>"
         )
         if not _db_ok:
@@ -747,9 +630,9 @@ def _render_runbook() -> None:
         _color_worker = "#10b981" if _worker_ok else "#f59e0b"
         st.html(
             f"<div class='health-check'>"
-            f"<span class='hc-icon'>{_icon_worker}</span>"
+            f"<span class='hc-icon'>{_esc(_icon_worker)}</span>"
             f"<span class='hc-name'>2. Check Worker</span>"
-            f"<span class='hc-detail' style='color:{_color_worker};'>{_worker_detail}</span>"
+            f"<span class='hc-detail' style='color:{_esc(_color_worker)};'>{_esc(_worker_detail)}</span>"
             f"</div>"
         )
 
@@ -776,9 +659,9 @@ def _render_runbook() -> None:
         _color_cron = "#10b981" if _cron_err == 0 else "#f59e0b"
         st.html(
             f"<div class='health-check'>"
-            f"<span class='hc-icon'>{_icon_cron}</span>"
+            f"<span class='hc-icon'>{_esc(_icon_cron)}</span>"
             f"<span class='hc-name'>3. Check Cron Jobs</span>"
-            f"<span class='hc-detail' style='color:{_color_cron};'>{_cron_detail}</span>"
+            f"<span class='hc-detail' style='color:{_esc(_color_cron)};'>{_esc(_cron_detail)}</span>"
             f"</div>"
         )
 
@@ -803,9 +686,9 @@ def _render_runbook() -> None:
         _color_disk = "#10b981" if _disk_ok else "#ef4444" if free_gb < 1 else "#f59e0b"
         st.html(
             f"<div class='health-check'>"
-            f"<span class='hc-icon'>{_icon_disk}</span>"
+            f"<span class='hc-icon'>{_esc(_icon_disk)}</span>"
             f"<span class='hc-name'>4. Check Disk Space</span>"
-            f"<span class='hc-detail' style='color:{_color_disk};'>{_disk_detail}</span>"
+            f"<span class='hc-detail' style='color:{_esc(_color_disk)};'>{_esc(_disk_detail)}</span>"
             f"</div>"
         )
 
@@ -824,19 +707,18 @@ def _render_runbook() -> None:
             if last_task and last_task[0]:
                 comp_dt = datetime.strptime(last_task[0], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
                 age_s = (datetime.now(timezone.utc) - comp_dt).total_seconds()
+                age_mins = f"{age_s / 60:.0f}"
                 if age_s < 600:
                     st.html(
-                        "<div style='background:#064e3b;border:1px solid #10b981;border-radius:8px;"
-                        "padding:10px;color:#6ee7b7;font-size:0.8rem;'>"
-                        "\u2705 Worker is alive (last task {:.0f}min ago)".format(age_s / 60)
-                        + "</div>"
+                        f"<div style='background:#064e3b;border:1px solid #10b981;border-radius:8px;"
+                        f"padding:10px;color:#6ee7b7;font-size:0.8rem;'>"
+                        f"\u2705 Worker is alive (last task {_esc(age_mins)}min ago)</div>"
                     )
                 else:
                     st.html(
-                        "<div style='background:#5c3d00;border:1px solid #f59e0b;border-radius:8px;"
-                        "padding:10px;color:#fbbf24;font-size:0.8rem;'>"
-                        "\u26a0\ufe0f Worker idle ({:.0f}min since last task)".format(age_s / 60)
-                        + "</div>"
+                        f"<div style='background:#5c3d00;border:1px solid #f59e0b;border-radius:8px;"
+                        f"padding:10px;color:#fbbf24;font-size:0.8rem;'>"
+                        f"\u26a0\ufe0f Worker idle ({_esc(age_mins)}min since last task)</div>"
                     )
             else:
                 st.info("No completed tasks yet — worker may not have started.")
@@ -877,9 +759,9 @@ def _render_runbook() -> None:
                     f"<div style='background:#4c0519;border:1px solid #ef4444;border-radius:8px;"
                     f"padding:8px 12px;margin:4px 0;'>"
                     f"<div style='color:#fca5a5;font-weight:600;font-size:0.78rem;'>"
-                    f"{row['task_type']}</div>"
+                    f"{_esc(row['task_type'])}</div>"
                     f"<div style='color:#f87171;font-size:0.72rem;margin-top:2px;'>"
-                    f"{err_preview}</div>"
+                    f"{_esc(err_preview)}</div>"
                     f"</div>"
                 )
                 if st.button(
@@ -888,42 +770,34 @@ def _render_runbook() -> None:
                     type="secondary",
                 ):
                     try:
-                        from infra.db_write_queue import sqlite_write_queue
-                        from background.background_queue import init_task_queue, enqueue_task as _enqueue
-
-                        _conn = sqlite_write_queue.start_session(dashboard.MEM_DIR / "memory.db")
-                        try:
-                            init_task_queue(_conn)
-                            _tid = _enqueue(_conn, row["task_type"], payload={"source": "runbook"})
-                            if isinstance(_tid, dict):
-                                st.warning(f"Rejected: {_tid.get('reason', '?')}")
-                            else:
-                                st.success(f"Re-enqueued (id={_tid})")
-                        finally:
-                            _conn.close()
+                        _c = _api()
+                        if not _c or not hasattr(_c, "enqueue_operation_job"):
+                            st.error("Retry requires the REST API to be running.")
+                            continue
+                        _resp = _c.enqueue_operation_job(
+                            str(row["task_type"]), params={"source": "runbook"}
+                        )
+                        _tid = _resp.get("task_id", _resp.get("id")) if isinstance(_resp, dict) else None
+                        if isinstance(_resp, dict) and _resp.get("rejected"):
+                            st.warning(f"Rejected: {_resp.get('reason', '?')}")
+                        else:
+                            st.success(f"Re-enqueued (id={_tid})")
                     except Exception as _e:
                         st.error(f"Failed: {_e}")
         else:
             st.html(
                 "<div style='background:#064e3b;border:1px solid #10b981;border-radius:8px;"
                 "padding:10px;color:#6ee7b7;font-size:0.8rem;'>"
-                "\u2705 No failed cron jobs"
-                + "</div>"
+                "\u2705 No failed cron jobs</div>"
             )
 
     # ── Section 4: Need to migrate? ────────────────────────────────────────
     with st.expander("\U0001f504 Need to migrate?", expanded=False):
         current_ver = 0
         try:
-            _c = _api()
-            if _c:
-                res = _c.query("SELECT version FROM schema_version WHERE id=1")
-                if res.get("results"):
-                    current_ver = res["results"][0].get("version", 0)
-            else:
-                r = get_conn().execute("SELECT version FROM schema_version WHERE id=1").fetchone()
-                if r:
-                    current_ver = r[0]
+            _ver_df = _query_api("SELECT version FROM schema_version WHERE id=1")
+            if _ver_df is not None and not _ver_df.empty:
+                current_ver = int(_ver_df.iloc[0]["version"])
         except Exception:
             pass
 
@@ -957,13 +831,12 @@ def _render_runbook() -> None:
         if current_ver == 0 and latest_migration == 0:
             st.info("No migrations detected.")
         elif pending:
+            pending_preview = ", ".join(pending[:5]) + ("..." if len(pending) > 5 else "")
             st.html(
-                "<div style='background:#5c3d00;border:1px solid #f59e0b;border-radius:8px;"
-                "padding:10px;color:#fbbf24;font-size:0.8rem;'>"
-                f"\u26a0\ufe0f {len(pending)} pending migration(s): "
-                + ", ".join(pending[:5])
-                + ("..." if len(pending) > 5 else "")
-                + "</div>"
+                f"<div style='background:#5c3d00;border:1px solid #f59e0b;border-radius:8px;"
+                f"padding:10px;color:#fbbf24;font-size:0.8rem;'>"
+                f"\u26a0\ufe0f {_esc(len(pending))} pending migration(s): "
+                f"{_esc(pending_preview)}</div>"
             )
             st.markdown("**Run migration:**")
             st.code(
@@ -975,8 +848,7 @@ def _render_runbook() -> None:
             st.html(
                 "<div style='background:#064e3b;border:1px solid #10b981;border-radius:8px;"
                 "padding:10px;color:#6ee7b7;font-size:0.8rem;'>"
-                "\u2705 Schema is up to date"
-                + "</div>"
+                "\u2705 Schema is up to date</div>"
             )
 
         with st.expander("Migration files", expanded=False):

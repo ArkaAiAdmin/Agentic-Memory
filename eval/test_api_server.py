@@ -147,7 +147,9 @@ class TestAPIServer(unittest.TestCase):
 
         status, data = self._http_request("/api/v1/memories?limit=abc")
         self.assertEqual(status, 400)
-        self.assertIn("Invalid limit", data.get("error", ""))
+        err = data.get("error", "")
+        err_msg = err.get("message", "") if isinstance(err, dict) else str(err)
+        self.assertIn("Invalid limit", err_msg)
 
     def test_add_and_get_memory(self):
         # 1. Add memory

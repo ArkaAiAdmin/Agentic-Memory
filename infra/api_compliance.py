@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs
 
+from infra.api_control_plane import ControlPlaneMixin
 from infra.api_gdpr import GdprMixin
 from infra.api_observability import ObservabilityMixin
 
@@ -29,7 +30,7 @@ logger = logging.getLogger(__name__)
 _COMPLIANCE_PREFIX = "/api/v1/compliance/"
 
 
-class ComplianceMixin(GdprMixin, ObservabilityMixin):
+class ComplianceMixin(ControlPlaneMixin, GdprMixin, ObservabilityMixin):
     """HTTP route handlers for SOC 2 compliance, audit chain, and evidence packs."""
 
     if TYPE_CHECKING:
@@ -43,6 +44,14 @@ class ComplianceMixin(GdprMixin, ObservabilityMixin):
         _write_json: Any
 
     def _dispatch_compliance_request(self, method: str, path: str, query_string: str) -> None:
+        if method == "GET" and path == "/api/v1/compliance/gdpr/subjects":
+            if not self._require_auth():
+                return
+            if self._rate_limited(key=getattr(self, "_principal_id", None)):
+                self._error("Rate limit exceeded", 429)
+                return
+            self._handle_gdpr_subjects(parse_qs(query_string) if query_string else {})
+            return
         if path.startswith("/api/v1/compliance/gdpr/"):
             self._dispatch_gdpr_request(method, path, query_string)
             return
@@ -64,6 +73,10 @@ class ComplianceMixin(GdprMixin, ObservabilityMixin):
                 self._handle_audit_chain_verify(qs)
             elif subpath == "evidence-pack":
                 self._handle_evidence_pack_get(qs)
+            elif subpath == "drift":
+                self._handle_compliance_drift(qs)
+            elif subpath == "policy-hash":
+                self._handle_compliance_policy_hash(qs)
             else:
                 self._error("Not found", 404)
         elif method == "POST":
@@ -78,23 +91,25 @@ class ComplianceMixin(GdprMixin, ObservabilityMixin):
         else:
             self._error("Method not allowed", 405)
 
-    def _compliance_authorize(self, action: str, resource: str) -> tuple[str, str] | None:
+    def _compliance_authorize(
+        self,
+        action: str,
+        resource: str,
+        *,
+        alt_perms: list[tuple[str, str]] | None = None,
+    ) -> tuple[str, str] | None:
         ctx = self._resolve_gdpr_auth_context()
         if ctx is None:
             self._error("Forbidden: authenticated principal and tenant required", 403)
             return None
         principal_id, tenant_id = ctx
-        allowed = self._authorize(
-            principal_id,
-            action,
-            resource,
-            str(self.server.db_path),
-            tenant_id=tenant_id,
-        )
-        if not allowed:
-            self._error(f"Forbidden: requires {resource}:{action}", 403)
-            return None
-        return principal_id, tenant_id
+        db_path = str(self.server.db_path)
+        checks = [(action, resource)] + list(alt_perms or [])
+        for act, res in checks:
+            if self._authorize(principal_id, act, res, db_path, tenant_id=tenant_id):
+                return principal_id, tenant_id
+        self._error(f"Forbidden: requires {resource}:{action}", 403)
+        return None
 
     def _check_tenant_override(self, provided: Any, auth_tenant: str) -> bool:
         if provided is None:
@@ -122,7 +137,7 @@ class ComplianceMixin(GdprMixin, ObservabilityMixin):
             self._error("Compliance posture check failed", 500)
 
     def _handle_audit_chain_verify(self, qs: dict[str, list[str]]) -> None:
-        gate = self._compliance_authorize("read", "ops")
+        gate = self._compliance_authorize("read", "ops", alt_perms=[("read", "audit")])
         if gate is None:
             return
         _principal, tenant_id = gate

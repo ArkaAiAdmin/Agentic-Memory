@@ -2,10 +2,10 @@
 """Compliance tab — RBAC, ACL, GDPR, Tenants, SOC 2, Policy, Checks."""
 from __future__ import annotations
 
+import html
 import json
 import logging
 import os
-import sqlite3
 import subprocess
 import sys
 from datetime import datetime, timezone
@@ -15,73 +15,29 @@ import plotly.express as px
 import streamlit as st
 
 import dashboard
-from dashboard import DARK, query, try_count
+from dashboard import DARK
+from dashboard.api_client import (
+    _api,
+    _list_column_api,
+    _query_api,
+    _table_exists_api,
+    _try_count_api,
+)
 
 logger = logging.getLogger(__name__)
 ROOT = dashboard._REPO_ROOT
 
 
-def _api():
-    return st.session_state.get("api_client")
+def _esc(val: object) -> str:
+    return html.escape(str(val), quote=True)
 
 
-def _table_exists_api(name: str) -> bool:
-    client = _api()
-    if client:
-        try:
-            r = client.query("SELECT name FROM sqlite_master WHERE type='table' AND name=?", [name])
-            return len(r.get("results", [])) > 0
-        except Exception:
-            pass
-    return _table_exists(name)
-
-
-def _list_column_api(table: str, column: str) -> list[str]:
-    client = _api()
-    if client:
-        try:
-            r = client.query(
-                f"SELECT DISTINCT {column} as val FROM {table} WHERE {column} IS NOT NULL ORDER BY val"
-            )
-            return [row[column] if column in row else row.get("val", "") for row in r.get("results", [])]
-        except Exception:
-            pass
-    try:
-        conn = _get_db()
-        rows = conn.execute(f"SELECT DISTINCT {column} FROM {table} WHERE {column} IS NOT NULL ORDER BY {column}").fetchall()
-        conn.close()
-        return [r[0] for r in rows if r[0]]
-    except Exception:
-        return []
-
-
-def _try_count_api(table: str, where: str = "") -> int:
-    client = _api()
-    if client:
-        sql = f"SELECT COUNT(*) as count FROM {table}"
-        if where:
-            sql += f" WHERE {where}"
-        try:
-            result = client.query(sql)
-            rows = result.get("results", [])
-            return rows[0]["count"] if rows else 0
-        except Exception:
-            pass
-    return try_count(table, where) if where else try_count(table)
-
-
-def _query_api(sql: str, params: list | None = None) -> pd.DataFrame | None:
-    client = _api()
-    if client:
-        try:
-            result = client.query(sql, params=params or [])
-            rows = result.get("results", [])
-            if not rows:
-                return None
-            return pd.DataFrame(rows)
-        except Exception:
-            pass
-    return query(sql, params=params or ())
+def _count_param(sql: str, params: list) -> int:
+    df = _query_api(sql, params)
+    if df is not None and not df.empty:
+        row = df.iloc[0]
+        return int(row.iloc[0])
+    return 0
 
 
 def render_compliance():
@@ -106,29 +62,6 @@ def render_compliance():
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────
-
-def _get_db():
-    return sqlite3.connect(f"file:{dashboard.DB}?mode=ro", uri=True, timeout=10)
-
-
-def _table_exists(name: str) -> bool:
-    try:
-        conn = _get_db()
-        r = conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone()
-        conn.close()
-        return r is not None
-    except Exception:
-        return False
-
-
-def _list_column(table_name: str, column: str) -> list[str]:
-    try:
-        conn = _get_db()
-        rows = conn.execute(f"SELECT DISTINCT {column} FROM {table_name} WHERE {column} IS NOT NULL ORDER BY {column}").fetchall()
-        conn.close()
-        return [r[0] for r in rows if r[0]]
-    except Exception:
-        return []
 
 
 def _confirm_action(label: str, key: str) -> bool:
@@ -176,7 +109,16 @@ def _render_rbac():
     # ── Principals ───────────────────────────────────────────────────────
     st.markdown("#### Principals")
 
-    principals_df = _query_api("SELECT id, kind, display_name, tenant_id, created_at FROM principals ORDER BY id")
+    principals_df = None
+    if client is not None and hasattr(client, "rbac_principals"):
+        try:
+            _pr = client.rbac_principals(limit=200)
+            _items = _pr.get("items", []) if isinstance(_pr, dict) else []
+            principals_df = pd.DataFrame(_items) if _items else None
+        except Exception:
+            principals_df = None
+    if principals_df is None:
+        principals_df = _query_api("SELECT id, kind, display_name, tenant_id, created_at FROM principals ORDER BY id")
     if principals_df is not None and not principals_df.empty:
         st.dataframe(principals_df, use_container_width=True, hide_index=True, key="rbac_principals_table")
     else:
@@ -217,7 +159,16 @@ def _render_rbac():
     # ── Roles ────────────────────────────────────────────────────────────
     st.markdown("#### Roles")
 
-    roles_df = _query_api("SELECT id, name, description, tenant_id FROM roles ORDER BY id")
+    roles_df = None
+    if client is not None and hasattr(client, "rbac_roles"):
+        try:
+            _rr = client.rbac_roles(limit=200)
+            _items = _rr.get("items", []) if isinstance(_rr, dict) else []
+            roles_df = pd.DataFrame(_items) if _items else None
+        except Exception:
+            roles_df = None
+    if roles_df is None:
+        roles_df = _query_api("SELECT id, name, description, tenant_id FROM roles ORDER BY id")
     if roles_df is not None and not roles_df.empty:
         st.dataframe(roles_df, use_container_width=True, hide_index=True, key="rbac_roles_table")
     else:
@@ -282,10 +233,19 @@ def _render_rbac():
     # ── Current Bindings ─────────────────────────────────────────────────
     st.markdown("#### Current Role Bindings")
 
-    bindings_df = _query_api(
-        "SELECT rb.principal_id, rb.role_id, rb.granted_at, rb.granted_by "
-        "FROM role_bindings rb ORDER BY rb.granted_at DESC"
-    )
+    bindings_df = None
+    if client is not None and hasattr(client, "rbac_bindings"):
+        try:
+            _br = client.rbac_bindings(limit=200)
+            _items = _br.get("items", []) if isinstance(_br, dict) else []
+            bindings_df = pd.DataFrame(_items) if _items else None
+        except Exception:
+            bindings_df = None
+    if bindings_df is None:
+        bindings_df = _query_api(
+            "SELECT rb.principal_id, rb.role_id, rb.granted_at, rb.granted_by "
+            "FROM role_bindings rb ORDER BY rb.granted_at DESC"
+        )
     if bindings_df is not None and not bindings_df.empty:
         display_bindings = bindings_df.copy()
         display_bindings["action"] = ""
@@ -373,7 +333,16 @@ def _render_acl():
     # ── Current rules ────────────────────────────────────────────────────
     st.markdown("#### Current Rules")
 
-    rules_df = _query_api("SELECT * FROM acl_overrides ORDER BY principal_id, resource_id, action")
+    rules_df = None
+    if client is not None and hasattr(client, "acl_rules"):
+        try:
+            _ar = client.acl_rules(limit=200)
+            _items = _ar.get("items", []) if isinstance(_ar, dict) else []
+            rules_df = pd.DataFrame(_items) if _items else None
+        except Exception:
+            rules_df = None
+    if rules_df is None:
+        rules_df = _query_api("SELECT * FROM acl_overrides ORDER BY principal_id, resource_id, action")
     if rules_df is not None and not rules_df.empty:
         display_rules = rules_df.copy()
         display_rules["_delete"] = False
@@ -457,17 +426,20 @@ def _render_gdpr():
             for _, row in subject_df.iterrows():
                 subj = row["data_subject_sub"]
                 count = row["cnt"]
-                ent_count = _try_count_api("kg_entities", f"name LIKE '%{subj}%'")
+                ent_count = _count_param(
+                    "SELECT COUNT(*) as c FROM kg_entities WHERE name LIKE ?",
+                    [f"%{subj}%"],
+                )
                 st.html(
                     f"<div style='display:flex;justify-content:space-between;align-items:center;"
                     f"padding:6px 10px;margin:2px 0;background:#1a1d23;border:1px solid #2d3139;"
                     f"border-radius:6px;'>"
                     f"<div>"
-                    f"<span style='color:#d1d5db;font-size:0.8rem;font-weight:600;'>{subj}</span>"
+                    f"<span style='color:#d1d5db;font-size:0.8rem;font-weight:600;'>{_esc(subj)}</span>"
                     f"</div>"
                     f"<div style='display:flex;gap:12px;'>"
-                    f"<span style='color:#8b5cf6;font-size:0.7rem;'>{count} memories</span>"
-                    f"<span style='color:#06b6d4;font-size:0.7rem;'>{ent_count} entities</span>"
+                    f"<span style='color:#8b5cf6;font-size:0.7rem;'>{_esc(count)} memories</span>"
+                    f"<span style='color:#06b6d4;font-size:0.7rem;'>{_esc(ent_count)} entities</span>"
                     f"</div>"
                     f"</div>"
                 )
@@ -566,8 +538,8 @@ def _render_erasure_workflow(subject: str):
                     st.html(
                         f"<div style='display:flex;justify-content:space-between;"
                         f"padding:4px 0;border-bottom:1px solid #1f2937;'>"
-                        f"<span style='color:#d1d5db;font-size:0.78rem;'>{table}</span>"
-                        f"<span style='color:#f59e0b;font-weight:600;font-size:0.78rem;'>{count} rows</span>"
+                        f"<span style='color:#d1d5db;font-size:0.78rem;'>{_esc(table)}</span>"
+                        f"<span style='color:#f59e0b;font-weight:600;font-size:0.78rem;'>{_esc(count)} rows</span>"
                         f"</div>"
                     )
 
@@ -579,9 +551,9 @@ def _render_erasure_workflow(subject: str):
                     st.html(
                         f"<div style='background:#1a1d23;border:1px solid #2d3139;border-radius:6px;"
                         f"padding:6px 10px;margin:3px 0;font-size:0.72rem;'>"
-                        f"<span style='color:#8b5cf6;font-weight:600;'>{m.get('id', '?')}</span> "
-                        f"<span style='color:#6b7280;'>{m.get('category', '?')}</span> "
-                        f"<span style='color:#9ca3af;'>{preview}</span>"
+                        f"<span style='color:#8b5cf6;font-weight:600;'>{_esc(m.get('id', '?'))}</span> "
+                        f"<span style='color:#6b7280;'>{_esc(m.get('category', '?'))}</span> "
+                        f"<span style='color:#9ca3af;'>{_esc(preview)}</span>"
                         f"</div>"
                     )
 
@@ -592,9 +564,9 @@ def _render_erasure_workflow(subject: str):
                     st.html(
                         f"<div style='background:#1a1d23;border:1px solid #2d3139;border-radius:6px;"
                         f"padding:6px 10px;margin:3px 0;font-size:0.72rem;'>"
-                        f"<span style='color:#8b5cf6;font-weight:600;'>{e.get('name', '?')}</span> "
-                        f"<span style='color:#6b7280;'>{e.get('entity_type', '?')}</span> "
-                        f"<span style='color:#9ca3af;'>mentions: {e.get('mentions', 0)}</span>"
+                        f"<span style='color:#8b5cf6;font-weight:600;'>{_esc(e.get('name', '?'))}</span> "
+                        f"<span style='color:#6b7280;'>{_esc(e.get('entity_type', '?'))}</span> "
+                        f"<span style='color:#9ca3af;'>mentions: {_esc(e.get('mentions', 0))}</span>"
                         f"</div>"
                     )
 
@@ -648,24 +620,62 @@ def _render_erasure_workflow(subject: str):
 
 
 def _scan_subject_data(subject: str):
-    """Scan all data for a subject and store in session state."""
-    tables = {
-        "memories": f"data_subject_sub = '{subject}'",
-        "kg_entities": f"name LIKE '%{subject}%'",
-        "kg_edges": f"source_id IN (SELECT id FROM kg_entities WHERE name LIKE '%{subject}%')",
-        "kg_facts": f"subject LIKE '%{subject}%' OR object LIKE '%{subject}%'",
-        "memory_audit_log": f"detail LIKE '%{subject}%'",
-        "memory_embeddings": "1=0",  # cascaded with memories
-        "memory_vec_keys": "1=0",    # cascaded with memories
-        "memory_chunks": "1=0",      # cascaded with memories
+    """Scan all data for a subject using parameterized queries (no SQLi)."""
+    like_pat = f"%{subject}%"
+    client = _api()
+    table_counts: dict[str, int] = {
+        "memories": 0,
+        "kg_entities": 0,
+        "kg_edges": 0,
+        "kg_facts": 0,
+        "memory_audit_log": 0,
+        "memory_embeddings": 0,
+        "memory_vec_keys": 0,
+        "memory_chunks": 0,
     }
+    used_typed = False
+    if client is not None and hasattr(client, "gdpr_subjects"):
+        try:
+            resp = client.gdpr_subjects(q=subject, limit=20)
+            items = resp.get("items", []) if isinstance(resp, dict) else []
+            for item in items:
+                if item.get("data_subject_sub") == subject:
+                    table_counts["memories"] = int(item.get("memories", 0))
+                    table_counts["kg_entities"] = int(item.get("entities", 0))
+                    table_counts["kg_facts"] = int(item.get("kg_facts", 0))
+                    table_counts["memory_audit_log"] = int(item.get("audit_rows", 0))
+                    used_typed = True
+                    break
+        except Exception:
+            used_typed = False
 
-    table_counts = {}
-    for table, where in tables.items():
-        if _table_exists_api(table):
-            table_counts[table] = _try_count_api(table, where)
-        else:
-            table_counts[table] = 0
+    if not used_typed:
+        param_queries = {
+            "memories": (
+                "SELECT COUNT(*) as c FROM memories WHERE data_subject_sub = ?",
+                [subject],
+            ),
+            "kg_entities": (
+                "SELECT COUNT(*) as c FROM kg_entities WHERE name LIKE ?",
+                [like_pat],
+            ),
+            "kg_edges": (
+                "SELECT COUNT(*) as c FROM kg_edges "
+                "WHERE source_id IN (SELECT id FROM kg_entities WHERE name LIKE ?)",
+                [like_pat],
+            ),
+            "kg_facts": (
+                "SELECT COUNT(*) as c FROM kg_facts WHERE subject LIKE ? OR object LIKE ?",
+                [like_pat, like_pat],
+            ),
+            "memory_audit_log": (
+                "SELECT COUNT(*) as c FROM memory_audit_log WHERE detail LIKE ?",
+                [like_pat],
+            ),
+        }
+        for table, (sql, params) in param_queries.items():
+            if _table_exists_api(table):
+                table_counts[table] = _count_param(sql, params)
 
     # Sample memories
     sample_memories = []
@@ -714,8 +724,8 @@ def _show_erasure_result(result: dict, subject: str):
                     st.html(
                         f"<div style='display:flex;justify-content:space-between;"
                         f"padding:4px 0;border-bottom:1px solid #1f2937;'>"
-                        f"<span style='color:#d1d5db;font-size:0.78rem;'>{table}</span>"
-                        f"<span style='color:#ef4444;font-weight:600;font-size:0.78rem;'>-{count}</span>"
+                        f"<span style='color:#d1d5db;font-size:0.78rem;'>{_esc(table)}</span>"
+                        f"<span style='color:#ef4444;font-weight:600;font-size:0.78rem;'>-{_esc(count)}</span>"
                         f"</div>"
                     )
 
@@ -740,8 +750,8 @@ def _show_erasure_result(result: dict, subject: str):
                 st.html(
                     f"<div style='display:flex;justify-content:space-between;"
                     f"padding:4px 0;border-bottom:1px solid #1f2937;'>"
-                    f"<span style='color:#6b7280;font-size:0.72rem;'>{label}</span>"
-                    f"<span style='color:#d1d5db;font-size:0.72rem;font-weight:600;'>{value}</span>"
+                    f"<span style='color:#6b7280;font-size:0.72rem;'>{_esc(label)}</span>"
+                    f"<span style='color:#d1d5db;font-size:0.72rem;font-weight:600;'>{_esc(value)}</span>"
                     f"</div>"
                 )
 
@@ -759,9 +769,19 @@ def _render_erasure_history():
     st.markdown("#### Erasure Request History")
 
     if _table_exists_api("gdpr_requests"):
-        requests_df = _query_api(
-            "SELECT * FROM gdpr_requests ORDER BY requested_at DESC LIMIT 20"
-        )
+        client = _api()
+        requests_df = None
+        if client is not None and hasattr(client, "gdpr_requests"):
+            try:
+                _resp = client.gdpr_requests(limit=20)
+                _items = _resp.get("items", _resp.get("requests", [])) if isinstance(_resp, dict) else []
+                requests_df = pd.DataFrame(_items) if _items else None
+            except Exception:
+                requests_df = None
+        if requests_df is None:
+            requests_df = _query_api(
+                "SELECT * FROM gdpr_requests ORDER BY requested_at DESC LIMIT 20"
+            )
         if requests_df is not None and not requests_df.empty:
             for _, req in requests_df.iterrows():
                 status = req.get("status", "?")
@@ -774,9 +794,9 @@ def _render_erasure_history():
                     f"<div style='background:#1a1d23;border:1px solid #2d3139;border-radius:8px;"
                     f"padding:10px 12px;margin:4px 0;'>"
                     f"<div style='display:flex;align-items:center;gap:8px;'>"
-                    f"<span style='color:{status_color};font-size:0.7rem;font-weight:600;'>{status.upper()}</span>"
-                    f"<span style='color:#d1d5db;font-size:0.78rem;'>{req.get('data_subject_sub', '?')}</span>"
-                    f"<span style='color:#6b7280;font-size:0.65rem;margin-left:auto;'>{ts}</span>"
+                    f"<span style='color:{_esc(status_color)};font-size:0.7rem;font-weight:600;'>{_esc(str(status).upper())}</span>"
+                    f"<span style='color:#d1d5db;font-size:0.78rem;'>{_esc(req.get('data_subject_sub', '?'))}</span>"
+                    f"<span style='color:#6b7280;font-size:0.65rem;margin-left:auto;'>{_esc(ts)}</span>"
                     f"</div>"
                     f"</div>"
                 )
@@ -871,7 +891,14 @@ def _render_tenants():
             for _, row in tenant_rows_data.iterrows():
                 tenant = row["tenant"]
                 count = row["memories"]
-                ent_count = _try_count_api("kg_entities", f"tenant_id='{tenant}'") if _table_exists_api("kg_entities") else 0
+                ent_count = (
+                    _count_param(
+                        "SELECT COUNT(*) as c FROM kg_entities WHERE tenant_id = ?",
+                        [tenant],
+                    )
+                    if _table_exists_api("kg_entities")
+                    else 0
+                )
                 tenant_data.append({
                     "Tenant": tenant,
                     "Memories": count,
@@ -895,10 +922,21 @@ def _render_tenants():
     st.markdown("#### Isolation Feature Flags")
 
     try:
-        import tomllib
-        toml_path = ROOT / "memory.toml"
-        raw = tomllib.loads(toml_path.read_text())
-        features = raw.get("features", {})
+        client = _api()
+        features: dict = {}
+        if client is not None and hasattr(client, "get_config"):
+            try:
+                cfg = client.get_config()
+                if isinstance(cfg, dict):
+                    cfg_inner = cfg.get("config") if isinstance(cfg.get("config"), dict) else cfg
+                    features = cfg_inner.get("features", {}) if isinstance(cfg_inner, dict) else {}
+            except Exception:
+                features = {}
+        if not features:
+            import tomllib
+            toml_path = ROOT / "memory.toml"
+            if toml_path.exists():
+                features = tomllib.loads(toml_path.read_text()).get("features", {})
 
         isolation_features = {
             "multi_agent": ("Multi-Agent Isolation", "Cross-agent memory sharing via shared_memories table"),
@@ -910,24 +948,18 @@ def _render_tenants():
         }
 
         for flag, (label, desc) in isolation_features.items():
-            current = features.get(flag, False)
+            current = bool(features.get(flag, False))
             col_toggle, col_desc = st.columns([1, 3])
             with col_toggle:
-                new_val = st.toggle(label, value=bool(current), key=f"tenant_{flag}")
+                new_val = st.toggle(label, value=current, key=f"tenant_{flag}")
             with col_desc:
                 st.caption(desc)
 
             if new_val != current:
-                toml_text = toml_path.read_text()
-                new_lines = []
-                for line in toml_text.split("\n"):
-                    stripped = line.strip()
-                    if stripped.startswith(f"{flag} =") or stripped.startswith(f"{flag}="):
-                        old_str = "true" if current else "false"
-                        new_str = "true" if new_val else "false"
-                        line = line.replace(f"= {old_str}", f"= {new_str}").replace(f"={old_str}", f"={new_str}")
-                    new_lines.append(line)
-                toml_path.write_text("\n".join(new_lines))
+                if client is None or not hasattr(client, "patch_config_flags"):
+                    st.error("Config updates require the REST API to be running.")
+                    continue
+                client.patch_config_flags({f"features.{flag}": bool(new_val)})
                 st.toast(f"Updated {flag}: {new_val}", icon="\u2705")
                 st.rerun()
     except Exception as e:
@@ -1027,22 +1059,18 @@ def _render_soc2():
     st.markdown("#### Encryption (CC6.1)")
 
     enc_items = []
-    # Check if DB is encrypted (look for SQLCipher or WAL)
     try:
         _c = _api()
-        if _c:
-            info = _c.query("PRAGMA page_count")
-            pc = info.get("results", [{}])[0].get("page_count", 0) if info.get("results") else 0
-            info2 = _c.query("PRAGMA page_size")
-            ps = info2.get("results", [{}])[0].get("page_size", 4096) if info2.get("results") else 4096
-            db_size_mb = (pc * ps) / (1024 * 1024)
+        db_size_mb = None
+        if _c is not None and hasattr(_c, "observability_summary"):
+            summary = _c.observability_summary()
+            size_bytes = summary.get("db_size_bytes") if isinstance(summary, dict) else None
+            if isinstance(size_bytes, (int, float)) and not isinstance(size_bytes, bool):
+                db_size_mb = size_bytes / (1024 * 1024)
+        if db_size_mb is not None:
+            enc_items.append(("Database at Rest", f"{db_size_mb:.1f} MB", "SQLite file-based"))
         else:
-            conn = _get_db()
-            page_count = conn.execute("PRAGMA page_count").fetchone()[0]
-            page_size = conn.execute("PRAGMA page_size").fetchone()[0]
-            db_size_mb = (page_count * page_size) / (1024 * 1024)
-            conn.close()
-        enc_items.append(("Database at Rest", f"{db_size_mb:.1f} MB", "SQLite file-based"))
+            enc_items.append(("Database at Rest", "Managed by API", "SQLite file-based"))
     except Exception:
         enc_items.append(("Database at Rest", "Unknown", "Check manually"))
 
@@ -1058,49 +1086,36 @@ def _render_soc2():
     st.markdown("#### Dead Letter Log (CC7.2)")
 
     try:
-        dl_path = dashboard.MEM_DIR / "audit_sink_dead_letter.jsonl" if dashboard.MEM_DIR else None
-        if dl_path and dl_path.exists():
-            dl_size = dl_path.stat().st_size
-            dl_age = (datetime.now().timestamp() - dl_path.stat().st_mtime) / 3600
-            dl_lines = sum(1 for _ in open(dl_path))
-
-            st.html(
-                f"<div style='display:flex;gap:16px;'>"
-                f"<div><span style='color:#6b7280;font-size:0.75rem;'>Entries</span><br>"
-                f"<span style='color:#d1d5db;font-weight:600;'>{dl_lines:,}</span></div>"
-                f"<div><span style='color:#6b7280;font-size:0.75rem;'>Size</span><br>"
-                f"<span style='color:#d1d5db;font-weight:600;'>{dl_size / 1024:.1f} KB</span></div>"
-                f"<div><span style='color:#6b7280;font-size:0.75rem;'>Last Modified</span><br>"
-                f"<span style='color:#d1d5db;font-weight:600;'>{dl_age:.0f}h ago</span></div>"
-                f"</div>"
-            )
-
+        _c = _api()
+        dl_items: list[dict] | None = None
+        dl_total = 0
+        if _c is not None and hasattr(_c, "audit_dead_letter"):
+            try:
+                _dl_resp = _c.audit_dead_letter(limit=20)
+                if isinstance(_dl_resp, dict):
+                    dl_items = _dl_resp.get("items", [])
+                    dl_total = int(_dl_resp.get("total", len(dl_items)))
+            except Exception:
+                dl_items = None
+        if dl_items is not None:
+            st.metric("Dead-Letter Entries", dl_total)
             if st.button("\U0001f441\ufe0f View Last 20 Entries"):
-                try:
-                    import json as _json
-                    lines = dl_path.read_text().strip().split("\n")[-20:]
-                    for line in lines:
-                        try:
-                            entry = _json.loads(line)
-                            ts = datetime.fromtimestamp(entry.get("ts", 0)).strftime("%m-%d %H:%M") if entry.get("ts") else "?"
-                            sink = entry.get("sink", "?")
-                            error = entry.get("error", "?")
-                            tool = entry.get("event", {}).get("tool", "?")
-                            st.html(
-                                f"<div style='background:#1a1d23;border:1px solid #2d3139;border-radius:6px;"
-                                f"padding:6px 10px;margin:3px 0;font-size:0.72rem;'>"
-                                f"<span style='color:#6b7280;'>{ts}</span> "
-                                f"<span style='color:#ef4444;font-weight:600;'>{error}</span> "
-                                f"<span style='color:#d1d5db;'>{sink}</span> "
-                                f"<span style='color:#8b5cf6;'>{tool}</span>"
-                                f"</div>"
-                            )
-                        except Exception:
-                            pass
-                except Exception:
-                    st.code(dl_path.read_text()[-2000:], language="json")
+                for entry in dl_items:
+                    ts = datetime.fromtimestamp(entry.get("ts", 0)).strftime("%m-%d %H:%M") if entry.get("ts") else "?"
+                    sink = entry.get("sink", "?")
+                    error = entry.get("error", "?")
+                    tool = (entry.get("event") or {}).get("tool", "?")
+                    st.html(
+                        f"<div style='background:#1a1d23;border:1px solid #2d3139;border-radius:6px;"
+                        f"padding:6px 10px;margin:3px 0;font-size:0.72rem;'>"
+                        f"<span style='color:#6b7280;'>{_esc(ts)}</span> "
+                        f"<span style='color:#ef4444;font-weight:600;'>{_esc(error)}</span> "
+                        f"<span style='color:#d1d5db;'>{_esc(sink)}</span> "
+                        f"<span style='color:#8b5cf6;'>{_esc(tool)}</span>"
+                        f"</div>"
+                    )
         else:
-            st.info("No dead letter log found at memory/audit_sink_dead_letter.jsonl")
+            st.info("Dead-letter entries unavailable (start the REST API to inspect).")
     except Exception as e:
         st.info(f"Dead letter log unavailable: {e}")
 
@@ -1118,28 +1133,45 @@ def _render_policy_hash():
     if st.button("\U0001f50d Check Policy Status", type="primary"):
         with st.spinner("Checking..."):
             try:
-                result = subprocess.run(
-                    [sys.executable, str(ROOT / "cron" / "cron_check_config_drift.py"), "--dry-run"],
-                    capture_output=True, text=True, timeout=30,
-                    env={**os.environ, "MEMORY_DB_PATH": str(dashboard.DB)},
-                )
-                if "FLEET-POLICY-STATUS:" in result.stdout:
-                    status_str = result.stdout.split("FLEET-POLICY-STATUS:")[1].strip()
-                    items = dict(item.split("=", 1) for item in status_str.split() if "=" in item)
-
-                    for k, v in items.items():
-                        icon = "\u2705" if v == "0" else "\u26a0\ufe0f" if v == "aligned" else "\u274c"
+                _ph_client = _api()
+                _ph_data = None
+                if _ph_client is not None and hasattr(_ph_client, "compliance_policy_hash"):
+                    try:
+                        _ph_data = _ph_client.compliance_policy_hash()
+                    except Exception:
+                        _ph_data = None
+                if isinstance(_ph_data, dict) and _ph_data:
+                    for k, v in _ph_data.items():
+                        if k == "meta" or isinstance(v, (dict, list)):
+                            continue
                         st.html(
                             f"<div style='display:flex;justify-content:space-between;padding:8px 0;border-bottom:1px solid #1f2937;'>"
-                            f"<span style='color:#d1d5db;font-size:0.8rem;'>{k.replace('_', ' ').title()}</span>"
-                            f"<span style='color:#d1d5db;font-weight:600;'>{v}</span>"
+                            f"<span style='color:#d1d5db;font-size:0.8rem;'>{_esc(str(k).replace('_', ' ').title())}</span>"
+                            f"<span style='color:#d1d5db;font-weight:600;'>{_esc(v)}</span>"
                             f"</div>"
                         )
                 else:
-                    st.info("No policy status available")
-                    if result.stdout:
-                        with st.expander("Raw output"):
-                            st.code(result.stdout[:500])
+                    result = subprocess.run(
+                        [sys.executable, str(ROOT / "cron" / "cron_check_config_drift.py"), "--dry-run"],
+                        capture_output=True, text=True, timeout=30,
+                        env={**os.environ, "MEMORY_DB_PATH": str(dashboard.DB)},
+                    )
+                    if "FLEET-POLICY-STATUS:" in result.stdout:
+                        status_str = result.stdout.split("FLEET-POLICY-STATUS:")[1].strip()
+                        items = dict(item.split("=", 1) for item in status_str.split() if "=" in item)
+
+                        for k, v in items.items():
+                            st.html(
+                                f"<div style='display:flex;justify-content:space-between;padding:8px 0;border-bottom:1px solid #1f2937;'>"
+                                f"<span style='color:#d1d5db;font-size:0.8rem;'>{_esc(k.replace('_', ' ').title())}</span>"
+                                f"<span style='color:#d1d5db;font-weight:600;'>{_esc(v)}</span>"
+                                f"</div>"
+                            )
+                    else:
+                        st.info("No policy status available")
+                        if result.stdout:
+                            with st.expander("Raw output"):
+                                st.code(result.stdout[:500])
             except Exception as e:
                 st.error(f"Failed: {e}")
 
@@ -1149,9 +1181,20 @@ def _render_policy_hash():
     st.markdown("#### Current Configuration")
 
     try:
-        import tomllib
-        raw = tomllib.loads(open(ROOT / "memory.toml").read())
-        features = raw.get("features", {})
+        features: dict = {}
+        _cfg_client = _api()
+        if _cfg_client is not None and hasattr(_cfg_client, "get_config"):
+            try:
+                _cfg_resp = _cfg_client.get_config()
+                if isinstance(_cfg_resp, dict):
+                    _inner = _cfg_resp.get("config") if isinstance(_cfg_resp.get("config"), dict) else _cfg_resp
+                    features = _inner.get("features", {}) if isinstance(_inner, dict) else {}
+            except Exception:
+                features = {}
+        if not features:
+            import tomllib
+            raw = tomllib.loads(open(ROOT / "memory.toml").read())
+            features = raw.get("features", {})
 
         enabled = sum(1 for v in features.values() if str(v).lower() in ("true", "yes", "1"))
         total = len(features)
@@ -1165,8 +1208,8 @@ def _render_policy_hash():
             color = "#10b981" if is_on else "#6b7280"
             st.html(
                 f"<div style='display:flex;justify-content:space-between;padding:4px 0;border-bottom:1px solid #1f2937;'>"
-                f"<span style='color:#d1d5db;font-size:0.75rem;'>{icon} {flag}</span>"
-                f"<span style='color:{color};font-size:0.75rem;font-weight:600;'>{val}</span>"
+                f"<span style='color:#d1d5db;font-size:0.75rem;'>{_esc(icon)} {_esc(flag)}</span>"
+                f"<span style='color:{_esc(color)};font-size:0.75rem;font-weight:600;'>{_esc(val)}</span>"
                 f"</div>"
             )
     except Exception as e:
@@ -1216,9 +1259,9 @@ def _render_compliance_check():
                         color = {"pass": "#10b981", "warn": "#f59e0b", "fail": "#ef4444", "skip": "#6b7280"}.get(check["status"], "#6b7280")
                         st.html(
                             f"<div style='display:flex;align-items:center;gap:8px;padding:6px 0;border-bottom:1px solid #1f2937;'>"
-                            f"<span>{icon}</span>"
-                            f"<span style='color:#d1d5db;font-size:0.8rem;font-weight:600;flex:1;'>{check['name']}</span>"
-                            f"<span style='color:{color};font-size:0.72rem;'>{check['detail']}</span>"
+                            f"<span>{_esc(icon)}</span>"
+                            f"<span style='color:#d1d5db;font-size:0.8rem;font-weight:600;flex:1;'>{_esc(check['name'])}</span>"
+                            f"<span style='color:{_esc(color)};font-size:0.72rem;'>{_esc(check['detail'])}</span>"
                             f"</div>"
                         )
 
@@ -1269,27 +1312,36 @@ def _run_all_compliance_checks() -> list[dict]:
     # ── Database Integrity ───────────────────────────────────────────────
     try:
         _c = _api()
-        if _c:
-            res = _c.query("PRAGMA integrity_check")
-            ok = res.get("results", [{}])[0].get("integrity_check", "ok") == "ok" if res.get("results") else False
-            checks.append({"category": "Database Integrity", "name": "PRAGMA integrity_check", "status": "pass" if ok else "fail", "detail": "OK" if ok else "Failed"})
+        if _c is not None and hasattr(_c, "integrity_check"):
+            res = _c.integrity_check()
+            ok = bool(res.get("ok", res.get("success", False))) if isinstance(res, dict) else False
+            checks.append({"category": "Database Integrity", "name": "Integrity Check", "status": "pass" if ok else "fail", "detail": "OK" if ok else "Failed"})
         else:
-            conn = sqlite3.connect(f"file:{dashboard.DB}?mode=ro", uri=True, timeout=10)
-            result = conn.execute("PRAGMA integrity_check").fetchone()
-            conn.close()
-            checks.append({"category": "Database Integrity", "name": "PRAGMA integrity_check", "status": "pass" if result and result[0] == "ok" else "fail", "detail": "OK" if result and result[0] == "ok" else "Failed"})
+            checks.append({"category": "Database Integrity", "name": "Integrity Check", "status": "skip", "detail": "API required"})
     except Exception as e:
-        checks.append({"category": "Database Integrity", "name": "PRAGMA integrity_check", "status": "fail", "detail": str(e)[:60]})
+        checks.append({"category": "Database Integrity", "name": "Integrity Check", "status": "fail", "detail": str(e)[:60]})
 
     # ── Config Alignment ─────────────────────────────────────────────────
     try:
-        result = subprocess.run(
-            [sys.executable, str(ROOT / "cron" / "cron_check_config_drift.py"), "--dry-run"],
-            capture_output=True, text=True, timeout=15,
-            env={**os.environ, "MEMORY_DB_PATH": str(dashboard.DB)},
-        )
-        aligned = "divergent=0" in result.stdout
-        checks.append({"category": "Config Alignment", "name": "Policy Hash", "status": "pass" if aligned else "warn", "detail": "Aligned" if aligned else "Drift detected"})
+        _c_drift = _api()
+        _drift_checked = False
+        if _c_drift is not None and hasattr(_c_drift, "compliance_drift"):
+            try:
+                _dr = _c_drift.compliance_drift()
+                if isinstance(_dr, dict):
+                    aligned = not bool(_dr.get("has_drift", _dr.get("has_any_drift", False)))
+                    checks.append({"category": "Config Alignment", "name": "Policy Hash", "status": "pass" if aligned else "warn", "detail": "Aligned" if aligned else "Drift detected"})
+                    _drift_checked = True
+            except Exception:
+                _drift_checked = False
+        if not _drift_checked:
+            result = subprocess.run(
+                [sys.executable, str(ROOT / "cron" / "cron_check_config_drift.py"), "--dry-run"],
+                capture_output=True, text=True, timeout=15,
+                env={**os.environ, "MEMORY_DB_PATH": str(dashboard.DB)},
+            )
+            aligned = "divergent=0" in result.stdout
+            checks.append({"category": "Config Alignment", "name": "Policy Hash", "status": "pass" if aligned else "warn", "detail": "Aligned" if aligned else "Drift detected"})
     except Exception:
         checks.append({"category": "Config Alignment", "name": "Policy Hash", "status": "skip", "detail": "Could not check"})
 

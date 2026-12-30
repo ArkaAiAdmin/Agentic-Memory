@@ -498,62 +498,188 @@ class MemoriesMixin:
     def _handle_list_memories(self, query_params: dict) -> None:
         try:
             epoch = self.server.get_write_epoch()
+            raw_limit = query_params.get("limit", ["50"])[0]
+            raw_offset = query_params.get("offset", ["0"])[0]
+            for raw_num, fname in ((raw_limit, "limit"), (raw_offset, "offset")):
+                if isinstance(raw_num, bool):
+                    self._cp_error("INVALID_PARAMS", f"{fname} must be an integer, not boolean", 400, field=fname)
+                    return
+                if isinstance(raw_num, str) and (
+                    any(ch in raw_num for ch in ("\x00", "\r", "\n"))
+                    or raw_num.strip().lower() in ("true", "false")
+                ):
+                    self._cp_error("INVALID_PARAMS", f"Invalid {fname} parameter", 400, field=fname)
+                    return
             try:
-                limit = int(query_params.get("limit", ["50"])[0])
-                offset = int(query_params.get("offset", ["0"])[0])
+                limit = int(raw_limit)
+                offset = int(raw_offset)
             except (ValueError, TypeError, IndexError):
-                self._error("Invalid limit or offset parameter", 400)
+                self._cp_error("INVALID_PARAMS", "Invalid limit or offset parameter", 400)
                 return
-            if limit < 1:
-                self._error("limit must be >= 1", 400)
+            if limit < 1 or limit > 250:
+                if limit > 250:
+                    self._cp_error("INVALID_PARAMS", "limit must be between 1 and 250", 400, field="limit")
+                    return
+                self._cp_error("INVALID_PARAMS", "limit must be >= 1", 400, field="limit")
                 return
-            limit = min(limit, 1000)
             if offset < 0 or offset > _MAX_CURSOR_OFFSET:
-                self._error("offset out of range", 400)
+                self._cp_error("INVALID_PARAMS", "offset out of range", 400, field="offset")
                 return
 
             has_cursor = "cursor" in query_params
             if has_cursor:
                 try:
-                    offset = _decode_cursor(query_params["cursor"][0])
+                    raw_cur = query_params["cursor"][0]
+                    if any(ch in str(raw_cur) for ch in ("\x00", "\r", "\n")):
+                        raise ValueError("control chars")
+                    offset = _decode_cursor(raw_cur)
                 except ValueError as exc:
-                    self._error(str(exc), 400)
+                    self._cp_error("INVALID_CURSOR", str(exc), 400, field="cursor")
                     return
+
+            allowed_mem_sort = {
+                "id": "id",
+                "created_at": "created_at",
+                "updated_at": "updated_at",
+                "importance": "importance",
+                "category": "category",
+                "pinned": "pinned",
+            }
+            sort_res = self._cp_parse_sort(query_params, allowed_mem_sort, default_sort=[("created_at", "desc")])
+            if sort_res is None:
+                return
+            sql_order, sort_list = sort_res
+
+            fmt = self._cp_parse_format(query_params)
+            if fmt is None:
+                return
 
             fields = _parse_fields_param(query_params.get("fields"))
             category = query_params.get("category", [""])[0] or ""
             project = query_params.get("project", [""])[0] or ""
-            tenant_id = self._resolve_tenant_id()
-            client = _srv().MemoryClient(db_path=self.server.db_path)
-            fetched = client.list(
-                limit=limit + 1,
-                offset=offset,
-                category=category,
-                project=project,
-                tenant_id=tenant_id,
-            )
-            has_more = len(fetched) > limit
-            memories = fetched[:limit]
-            # Serialize MemoryResult dataclasses
-            memories_list = [
-                {
-                    "id": m.id,
-                    "note_id": m.id,
-                    "content": m.content,
-                    "tags": m.tags,
-                    "category": m.category,
-                    "created_at": m.created_at,
-                    "pinned": m.pinned,
-                    "importance": m.importance,
-                    "metadata": m.metadata if isinstance(m.metadata, dict) else {},
-                    **({"project": m.metadata["project"]} if isinstance(m.metadata, dict) and "project" in m.metadata else {}),
+            q_filter = query_params.get("q", [""])[0] or ""
+            tier_filter = query_params.get("tier", [""])[0] or ""
+            for fname, val in (("category", category), ("project", project), ("q", q_filter), ("tier", tier_filter)):
+                if val and any(ch in val for ch in ("\x00", "\r", "\n")):
+                    self._cp_error("INVALID_PARAMS", f"{fname} contains disallowed control characters", 400, field=fname)
+                    return
+            if tier_filter and tier_filter.strip().lower() not in ("hot", "warm", "cold", "archive"):
+                self._cp_error("INVALID_PARAMS", "Unknown tier filter", 400, field="tier")
+                return
+
+            auth_tenant = self._resolve_tenant_id()
+            principal_id = getattr(self, "_principal_id", None)
+            from infra._lazy_imports import connection_pool, safe_close_db
+            conn = connection_pool.get(str(self.server.db_path), timeout=5.0)
+            try:
+                tenant_id = self._cp_tenant_check(
+                    query_params.get("tenant_id", [None])[0],
+                    auth_tenant,
+                    conn,
+                    principal_id or "",
+                )
+                if tenant_id is None:
+                    return
+                mem_cols = self._cp_table_columns(conn, "memories")
+                where = ["tenant_id = ?", "deleted_at IS NULL"]
+                params: list[Any] = [tenant_id]
+                if category:
+                    where.append("category = ?")
+                    params.append(category)
+                if q_filter:
+                    pat = f"%{self._cp_escape_like(q_filter)}%"
+                    where.append("(content LIKE ? ESCAPE '\\' OR id LIKE ? ESCAPE '\\' OR tags LIKE ? ESCAPE '\\')")
+                    params.extend([pat, pat, pat])
+                if tier_filter and "tier" in mem_cols:
+                    where.append("tier = ?")
+                    params.append(tier_filter.strip().lower())
+                if project:
+                    where.append("json_extract(metadata, '$.project') = ?")
+                    params.append(project)
+                where_sql = " AND ".join(where)
+                total = int(conn.execute(f"SELECT COUNT(*) FROM memories WHERE {where_sql}", params).fetchone()[0] or 0)
+                if fmt == "csv" and total > 50_000:
+                    self._cp_error("EXPORT_LIMIT_EXCEEDED", "CSV export exceeds max 50000 rows", 400)
+                    return
+                fl, fo = (total, 0) if fmt == "csv" else (limit, offset)
+                tier_expr = "tier" if "tier" in mem_cols else "'warm'"
+                cat_expr = "category" if "category" in mem_cols else "''"
+                cur = conn.execute(
+                    f"SELECT id, content, tags, {cat_expr}, created_at, pinned, importance, metadata, {tier_expr} "
+                    f"FROM memories WHERE {where_sql} ORDER BY {sql_order} LIMIT ? OFFSET ?",
+                    (*params, fl, fo),
+                )
+                if fmt == "csv":
+                    csv_fields = fields or ["id", "category", "tier", "importance", "pinned", "created_at", "content"]
+                    def _map_mem_row(r: Any) -> dict[str, Any]:
+                        mid, content, tags_raw, cat, created_at, pinned, importance, meta_raw, tier_val = r
+                        meta_dict: dict[str, Any] = {}
+                        if meta_raw:
+                            try:
+                                pm = json.loads(meta_raw) if isinstance(meta_raw, str) else meta_raw
+                                if isinstance(pm, dict):
+                                    meta_dict = pm
+                            except (ValueError, TypeError):
+                                meta_dict = {}
+                        rec: dict[str, Any] = {
+                            "id": mid, "note_id": mid, "content": content, "tags": tags_raw,
+                            "category": cat, "tier": tier_val, "created_at": created_at,
+                            "pinned": bool(pinned), "importance": importance, "metadata": meta_dict,
+                        }
+                        if "project" in meta_dict:
+                            rec["project"] = meta_dict["project"]
+                        return rec
+                    self._cp_stream_csv_cursor(cur, csv_fields, "memories.csv", row_mapper=_map_mem_row)
+                    return
+                rows = cur.fetchall()
+            finally:
+                safe_close_db(conn)
+
+            memories_list: list[dict[str, Any]] = []
+            for r in rows:
+                mid, content, tags_raw, cat, created_at, pinned, importance, meta_raw, tier_val = r
+                try:
+                    tags_val = json.loads(tags_raw) if isinstance(tags_raw, str) else list(tags_raw or [])
+                except (ValueError, TypeError):
+                    tags_val = []
+                meta_dict: dict[str, Any] = {}
+                if meta_raw:
+                    try:
+                        pm = json.loads(meta_raw) if isinstance(meta_raw, str) else meta_raw
+                        if isinstance(pm, dict):
+                            meta_dict = pm
+                    except (ValueError, TypeError):
+                        meta_dict = {}
+                item: dict[str, Any] = {
+                    "id": mid,
+                    "note_id": mid,
+                    "content": content,
+                    "tags": tags_val,
+                    "category": cat,
+                    "tier": tier_val,
+                    "created_at": created_at,
+                    "pinned": bool(pinned),
+                    "importance": importance,
+                    "metadata": meta_dict,
                 }
-                for m in memories
-            ]
+                if "project" in meta_dict:
+                    item["project"] = meta_dict["project"]
+                memories_list.append(item)
             memories_list = _project_items(memories_list, fields)
-            payload: dict[str, Any] = {"memories": memories_list}
-            if has_more:
-                payload["next_cursor"] = _encode_cursor(offset + limit)
+            next_cursor = _encode_cursor(offset + limit) if (offset + len(memories_list)) < total else None
+            payload: dict[str, Any] = {
+                "memories": memories_list,
+                "items": memories_list,
+                "total": total,
+                "limit": limit,
+                "offset": offset,
+                "sort": sort_list,
+                "meta": {
+                    "tenant_id": tenant_id,
+                },
+            }
+            if next_cursor is not None:
+                payload["next_cursor"] = next_cursor
             self._write_json(payload, etag_epoch=epoch)
         except Exception as e:
             logger.warning("_handle_list_memories: broad except swallowed: %s", e)
@@ -734,6 +860,9 @@ class MemoriesMixin:
             self._error("Failed to retrieve stats", 500)
 
     def _handle_get_memory(self, note_id: str) -> None:
+        if note_id == "quality":
+            self._handle_memories_quality(parse_qs(urlparse(getattr(self, "path", "") or "").query))
+            return
         try:
             principal_id = getattr(self, "_principal_id", None)
             _principal_tenant = self._resolve_tenant_id()
@@ -1010,6 +1139,16 @@ class MemoriesMixin:
         project = req.get("project", "")
         if project is not None and not isinstance(project, str):
             return 400, {"error": "project must be a string"}
+        tier_val: str | None = None
+        if "tier" in req and req["tier"] is not None:
+            raw_tier = req["tier"]
+            if not isinstance(raw_tier, str) or raw_tier.strip().lower() not in ("hot", "warm", "cold", "archive"):
+                return 400, {
+                    "error": "Error [INVALID_PARAMS]: tier must be one of hot, warm, cold, archive",
+                    "code": "INVALID_PARAMS",
+                    "field": "tier",
+                }
+            tier_val = raw_tier.strip().lower()
         norm_data_subject_sub: str | None = None
         if "data_subject_sub" in req and req["data_subject_sub"] is not None:
             from infra.gdpr import validate_data_subject_sub
@@ -1034,7 +1173,11 @@ class MemoriesMixin:
         with getattr(self.server, "_db_lock", threading.Lock()):
             save_extra: dict[str, Any] = {}
             if metadata is not None:
-                save_extra["metadata"] = metadata
+                save_extra["metadata"] = dict(metadata)
+            if tier_val is not None:
+                m_obj = dict(save_extra.get("metadata") or {})
+                m_obj["tier"] = tier_val
+                save_extra["metadata"] = m_obj
             if project:
                 save_extra["project"] = project
             if norm_data_subject_sub is not None:
@@ -1131,6 +1274,30 @@ class MemoriesMixin:
                     "field": "importance",
                 }
             importance = imp_raw
+        tier_val: str | None = None
+        if "tier" in req and req["tier"] is not None:
+            raw_tier = req["tier"]
+            if not isinstance(raw_tier, str) or raw_tier.strip().lower() not in ("hot", "warm", "cold", "archive"):
+                return 400, {"error": "tier must be one of hot, warm, cold, archive", "code": "INVALID_PARAMS", "field": "tier"}
+            tier_val = raw_tier.strip().lower()
+        is_global_val: bool | None = None
+        if "is_global" in req and req["is_global"] is not None:
+            if not isinstance(req["is_global"], bool):
+                return 400, {"error": "is_global must be a boolean", "code": "INVALID_PARAMS", "field": "is_global"}
+            is_global_val = req["is_global"]
+        title_slug_val: str | None = None
+        if "title_slug" in req and req["title_slug"] is not None:
+            raw_slug = req["title_slug"]
+            if not isinstance(raw_slug, str) or not raw_slug.strip() or any(ch in raw_slug for ch in ("\x00", "\r", "\n", "/", "\\")) or ".." in raw_slug:
+                return 400, {"error": "Invalid title_slug", "code": "INVALID_PARAMS", "field": "title_slug"}
+            title_slug_val = raw_slug.strip()
+        norm_sub_val: str | None = None
+        if "data_subject_sub" in req and req["data_subject_sub"] is not None:
+            from infra.gdpr import validate_data_subject_sub
+            try:
+                norm_sub_val = validate_data_subject_sub(req["data_subject_sub"])
+            except ValueError as exc:
+                return 400, {"error": f"Error [INVALID_PARAMS]: {exc}", "code": "INVALID_PARAMS", "field": "data_subject_sub"}
 
         if (
             content is None
@@ -1140,6 +1307,10 @@ class MemoriesMixin:
             and category is None
             and metadata is None
             and project is None
+            and tier_val is None
+            and is_global_val is None
+            and title_slug_val is None
+            and norm_sub_val is None
         ):
             return 400, {"error": "No fields provided to update"}
 
@@ -1152,18 +1323,78 @@ class MemoriesMixin:
                 return 200, cached
 
         with getattr(self.server, "_db_lock", threading.Lock()):
-            client = _srv().MemoryClient(db_path=self.server.db_path)
-            updated = client.update(
-                note_id,
-                content=content,
-                tags=tags,
-                pinned=pinned,
-                importance=importance,
-                category=category,
-                metadata=metadata,
-                project=project,
-                tenant_id=_principal_tenant,
-            )
+            if any(x is not None for x in (tier_val, is_global_val, title_slug_val, norm_sub_val)):
+                from infra._lazy_imports import connection_pool, safe_close_db
+                from save.pipeline import save_memory
+
+                conn = connection_pool.get(str(self.server.db_path), timeout=5.0, tenant_id=_principal_tenant)
+                try:
+                    existing_row = conn.execute(
+                        "SELECT content, category, tags, pinned, importance, metadata, source_file "
+                        "FROM memories WHERE id = ? AND tenant_id = ? AND deleted_at IS NULL",
+                        (note_id, _principal_tenant),
+                    ).fetchone()
+                finally:
+                    safe_close_db(conn)
+                if existing_row is None:
+                    return 404, {"error": f"Memory not found: {note_id}"}
+                ex_content, ex_cat, ex_tags_raw, ex_pinned, ex_imp, ex_meta_raw, ex_source = existing_row
+                ex_meta: dict[str, Any] = {}
+                if ex_meta_raw:
+                    try:
+                        pm = json.loads(ex_meta_raw) if isinstance(ex_meta_raw, str) else ex_meta_raw
+                        if isinstance(pm, dict):
+                            ex_meta = pm
+                    except (ValueError, TypeError):
+                        pass
+                merged_meta = {**ex_meta, **(metadata or {})}
+                if project is not None:
+                    merged_meta["project"] = project
+                try:
+                    ex_tags = json.loads(ex_tags_raw) if isinstance(ex_tags_raw, str) else list(ex_tags_raw or [])
+                except (ValueError, TypeError):
+                    ex_tags = []
+                eff_cat = category if category is not None else (ex_cat or "sdk")
+                eff_slug = title_slug_val or (note_id.split("/", 1)[1] if "/" in note_id else note_id)
+                eff_global = is_global_val if is_global_val is not None else bool(str(ex_source or "").startswith("global/") or note_id.startswith("global/"))
+                raw_body = content if content is not None else str(ex_content or "")
+                fm_match = re.match(r"^---\r?\n.*?\r?\n---\r?\n", raw_body, flags=re.DOTALL)
+                body_to_save = raw_body[fm_match.end():] if fm_match else raw_body
+                extra_kw: dict[str, Any] = {}
+                if tier_val is not None:
+                    merged_meta["tier"] = tier_val
+                if norm_sub_val is not None:
+                    extra_kw["data_subject_sub"] = norm_sub_val
+                save_memory(
+                    content=body_to_save,
+                    category=eff_cat,
+                    title_slug=eff_slug,
+                    tags=list(tags) if tags is not None else ex_tags,
+                    pinned=bool(pinned) if pinned is not None else bool(ex_pinned),
+                    importance=int(importance) if importance is not None else int(ex_imp or 3),
+                    is_global=eff_global,
+                    safety_wiring=True,
+                    db_path=str(self.server.db_path),
+                    note_id=note_id,
+                    defer_expensive=True,
+                    tenant_id=_principal_tenant,
+                    metadata=merged_meta,
+                    **extra_kw,
+                )
+                updated = True
+            else:
+                client = _srv().MemoryClient(db_path=self.server.db_path)
+                updated = client.update(
+                    note_id,
+                    content=content,
+                    tags=tags,
+                    pinned=pinned,
+                    importance=importance,
+                    category=category,
+                    metadata=metadata,
+                    project=project,
+                    tenant_id=_principal_tenant,
+                )
         if not updated:
             return 404, {"error": f"Memory not found: {note_id}"}
         try:
@@ -1494,6 +1725,10 @@ class MemoriesMixin:
         Security: only SELECT statements are allowed, authorized via RBAC and
         scoped by a strict allowlist authorizer over tenant TEMP VIEWs.
         """
+        self._extra_response_headers = [
+            ("Deprecation", "true"),
+            ("Warning", '299 - "Use typed /api/v1/* endpoints"'),
+        ]
         principal_id = getattr(self, "_principal_id", None)
         tenant_id_auth = self._resolve_tenant_id()
         if not self._authorize(
@@ -1597,6 +1832,24 @@ class MemoriesMixin:
                     return
 
             params = req.get("params", [])
+            if isinstance(params, list) and any(isinstance(p, bool) for p in params):
+                self._error("Boolean values are not permitted in query params", 400)
+                return
+            if isinstance(params, dict) and any(isinstance(v, bool) for v in params.values()):
+                self._error("Boolean values are not permitted in query params", 400)
+                return
+            try:
+                from infra.audit import enqueue_audit
+                enqueue_audit(
+                    db_path=str(self.server.db_path),
+                    tool="api_query",
+                    args={"sql_len": len(single_sql)},
+                    results_count=0,
+                    principal_id=principal_id,
+                    tenant_id=tenant_id_auth,
+                )
+            except Exception:
+                pass
 
             from infra._lazy_imports import connection_pool, safe_close_db
             conn = connection_pool.get(str(self.server.db_path), timeout=5.0)
@@ -1929,49 +2182,117 @@ class MemoriesMixin:
             self._error("Failed to update project state", 500)
 
     def _handle_audit_logs(self, query_params: dict) -> None:
-        """GET /api/v1/audit/logs — query memory_audit_log via REST (RBAC + tenant-scoped).
-
-        Params: hours (default 24, 1..720), tool (filter), errors_only, limit (default 200, 1..1000)
-        """
+        """GET /api/v1/audit/logs — query memory_audit_log via REST (RBAC + tenant-scoped)."""
+        t0 = time.monotonic()
         try:
             from infra._lazy_imports import connection_pool, safe_close_db
 
             principal_id = getattr(self, "_principal_id", None)
-            tenant_id = self._resolve_tenant_id()
-            if not self._authorize(principal_id, "read", "ops", str(self.server.db_path), tenant_id=tenant_id):
-                self._error("Forbidden: audit logs require ops:read", 403)
+            auth_tenant = self._resolve_tenant_id()
+            has_perm = (
+                self._authorize(principal_id, "read", "ops", str(self.server.db_path), tenant_id=auth_tenant)
+                or self._authorize(principal_id, "read", "audit", str(self.server.db_path), tenant_id=auth_tenant)
+            )
+            if not has_perm:
+                self._cp_error(
+                    "FORBIDDEN",
+                    "Forbidden: audit logs require audit:read or ops:read",
+                    403,
+                    required_permission="audit:read",
+                )
                 return
 
+            raw_hours = query_params.get("hours", ["24"])[0]
+            raw_limit = query_params.get("limit", ["200"])[0]
+            raw_offset = query_params.get("offset", ["0"])[0]
+            raw_min_lat = query_params.get("min_latency_ms", [None])[0]
+            for raw_num, fname in ((raw_hours, "hours"), (raw_limit, "limit"), (raw_offset, "offset"), (raw_min_lat, "min_latency_ms")):
+                if raw_num is None:
+                    continue
+                if isinstance(raw_num, bool):
+                    self._cp_error("INVALID_PARAMS", f"{fname} must be an integer, not boolean", 400, field=fname)
+                    return
+                if not isinstance(raw_num, int) and (
+                    any(ch in str(raw_num) for ch in ("\x00", "\r", "\n"))
+                    or str(raw_num).strip().lower() in ("true", "false")
+                ):
+                    self._cp_error("INVALID_PARAMS", f"Invalid {fname} parameter", 400, field=fname)
+                    return
             try:
-                raw_hours = query_params.get("hours", ["24"])[0]
-                raw_limit = query_params.get("limit", ["200"])[0]
-                if isinstance(raw_hours, bool) or isinstance(raw_limit, bool):
-                    raise ValueError("bool not allowed")
-                if not isinstance(raw_hours, int) and str(raw_hours).strip().lower() in ("true", "false"):
-                    raise ValueError("bool string not allowed")
-                if not isinstance(raw_limit, int) and str(raw_limit).strip().lower() in ("true", "false"):
-                    raise ValueError("bool string not allowed")
-                hours = max(1, min(int(raw_hours), 720))
-                limit = max(1, min(int(raw_limit), 1000))
+                hours = int(raw_hours)
+                limit = int(raw_limit)
+                offset = int(raw_offset)
+                min_latency_ms = int(raw_min_lat) if raw_min_lat is not None else None
             except (ValueError, TypeError, IndexError):
-                self._error("Invalid hours or limit parameter", 400)
+                self._cp_error("INVALID_PARAMS", "Invalid hours, limit, offset, or min_latency_ms parameter", 400)
                 return
+            if hours < 1 or hours > 720:
+                self._cp_error("INVALID_PARAMS", "hours must be between 1 and 720", 400, field="hours")
+                return
+            if limit < 1 or limit > 1000:
+                self._cp_error("INVALID_PARAMS", "limit must be between 1 and 1000", 400, field="limit")
+                return
+            if offset < 0 or offset > _MAX_CURSOR_OFFSET:
+                self._cp_error("INVALID_PARAMS", "offset out of range", 400, field="offset")
+                return
+            if min_latency_ms is not None and min_latency_ms < 0:
+                self._cp_error("INVALID_PARAMS", "min_latency_ms must be >= 0", 400, field="min_latency_ms")
+                return
+            if "cursor" in query_params and query_params["cursor"]:
+                try:
+                    raw_cur = query_params["cursor"][0]
+                    if any(ch in str(raw_cur) for ch in ("\x00", "\r", "\n")):
+                        raise ValueError("control chars")
+                    offset = _decode_cursor(raw_cur)
+                except ValueError as exc:
+                    self._cp_error("INVALID_CURSOR", str(exc), 400, field="cursor")
+                    return
+
+            allowed_audit_sort = {
+                "ts": "ts",
+                "tool": "tool",
+                "latency_ms": "latency_ms",
+                "results_count": "results_count",
+                "seq_no": "seq_no",
+            }
+            sort_res = self._cp_parse_sort(query_params, allowed_audit_sort, default_sort=[("ts", "desc")])
+            if sort_res is None:
+                return
+            sql_order, sort_list = sort_res
+            fmt = self._cp_parse_format(query_params)
+            if fmt is None:
+                return
+
             tool_filter = query_params.get("tool", [None])[0]
+            if tool_filter is not None and any(ch in tool_filter for ch in ("\x00", "\r", "\n")):
+                self._cp_error("INVALID_PARAMS", "tool contains disallowed control characters", 400, field="tool")
+                return
             errors_only = query_params.get("errors_only", ["false"])[0].lower() == "true"
 
             conn = connection_pool.get(str(self.server.db_path), timeout=5.0)
             try:
+                tenant_id = self._cp_tenant_check(
+                    query_params.get("tenant_id", [None])[0],
+                    auth_tenant,
+                    conn,
+                    principal_id or "",
+                )
+                if tenant_id is None:
+                    return
                 is_global = self._is_global_rbac_admin(conn, principal_id)
                 where = ["ts >= strftime('%s','now') - ?"]
                 params: list[Any] = [hours * 3600]
-                if not is_global:
+                if not (is_global and query_params.get("tenant_id", [None])[0] is None):
                     where.append("tenant_id = ?")
                     params.append(tenant_id)
                 if tool_filter:
-                    where.append("tool LIKE ?")
-                    params.append(f"%{tool_filter}%")
+                    where.append("tool LIKE ? ESCAPE '\\'")
+                    params.append(f"%{self._cp_escape_like(tool_filter)}%")
                 if errors_only:
                     where.append("error IS NOT NULL")
+                if min_latency_ms is not None:
+                    where.append("latency_ms >= ?")
+                    params.append(min_latency_ms)
                 where_sql = " AND ".join(where)
 
                 existing_cols = {
@@ -1981,38 +2302,77 @@ class MemoriesMixin:
                     c in existing_cols
                     for c in ("seq_no", "prev_hash", "entry_hash", "key_id", "args_sha256")
                 )
+                for s_item in sort_list:
+                    sf = s_item["field"]
+                    if sf not in existing_cols or (sf == "seq_no" and not has_chain):
+                        self._cp_error("INVALID_SORT_FIELD", f"Sort field not available: {sf}", 400, field="sort")
+                        return
+                total = int(conn.execute(f"SELECT COUNT(*) FROM memory_audit_log WHERE {where_sql}", params).fetchone()[0] or 0)
+                if fmt == "csv" and total > 50_000:
+                    self._cp_error("EXPORT_LIMIT_EXCEEDED", "CSV export exceeds max 50000 rows", 400)
+                    return
+                fl, fo = (total, 0) if fmt == "csv" else (limit, offset)
+
+                def _redact_args(raw_args: Any) -> Any:
+                    if isinstance(raw_args, str):
+                        try:
+                            parsed = json.loads(raw_args)
+                            return json.dumps(self._cp_redact(parsed), separators=(",", ":"))
+                        except (ValueError, TypeError):
+                            return self._cp_redact(raw_args)
+                    return self._cp_redact(raw_args)
+
                 if has_chain:
-                    rows = conn.execute(
+                    cur = conn.execute(
                         f"SELECT ts, tool, latency_ms, results_count, error, args, "
                         f"seq_no, prev_hash, entry_hash, key_id, args_sha256 "
                         f"FROM memory_audit_log WHERE {where_sql} "
-                        f"ORDER BY ts DESC LIMIT ?",
-                        (*params, limit),
-                    ).fetchall()
-                    logs = [
-                        {
+                        f"ORDER BY {sql_order} LIMIT ? OFFSET ?",
+                        (*params, fl, fo),
+                    )
+                    csv_fields = ["ts", "tool", "latency_ms", "results_count", "error", "seq_no", "prev_hash", "entry_hash", "key_id", "args_sha256"]
+                    def _map_chain(r: Any) -> dict[str, Any]:
+                        return {
                             "ts": r[0], "tool": r[1], "latency_ms": r[2],
-                            "results_count": r[3], "error": r[4], "args": r[5],
+                            "results_count": r[3], "error": r[4], "args": _redact_args(r[5]),
                             "seq_no": r[6], "prev_hash": r[7], "entry_hash": r[8],
                             "key_id": r[9], "args_sha256": r[10],
                         }
-                        for r in rows
-                    ]
+                    if fmt == "csv":
+                        self._cp_stream_csv_cursor(cur, csv_fields, "audit_logs.csv", row_mapper=_map_chain)
+                        return
+                    logs = [_map_chain(r) for r in cur.fetchall()]
                 else:
-                    rows = conn.execute(
+                    cur = conn.execute(
                         f"SELECT ts, tool, latency_ms, results_count, error, args "
                         f"FROM memory_audit_log WHERE {where_sql} "
-                        f"ORDER BY ts DESC LIMIT ?",
-                        (*params, limit),
-                    ).fetchall()
-                    logs = [
-                        {
+                        f"ORDER BY {sql_order} LIMIT ? OFFSET ?",
+                        (*params, fl, fo),
+                    )
+                    csv_fields = ["ts", "tool", "latency_ms", "results_count", "error", "args"]
+                    def _map_plain(r: Any) -> dict[str, Any]:
+                        return {
                             "ts": r[0], "tool": r[1], "latency_ms": r[2],
-                            "results_count": r[3], "error": r[4], "args": r[5],
+                            "results_count": r[3], "error": r[4], "args": _redact_args(r[5]),
                         }
-                        for r in rows
-                    ]
-                self._write_json({"logs": logs, "count": len(logs)})
+                    if fmt == "csv":
+                        self._cp_stream_csv_cursor(cur, csv_fields, "audit_logs.csv", row_mapper=_map_plain)
+                        return
+                    logs = [_map_plain(r) for r in cur.fetchall()]
+                next_cursor = _encode_cursor(offset + limit) if (offset + len(logs)) < total else None
+                self._write_json(
+                    {
+                        "logs": logs,
+                        "count": len(logs),
+                        "items": logs,
+                        "total": total,
+                        "limit": limit,
+                        "offset": offset,
+                        "next_cursor": next_cursor,
+                        "sort": sort_list,
+                        "meta": {"tenant_id": tenant_id, "took_ms": round((time.monotonic() - t0) * 1000, 2)},
+                    }
+                )
             finally:
                 safe_close_db(conn)
         except Exception as e:
@@ -2355,6 +2715,9 @@ class MemoriesMixin:
             for _ck in pending_cookies:
                 self.send_header("Set-Cookie", _ck)
             self._pending_cookies = []
+            for _eh, _ev in (getattr(self, "_extra_response_headers", None) or []):
+                self.send_header(_eh, _ev)
+            self._extra_response_headers = []
             # CORS
             origin = self.headers.get("Origin", "")
             for hdr, val in self._cors_headers(origin):

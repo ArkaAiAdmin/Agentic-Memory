@@ -963,7 +963,20 @@ def _update_memory_index_incremental(
         has_temporal = features["has_temporal"]
         cols = features["cols"]
         # Compute tier early so it can be written atomically in the upsert.
-        if _get_config is not None:
+        # Honor an explicit valid tier stored in metadata before falling back to auto-tiering.
+        _meta_tier: str | None = None
+        if metadata_json:
+            try:
+                _parsed_meta = json.loads(metadata_json) if isinstance(metadata_json, str) else metadata_json
+                if isinstance(_parsed_meta, dict) and isinstance(_parsed_meta.get("tier"), str):
+                    _cand_tier = _parsed_meta["tier"].strip().lower()
+                    if _cand_tier in ("hot", "warm", "cold", "untrusted", "archive"):
+                        _meta_tier = _cand_tier
+            except (ValueError, TypeError):
+                pass
+        if _meta_tier is not None:
+            tier = _meta_tier
+        elif _get_config is not None:
             cfg = _get_config()
             if getattr(cfg, "temporal_tiers", False):
                 tier = assign_tier(importance=float(importance))

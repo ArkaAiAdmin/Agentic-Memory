@@ -724,12 +724,38 @@ class AuthCloudMixin:
             self._error(str(e), 400)
             return
         try:
-            rid = req.get("id", "")
-            if not rid:
-                self._error("Missing id field", 400)
+            if not isinstance(req, dict):
+                self._error("Request body must be a JSON object", 400)
                 return
-            description = req.get("description", "")
-            tenant_id = str(req.get("tenant_id") or self._resolve_tenant_id())
+            raw_rid = req.get("id")
+            if isinstance(raw_rid, bool) or not isinstance(raw_rid, str) or not raw_rid.strip():
+                self._error("Missing or invalid id field", 400)
+                return
+            rid = raw_rid.strip()
+            if any(ch in rid for ch in ("\x00", "\r", "\n")):
+                self._error("Invalid id field", 400)
+                return
+            raw_name = req.get("name", rid)
+            if isinstance(raw_name, bool) or not isinstance(raw_name, str) or not raw_name.strip():
+                self._error("name must be a non-empty string", 400)
+                return
+            role_name = raw_name.strip()
+            if any(ch in role_name for ch in ("\x00", "\r", "\n")):
+                self._error("Invalid name field", 400)
+                return
+            raw_desc = req.get("description", "")
+            if raw_desc is not None and (isinstance(raw_desc, bool) or not isinstance(raw_desc, str)):
+                self._error("description must be a string", 400)
+                return
+            description = (raw_desc or "").strip()
+            if any(ch in description for ch in ("\x00", "\r", "\n")):
+                self._error("Invalid description field", 400)
+                return
+            raw_tenant = req.get("tenant_id")
+            if raw_tenant is not None and (isinstance(raw_tenant, bool) or not isinstance(raw_tenant, str)):
+                self._error("tenant_id must be a string", 400)
+                return
+            tenant_id = str(raw_tenant.strip() if isinstance(raw_tenant, str) and raw_tenant.strip() else self._resolve_tenant_id())
             if not _srv()._TENANT_ID_RE.fullmatch(tenant_id):
                 self._error("Invalid tenant_id format", 400)
                 return
@@ -749,14 +775,25 @@ class AuthCloudMixin:
                         return
                     self._error("Role already exists", 409)
                     return
-                role_name = str(req.get("name") or rid)
                 conn.execute(
                     "INSERT INTO roles (id, name, description, tenant_id) VALUES (?, ?, ?, ?)",
                     (rid, role_name, description or None, tenant_id),
                 )
                 conn.commit()
                 self.server.bump_write_epoch()
-                self._write_json({"id": rid, "status": "created"})
+                try:
+                    from infra.audit import enqueue_audit
+                    enqueue_audit(
+                        db_path=str(self.server.db_path),
+                        tool="rbac_create_role",
+                        args={"role_id": rid, "name": role_name, "tenant_id": tenant_id},
+                        results_count=1,
+                        principal_id=getattr(self, "_principal_id", None),
+                        tenant_id=tenant_id,
+                    )
+                except Exception:
+                    pass
+                self._write_json({"id": rid, "name": role_name, "tenant_id": tenant_id, "status": "created"})
             finally:
                 safe_close_db(conn)
         except Exception as e:

@@ -375,7 +375,7 @@ class APIRequestHandler(
         elif path.startswith("/api/v1/compliance/"):
             self._dispatch_compliance_request("GET", path, parsed.query)
         else:
-            self._error("Not found", 404)
+            self._dispatch_control_plane("GET", path, parsed.query)
 
     def do_POST(self) -> None:
         parsed = urlparse(self.path)
@@ -528,7 +528,7 @@ class APIRequestHandler(
             else:
                 self._error("Not found", 404)
         else:
-            self._error("Not found", 404)
+            self._dispatch_control_plane("POST", path, parsed.query)
 
     def do_PUT(self) -> None:
         parsed = urlparse(self.path)
@@ -567,7 +567,7 @@ class APIRequestHandler(
                 return
             self._handle_update_task(task_id)
         else:
-            self._error("Not found", 404)
+            self._dispatch_control_plane("PUT", path, parsed.query)
 
     def do_DELETE(self) -> None:
         parsed = urlparse(self.path)
@@ -605,7 +605,7 @@ class APIRequestHandler(
         elif path.startswith("/api/v1/compliance/"):
             self._dispatch_compliance_request("DELETE", path, parsed.query)
         else:
-            self._error("Not found", 404)
+            self._dispatch_control_plane("DELETE", path, parsed.query)
 
     def do_PATCH(self) -> None:
         parsed = urlparse(self.path)
@@ -625,7 +625,7 @@ class APIRequestHandler(
                 return
             self._handle_update_memory(note_id)
         else:
-            self._error("Not found", 404)
+            self._dispatch_control_plane("PATCH", path, parsed.query)
 
     # Handlers
 

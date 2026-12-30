@@ -2,6 +2,7 @@
 """Coordination tab — Agent status, task lifecycle, messaging, audit timeline."""
 from __future__ import annotations
 
+import html
 import json
 import logging
 import time
@@ -17,6 +18,10 @@ from dashboard.api_client import (
     _try_count_api,
     _table_exists_api,
 )
+
+
+def _esc(val: object) -> str:
+    return html.escape(str(val), quote=True)
 
 logger = logging.getLogger(__name__)
 ROOT = dashboard._REPO_ROOT
@@ -52,18 +57,36 @@ def _render_agents():
 
     now = time.time()
 
-    # Heartbeats
-    heartbeats = _query_api(
-        "SELECT agent_id, last_heartbeat, session_id, project_id "
-        "FROM agent_heartbeats ORDER BY last_heartbeat DESC"
-    )
+    # Heartbeats (prefer typed Wave 4 endpoint)
+    client = _api()
+    heartbeats = None
+    if client is not None and hasattr(client, "coordination_agents"):
+        try:
+            resp = client.coordination_agents(limit=200)
+            items = resp.get("items", resp.get("agents", [])) if isinstance(resp, dict) else []
+            heartbeats = pd.DataFrame(items) if items else pd.DataFrame()
+        except Exception:
+            heartbeats = None
+    if heartbeats is None:
+        heartbeats = _query_api(
+            "SELECT agent_id, last_heartbeat, session_id, project_id "
+            "FROM agent_heartbeats ORDER BY last_heartbeat DESC"
+        )
 
-    # Active Fencing Locks
-    if _table_exists_api("distributed_locks"):
-        locks = _query_api("SELECT lock_name, agent_id, fencing_token, expires_at FROM distributed_locks")
-        if locks:
-            st.markdown("#### \U0001f512 Active Fenced Locks")
-            st.dataframe(pd.DataFrame(locks), width="stretch", hide_index=True)
+    # Active Locks (canonical table: system_locks via typed Wave 4 endpoint)
+    locks_rows = None
+    if client is not None and hasattr(client, "coordination_locks"):
+        try:
+            resp = client.coordination_locks(limit=200)
+            locks_rows = resp.get("items", resp.get("locks", [])) if isinstance(resp, dict) else []
+        except Exception:
+            locks_rows = None
+    if locks_rows is None and _table_exists_api("system_locks"):
+        locks_df = _query_api("SELECT * FROM system_locks LIMIT 100")
+        locks_rows = locks_df.to_dict("records") if locks_df is not None and not locks_df.empty else []
+    if locks_rows:
+        st.markdown("#### \U0001f512 Active Locks")
+        st.dataframe(pd.DataFrame(locks_rows), width="stretch", hide_index=True)
 
     # Agent activity from project_state
     activity = _query_api(
@@ -79,7 +102,13 @@ def _render_agents():
     if heartbeats is not None and not heartbeats.empty:
         for _, hb in heartbeats.iterrows():
             agent_id = hb.get("agent_id", "?")
-            last_hb = hb.get("last_heartbeat", 0)
+            raw_hb = hb.get("last_heartbeat")
+            if raw_hb is None or (isinstance(raw_hb, float) and raw_hb != raw_hb):
+                raw_hb = hb.get("last_seen")
+            try:
+                last_hb = float(raw_hb) if raw_hb is not None and raw_hb == raw_hb else 0.0
+            except (ValueError, TypeError):
+                last_hb = 0.0
             age = now - last_hb if last_hb else 999999
             is_alive = age < DEAD_THRESHOLD
             status = "alive" if is_alive else "dead"
@@ -134,13 +163,13 @@ def _render_agents():
                 f"<div style='background:#1a1d23;border:1px solid #2d3139;border-radius:8px;"
                 f"padding:12px 16px;margin:6px 0;'>"
                 f"<div style='display:flex;align-items:center;gap:8px;'>"
-                f"<span style='color:{color};font-size:1.2rem;'>{icon}</span>"
-                f"<span style='color:#f0f2f6;font-size:0.9rem;font-weight:600;'>{agent['agent_id']}</span>"
-                f"<span style='color:{color};font-size:0.7rem;margin-left:8px;'>{agent['status'].upper()}</span>"
-                f"<span style='color:#6b7280;font-size:0.7rem;margin-left:auto;'>last heartbeat: {age_str}</span>"
+                f"<span style='color:{_esc(color)};font-size:1.2rem;'>{_esc(icon)}</span>"
+                f"<span style='color:#f0f2f6;font-size:0.9rem;font-weight:600;'>{_esc(agent['agent_id'])}</span>"
+                f"<span style='color:{_esc(color)};font-size:0.7rem;margin-left:8px;'>{_esc(agent['status'].upper())}</span>"
+                f"<span style='color:#6b7280;font-size:0.7rem;margin-left:auto;'>last heartbeat: {_esc(age_str)}</span>"
                 f"</div>"
                 f"<div style='color:#9ca3af;font-size:0.75rem;margin-top:4px;'>"
-                f"activity: {activity_str}{file_str}"
+                f"activity: {_esc(activity_str)}{_esc(file_str)}"
                 f"</div>"
                 f"</div>"
             )
@@ -210,7 +239,11 @@ def _render_tasks():
     n_pending = _try_count_api("shared_tasks", "status='pending'")
     n_active = _try_count_api("shared_tasks", "status='active'")
     n_completed = _try_count_api("shared_tasks", "status='completed'")
-    n_stale = _try_count_api("shared_tasks", f"status='active' AND updated_at < {now - STALE_THRESHOLD}")
+    _stale_df = _query_api(
+        "SELECT COUNT(*) as c FROM shared_tasks WHERE status='active' AND updated_at < ?",
+        [now - STALE_THRESHOLD],
+    )
+    n_stale = int(_stale_df.iloc[0]["c"]) if _stale_df is not None and not _stale_df.empty else 0
     n_abandoned = _try_count_api("shared_tasks", "status='abandoned'")
 
     c1, c2, c3, c4, c5, c6 = st.columns(6)
@@ -271,19 +304,21 @@ def _render_tasks():
             assigned = task.get("assigned_to") or "unassigned"
             creator = task.get("created_by", "?")
 
+            border_color = "#f59e0b" if stale else "#2d3139"
+            stale_badge = " · ⚠️ STALE" if stale else ""
             st.html(
-                f"<div style='background:#1a1d23;border:1px solid {'#f59e0b' if stale else '#2d3139'};"
+                f"<div style='background:#1a1d23;border:1px solid {_esc(border_color)};"
                 f"border-radius:8px;padding:10px 12px;margin:4px 0;display:flex;align-items:center;gap:10px;'>"
-                f"<span>{icon}</span>"
+                f"<span>{_esc(icon)}</span>"
                 f"<div style='flex:1;'>"
                 f"<div style='color:#d1d5db;font-size:0.8rem;font-weight:600;'>"
-                f"#{task_id} {task.get('task_type', '?')} · {task.get('project_id', '?')}</div>"
-                f"<div style='color:#9ca3af;font-size:0.72rem;'>{str(task.get('description', ''))[:100]}</div>"
+                f"#{_esc(task_id)} {_esc(task.get('task_type', '?'))} · {_esc(task.get('project_id', '?'))}</div>"
+                f"<div style='color:#9ca3af;font-size:0.72rem;'>{_esc(str(task.get('description', ''))[:100])}</div>"
                 f"<div style='color:#6b7280;font-size:0.65rem;margin-top:2px;'>"
-                f"by {creator} → {assigned} · {age_str}"
-                f"{' · ⚠️ STALE' if stale else ''}</div>"
+                f"by {_esc(creator)} → {_esc(assigned)} · {_esc(age_str)}"
+                f"{_esc(stale_badge)}</div>"
                 f"</div>"
-                f"<span style='color:{_status_color(status)};font-size:0.7rem;'>{status}</span>"
+                f"<span style='color:{_esc(_status_color(status))};font-size:0.7rem;'>{_esc(status)}</span>"
                 f"</div>"
             )
 
@@ -318,10 +353,13 @@ def _render_tasks():
         if st.button(f"Reclaim all {n_stale} stale task(s)", type="secondary"):
             try:
                 _c = _api()
-                if _c:
-                    _c.query(f"UPDATE shared_tasks SET status='pending', assigned_to=NULL, updated_at={now} WHERE status='active' AND updated_at < {now - STALE_THRESHOLD}")
-                    st.toast(f"Reclaimed {n_stale} stale tasks", icon="✅")
-                    st.rerun()
+                if not _c:
+                    st.error("Write requires the REST API to be running.")
+                    return
+                res = _c.reclaim_stale_tasks(stale_seconds=STALE_THRESHOLD)
+                reclaimed = res.get("reclaimed", n_stale) if isinstance(res, dict) else n_stale
+                st.toast(f"Reclaimed {reclaimed} stale tasks", icon="✅")
+                st.rerun()
             except Exception as e:
                 st.error(f"Failed: {e}")
 
@@ -412,10 +450,10 @@ def _render_messages():
             st.html(
                 f"<div style='background:#1a1d23;border:1px solid #2d3139;border-radius:8px;"
                 f"padding:8px 12px;margin:4px 0;display:flex;align-items:center;gap:10px;'>"
-                f"<span>{status_icon}</span>"
-                f"<span style='color:#d1d5db;font-size:0.78rem;'>{msg.get('from_agent', '?')} → {msg.get('to_agent', '?')}</span>"
-                f"<span style='color:#8b5cf6;font-size:0.7rem;'>{msg.get('message_type', '?')}</span>"
-                f"<span style='color:#6b7280;font-size:0.65rem;margin-left:auto;'>{ts}</span>"
+                f"<span>{_esc(status_icon)}</span>"
+                f"<span style='color:#d1d5db;font-size:0.78rem;'>{_esc(msg.get('from_agent', '?'))} → {_esc(msg.get('to_agent', '?'))}</span>"
+                f"<span style='color:#8b5cf6;font-size:0.7rem;'>{_esc(msg.get('message_type', '?'))}</span>"
+                f"<span style='color:#6b7280;font-size:0.65rem;margin-left:auto;'>{_esc(ts)}</span>"
                 f"</div>"
             )
             if payload:
@@ -515,10 +553,10 @@ def _render_audit_log():
             st.html(
                 f"<div style='background:#1a1d23;border:1px solid #2d3139;border-radius:6px;"
                 f"padding:6px 10px;margin:2px 0;display:flex;align-items:center;gap:8px;font-size:0.75rem;'>"
-                f"<span style='color:#6b7280;min-width:130px;'>{ts_str}</span>"
-                f"<span style='color:{action_color};font-weight:600;min-width:140px;'>{action}</span>"
-                f"<span style='color:#d1d5db;'>{agent}</span>"
-                f"<span style='color:#9ca3af;'>{target}</span>"
+                f"<span style='color:#6b7280;min-width:130px;'>{_esc(ts_str)}</span>"
+                f"<span style='color:{_esc(action_color)};font-weight:600;min-width:140px;'>{_esc(action)}</span>"
+                f"<span style='color:#d1d5db;'>{_esc(agent)}</span>"
+                f"<span style='color:#9ca3af;'>{_esc(target)}</span>"
                 f"</div>"
             )
             if detail:

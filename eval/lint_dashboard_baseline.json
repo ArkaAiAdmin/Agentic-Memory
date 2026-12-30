@@ -1,0 +1,545 @@
+{
+  "version": 1,
+  "entries": [
+    {
+      "file": "dashboard.py",
+      "line": 43,
+      "rule": "XSS_UNESCAPED_ST_HTML",
+      "fingerprint": "c55a7a772fcb"
+    },
+    {
+      "file": "dashboard/__init__.py",
+      "line": 400,
+      "rule": "DB_DIRECT_ACCESS",
+      "fingerprint": "fb42d1e258f3"
+    },
+    {
+      "file": "dashboard/__init__.py",
+      "line": 410,
+      "rule": "DB_DIRECT_ACCESS",
+      "fingerprint": "cbbead6bced5"
+    },
+    {
+      "file": "dashboard/__init__.py",
+      "line": 420,
+      "rule": "DB_DIRECT_ACCESS",
+      "fingerprint": "befd09582067"
+    },
+    {
+      "file": "dashboard/__init__.py",
+      "line": 438,
+      "rule": "DB_DIRECT_ACCESS",
+      "fingerprint": "c4a79c81e5e4"
+    },
+    {
+      "file": "dashboard/__init__.py",
+      "line": 453,
+      "rule": "DB_DIRECT_ACCESS",
+      "fingerprint": "0acc7a766732"
+    },
+    {
+      "file": "dashboard/__init__.py",
+      "line": 467,
+      "rule": "DB_DIRECT_ACCESS",
+      "fingerprint": "5588687ea4f5"
+    },
+    {
+      "file": "dashboard/__init__.py",
+      "line": 483,
+      "rule": "DB_DIRECT_ACCESS",
+      "fingerprint": "a99cd19ec464"
+    },
+    {
+      "file": "dashboard/__init__.py",
+      "line": 519,
+      "rule": "XSS_UNESCAPED_ST_HTML",
+      "fingerprint": "2554fc0612c7"
+    },
+    {
+      "file": "dashboard/__init__.py",
+      "line": 534,
+      "rule": "DB_DIRECT_ACCESS",
+      "fingerprint": "22262b193766"
+    },
+    {
+      "file": "dashboard/__init__.py",
+      "line": 545,
+      "rule": "DB_DIRECT_ACCESS",
+      "fingerprint": "b77230f1f5a9"
+    },
+    {
+      "file": "dashboard/__init__.py",
+      "line": 546,
+      "rule": "DB_DIRECT_ACCESS",
+      "fingerprint": "79e898225a81"
+    },
+    {
+      "file": "dashboard/__init__.py",
+      "line": 557,
+      "rule": "DB_DIRECT_ACCESS",
+      "fingerprint": "b2e8ee793614"
+    },
+    {
+      "file": "dashboard/__init__.py",
+      "line": 558,
+      "rule": "DB_DIRECT_ACCESS",
+      "fingerprint": "31a5a1c40ce0"
+    },
+    {
+      "file": "dashboard/__init__.py",
+      "line": 570,
+      "rule": "DB_DIRECT_ACCESS",
+      "fingerprint": "6568c2d0c9db"
+    },
+    {
+      "file": "dashboard/__init__.py",
+      "line": 593,
+      "rule": "DB_DIRECT_ACCESS",
+      "fingerprint": "9a517f7d7e16"
+    },
+    {
+      "file": "dashboard/__init__.py",
+      "line": 598,
+      "rule": "DB_DIRECT_ACCESS",
+      "fingerprint": "eaafb372933d"
+    },
+    {
+      "file": "dashboard/__init__.py",
+      "line": 601,
+      "rule": "DB_DIRECT_ACCESS",
+      "fingerprint": "eee745dc4dff"
+    },
+    {
+      "file": "dashboard/__init__.py",
+      "line": 643,
+      "rule": "DB_DIRECT_ACCESS",
+      "fingerprint": "3ee4faaab0b4"
+    },
+    {
+      "file": "dashboard/sidebar.py",
+      "line": 182,
+      "rule": "XSS_UNESCAPED_ST_HTML",
+      "fingerprint": "5612920883b5"
+    },
+    {
+      "file": "dashboard/sidebar.py",
+      "line": 222,
+      "rule": "XSS_UNESCAPED_ST_HTML",
+      "fingerprint": "5612920883b5"
+    },
+    {
+      "file": "dashboard/tab_audit.py",
+      "line": 41,
+      "rule": "DB_DIRECT_ACCESS",
+      "fingerprint": "bb6aa9bbf5bd"
+    },
+    {
+      "file": "dashboard/tab_audit.py",
+      "line": 76,
+      "rule": "XSS_UNESCAPED_ST_HTML",
+      "fingerprint": "5612920883b5"
+    },
+    {
+      "file": "dashboard/tab_dashboard.py",
+      "line": 150,
+      "rule": "XSS_UNESCAPED_ST_HTML",
+      "fingerprint": "5612920883b5"
+    },
+    {
+      "file": "dashboard/tab_dashboard.py",
+      "line": 170,
+      "rule": "XSS_UNESCAPED_ST_HTML",
+      "fingerprint": "5612920883b5"
+    },
+    {
+      "file": "dashboard/tab_dashboard.py",
+      "line": 259,
+      "rule": "XSS_UNESCAPED_ST_HTML",
+      "fingerprint": "5612920883b5"
+    },
+    {
+      "file": "dashboard/tab_dashboard.py",
+      "line": 292,
+      "rule": "DB_DIRECT_ACCESS",
+      "fingerprint": "4082352d1a28"
+    },
+    {
+      "file": "dashboard/tab_dashboard.py",
+      "line": 298,
+      "rule": "DB_DIRECT_ACCESS",
+      "fingerprint": "abd200a92a03"
+    },
+    {
+      "file": "dashboard/tab_dashboard.py",
+      "line": 344,
+      "rule": "XSS_UNESCAPED_ST_HTML",
+      "fingerprint": "5612920883b5"
+    },
+    {
+      "file": "dashboard/tab_dashboard.py",
+      "line": 367,
+      "rule": "DB_DIRECT_ACCESS",
+      "fingerprint": "37e86c8d80de"
+    },
+    {
+      "file": "dashboard/tab_dashboard.py",
+      "line": 368,
+      "rule": "DB_DIRECT_ACCESS",
+      "fingerprint": "3bd7b447394a"
+    },
+    {
+      "file": "dashboard/tab_dashboard.py",
+      "line": 369,
+      "rule": "DB_DIRECT_ACCESS",
+      "fingerprint": "3ee4faaab0b4"
+    },
+    {
+      "file": "dashboard/tab_dashboard.py",
+      "line": 370,
+      "rule": "DB_DIRECT_ACCESS",
+      "fingerprint": "43ed18954de5"
+    },
+    {
+      "file": "dashboard/tab_dashboard.py",
+      "line": 371,
+      "rule": "DB_DIRECT_ACCESS",
+      "fingerprint": "e5799210764b"
+    },
+    {
+      "file": "dashboard/tab_dashboard.py",
+      "line": 376,
+      "rule": "DB_DIRECT_ACCESS",
+      "fingerprint": "48bba42e1a92"
+    },
+    {
+      "file": "dashboard/tab_dashboard.py",
+      "line": 412,
+      "rule": "DB_DIRECT_ACCESS",
+      "fingerprint": "9e3146e5755b"
+    },
+    {
+      "file": "dashboard/tab_dashboard.py",
+      "line": 428,
+      "rule": "DB_DIRECT_ACCESS",
+      "fingerprint": "9e3146e5755b"
+    },
+    {
+      "file": "dashboard/tab_dashboard.py",
+      "line": 443,
+      "rule": "DB_DIRECT_ACCESS",
+      "fingerprint": "9e3146e5755b"
+    },
+    {
+      "file": "dashboard/tab_dashboard.py",
+      "line": 463,
+      "rule": "DB_DIRECT_ACCESS",
+      "fingerprint": "e256441fe213"
+    },
+    {
+      "file": "dashboard/tab_dashboard.py",
+      "line": 489,
+      "rule": "DB_DIRECT_ACCESS",
+      "fingerprint": "6103468a499c"
+    },
+    {
+      "file": "dashboard/tab_dashboard.py",
+      "line": 490,
+      "rule": "XSS_UNESCAPED_ST_HTML",
+      "fingerprint": "5612920883b5"
+    },
+    {
+      "file": "dashboard/tab_dashboard.py",
+      "line": 499,
+      "rule": "DB_DIRECT_ACCESS",
+      "fingerprint": "93943a5f641b"
+    },
+    {
+      "file": "dashboard/tab_dashboard.py",
+      "line": 502,
+      "rule": "DB_DIRECT_ACCESS",
+      "fingerprint": "960bb165a791"
+    },
+    {
+      "file": "dashboard/tab_dashboard.py",
+      "line": 503,
+      "rule": "XSS_UNESCAPED_ST_HTML",
+      "fingerprint": "5612920883b5"
+    },
+    {
+      "file": "dashboard/tab_dashboard.py",
+      "line": 513,
+      "rule": "XSS_UNESCAPED_ST_HTML",
+      "fingerprint": "5612920883b5"
+    },
+    {
+      "file": "dashboard/tab_dashboard.py",
+      "line": 524,
+      "rule": "DB_DIRECT_ACCESS",
+      "fingerprint": "24d9d0761819"
+    },
+    {
+      "file": "dashboard/tab_knowledge.py",
+      "line": 331,
+      "rule": "XSS_UNESCAPED_ST_HTML",
+      "fingerprint": "5612920883b5"
+    },
+    {
+      "file": "dashboard/tab_knowledge.py",
+      "line": 354,
+      "rule": "XSS_UNESCAPED_ST_HTML",
+      "fingerprint": "5612920883b5"
+    },
+    {
+      "file": "dashboard/tab_knowledge.py",
+      "line": 473,
+      "rule": "XSS_UNESCAPED_ST_HTML",
+      "fingerprint": "5612920883b5"
+    },
+    {
+      "file": "dashboard/tab_knowledge.py",
+      "line": 478,
+      "rule": "XSS_UNESCAPED_ST_HTML",
+      "fingerprint": "5612920883b5"
+    },
+    {
+      "file": "dashboard/tab_knowledge.py",
+      "line": 514,
+      "rule": "DB_DIRECT_ACCESS",
+      "fingerprint": "07552ad2c767"
+    },
+    {
+      "file": "dashboard/tab_knowledge.py",
+      "line": 517,
+      "rule": "DB_DIRECT_ACCESS",
+      "fingerprint": "ac1922d21804"
+    },
+    {
+      "file": "dashboard/tab_knowledge.py",
+      "line": 625,
+      "rule": "XSS_UNESCAPED_ST_HTML",
+      "fingerprint": "5612920883b5"
+    },
+    {
+      "file": "dashboard/tab_knowledge.py",
+      "line": 660,
+      "rule": "XSS_UNESCAPED_ST_HTML",
+      "fingerprint": "5612920883b5"
+    },
+    {
+      "file": "dashboard/tab_knowledge.py",
+      "line": 686,
+      "rule": "DB_DIRECT_ACCESS",
+      "fingerprint": "c94e7b7e7ec2"
+    },
+    {
+      "file": "dashboard/tab_knowledge.py",
+      "line": 689,
+      "rule": "DB_DIRECT_ACCESS",
+      "fingerprint": "79e898225a81"
+    },
+    {
+      "file": "dashboard/tab_knowledge.py",
+      "line": 699,
+      "rule": "DB_DIRECT_ACCESS",
+      "fingerprint": "63f32e779196"
+    },
+    {
+      "file": "dashboard/tab_knowledge.py",
+      "line": 703,
+      "rule": "DB_DIRECT_ACCESS",
+      "fingerprint": "9fc1339aab5d"
+    },
+    {
+      "file": "dashboard/tab_memories.py",
+      "line": 26,
+      "rule": "DB_DIRECT_ACCESS",
+      "fingerprint": "48353567742b"
+    },
+    {
+      "file": "dashboard/tab_memories.py",
+      "line": 31,
+      "rule": "DB_DIRECT_ACCESS",
+      "fingerprint": "55bd008164ef"
+    },
+    {
+      "file": "dashboard/tab_memories.py",
+      "line": 39,
+      "rule": "DB_DIRECT_ACCESS",
+      "fingerprint": "d596471bd503"
+    },
+    {
+      "file": "dashboard/tab_memories.py",
+      "line": 46,
+      "rule": "DB_DIRECT_ACCESS",
+      "fingerprint": "c627bbb71852"
+    },
+    {
+      "file": "dashboard/tab_memories.py",
+      "line": 54,
+      "rule": "DB_DIRECT_ACCESS",
+      "fingerprint": "a1df678e534d"
+    },
+    {
+      "file": "dashboard/tab_memories.py",
+      "line": 83,
+      "rule": "DB_DIRECT_ACCESS",
+      "fingerprint": "2923436c0df1"
+    },
+    {
+      "file": "dashboard/tab_memories.py",
+      "line": 88,
+      "rule": "DB_DIRECT_ACCESS",
+      "fingerprint": "2923436c0df1"
+    },
+    {
+      "file": "dashboard/tab_memories.py",
+      "line": 188,
+      "rule": "XSS_UNESCAPED_ST_HTML",
+      "fingerprint": "5612920883b5"
+    },
+    {
+      "file": "dashboard/tab_memories.py",
+      "line": 313,
+      "rule": "DB_DIRECT_ACCESS",
+      "fingerprint": "24155b5fee40"
+    },
+    {
+      "file": "dashboard/tab_memories.py",
+      "line": 332,
+      "rule": "DB_DIRECT_ACCESS",
+      "fingerprint": "35d7153e9068"
+    },
+    {
+      "file": "dashboard/tab_memories.py",
+      "line": 356,
+      "rule": "XSS_UNESCAPED_ST_HTML",
+      "fingerprint": "5612920883b5"
+    },
+    {
+      "file": "dashboard/tab_memories.py",
+      "line": 380,
+      "rule": "DB_DIRECT_ACCESS",
+      "fingerprint": "33cca7927ed5"
+    },
+    {
+      "file": "dashboard/tab_memories.py",
+      "line": 388,
+      "rule": "DB_DIRECT_ACCESS",
+      "fingerprint": "351522652698"
+    },
+    {
+      "file": "dashboard/tab_memories.py",
+      "line": 425,
+      "rule": "DB_DIRECT_ACCESS",
+      "fingerprint": "cd80a042b29e"
+    },
+    {
+      "file": "dashboard/tab_memories.py",
+      "line": 432,
+      "rule": "DB_DIRECT_ACCESS",
+      "fingerprint": "3ba15ac27cb0"
+    },
+    {
+      "file": "dashboard/tab_memories.py",
+      "line": 436,
+      "rule": "DB_DIRECT_ACCESS",
+      "fingerprint": "4adec242bc87"
+    },
+    {
+      "file": "dashboard/tab_memories.py",
+      "line": 495,
+      "rule": "DB_DIRECT_ACCESS",
+      "fingerprint": "382bc9350c10"
+    },
+    {
+      "file": "dashboard/tab_quality.py",
+      "line": 60,
+      "rule": "DB_DIRECT_ACCESS",
+      "fingerprint": "ad368ee4a269"
+    },
+    {
+      "file": "dashboard/tab_quality.py",
+      "line": 63,
+      "rule": "DB_DIRECT_ACCESS",
+      "fingerprint": "bcbe52dfae43"
+    },
+    {
+      "file": "dashboard/tab_quality.py",
+      "line": 81,
+      "rule": "DB_DIRECT_ACCESS",
+      "fingerprint": "284aadbbd8f0"
+    },
+    {
+      "file": "dashboard/tab_quality.py",
+      "line": 84,
+      "rule": "DB_DIRECT_ACCESS",
+      "fingerprint": "d9cc6f04b332"
+    },
+    {
+      "file": "dashboard/tab_quality.py",
+      "line": 443,
+      "rule": "XSS_UNESCAPED_ST_HTML",
+      "fingerprint": "5612920883b5"
+    },
+    {
+      "file": "dashboard/tab_quality.py",
+      "line": 467,
+      "rule": "DB_DIRECT_ACCESS",
+      "fingerprint": "9e258b096ca8"
+    },
+    {
+      "file": "dashboard/tab_quality.py",
+      "line": 468,
+      "rule": "DB_DIRECT_ACCESS",
+      "fingerprint": "dfd82a77df2a"
+    },
+    {
+      "file": "dashboard/tab_quality.py",
+      "line": 495,
+      "rule": "DB_DIRECT_ACCESS",
+      "fingerprint": "35d7153e9068"
+    },
+    {
+      "file": "dashboard/tab_quality.py",
+      "line": 534,
+      "rule": "XSS_UNESCAPED_ST_HTML",
+      "fingerprint": "5612920883b5"
+    },
+    {
+      "file": "dashboard/tab_quality.py",
+      "line": 548,
+      "rule": "DB_DIRECT_ACCESS",
+      "fingerprint": "ee1fdd1633a9"
+    },
+    {
+      "file": "dashboard/tab_quality.py",
+      "line": 614,
+      "rule": "XSS_UNESCAPED_ST_HTML",
+      "fingerprint": "5612920883b5"
+    },
+    {
+      "file": "dashboard/tab_quality.py",
+      "line": 683,
+      "rule": "XSS_UNESCAPED_ST_HTML",
+      "fingerprint": "5612920883b5"
+    },
+    {
+      "file": "dashboard/tab_settings.py",
+      "line": 92,
+      "rule": "XSS_UNESCAPED_ST_HTML",
+      "fingerprint": "5612920883b5"
+    },
+    {
+      "file": "dashboard/tab_settings.py",
+      "line": 142,
+      "rule": "XSS_UNESCAPED_ST_HTML",
+      "fingerprint": "5612920883b5"
+    },
+    {
+      "file": "dashboard/tab_settings.py",
+      "line": 151,
+      "rule": "TOML_DIRECT_WRITE",
+      "fingerprint": "82b1e9b43697"
+    }
+  ]
+}
