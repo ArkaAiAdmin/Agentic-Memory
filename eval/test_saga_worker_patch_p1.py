@@ -790,7 +790,13 @@ def test_config_and_session_manager_canonical_db_and_overrides(
     from infra.memory_config import get_memory_home
     from session_manager import SessionManager
 
-    for var in ("MEMORY_DB_PATH", "AGENTIC_MEMORY_BASE", "MEMORY_HOME", "GLOBAL_MEM_DIR"):
+    for var in (
+        "MEMORY_DB_PATH",
+        "AGENTIC_MEMORY_BASE",
+        "MEMORY_HOME",
+        "GLOBAL_MEM_DIR",
+        "MEMORY_DATA_DIR",
+    ):
         monkeypatch.delenv(var, raising=False)
     reset_config()
 

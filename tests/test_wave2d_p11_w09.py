@@ -275,12 +275,14 @@ class TestTelemetryRetention(TestCase):
             conn.close()
 
             # Dry run reports exact counts and makes zero mutations.
-            seeded_tables = tuple(t for t in DEFAULT_TTLS if t != "answer_rerank_cache")
+            unseeded_tables = ("answer_rerank_cache", "kg_extraction_stats")
+            seeded_tables = tuple(t for t in DEFAULT_TTLS if t not in unseeded_tables)
             dry = run_telemetry_retention(db_path, dry_run=True, batch_size=50)
             self.assertTrue(dry["dry_run"])
             self.assertEqual(dry["total_eligible"], 9 * 120)
             self.assertEqual(dry["total_deleted"], 0)
-            self.assertEqual(dry["tables"]["answer_rerank_cache"]["skipped"], "table_missing")
+            for table in unseeded_tables:
+                self.assertEqual(dry["tables"][table]["skipped"], "table_missing")
             for table in seeded_tables:
                 self.assertEqual(dry["tables"][table]["eligible"], 120, table)
 

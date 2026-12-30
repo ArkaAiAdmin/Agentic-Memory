@@ -56,7 +56,7 @@ import sys
 import time
 import datetime
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Callable, Protocol
 
 # C15 fix (2026-06-27): clamp native thread pools (Rayon/OpenMP/BLAS/tokenizers)
 # early to prevent MPS kernel crashes and thread oversubscription across
@@ -74,13 +74,18 @@ os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 # invocation of the same subcommand. The other subcommands
 # (tool-complete, status, health-check) are read-only or
 # write-once-per-call and don't need the lock.
+acquire_lock_or_exit: Callable[..., None]
 try:
-    from cron._flock import acquire_lock_or_exit
+    from cron._flock import acquire_lock_or_exit as _cron_acquire_lock_or_exit
+
+    acquire_lock_or_exit = _cron_acquire_lock_or_exit
 except ImportError:
+    import importlib
+
     _cron_dir = str(Path(__file__).resolve().parent.parent / "cron")
     if _cron_dir not in sys.path:
         sys.path.insert(0, _cron_dir)
-    from _flock import acquire_lock_or_exit  # noqa: E402  # type: ignore[import]
+    acquire_lock_or_exit = importlib.import_module("_flock").acquire_lock_or_exit
 
 # H1 fix: configure root logging (idempotent).
 from infra.memory_common import (  # noqa: F401 — some names re-exported for other modules
