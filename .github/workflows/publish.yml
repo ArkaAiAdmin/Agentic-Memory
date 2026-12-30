@@ -11,6 +11,9 @@ jobs:
   build:
     name: Build & Verify Wheel
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -22,8 +25,13 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Set up uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+
       - name: Install build tooling
-        run: python -m pip install --upgrade pip build twine wheel setuptools
+        run: uv pip install --system --python "$(command -v python)" --no-cache build twine wheel setuptools
 
       - name: Build and verify namespaced wheel
         run: python scripts/build_wheel.py --check --outdir dist
@@ -42,6 +50,7 @@ jobs:
     name: Publish to PyPI (OIDC Trusted Publisher)
     needs: [build]
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     environment: pypi
     permissions:
       id-token: write

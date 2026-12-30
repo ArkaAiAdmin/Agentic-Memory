@@ -26,10 +26,17 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: docs-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   docs-freshness:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
+    # ubuntu-slim enforces a non-overridable 15-minute hard cap; switch to ubuntu-latest if runtime approaches it.
     timeout-minutes: 15
+    env:
+      UV_CACHE_DIR: ${{ runner.temp }}/uv-cache
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -38,18 +45,38 @@ jobs:
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.11"
-          cache: pip
-          cache-dependency-path: |
-            pyproject.toml
-            requirements.txt
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+
+      - name: Restore uv cache
+        id: uv_cache
+        uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: ${{ runner.temp }}/uv-cache
+          key: uv-${{ runner.os }}-${{ runner.arch }}-docs-py3.11-${{ hashFiles('pyproject.toml', 'requirements.txt') }}
+          restore-keys: |
+            uv-${{ runner.os }}-${{ runner.arch }}-docs-py3.11-
 
       - name: Install dependencies
         run: |
           set -euo pipefail
-          python -m venv venv
-          ./venv/bin/python -m pip install --upgrade pip
-          ./venv/bin/python -m pip install -r requirements.txt
-          ./venv/bin/python -m pip install -e ".[docs]"
+          uv pip install --system --python "$(command -v python)" -r requirements.txt -e ".[docs]"
+
+      - name: Prune uv cache
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.uv_cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          uv cache prune --ci
+
+      - name: Save uv cache
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.uv_cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: ${{ runner.temp }}/uv-cache
+          key: uv-${{ runner.os }}-${{ runner.arch }}-docs-py3.11-${{ hashFiles('pyproject.toml', 'requirements.txt') }}
 
       - name: Build docs (strict — fails on broken internal links)
-        run: ./venv/bin/python -m mkdocs build --strict
+        run: python -m mkdocs build --strict
