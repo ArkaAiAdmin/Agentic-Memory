@@ -49,6 +49,53 @@ MAX_RELEVANT = 5
 RECENT_DAYS = 7
 TOKEN_BUDGET = 1500  # approximate target tokens
 HIGH_IMPORTANCE_THRESHOLD = 4
+RECAP_LINE_MAX_CHARS = 300
+RECAP_TIER4_MAX_CHARS = 100
+RECAP_TOTAL_MAX_CHARS = 4000
+PREVIEW_CONTENT_MAX_CHARS = 120
+
+
+def _normalize_preview_only(preview_only: object) -> bool:
+    """Validate preview_only strictly as a bool; fail closed to False."""
+    if isinstance(preview_only, bool):
+        return preview_only
+    logger.warning(
+        "Ignoring non-bool preview_only=%r (type=%s); failing closed to False",
+        preview_only,
+        type(preview_only).__name__,
+    )
+    return False
+
+
+def _safe_text(value: object) -> str:
+    """Safely coerce a DB content value to str (handles None/bytes)."""
+    if value is None:
+        return ""
+    if isinstance(value, (bytes, bytearray)):
+        return bytes(value).decode("utf-8", errors="replace")
+    return value if isinstance(value, str) else str(value)
+
+
+def _truncate_recap_text(value: object, max_chars: int = RECAP_LINE_MAX_CHARS) -> str:
+    """Truncate a recap line value to max_chars with ellipsis when exceeded."""
+    text = _safe_text(value)
+    if max_chars <= 0:
+        return ""
+    if len(text) <= max_chars:
+        return text
+    if max_chars == 1:
+        return "…"
+    return f"{text[: max_chars - 1]}…"
+
+
+def _enforce_recap_budget(text: str, max_chars: int = RECAP_TOTAL_MAX_CHARS) -> str:
+    """Clamp total recap output to max_chars on a clean UTF-8 boundary."""
+    if len(text) <= max_chars:
+        return text
+    marker = "\n… [truncated]"
+    if max_chars <= len(marker):
+        return text[:max_chars]
+    return f"{text[: max_chars - len(marker)]}{marker}"
 
 
 def recall_context(
@@ -62,6 +109,7 @@ def recall_context(
     deep_rerank: bool = False,
     db_path: str | None = None,
     fts_relevance: bool = False,
+    preview_only: bool = False,
 ) -> dict:
     """Assemble a structured recall briefing for agent context.
 
@@ -84,6 +132,10 @@ def recall_context(
                      highest-quality ranking when a model hang is acceptable.
         db_path: Path to the memory database (string). If None, resolves
                  from CWD via resolve_active_memory_dir().
+        preview_only: When True, project SQL ``SUBSTR(content, 1, ...)`` for
+                      pinned/recent/important fetch helpers so large rows are
+                      not materialized in memory. Strict bool; non-bool values
+                      fail closed to False.
 
     Returns:
         dict with keys: query, timestamp, sections, total_memories,
@@ -105,19 +157,22 @@ def recall_context(
     except Exception as e:
         return _empty_result(query, f"Connection failed: {e}")
 
+    use_preview = _normalize_preview_only(preview_only)
     sections: dict = {}
     try:
         if include_pinned:
-            sections["pinned"] = _fetch_pinned(conn, min(MAX_PINNED, limit))
+            sections["pinned"] = _fetch_pinned(
+                conn, min(MAX_PINNED, limit), preview_only=use_preview
+            )
 
         if include_recent_digests:
             sections["recent_activity"] = _fetch_recent_digests(
-                conn, days_recent, min(MAX_RECENT, limit)
+                conn, days_recent, min(MAX_RECENT, limit), preview_only=use_preview
             )
 
         if include_high_importance:
             sections["important"] = _fetch_high_importance(
-                conn, min(MAX_IMPORTANT, limit)
+                conn, min(MAX_IMPORTANT, limit), preview_only=use_preview
             )
 
         sr_wrote = False
@@ -290,13 +345,13 @@ def session_recap(
 
         with open_db(db_path_resolved, timeout=5.0, pooled=True, write=False) as conn:
             tier1_rows = conn.execute(
-                f"""SELECT id, content, source_file, created_at, pinned, importance
+                f"""SELECT id, SUBSTR(content, 1, ?), source_file, created_at, pinned, importance
                    FROM memories
                    WHERE deleted_at IS NULL AND (pinned = 1 OR importance >= 4)
                      AND {tier1_scope_clause}
                    ORDER BY created_at DESC
                    LIMIT 5""",
-                tier1_params,
+                (RECAP_LINE_MAX_CHARS + 1, *tier1_params),
             ).fetchall()
 
             tier2_rows = []
@@ -310,13 +365,13 @@ def session_recap(
 
             cutoff = (datetime.now(timezone.utc) - timedelta(days=30)).isoformat()
             tier4_rows = conn.execute(
-                f"""SELECT id, content, source_file, created_at
+                f"""SELECT id, SUBSTR(content, 1, ?), source_file, created_at
                    FROM memories
                    WHERE deleted_at IS NULL AND created_at > ?
                      AND {tier4_scope_clause}
                    ORDER BY created_at DESC
                    LIMIT 10""",
-                [cutoff] + tier4_params,
+                (RECAP_TIER4_MAX_CHARS, cutoff, *tier4_params),
             ).fetchall()
 
             if not tier1_rows and not tier2_rows and not tier4_rows:
@@ -327,15 +382,25 @@ def session_recap(
                 lines.append("**Key Context** (Tier 1)")
                 lines.append("")
                 for r in tier1_rows:
-                    lines.append(f"- {r[1]}")
+                    raw_content = r[1] if len(r) > 1 else ""
+                    lines.append(
+                        f"- {_truncate_recap_text(raw_content, RECAP_LINE_MAX_CHARS)}"
+                    )
                 lines.append("")
 
             if tier2_rows:
                 lines.append("**Relevant to this session** (Tier 2)")
                 lines.append("")
                 for r in tier2_rows:
-                    content = r[1] if len(r) > 1 else str(r)
-                    lines.append(f"- {content}")
+                    if isinstance(r, dict):
+                        raw_content = r.get("content")
+                    elif isinstance(r, (tuple, list)):
+                        raw_content = r[1] if len(r) > 1 else ""
+                    else:
+                        raw_content = r
+                    lines.append(
+                        f"- {_truncate_recap_text(raw_content, RECAP_LINE_MAX_CHARS)}"
+                    )
                 lines.append("")
 
             if tier4_rows:
@@ -345,11 +410,17 @@ def session_recap(
                 lines.append("**Session Recap**")
                 lines.append("")
                 for r in tier4_rows:
-                    content = r[1][:100] if r[1] else ""
-                    created = r[3][:10] if len(r) > 3 and r[3] else ""
+                    content = _safe_text(r[1] if len(r) > 1 else "")[
+                        :RECAP_TIER4_MAX_CHARS
+                    ]
+                    created = (
+                        _safe_text(r[3])[:10]
+                        if len(r) > 3 and r[3] is not None
+                        else ""
+                    )
                     lines.append(f"- {created}: {content}")
 
-            return "\n".join(lines)
+            return _enforce_recap_budget("\n".join(lines), RECAP_TOTAL_MAX_CHARS)
     except Exception:
         return "No relevant context found"
 
@@ -359,85 +430,128 @@ def session_recap(
 # ---------------------------------------------------------------------------
 
 
-def _fetch_pinned(conn: AnyConnection, limit: int) -> list[dict]:
-    """Fetch pinned notes."""
+def _fetch_pinned(
+    conn: AnyConnection, limit: int, preview_only: bool = False
+) -> list[dict]:
+    """Fetch pinned notes.
+
+    When ``preview_only`` is strictly ``True``, project SQL
+    ``SUBSTR(content, 1, PREVIEW_CONTENT_MAX_CHARS)``. Non-bool values fail
+    closed to ``False`` (full verbatim ``content``).
+    """
     from agent_context import get_agent
     from infra.tenant_query import resolve_tenant_id
+
+    use_preview = _normalize_preview_only(preview_only)
+    content_expr = "SUBSTR(content, 1, ?)" if use_preview else "content"
+    content_params: tuple[object, ...] = (
+        (PREVIEW_CONTENT_MAX_CHARS,) if use_preview else ()
+    )
 
     ctx = get_agent()
     namespace = ctx.namespace
     tenant_id = resolve_tenant_id(conn)
     if namespace != "default":
         rows = conn.execute(
-            """SELECT id, content, source_file, tags, created_at,
-                      fitness_score, importance, pinned
-               FROM memories
-               WHERE tenant_id = ?
-                 AND pinned = 1
-                 AND deleted_at IS NULL
-                 AND (id LIKE ? OR id NOT LIKE 'agents/%')
-               ORDER BY importance DESC, fitness_score DESC
-               LIMIT ?""",
-            (tenant_id, f"agents/{namespace}/%", limit),
+            f"""SELECT id, {content_expr}, source_file, tags, created_at,
+                       fitness_score, importance, pinned
+                FROM memories
+                WHERE tenant_id = ?
+                  AND pinned = 1
+                  AND deleted_at IS NULL
+                  AND (id LIKE ? OR id NOT LIKE 'agents/%')
+                ORDER BY importance DESC, fitness_score DESC
+                LIMIT ?""",
+            (*content_params, tenant_id, f"agents/{namespace}/%", limit),
         ).fetchall()
     else:
         rows = conn.execute(
-            """SELECT id, content, source_file, tags, created_at,
-                      fitness_score, importance, pinned
-               FROM memories
-               WHERE tenant_id = ?
-                 AND pinned = 1
-                 AND deleted_at IS NULL
-                 AND id NOT LIKE 'agents/%'
-               ORDER BY importance DESC, fitness_score DESC
-               LIMIT ?""",
-            (tenant_id, limit),
+            f"""SELECT id, {content_expr}, source_file, tags, created_at,
+                       fitness_score, importance, pinned
+                FROM memories
+                WHERE tenant_id = ?
+                  AND pinned = 1
+                  AND deleted_at IS NULL
+                  AND id NOT LIKE 'agents/%'
+                ORDER BY importance DESC, fitness_score DESC
+                LIMIT ?""",
+            (*content_params, tenant_id, limit),
         ).fetchall()
     return [_row_to_dict(r) for r in rows]
 
 
 def _fetch_recent_digests(
-    conn: AnyConnection, days: int, limit: int
+    conn: AnyConnection, days: int, limit: int, preview_only: bool = False
 ) -> list[dict]:
-    """Fetch recent session digest notes (excluding auto-saved tool logs)."""
+    """Fetch recent session digest notes (excluding auto-saved tool logs).
+
+    When ``preview_only`` is strictly ``True``, project SQL
+    ``SUBSTR(content, 1, PREVIEW_CONTENT_MAX_CHARS)``. Non-bool values fail
+    closed to ``False`` (full verbatim ``content``).
+    """
+    use_preview = _normalize_preview_only(preview_only)
+    content_expr = "SUBSTR(content, 1, ?)" if use_preview else "content"
+    content_params: tuple[object, ...] = (
+        (PREVIEW_CONTENT_MAX_CHARS,) if use_preview else ()
+    )
+
     cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
     from agent_context import get_agent
     ctx = get_agent()
     namespace = ctx.namespace
     if namespace != "default":
         rows = conn.execute(
-            """SELECT id, content, source_file, tags, created_at,
-                      fitness_score, importance, pinned
-               FROM memories
-               WHERE deleted_at IS NULL
-                 AND source_file LIKE ?
-                 AND source_file NOT LIKE ?
-                 AND created_at > ?
-               ORDER BY created_at DESC
-               LIMIT ?""",
-            (f"agents/{namespace}/sessions/%", f"agents/{namespace}/sessions/auto-%", cutoff, limit),
+            f"""SELECT id, {content_expr}, source_file, tags, created_at,
+                       fitness_score, importance, pinned
+                FROM memories
+                WHERE deleted_at IS NULL
+                  AND source_file LIKE ?
+                  AND source_file NOT LIKE ?
+                  AND created_at > ?
+                ORDER BY created_at DESC
+                LIMIT ?""",
+            (
+                *content_params,
+                f"agents/{namespace}/sessions/%",
+                f"agents/{namespace}/sessions/auto-%",
+                cutoff,
+                limit,
+            ),
         ).fetchall()
     else:
         rows = conn.execute(
-            """SELECT id, content, source_file, tags, created_at,
-                      fitness_score, importance, pinned
-               FROM memories
-               WHERE deleted_at IS NULL
-                 AND source_file LIKE 'sessions/%'
-                 AND source_file NOT LIKE 'sessions/auto-%'
-                 AND source_file NOT LIKE 'agents/%'
-                 AND created_at > ?
-               ORDER BY created_at DESC
-               LIMIT ?""",
-            (cutoff, limit),
+            f"""SELECT id, {content_expr}, source_file, tags, created_at,
+                       fitness_score, importance, pinned
+                FROM memories
+                WHERE deleted_at IS NULL
+                  AND source_file LIKE 'sessions/%'
+                  AND source_file NOT LIKE 'sessions/auto-%'
+                  AND source_file NOT LIKE 'agents/%'
+                  AND created_at > ?
+                ORDER BY created_at DESC
+                LIMIT ?""",
+            (*content_params, cutoff, limit),
         ).fetchall()
     return [_row_to_dict(r) for r in rows]
 
 
-def _fetch_high_importance(conn: AnyConnection, limit: int) -> list[dict]:
-    """Fetch high-importance memories (importance >= 4)."""
+def _fetch_high_importance(
+    conn: AnyConnection, limit: int, preview_only: bool = False
+) -> list[dict]:
+    """Fetch high-importance memories (importance >= 4).
+
+    When ``preview_only`` is strictly ``True``, project SQL
+    ``SUBSTR(content, 1, PREVIEW_CONTENT_MAX_CHARS)``. Non-bool values fail
+    closed to ``False`` (full verbatim ``content``).
+    """
     from agent_context import get_agent
     from infra.tenant_query import resolve_tenant_id
+
+    use_preview = _normalize_preview_only(preview_only)
+    content_expr = "SUBSTR(content, 1, ?)" if use_preview else "content"
+    content_params: tuple[object, ...] = (
+        (PREVIEW_CONTENT_MAX_CHARS,) if use_preview else ()
+    )
 
     ctx = get_agent()
     namespace = ctx.namespace
@@ -449,7 +563,7 @@ def _fetch_high_importance(conn: AnyConnection, limit: int) -> list[dict]:
     )
     if namespace != "default":
         rows = conn.execute(
-            f"""SELECT id, content, source_file, tags, created_at,
+            f"""SELECT id, {content_expr}, source_file, tags, created_at,
                        fitness_score, importance, pinned
                 FROM memories
                 WHERE tenant_id = ?
@@ -458,11 +572,17 @@ def _fetch_high_importance(conn: AnyConnection, limit: int) -> list[dict]:
                   AND (id LIKE ? OR id NOT LIKE 'agents/%')
                 ORDER BY importance DESC, fitness_score DESC
                 LIMIT ?""",
-            (tenant_id, HIGH_IMPORTANCE_THRESHOLD, f"agents/{namespace}/%", limit),
+            (
+                *content_params,
+                tenant_id,
+                HIGH_IMPORTANCE_THRESHOLD,
+                f"agents/{namespace}/%",
+                limit,
+            ),
         ).fetchall()
     else:
         rows = conn.execute(
-            f"""SELECT id, content, source_file, tags, created_at,
+            f"""SELECT id, {content_expr}, source_file, tags, created_at,
                        fitness_score, importance, pinned
                 FROM memories
                 WHERE tenant_id = ?
@@ -471,7 +591,7 @@ def _fetch_high_importance(conn: AnyConnection, limit: int) -> list[dict]:
                   AND id NOT LIKE 'agents/%'
                 ORDER BY importance DESC, fitness_score DESC
                 LIMIT ?""",
-            (tenant_id, HIGH_IMPORTANCE_THRESHOLD, limit),
+            (*content_params, tenant_id, HIGH_IMPORTANCE_THRESHOLD, limit),
         ).fetchall()
     return [_row_to_dict(r) for r in rows]
 
@@ -721,10 +841,10 @@ def _row_to_dict(row) -> dict:
     """Convert a DB row to a memory item dict."""
     return {
         "id": row[0],
-        "content": row[1] or "",
-        "source_file": row[2] or "",
+        "content": _safe_text(row[1]),
+        "source_file": _safe_text(row[2]),
         "tags": _parse_tags(row[3]),
-        "created_at": row[4] or "",
+        "created_at": _safe_text(row[4]),
         "fitness_score": row[5] or 0.0,
         "importance": row[6] or 0,
         "pinned": bool(row[7]),

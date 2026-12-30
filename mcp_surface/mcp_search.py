@@ -323,6 +323,7 @@ def memory_recall_context(
             include_user_profile=include_user_profile,
             days_recent=days_recent,
             deep_rerank=deep_rerank,
+            preview_only=True,
         )
         return cast(str, result.get("formatted", "No recall available."))
     except Exception:
@@ -426,6 +427,7 @@ def memory_session_start(query: str = "") -> str:
             include_user_profile=True,
             days_recent=7,
             fts_relevance=True,
+            preview_only=True,
         )
         briefing = recall.get("formatted", "No recall available.")
 
