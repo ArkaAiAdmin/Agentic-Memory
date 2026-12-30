@@ -369,3 +369,32 @@ def test_env_extra_memory_db_path_is_honored(tmp_path: Path) -> None:
 
     assert res["status"] == "completed"
     assert "skipped: no unapplied journal entries" in res["output"]
+
+
+def test_precheck_writes_cron_runs_to_resolved_data_dir_when_memory_db_path_unset(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    iso_dir = tmp_path / "iso_data"
+    memory_db, _ = _create_env_dbs(iso_dir, ["applied"])
+
+    monkeypatch.delenv("MEMORY_DB_PATH", raising=False)
+    monkeypatch.delenv("MEMORY_HOME", raising=False)
+    monkeypatch.delenv("GLOBAL_MEM_DIR", raising=False)
+    monkeypatch.delenv("AGENTIC_MEMORY_BASE", raising=False)
+    monkeypatch.setenv("MEMORY_DATA_DIR", str(iso_dir))
+    monkeypatch.setenv("MEMORY_CRON_JOURNAL_FASTPATH", "1")
+
+    with patch("subprocess.run", side_effect=AssertionError("should not spawn subprocess")):
+        res = scheduler._run_job("journal_reconciler", RECONCILER_JOB, dry_run=False)
+
+    assert res["status"] == "completed"
+    assert "skipped: no unapplied journal entries" in res["output"]
+
+    cron_conn = sqlite3.connect(str(memory_db))
+    try:
+        run_row = cron_conn.execute(
+            "SELECT job_name, status, output FROM cron_runs ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+    finally:
+        cron_conn.close()
+    assert run_row == ("journal_reconciler", "completed", "skipped: no unapplied journal entries")

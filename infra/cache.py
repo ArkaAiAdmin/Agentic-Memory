@@ -80,6 +80,12 @@ _MISSING = object()
 _UNKNOWN_TENANTS = frozenset({"", "unknown", "none", "null"})
 _TID_ANCHOR_RE = re.compile(r":swm=[01]:uh=[01](?::hs=[01])?:tid=")
 _MODE_CAT_RE = re.compile(r":mode=[^:]*:cat=(?P<cat>.*?):proj=", re.DOTALL)
+_INCLUDE_GLOBAL_MODE_RE = re.compile(
+    r":\d+:(?:True|False):(?:True|False):[^:]+:(?:True|False)"
+    r":(?P<include_global>True|False)"
+    r":(?:True|False):(?:True|False):(?:True|False)"
+    r":[0-9a-f]{8}:mode="
+)
 _SCOPE_SENTINELS = (":tid=", ":ns=", ":aid=")
 
 
@@ -124,31 +130,33 @@ def _normalize_category(category: str | None) -> str | None:
     return cleaned
 
 
-def _extract_cache_key_scope(cache_key: object) -> tuple[str | None, str | None]:
-    """Extract ``(tenant_id, category)`` from the canonical cache key suffix.
+def _extract_cache_key_scope(
+    cache_key: object,
+) -> tuple[str | None, str | None, bool | None]:
+    """Extract ``(tenant_id, category, include_global)`` from a cache key.
 
-    Fails closed (returns ``None`` for either component) when the expected
+    Fails closed (returns ``None`` for any component) when the expected
     structural delimiters are absent or appear ambiguously.
     """
     if not isinstance(cache_key, str):
-        return (None, None)
+        return (None, None, None)
 
     anchors = list(_TID_ANCHOR_RE.finditer(cache_key))
     if len(anchors) != 1:
-        return (None, None)
+        return (None, None, None)
     anchor = anchors[0]
     prefix = cache_key[: anchor.start()]
     tail = cache_key[anchor.end() :]
 
     ns_idx = tail.find(":ns=")
     if ns_idx == -1:
-        return (None, None)
+        return (None, None, None)
     raw_tid = tail[:ns_idx]
     after_ns = tail[ns_idx + 4 :]
 
     aid_idx = after_ns.find(":aid=")
     if aid_idx == -1:
-        return (None, None)
+        return (None, None, None)
     raw_ns = after_ns[:aid_idx]
     raw_aid = after_ns[aid_idx + 5 :]
 
@@ -168,7 +176,17 @@ def _extract_cache_key_scope(cache_key: object) -> tuple[str | None, str | None]
         if ":cat=" not in raw_cat and ":proj=" not in raw_cat:
             cat = _normalize_category(raw_cat)
 
-    return (tid, cat)
+    include_global: bool | None = None
+    ig_matches = list(_INCLUDE_GLOBAL_MODE_RE.finditer(prefix))
+    if len(ig_matches) == 1:
+        if len(cat_matches) != 1 or ig_matches[0].end() == cat_matches[0].start() + 6:
+            raw_ig = ig_matches[0].group("include_global")
+            if raw_ig == "True":
+                include_global = True
+            elif raw_ig == "False":
+                include_global = False
+
+    return (tid, cat, include_global)
 
 
 class _IndexedSearchCache(OrderedDict):
@@ -387,14 +405,19 @@ def invalidate_cache_for_note(
             _clear_index_entries()
             return evicted
 
+        is_default_tenant = norm_tenant == "default"
         candidate_keys: list[str] = []
         if isinstance(note_id, str) and note_id:
             with _cache_note_index_lock:
                 keys = _cache_note_index.get(note_id)
                 if keys:
                     for k in list(keys):
-                        key_tid, _ = _extract_cache_key_scope(k)
-                        if key_tid is None or key_tid == norm_tenant:
+                        key_tid, _, key_include_global = _extract_cache_key_scope(k)
+                        if (
+                            key_tid is None
+                            or key_tid == norm_tenant
+                            or (is_default_tenant and key_include_global is not False)
+                        ):
                             keys.discard(k)
                             candidate_keys.append(k)
                     if not keys:
@@ -413,10 +436,12 @@ def invalidate_cache_for_note(
         norm_category = _normalize_category(category)
         fallback_keys: list[str] = []
         for k in list(_search_cache.keys()):
-            key_tid, key_cat = _extract_cache_key_scope(k)
+            key_tid, key_cat, key_include_global = _extract_cache_key_scope(k)
             if key_tid is None:
                 fallback_keys.append(k)
-            elif key_tid == norm_tenant:
+            elif key_tid == norm_tenant or (
+                is_default_tenant and key_include_global is not False
+            ):
                 if norm_category is None or key_cat is None or key_cat == norm_category:
                     fallback_keys.append(k)
 

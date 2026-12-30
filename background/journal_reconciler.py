@@ -94,6 +94,14 @@ def _resolve_paths() -> tuple[Path, Path]:
     env_path = os.environ.get("MEMORY_DB_PATH", "").strip()
     if env_path:
         target_base = Path(env_path).resolve().parent
+    elif (
+        os.environ.get("GLOBAL_MEM_DIR", "").strip()
+        or os.environ.get("MEMORY_HOME", "").strip()
+        or os.environ.get("MEMORY_DATA_DIR", "").strip()
+    ):
+        from infra.memory_config import get_global_memory_dir
+
+        target_base = get_global_memory_dir().resolve()
     else:
         # Check kernel discovery file runtime/kernel.json first
         from infra.memory_config import get_memory_home

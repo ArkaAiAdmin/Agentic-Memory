@@ -463,3 +463,46 @@ class TestProdWriteGuard:
 
         after = _stat_snapshot(targets)
         assert after == before
+
+
+class TestDbResolversMemoryDataDirIsolation:
+    def test_resolve_canonical_db_path_honors_only_memory_data_dir(
+        self, tmp_path, monkeypatch
+    ):
+        from infra.config import resolve_canonical_db_path
+
+        data_dir = tmp_path / "canonical_data"
+        monkeypatch.delenv("MEMORY_DB_PATH", raising=False)
+        monkeypatch.delenv("AGENTIC_MEMORY_BASE", raising=False)
+        monkeypatch.delenv("GLOBAL_MEM_DIR", raising=False)
+        monkeypatch.delenv("MEMORY_HOME", raising=False)
+        monkeypatch.setenv("MEMORY_DATA_DIR", f"  {data_dir}  ")
+
+        resolved = resolve_canonical_db_path()
+        assert resolved == (data_dir / "memory.db").resolve()
+        assert not resolved.is_relative_to(LIVE_PROD_DATA_DIR.resolve())
+
+    def test_journal_reconciler_resolve_paths_honors_only_memory_data_dir(
+        self, tmp_path, monkeypatch
+    ):
+        from background.journal_reconciler import _resolve_paths
+
+        data_dir = tmp_path / "reconciler_data"
+        data_dir.mkdir(parents=True, exist_ok=True)
+        monkeypatch.delenv("MEMORY_DB_PATH", raising=False)
+        monkeypatch.delenv("GLOBAL_MEM_DIR", raising=False)
+        monkeypatch.delenv("MEMORY_HOME", raising=False)
+        monkeypatch.setenv("MEMORY_DATA_DIR", str(data_dir))
+
+        # Missing DB inside MEMORY_DATA_DIR must fail closed at data_dir, not leak to live prod.
+        with pytest.raises(FileNotFoundError) as exc_info:
+            _resolve_paths()
+        assert str((data_dir / "memory.db").resolve()) in str(exc_info.value)
+        assert str(LIVE_PROD_DATA_DIR) not in str(exc_info.value)
+
+        # Existing DB inside MEMORY_DATA_DIR resolves cleanly inside MEMORY_DATA_DIR.
+        (data_dir / "memory.db").touch()
+        target_base, journal_path = _resolve_paths()
+        assert target_base == data_dir.resolve()
+        assert journal_path == data_dir.resolve() / "journal.db"
+        assert not target_base.is_relative_to(LIVE_PROD_DATA_DIR.resolve())

@@ -215,7 +215,9 @@ def _run_journal_reconciler_precheck(
             journal_path = target_base / "journal.db"
             cron_db_path = resolved_db
         else:
-            _, journal_path = _resolve_paths()
+            target_base, journal_path = _resolve_paths()
+            if cron_db_path is None:
+                cron_db_path = target_base / "memory.db"
 
         if has_unapplied_entries(journal_path):
             return None

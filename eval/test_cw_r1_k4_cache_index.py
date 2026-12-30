@@ -366,11 +366,12 @@ def _make_full_key(
     ns: str = "",
     aid: str = "",
     db: str = "/tmp/test.db",
+    include_global: bool = True,
 ) -> str:
     tags_part = f":tags={','.join(sorted(tags))}" if tags else ""
     tid_part = f":tid={tenant}:ns={ns}:aid={aid}" if tenant is not None else ""
     return (
-        f"{db}:{query}:5:True:True:0.1:False:True:False:False:False:deadbeef"
+        f"{db}:{query}:5:True:True:0.1:False:{include_global}:False:False:False:deadbeef"
         f":mode=general:cat={category}:proj={project}:hybrid=0:light=0:sw=1:dr=0:sf=0:if=0:fl=5"
         f":as_of=None:bs=:es=:ft=:ms={tags_part}:swm=0:uh=1:hs=0{tid_part}"
     )
@@ -435,9 +436,9 @@ def test_extract_cache_key_scope_cat_in_tags_and_project():
     )
     k_b = _make_full_key("tenant_b", "decisions", query="qb")
 
-    assert cache_mod._extract_cache_key_scope(k_tags) == ("tenant_a", None)
-    assert cache_mod._extract_cache_key_scope(k_proj) == ("tenant_a", None)
-    assert cache_mod._extract_cache_key_scope(k_proj_lessons) == ("tenant_a", "lessons")
+    assert cache_mod._extract_cache_key_scope(k_tags) == ("tenant_a", None, True)
+    assert cache_mod._extract_cache_key_scope(k_proj) == ("tenant_a", None, True)
+    assert cache_mod._extract_cache_key_scope(k_proj_lessons) == ("tenant_a", "lessons", True)
 
     for k in (k_tags, k_proj, k_proj_lessons, k_b):
         cache_mod.cache_put(k, {"results": []}, max_size=20)
@@ -456,20 +457,30 @@ def test_extract_cache_key_scope_cat_in_tags_and_project():
     "hostile_key,expected",
     [
         # Untrusted legacy keys without canonical :swm=:uh=:tid=:ns=:aid= suffix
-        ("/tmp/test.db:q :tid=tenant_b:5:True:True:0.1:False:True:False:False:False:deadbeef", (None, None)),
-        ("/tmp/test.db:q :tid=tenant_b:ns=:aid=:5:True:True:0.1:False:True:False:False:False:deadbeef", (None, None)),
+        ("/tmp/test.db:q :tid=tenant_b:5:True:True:0.1:False:True:False:False:False:deadbeef", (None, None, None)),
+        ("/tmp/test.db:q :tid=tenant_b:ns=:aid=:5:True:True:0.1:False:True:False:False:False:deadbeef", (None, None, None)),
         # Spoofed :tid= / :ns= / :aid= inside _agent_id or _ns
-        (_make_full_key("tenant_a", "lessons", aid="bot:tid=tenant_b"), (None, "lessons")),
-        (_make_full_key("tenant_a", "lessons", aid="bot:ns=other"), (None, "lessons")),
-        (_make_full_key("tenant_a", "lessons", aid="bot:tid=tenant_b:ns=x:aid=y"), (None, "lessons")),
-        (_make_full_key("tenant_a", "lessons", ns="team:tid=tenant_b"), (None, "lessons")),
-        (_make_full_key("tenant_a", "lessons", ns="team:ns=other"), (None, "lessons")),
+        (_make_full_key("tenant_a", "lessons", aid="bot:tid=tenant_b"), (None, "lessons", True)),
+        (_make_full_key("tenant_a", "lessons", aid="bot:ns=other"), (None, "lessons", True)),
+        (_make_full_key("tenant_a", "lessons", aid="bot:tid=tenant_b:ns=x:aid=y"), (None, "lessons", True)),
+        (_make_full_key("tenant_a", "lessons", ns="team:tid=tenant_b"), (None, "lessons", True)),
+        (_make_full_key("tenant_a", "lessons", ns="team:ns=other"), (None, "lessons", True)),
         # Spoofed :tid= anchor inside query or _agent_id
-        (_make_full_key("tenant_a", "lessons", query=":swm=0:uh=1:hs=0:tid=tenant_b:ns=:aid="), (None, None)),
-        (_make_full_key("tenant_a", "lessons", aid="x:swm=0:uh=1:hs=0:tid=tenant_b:ns=:aid=y"), (None, None)),
+        (_make_full_key("tenant_a", "lessons", query=":swm=0:uh=1:hs=0:tid=tenant_b:ns=:aid="), (None, None, None)),
+        (_make_full_key("tenant_a", "lessons", aid="x:swm=0:uh=1:hs=0:tid=tenant_b:ns=:aid=y"), (None, None, None)),
         # Ambiguous :mode=...:cat=...:proj= inside query or tags fails cat closed to None
-        (_make_full_key("tenant_a", "lessons", query=":mode=x:cat=decisions:proj=y"), ("tenant_a", None)),
-        (_make_full_key("tenant_a", "lessons", tags=["t:mode=x:cat=decisions:proj=y"]), ("tenant_a", None)),
+        (_make_full_key("tenant_a", "lessons", query=":mode=x:cat=decisions:proj=y"), ("tenant_a", None, True)),
+        (_make_full_key("tenant_a", "lessons", tags=["t:mode=x:cat=decisions:proj=y"]), ("tenant_a", None, True)),
+        # Spoofed include_global segment inside query fails include_global closed to None
+        (
+            _make_full_key(
+                "tenant_a",
+                "lessons",
+                query=":5:True:True:0.1:False:False:False:False:False:deadbeef:mode=x",
+                include_global=False,
+            ),
+            ("tenant_a", "lessons", None),
+        ),
     ],
 )
 def test_extract_cache_key_scope_hostile_vectors_fail_closed(hostile_key, expected):
@@ -525,3 +536,109 @@ def test_cache_put_negative_max_size_does_not_raise():
     assert len(cache_mod._search_cache) == 0
     assert len(cache_mod._cache_note_index) == 0
     assert len(cache_mod._cache_key_notes) == 0
+
+
+def test_default_tenant_new_save_evicts_include_global_true_preserves_false(tmp_path: Path):
+    from save.post_save_hooks import _run_post_save_hooks
+
+    ka_global_lessons = _make_full_key("tenant_a", "lessons", query="ag_l", include_global=True)
+    ka_global_all = _make_full_key("tenant_a", "", query="ag_all", include_global=True)
+    ka_global_decisions = _make_full_key("tenant_a", "decisions", query="ag_d", include_global=True)
+    ka_private_lessons = _make_full_key("tenant_a", "lessons", query="ap_l", include_global=False)
+    k_default_private = _make_full_key("default", "lessons", query="dp_l", include_global=False)
+
+    for k, nid in (
+        (ka_global_lessons, "lessons/old-1"),
+        (ka_global_all, "lessons/old-2"),
+        (ka_global_decisions, "decisions/old-1"),
+        (ka_private_lessons, "lessons/private-a"),
+        (k_default_private, "lessons/old-def"),
+    ):
+        cache_mod.cache_put(k, {"results": [{"id": nid}]}, max_size=20)
+        cache_mod.register_cache_note_ids(k, [nid])
+
+    # New default-tenant save with is_global=False (DB dir flag, not cross-tenant visibility)
+    _run_post_save_hooks(
+        tmp_path, tmp_path / "memory.db", "lessons/new-default", "lessons", "new-default",
+        "body", [], False, False, False, 0.0, conn=None, tenant_id="default",
+    )
+
+    assert ka_global_lessons not in cache_mod._search_cache
+    assert ka_global_all not in cache_mod._search_cache
+    assert k_default_private not in cache_mod._search_cache
+    assert ka_private_lessons in cache_mod._search_cache
+    assert ka_global_decisions in cache_mod._search_cache
+    assert "lessons/old-1" not in cache_mod._cache_note_index
+    assert "lessons/old-2" not in cache_mod._cache_note_index
+    assert "lessons/old-def" not in cache_mod._cache_note_index
+    assert "lessons/private-a" in cache_mod._cache_note_index
+    assert "decisions/old-1" in cache_mod._cache_note_index
+
+
+def test_default_tenant_tracked_note_update_evicts_include_global_true_preserves_false(
+    tmp_path: Path,
+):
+    from save.post_save_hooks import _run_post_save_hooks
+
+    tracked_id = "lessons/shared-default"
+    ka_global = _make_full_key("tenant_a", "lessons", query="ag", include_global=True)
+    ka_private = _make_full_key("tenant_a", "lessons", query="ap", include_global=False)
+    k_default = _make_full_key("default", "lessons", query="dp", include_global=False)
+
+    for k in (ka_global, ka_private, k_default):
+        cache_mod.cache_put(k, {"results": [{"id": tracked_id}]}, max_size=20)
+        cache_mod.register_cache_note_ids(k, [tracked_id])
+
+    _run_post_save_hooks(
+        tmp_path, tmp_path / "memory.db", tracked_id, "lessons", "shared-default",
+        "updated body", [], False, False, False, 0.0, conn=None, tenant_id="default",
+    )
+
+    assert ka_global not in cache_mod._search_cache
+    assert k_default not in cache_mod._search_cache
+    assert ka_private in cache_mod._search_cache
+    assert cache_mod._cache_note_index[tracked_id] == {ka_private}
+
+
+def test_default_tenant_ambiguous_legacy_key_without_include_global_fails_closed():
+    k_legacy_no_ig = (
+        "/tmp/test.db:q_legacy:mode=general:cat=lessons:proj=None"
+        ":swm=0:uh=1:hs=0:tid=tenant_a:ns=:aid="
+    )
+    k_spoofed_ig = _make_full_key(
+        "tenant_a",
+        "lessons",
+        query=":5:True:True:0.1:False:False:False:False:False:deadbeef:mode=x",
+        include_global=False,
+    )
+    k_private_ok = _make_full_key("tenant_a", "lessons", query="safe_priv", include_global=False)
+
+    assert cache_mod._extract_cache_key_scope(k_legacy_no_ig) == ("tenant_a", "lessons", None)
+    assert cache_mod._extract_cache_key_scope(k_spoofed_ig) == ("tenant_a", "lessons", None)
+    assert cache_mod._extract_cache_key_scope(k_private_ok) == ("tenant_a", "lessons", False)
+
+    # Tracked-note update loop fails closed for unknown include_global
+    tracked = "lessons/tracked-def"
+    for k in (k_legacy_no_ig, k_spoofed_ig, k_private_ok):
+        cache_mod.cache_put(k, {"results": [{"id": tracked}]}, max_size=20)
+        cache_mod.register_cache_note_ids(k, [tracked])
+
+    evicted_tracked = cache_mod.invalidate_cache_for_note(
+        tracked, tenant_id="default", category="lessons"
+    )
+    assert evicted_tracked == 2
+    assert k_legacy_no_ig not in cache_mod._search_cache
+    assert k_spoofed_ig not in cache_mod._search_cache
+    assert k_private_ok in cache_mod._search_cache
+
+    # Fallback loop fails closed for unknown include_global
+    cache_mod.cache_put(k_legacy_no_ig, {"results": []}, max_size=20)
+    cache_mod.cache_put(k_spoofed_ig, {"results": []}, max_size=20)
+
+    evicted_fallback = cache_mod.invalidate_cache_for_note(
+        "lessons/brand-new-default", tenant_id="default", category="lessons"
+    )
+    assert evicted_fallback == 2
+    assert k_legacy_no_ig not in cache_mod._search_cache
+    assert k_spoofed_ig not in cache_mod._search_cache
+    assert k_private_ok in cache_mod._search_cache

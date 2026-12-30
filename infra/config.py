@@ -106,7 +106,7 @@ def resolve_canonical_db_path(explicit: str | Path | None = None) -> Path:
       1. ``explicit`` argument (when provided)
       2. ``MEMORY_DB_PATH`` env var
       3. ``AGENTIC_MEMORY_BASE`` env var (``<base>/memory.db``)
-      4. ``GLOBAL_MEM_DIR`` or ``MEMORY_HOME`` env var (``get_global_memory_dir()/memory.db``)
+      4. ``GLOBAL_MEM_DIR``, ``MEMORY_HOME``, or ``MEMORY_DATA_DIR`` env var (``get_global_memory_dir()/memory.db``)
       5. Canonical App Support path (``get_memory_home()/data/memory.db``)
     """
     if explicit is not None and str(explicit).strip():
@@ -117,7 +117,11 @@ def resolve_canonical_db_path(explicit: str | Path | None = None) -> Path:
     base_override = os.environ.get("AGENTIC_MEMORY_BASE")
     if base_override and base_override.strip():
         return (Path(base_override).expanduser() / "memory.db").resolve()
-    if os.environ.get("GLOBAL_MEM_DIR") or os.environ.get("MEMORY_HOME"):
+    if (
+        os.environ.get("GLOBAL_MEM_DIR", "").strip()
+        or os.environ.get("MEMORY_HOME", "").strip()
+        or os.environ.get("MEMORY_DATA_DIR", "").strip()
+    ):
         return (get_global_memory_dir() / "memory.db").resolve()
     # Prefer canonical App Support data/memory.db instead of creating a
     # split-brain repo-local memory/memory.db (F-030 / BS-010).
