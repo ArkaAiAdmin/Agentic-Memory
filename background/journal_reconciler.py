@@ -18,11 +18,69 @@ import argparse
 import logging
 import os
 import signal
+import sqlite3
 import sys
 import time
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
+
+# Unapplied-entry predicate shared with cron/scheduler.py's RO pre-check.
+# Using ``IS NOT`` (rather than ``!=``) ensures NULL status rows are treated
+# as unapplied (fail-closed) alongside pending/processing/in_progress/retrying/
+# failed/staged entries.
+APPLIED_STATUS = "applied"
+UNAPPLIED_ENTRY_SQL = "SELECT 1 FROM write_journal WHERE status IS NOT ? LIMIT 1"
+REQUIRED_JOURNAL_COLUMNS: frozenset[str] = frozenset({"id", "note_id", "status"})
+
+
+def _journal_ro_uri(journal_path: Path) -> str:
+    """Build a strictly read-only SQLite URI for *journal_path*."""
+    return f"{journal_path.resolve().as_uri()}?mode=ro"
+
+
+def has_unapplied_entries(journal_path: Path, timeout: float = 0.5) -> bool:
+    """Return True if *journal_path* may contain unapplied rows (fail-closed).
+
+    Opens ``journal.db`` strictly read-only (``uri=True``, ``mode=ro``,
+    ``PRAGMA query_only=ON``) and never mutates the file.  Returns ``False``
+    **only** when the file exists, ``write_journal`` is a table containing the
+    expected minimal columns, and every row has ``status = 'applied'``.
+    Any missing file, lock, corruption, unexpected schema, or SQLite error
+    returns ``True`` so callers fall through to the reconciler subprocess.
+    """
+    if not journal_path.is_file():
+        return True
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = sqlite3.connect(
+            _journal_ro_uri(journal_path),
+            uri=True,
+            timeout=timeout,
+        )
+        conn.execute(f"PRAGMA busy_timeout={max(1, int(timeout * 1000))}")
+        conn.execute("PRAGMA query_only=ON")
+        table_row = conn.execute(
+            "SELECT type FROM sqlite_master WHERE name='write_journal'"
+        ).fetchone()
+        if table_row is None or table_row[0] != "table":
+            return True
+        cols = {
+            str(row[1])
+            for row in conn.execute("PRAGMA table_info(write_journal)").fetchall()
+        }
+        if not REQUIRED_JOURNAL_COLUMNS.issubset(cols):
+            return True
+        row = conn.execute(UNAPPLIED_ENTRY_SQL, (APPLIED_STATUS,)).fetchone()
+        return row is not None
+    except (sqlite3.Error, OSError, ValueError):
+        return True
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 # ── Path bootstrap ────────────────────────────────────────────────────
 _THIS = Path(__file__).resolve().parent

@@ -137,6 +137,107 @@ _UNHANDLED_INPROC_ENV_KEYS: frozenset[str] = frozenset({
     "MEMORY_WRITE_QUEUE_IDLE_S",
 })
 
+_ALLOWED_RECONCILER_ENV_KEYS: frozenset[str] = frozenset({
+    "MEMORY_DB_PATH",
+    "MEMORY_CRON_JOURNAL_FASTPATH",
+})
+
+
+def _is_supported_reconciler_drain_args(args: list[str]) -> bool:
+    """Return True iff *args* are a supported one-shot ``--drain`` invocation."""
+    drain = False
+    i = 0
+    while i < len(args):
+        tok = args[i]
+        if tok == "--drain":
+            drain = True
+            i += 1
+        elif tok.startswith("--max-entries="):
+            raw = tok.split("=", 1)[1]
+            if not (raw and raw.isascii() and raw.isdigit()):
+                return False
+            i += 1
+        elif tok == "--max-entries":
+            if i + 1 >= len(args):
+                return False
+            raw = args[i + 1]
+            if not (raw and raw.isascii() and raw.isdigit()):
+                return False
+            i += 2
+        else:
+            return False
+    return drain
+
+
+def _run_journal_reconciler_precheck(
+    name: str,
+    args: list[str],
+    env_extra: dict[str, str],
+) -> dict | None:
+    """Fail-closed read-only pre-check skipping idle ``journal_reconciler`` spawns.
+
+    Returns a completed result dict when a strictly read-only check proves every
+    ``write_journal`` row has ``status = 'applied'``.  Returns ``None`` on any
+    opt-out flag, unhandled args/env, unapplied row (including ``pending``,
+    ``processing``, ``in_progress``, ``retrying``, ``failed``, ``staged``, or
+    ``NULL``), missing file/table, unexpected schema, lock, or SQLite error so
+    the caller falls through to spawning the normal subprocess.
+    """
+    if os.environ.get("MEMORY_CRON_JOURNAL_FASTPATH", "1") == "0":
+        return None
+    if env_extra.get("MEMORY_CRON_JOURNAL_FASTPATH") == "0":
+        return None
+    if any(k not in _ALLOWED_RECONCILER_ENV_KEYS for k in env_extra):
+        return None
+    if not _is_supported_reconciler_drain_args(args[1:]):
+        return None
+
+    t0 = time.perf_counter()
+    try:
+        from background.journal_reconciler import _resolve_paths, has_unapplied_entries
+
+        cron_db_path: Path | None = None
+        if "MEMORY_DB_PATH" in env_extra:
+            env_db = env_extra["MEMORY_DB_PATH"].strip()
+            if not env_db:
+                return None
+            resolved_db = Path(env_db).resolve()
+            target_base = resolved_db.parent
+            if not (target_base / "memory.db").is_file():
+                return None
+            journal_path = target_base / "journal.db"
+            cron_db_path = resolved_db
+        else:
+            _, journal_path = _resolve_paths()
+
+        if has_unapplied_entries(journal_path):
+            return None
+    except Exception:
+        return None
+
+    duration_ms = int((time.perf_counter() - t0) * 1000)
+    output = "skipped: no unapplied journal entries"
+    try:
+        from cron.cron_runs import record_complete, record_start
+
+        row_id = record_start(name, db_path=cron_db_path)
+        record_complete(
+            row_id,
+            status="completed",
+            duration_ms=duration_ms,
+            error=None,
+            output=output,
+            db_path=cron_db_path,
+        )
+    except Exception:
+        pass
+    return {
+        "status": "completed",
+        "duration_ms": duration_ms,
+        "returncode": 0,
+        "output": output,
+    }
+
 
 def _resolve_repo_path(raw: str) -> Path:
     """Resolve a path string against REPO_ROOT when relative."""
@@ -333,7 +434,7 @@ def _run_enqueue_in_process(
 
 
 def _run_job(name: str, job: dict, dry_run: bool = False) -> dict:
-    """Run a single job (in-process for enqueue_task.py, subprocess otherwise)."""
+    """Run a single job (with in-process fast-paths where safe, subprocess otherwise)."""
     script = job.get("script", "")
     args = job.get("args", [])
     env_extra = job.get("env", {})
@@ -354,6 +455,13 @@ def _run_job(name: str, job: dict, dry_run: bool = False) -> dict:
     # Fast path: run enqueue_task.py in-process to avoid ~45ms Python spawn per job.
     if script == "cron/enqueue_task.py":
         inproc_res = _run_enqueue_in_process(name, args, env_extra)
+        if inproc_res is not None:
+            return inproc_res
+
+    # Fast path: skip spawning journal_reconciler when read-only pre-check
+    # proves every journal row is 'applied' (fails closed on any error).
+    if script == "-m" and args and args[0] == "background.journal_reconciler":
+        inproc_res = _run_journal_reconciler_precheck(name, args, env_extra)
         if inproc_res is not None:
             return inproc_res
 
