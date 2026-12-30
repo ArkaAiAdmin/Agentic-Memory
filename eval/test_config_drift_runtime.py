@@ -16,15 +16,26 @@ if not VENV_PYTHON.exists():
 
 
 def _run(code: str, extra_env: dict | None = None) -> subprocess.CompletedProcess:
+    import shutil
+    import tempfile
+
+    tmp_root = tempfile.mkdtemp()
+    tmp_data = tempfile.mkdtemp()
     env = {k: v for k, v in os.environ.items() if not k.startswith("MEMORY_")}
     env["PYTHONPATH"] = str(WORKTREE)
+    env["MEMORY_INSTALL_ROOT"] = tmp_root
+    env["MEMORY_DATA_DIR"] = tmp_data
     if extra_env:
         env.update(extra_env)
-    return subprocess.run(
-        [str(VENV_PYTHON), "-c", code],
-        capture_output=True, text=True, timeout=30, env=env,
-        cwd=str(WORKTREE),
-    )
+    try:
+        return subprocess.run(
+            [str(VENV_PYTHON), "-c", code],
+            capture_output=True, text=True, timeout=30, env=env,
+            cwd=str(WORKTREE),
+        )
+    finally:
+        shutil.rmtree(tmp_root, ignore_errors=True)
+        shutil.rmtree(tmp_data, ignore_errors=True)
 
 
 class TestDriftRuntime(unittest.TestCase):

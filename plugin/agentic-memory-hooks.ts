@@ -54,7 +54,10 @@ const MEMORY_PRECOMPACT_SNAPSHOT = path.join(AGENTIC_MEMORY_DIR, "hooks", "memor
 const MEMORY_COORDINATION = path.join(AGENTIC_MEMORY_DIR, "hooks", "memory-coordination.py")
 const AGENT_CONTRACT_FILE = path.join(AGENTIC_MEMORY_DIR, "AGENT_CONTRACT.md")
 const STATE_FILE = path.join(AGENTIC_MEMORY_DIR, "memory", "sessions", ".context_monitor_state.json")
-const ERROR_LOG = path.join(AGENTIC_MEMORY_DIR, "memory", "hook-errors.jsonl")
+const ERROR_LOG = path.join(
+  process.env.MEMORY_DATA_DIR?.trim() || path.join(AGENTIC_MEMORY_DIR, "memory"),
+  "hook-errors.jsonl"
+)
 const AUTO_SAVE_RESULTS = path.join(AGENTIC_MEMORY_DIR, "memory", ".auto_save_results.jsonl")
 const CIRCUIT_SENTINEL = path.join(AGENTIC_MEMORY_DIR, "memory", ".auto_save_circuit_sentinel")
 

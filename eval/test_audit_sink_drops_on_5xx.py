@@ -40,16 +40,20 @@ def _sink(**overrides) -> HttpAuditSink:
 
 
 class TestDropOn5xx:
-    def test_drops_after_all_retries_exhausted(self):
+    def test_drops_after_all_retries_exhausted(self, tmp_path: Path, monkeypatch):
         """emit never raises even when every attempt returns 500."""
+        monkeypatch.setenv("MEMORY_DATA_DIR", str(tmp_path))
+        monkeypatch.delenv("MEMORY_AUDIT_DEAD_LETTER_PATH", raising=False)
         sink = _sink(max_retries=3)
         mock_resp = MagicMock(status_code=500)
         with patch.object(sink._session, "post", return_value=mock_resp) as mock_post:
             sink.emit(EVENT)
         assert mock_post.call_count == 4  # initial + 3 retries
 
-    def test_logs_warning_on_drop(self):
+    def test_logs_warning_on_drop(self, tmp_path: Path, monkeypatch):
         """A warning is logged when an event is dropped after retries."""
+        monkeypatch.setenv("MEMORY_DATA_DIR", str(tmp_path))
+        monkeypatch.delenv("MEMORY_AUDIT_DEAD_LETTER_PATH", raising=False)
         sink = _sink(max_retries=1)
         mock_resp = MagicMock(status_code=500)
         logger = logging.getLogger("infra.audit_sink_http")
@@ -59,7 +63,7 @@ class TestDropOn5xx:
         mock_warn.assert_called_once()
         assert "dropped event" in mock_warn.call_args[0][0]
 
-    def test_sustained_5xx_never_blocks_caller(self):
+    def test_sustained_5xx_never_blocks_caller(self, tmp_path: Path, monkeypatch):
         """A burst of sustained 5xx responses drops every event without ever
         blocking the caller (GAP 7).
 
@@ -67,6 +71,8 @@ class TestDropOn5xx:
         separate meta-audit channel. That meta-audit channel is a known
         follow-up item and is intentionally out of scope here.
         """
+        monkeypatch.setenv("MEMORY_DATA_DIR", str(tmp_path))
+        monkeypatch.delenv("MEMORY_AUDIT_DEAD_LETTER_PATH", raising=False)
         sink = _sink(max_retries=1, backoff_base_s=0.001, backoff_cap_s=0.002)
         mock_resp = MagicMock(status_code=500)
         with patch.object(sink._session, "post", return_value=mock_resp) as mp:

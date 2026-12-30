@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import queue
 import re
 import threading
@@ -118,8 +119,39 @@ _SINK_LOCK = threading.Lock()
 # Persistent JSONL for audit events that could not be forwarded to any
 # sink. Written directly to disk (not through dispatch_to_sinks) so the
 # record survives queue-full drops and sink failures alike.
-_DEAD_LETTER_PATH = Path(__file__).resolve().parent.parent / "memory" / "audit_sink_dead_letter.jsonl"
+_DEFAULT_DEAD_LETTER_PATH = (
+    Path(__file__).resolve().parent.parent / "memory" / "audit_sink_dead_letter.jsonl"
+)
+_DEAD_LETTER_PATH: Path | None = _DEFAULT_DEAD_LETTER_PATH
 _DEAD_LETTER_LOCK = threading.Lock()
+
+
+def resolve_dead_letter_path() -> Path:
+    """Resolve the dead-letter JSONL path dynamically.
+
+    Precedence:
+    1. Explicit monkeypatch of ``_DEAD_LETTER_PATH`` away from default.
+    2. ``MEMORY_AUDIT_DEAD_LETTER_PATH`` env var if non-blank.
+    3. ``MEMORY_DATA_DIR`` env var if non-blank.
+    4. ``GLOBAL_MEM_DIR`` env var if non-blank.
+    5. ``MEMORY_HOME`` env var if non-blank (``<MEMORY_HOME>/data``).
+    6. ``_DEFAULT_DEAD_LETTER_PATH`` (repo-local ``memory/audit_sink_dead_letter.jsonl``).
+    """
+    if _DEAD_LETTER_PATH is not None and _DEAD_LETTER_PATH != _DEFAULT_DEAD_LETTER_PATH:
+        return Path(_DEAD_LETTER_PATH)
+    env_override = os.environ.get("MEMORY_AUDIT_DEAD_LETTER_PATH", "").strip()
+    if env_override:
+        return Path(env_override).expanduser()
+    data_dir = os.environ.get("MEMORY_DATA_DIR", "").strip()
+    if data_dir:
+        return Path(data_dir).expanduser() / "audit_sink_dead_letter.jsonl"
+    global_dir = os.environ.get("GLOBAL_MEM_DIR", "").strip()
+    if global_dir:
+        return Path(global_dir).expanduser() / "audit_sink_dead_letter.jsonl"
+    mem_home = os.environ.get("MEMORY_HOME", "").strip()
+    if mem_home:
+        return Path(mem_home).expanduser() / "data" / "audit_sink_dead_letter.jsonl"
+    return _DEFAULT_DEAD_LETTER_PATH
 
 
 def record_dead_letter(event: dict, error: str, sink_name: str) -> None:
@@ -136,9 +168,10 @@ def record_dead_letter(event: dict, error: str, sink_name: str) -> None:
         "event": event,
     }
     try:
-        _DEAD_LETTER_PATH.parent.mkdir(parents=True, exist_ok=True)
+        dead_letter_path = resolve_dead_letter_path()
+        dead_letter_path.parent.mkdir(parents=True, exist_ok=True)
         with _DEAD_LETTER_LOCK:
-            with open(_DEAD_LETTER_PATH, "a") as fh:
+            with open(dead_letter_path, "a") as fh:
                 fh.write(json.dumps(entry, default=str) + "\n")
     except Exception as exc:
         logger.warning("dead-letter write failed: %s", exc)
