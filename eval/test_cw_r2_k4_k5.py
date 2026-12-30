@@ -66,25 +66,46 @@ def _init_reap_schema(db_path: Path) -> sqlite3.Connection:
         """
         CREATE TABLE shared_tasks (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
-            task_type TEXT,
-            status TEXT,
-            assigned_to TEXT,
+            project_id TEXT NOT NULL DEFAULT 'default',
+            task_type TEXT NOT NULL DEFAULT 'task',
             description TEXT,
+            assigned_to TEXT,
+            status TEXT DEFAULT 'pending',
+            created_by TEXT NOT NULL DEFAULT 'system',
             created_at REAL,
-            updated_at REAL
+            updated_at REAL,
+            depends_on INTEGER REFERENCES shared_tasks(id)
         );
+        CREATE INDEX idx_shared_tasks_project ON shared_tasks(project_id);
+        CREATE INDEX idx_shared_tasks_status ON shared_tasks(status);
+        CREATE INDEX idx_shared_tasks_assigned ON shared_tasks(assigned_to);
         CREATE TABLE agent_messages (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
-            status TEXT,
-            created_at REAL
+            from_agent TEXT NOT NULL DEFAULT 'a',
+            to_agent TEXT NOT NULL DEFAULT 'b',
+            message_type TEXT NOT NULL DEFAULT 'info',
+            payload TEXT,
+            status TEXT DEFAULT 'pending',
+            created_at REAL,
+            delivered_at REAL
         );
+        CREATE INDEX idx_agent_messages_to ON agent_messages(to_agent, status);
+        CREATE INDEX idx_agent_messages_from ON agent_messages(from_agent);
         CREATE TABLE file_locks (
-            path TEXT PRIMARY KEY,
-            expires_at REAL
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            file_path TEXT NOT NULL,
+            locked_by TEXT NOT NULL DEFAULT 'a',
+            locked_at REAL,
+            expires_at REAL,
+            UNIQUE(file_path)
         );
+        CREATE INDEX idx_file_locks_path ON file_locks(file_path);
+        CREATE INDEX idx_file_locks_expires ON file_locks(expires_at, locked_by, file_path);
         CREATE TABLE agent_heartbeats (
             agent_id TEXT PRIMARY KEY,
-            last_heartbeat REAL
+            last_heartbeat REAL NOT NULL,
+            session_id TEXT,
+            project_id TEXT
         );
         """
     )
@@ -218,6 +239,137 @@ class TestR2K4DaemonWatchdogFastpath:
         )
         assert res["status"] == "completed"
         assert calls == []
+
+
+    def test_is_daemon_running_does_not_mutate_sys_path(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from cron import cron_daemon_watchdog
+
+        before = list(sys.path)
+        monkeypatch.setenv("MEMORY_DB_PATH", str(tmp_path / "memory.db"))
+        # Runs real import path (from background.inbox import ...) without sys.path pollution
+        result = cron_daemon_watchdog.is_daemon_running()
+        assert isinstance(result, bool)
+        assert sys.path == before
+        assert str(REPO_ROOT / "background") not in sys.path
+
+    def test_is_daemon_running_fresh_subprocess_is_lightweight_and_readonly(
+        self, tmp_path: Path
+    ) -> None:
+        import json
+        import os
+
+        db_path = tmp_path / "fresh_memory.db"
+        env = dict(os.environ)
+        env["MEMORY_DB_PATH"] = str(db_path)
+        env["PYTHONPATH"] = str(REPO_ROOT)
+        script = (
+            "import json, os, sys\n"
+            "from cron import cron_daemon_watchdog\n"
+            "before_path = list(sys.path)\n"
+            "before_env = dict(os.environ)\n"
+            "before_migr = 'infra.migration_runner' in sys.modules\n"
+            "result = cron_daemon_watchdog.is_daemon_running()\n"
+            "print(json.dumps({\n"
+            "    'result': result,\n"
+            "    'path_unchanged': sys.path == before_path,\n"
+            "    'added_paths': [p for p in sys.path if p not in before_path],\n"
+            "    'env_unchanged': dict(os.environ) == before_env,\n"
+            "    'auto_save_imported': 'background.auto_save' in sys.modules,\n"
+            "    'migration_runner_newly_imported': (not before_migr) and ('infra.migration_runner' in sys.modules),\n"
+            "}))\n"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", script],
+            cwd=str(tmp_path),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert proc.returncode == 0, f"stderr={proc.stderr!r} stdout={proc.stdout!r}"
+        combined = proc.stdout + proc.stderr
+        assert "Applying migration" not in combined, combined
+        payload = json.loads(proc.stdout.strip().splitlines()[-1])
+        assert payload["result"] is False
+        assert payload["path_unchanged"] is True, payload
+        assert payload["added_paths"] == [], payload
+        assert payload["env_unchanged"] is True, payload
+        assert payload["auto_save_imported"] is False, payload
+        assert payload["migration_runner_newly_imported"] is False, payload
+        assert not db_path.exists()
+        assert not Path(f"{db_path}-wal").exists()
+        assert not Path(f"{db_path}-shm").exists()
+
+    def test_relative_db_path_under_non_repo_cwd_fails_closed(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from cron import cron_daemon_watchdog, scheduler
+
+        calls: list[Any] = []
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv("MEMORY_DB_PATH", "rel/memory.db")
+        monkeypatch.delenv("MEMORY_CRON_DAEMON_WATCHDOG_FASTPATH", raising=False)
+        monkeypatch.setattr(cron_daemon_watchdog, "is_daemon_running", lambda: True)
+        monkeypatch.setattr(subprocess, "run", _make_fake_subprocess_run(calls))
+
+        scheduler._run_job(
+            "daemon_watchdog",
+            {"script": "cron/cron_daemon_watchdog.py", "timeout": 30},
+        )
+        assert len(calls) == 1
+
+    def test_unhandled_env_and_args_fall_through(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from cron import cron_daemon_watchdog, scheduler
+
+        db_path = tmp_path / "memory.db"
+        calls: list[Any] = []
+        monkeypatch.setenv("MEMORY_DB_PATH", str(db_path))
+        monkeypatch.delenv("MEMORY_CRON_DAEMON_WATCHDOG_FASTPATH", raising=False)
+        monkeypatch.setattr(cron_daemon_watchdog, "is_daemon_running", lambda: True)
+        monkeypatch.setattr(subprocess, "run", _make_fake_subprocess_run(calls))
+
+        scheduler._run_job(
+            "daemon_watchdog",
+            {"script": "cron/cron_daemon_watchdog.py", "timeout": 30, "env": {"EXTRA_KEY": "1"}},
+        )
+        scheduler._run_job(
+            "daemon_watchdog",
+            {"script": "cron/cron_daemon_watchdog.py", "timeout": 30, "args": ["--verbose"]},
+        )
+        assert len(calls) == 2
+
+    def test_custom_db_filename_preserves_cron_runs_db_no_twin(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from cron import cron_daemon_watchdog, cron_runs, scheduler
+
+        custom_db = tmp_path / "custom.db"
+        cron_runs._ensure_table(custom_db)
+        calls: list[Any] = []
+        monkeypatch.setenv("MEMORY_DB_PATH", str(custom_db))
+        monkeypatch.delenv("MEMORY_CRON_DAEMON_WATCHDOG_FASTPATH", raising=False)
+        monkeypatch.setattr(cron_daemon_watchdog, "is_daemon_running", lambda: True)
+        monkeypatch.setattr(subprocess, "run", _make_fake_subprocess_run(calls))
+
+        res = scheduler._run_job(
+            "daemon_watchdog",
+            {"script": "cron/cron_daemon_watchdog.py", "timeout": 30},
+        )
+        assert res["status"] == "completed"
+        assert calls == []
+        assert not (tmp_path / "memory.db").exists()
+        conn = sqlite3.connect(str(custom_db))
+        try:
+            row = conn.execute(
+                "SELECT job_name, status FROM cron_runs ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+        finally:
+            conn.close()
+        assert row == ("daemon_watchdog", "completed")
 
 
 class TestR2K4SyncUsageFastpath:
@@ -367,6 +519,53 @@ class TestR2K4SyncUsageFastpath:
         )
         assert resolved == scheduler.REPO_ROOT / "rel_dir"
 
+    def test_missing_deployments_table_and_inactive_sub_and_env_args(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from cron import cron_runs, scheduler
+
+        db_path = tmp_path / "custom_sync.db"
+        cron_runs._ensure_table(db_path)
+        cloud_db = tmp_path / "cloud_state.db"
+        # Missing deployments table fails closed
+        sqlite3.connect(str(cloud_db)).close()
+        calls: list[Any] = []
+        monkeypatch.setenv("MEMORY_DB_PATH", str(db_path))
+        monkeypatch.delenv("MEMORY_CRON_SYNC_USAGE_FASTPATH", raising=False)
+        monkeypatch.setattr(subprocess, "run", _make_fake_subprocess_run(calls))
+
+        scheduler._run_job(
+            "sync_usage",
+            {"script": "cron/cron_sync_usage.py", "timeout": 60},
+        )
+        assert len(calls) == 1
+
+        # Non-active subscription with empty deployments skips and preserves custom_sync.db
+        cloud_db.unlink()
+        conn = _init_cloud_schema(cloud_db, with_subscriptions=True)
+        conn.execute("INSERT INTO subscriptions VALUES ('s1', 'd1', 'cancelled')")
+        conn.commit()
+        conn.close()
+        calls.clear()
+        res = scheduler._run_job(
+            "sync_usage",
+            {"script": "cron/cron_sync_usage.py", "timeout": 60},
+        )
+        assert res["status"] == "completed"
+        assert calls == []
+        assert not (tmp_path / "memory.db").exists()
+
+        # Unhandled env_extra key and non-empty args fall through
+        scheduler._run_job(
+            "sync_usage",
+            {"script": "cron/cron_sync_usage.py", "timeout": 60, "env": {"EXTRA_KEY": "1"}},
+        )
+        scheduler._run_job(
+            "sync_usage",
+            {"script": "cron/cron_sync_usage.py", "timeout": 60, "args": ["--force"]},
+        )
+        assert len(calls) == 2
+
 
 class TestR2K4ReapStaleTasksFastpath:
     def test_clean_db_skips_subprocess_and_closes_ro_connection(
@@ -380,10 +579,19 @@ class TestR2K4ReapStaleTasksFastpath:
         conn.execute("INSERT INTO shared_tasks (status, created_at, updated_at) VALUES ('active', ?, ?)", (now, now))
         conn.execute("INSERT INTO shared_tasks (status, created_at, updated_at) VALUES ('pending', ?, ?)", (now, now))
         conn.execute("INSERT INTO agent_messages (status, created_at) VALUES ('pending', ?)", (now,))
-        conn.execute("INSERT INTO file_locks (path, expires_at) VALUES ('f.py', ?)", (now + 600,))
+        conn.execute("INSERT INTO file_locks (file_path, expires_at) VALUES ('f.py', ?)", (now + 600,))
         conn.execute("INSERT INTO agent_heartbeats (agent_id, last_heartbeat) VALUES ('a1', ?)", (now,))
         conn.commit()
+        eqp = " ".join(
+            str(r[3])
+            for r in conn.execute(
+                f"EXPLAIN QUERY PLAN {scheduler._REAP_HAS_WORK_SQL}",
+                (now - 600, now - 604800, now - 604800, now, now - 600),
+            ).fetchall()
+        )
         conn.close()
+        assert "idx_shared_tasks_status" in eqp
+        assert "idx_file_locks_expires" in eqp
         cron_runs._ensure_table(db_path)
 
         calls: list[Any] = []
@@ -409,7 +617,7 @@ class TestR2K4ReapStaleTasksFastpath:
             "INSERT INTO shared_tasks (status, created_at, updated_at) VALUES ('active', {now}, {now} - 601)",
             "INSERT INTO shared_tasks (status, created_at, updated_at) VALUES ('pending', {now} - 604801, {now})",
             "INSERT INTO agent_messages (status, created_at) VALUES ('pending', {now} - 604801)",
-            "INSERT INTO file_locks (path, expires_at) VALUES ('locked.py', {now} - 1)",
+            "INSERT INTO file_locks (file_path, expires_at) VALUES ('locked.py', {now} - 1)",
             "INSERT INTO agent_heartbeats (agent_id, last_heartbeat) VALUES ('dead', {now} - 601)",
         ],
     )
@@ -491,6 +699,41 @@ class TestR2K4ReapStaleTasksFastpath:
             {"script": "cron/cron_reap_stale_tasks.py", "timeout": 30},
         )
         assert len(calls) == 1
+
+    def test_reap_constants_parity_and_custom_db_and_env_args(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from coordination import durability
+        from cron import cron_runs, scheduler
+
+        assert scheduler._REAP_TASK_ABANDON_TIMEOUT_S == durability.TASK_ABANDON_TIMEOUT
+        assert scheduler._REAP_HEARTBEAT_TIMEOUT_S == durability.HEARTBEAT_TIMEOUT
+
+        custom_db = tmp_path / "custom_reap.db"
+        _init_reap_schema(custom_db).close()
+        cron_runs._ensure_table(custom_db)
+        calls: list[Any] = []
+        monkeypatch.setenv("MEMORY_DB_PATH", str(custom_db))
+        monkeypatch.delenv("MEMORY_CRON_REAP_STALE_FASTPATH", raising=False)
+        monkeypatch.setattr(subprocess, "run", _make_fake_subprocess_run(calls))
+
+        res = scheduler._run_job(
+            "reap_stale_tasks",
+            {"script": "cron/cron_reap_stale_tasks.py", "timeout": 30},
+        )
+        assert res["status"] == "completed"
+        assert calls == []
+        assert not (tmp_path / "memory.db").exists()
+
+        scheduler._run_job(
+            "reap_stale_tasks",
+            {"script": "cron/cron_reap_stale_tasks.py", "timeout": 30, "env": {"EXTRA_KEY": "1"}},
+        )
+        scheduler._run_job(
+            "reap_stale_tasks",
+            {"script": "cron/cron_reap_stale_tasks.py", "timeout": 30, "args": ["--dry-run"]},
+        )
+        assert len(calls) == 2
 
 
 class TestR2K5KgExtractionStatsRetention:
@@ -642,3 +885,124 @@ class TestR2K5KgExtractionStatsRetention:
 
         with pytest.raises(ValueError):
             _parse_ttl_args([f"kg_extraction_stats={raw}"])
+
+    @pytest.mark.parametrize(
+        ("env_val", "toml_val"),
+        [
+            ("0", None),
+            ("-5", None),
+            (None, True),
+            (None, False),
+            (None, 1.5),
+        ],
+    )
+    def test_build_config_invalid_kg_ttl_warns_and_preserves_audit_floor(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        env_val: str | None,
+        toml_val: Any,
+    ) -> None:
+        from infra import config as cfg_mod
+
+        if env_val is not None:
+            monkeypatch.setenv("MEMORY_TTL_KG_EXTRACTION_STATS_DAYS", env_val)
+            toml_data: dict[str, Any] = {"retention": {"audit_log_min_days": 365}}
+        else:
+            monkeypatch.delenv("MEMORY_TTL_KG_EXTRACTION_STATS_DAYS", raising=False)
+            toml_data = {
+                "retention": {
+                    "kg_extraction_stats_days": toml_val,
+                    "audit_log_min_days": 365,
+                }
+            }
+
+        cfg = cfg_mod._build_config_from_toml(toml_data)
+        err = capsys.readouterr().err
+        assert cfg.retention.kg_extraction_stats_days == 30
+        assert cfg.retention.audit_log_min_days == 365
+        assert "warning:" in err.lower()
+        assert "positive integer" in err
+
+    @pytest.mark.parametrize(
+        "bad_now_ts",
+        [float("inf"), float("-inf"), float("nan"), True, False, 10**400, "12345"],
+    )
+    def test_rejects_invalid_now_ts(self, tmp_path: Path, bad_now_ts: Any) -> None:
+        from infra.telemetry_retention import run_telemetry_retention
+
+        with pytest.raises(ValueError, match="now_ts"):
+            run_telemetry_retention(
+                tmp_path / "missing.db",
+                dry_run=True,
+                now_ts=bad_now_ts,
+            )
+
+    @pytest.mark.parametrize("bad_batch", [True, False, 0, -1, 1.5, "10"])
+    def test_rejects_invalid_batch_size(self, tmp_path: Path, bad_batch: Any) -> None:
+        from infra.telemetry_retention import run_telemetry_retention
+
+        with pytest.raises(ValueError, match="batch_size"):
+            run_telemetry_retention(tmp_path / "missing.db", dry_run=True, batch_size=bad_batch)
+
+    @pytest.mark.parametrize("bad_pages", [True, False, -1, 1.5, "10"])
+    def test_rejects_invalid_incremental_vacuum_pages(
+        self, tmp_path: Path, bad_pages: Any
+    ) -> None:
+        from infra.telemetry_retention import run_telemetry_retention
+
+        with pytest.raises(ValueError, match="incremental_vacuum_pages"):
+            run_telemetry_retention(
+                tmp_path / "missing.db",
+                dry_run=True,
+                incremental_vacuum_pages=bad_pages,
+            )
+
+    def test_empty_error_string_and_null_created_at_rollup(self, tmp_path: Path) -> None:
+        from infra.telemetry_retention import run_telemetry_retention
+
+        db_path = tmp_path / "memory.db"
+        now_ts = 1_760_000_000.0
+        conn = sqlite3.connect(str(db_path))
+        conn.executescript(
+            """
+            CREATE TABLE kg_extraction_stats (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                memory_id TEXT NOT NULL,
+                duration_ms REAL DEFAULT 0,
+                error TEXT,
+                created_at REAL
+            );
+            CREATE INDEX idx_kg_extraction_stats_created ON kg_extraction_stats(created_at);
+            """
+        )
+        conn.executemany(
+            "INSERT INTO kg_extraction_stats (memory_id, duration_ms, error, created_at) "
+            "VALUES (?, ?, ?, ?)",
+            [
+                ("m/empty-err", 10.0, "", now_ts - 45 * 86400),
+                ("m/null-ts", 5.0, "boom", None),
+            ],
+        )
+        conn.commit()
+        conn.close()
+
+        res = run_telemetry_retention(
+            db_path, dry_run=False, now_ts=now_ts, optimize=False
+        )
+        entry = res["tables"]["kg_extraction_stats"]
+        assert entry["eligible"] == 1
+        assert entry["deleted"] == 1
+
+        check = sqlite3.connect(str(db_path))
+        try:
+            assert check.execute("SELECT memory_id FROM kg_extraction_stats").fetchall() == [
+                ("m/null-ts",)
+            ]
+            row = check.execute(
+                "SELECT bucket, total_count, error_count FROM telemetry_daily_rollup "
+                "WHERE source_table = 'kg_extraction_stats'"
+            ).fetchone()
+            assert row == ("ok", 1, 0)
+        finally:
+            check.close()

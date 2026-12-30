@@ -29,6 +29,7 @@ Key properties:
 from __future__ import annotations
 
 import logging
+import math
 import os
 import sqlite3
 import time
@@ -267,9 +268,9 @@ _RETENTION_SPECS: tuple[_RetentionSpec, ...] = (
         where_sql="created_at < ?",
         rollup_sql=(
             "SELECT date(created_at, 'unixepoch'), 'kg_extraction_stats', "
-            "CASE WHEN error IS NOT NULL THEN 'error' ELSE 'ok' END, "
+            "CASE WHEN error IS NOT NULL AND error != '' THEN 'error' ELSE 'ok' END, "
             "COUNT(*), "
-            "SUM(CASE WHEN error IS NOT NULL THEN 1 ELSE 0 END), "
+            "SUM(CASE WHEN error IS NOT NULL AND error != '' THEN 1 ELSE 0 END), "
             "COALESCE(SUM(CASE WHEN duration_ms IS NOT NULL THEN duration_ms ELSE 0 END), 0.0), "
             "SUM(CASE WHEN duration_ms IS NOT NULL THEN 1 ELSE 0 END), "
             "MAX(duration_ms) "
@@ -498,8 +499,28 @@ def run_telemetry_retention(
         vacuum: If True, run full ``VACUUM`` after pruning (skipped on dry_run).
         now_ts: Optional epoch timestamp override for deterministic tests.
     """
-    if batch_size < 1:
-        raise ValueError("batch_size must be >= 1")
+    if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size < 1:
+        raise ValueError(f"batch_size must be a positive integer, got {batch_size!r}")
+    if (
+        isinstance(incremental_vacuum_pages, bool)
+        or not isinstance(incremental_vacuum_pages, int)
+        or incremental_vacuum_pages < 0
+    ):
+        raise ValueError(
+            "incremental_vacuum_pages must be a non-negative integer, "
+            f"got {incremental_vacuum_pages!r}"
+        )
+    if now_ts is None:
+        ref_ts = time.time()
+    elif isinstance(now_ts, bool) or not isinstance(now_ts, (int, float)):
+        raise ValueError(f"now_ts must be a finite number, got {now_ts!r}")
+    else:
+        try:
+            ref_ts = float(now_ts)
+        except OverflowError as exc:
+            raise ValueError(f"now_ts must be a finite number, got {now_ts!r}") from exc
+        if not math.isfinite(ref_ts):
+            raise ValueError(f"now_ts must be a finite number, got {now_ts!r}")
 
     resolved_ttls, audit_floor_clamped = _resolve_ttls_with_meta(
         ttls, allow_audit_floor_override=allow_audit_floor_override
@@ -530,7 +551,6 @@ def run_telemetry_retention(
             prev_query_only = int(qo_row[0]) if qo_row and qo_row[0] is not None else 0
             conn.execute("PRAGMA query_only=ON")
 
-    ref_ts = time.time() if now_ts is None else float(now_ts)
     report: dict[str, Any] = {
         "dry_run": dry_run,
         "batch_size": batch_size,

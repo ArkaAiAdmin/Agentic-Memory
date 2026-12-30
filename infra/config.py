@@ -1223,7 +1223,15 @@ def _build_config_from_toml(toml_data: dict) -> MemoryConfig:
 
     for section, attr, env_var, toml_path, cast, default in _CONFIG_FIELD_SPECS:
         val = _resolve(env_var, toml_path, default, toml_data)
-        if cast is not None:
+        if section == "retention" and cast is int:
+            if isinstance(val, bool) or not isinstance(val, int) or val <= 0:
+                sys.stderr.write(
+                    "warning: %s / %s=%r must be a positive integer; "
+                    "falling back to default (%r).\n"
+                    % (env_var, toml_path, val, default)
+                )
+                val = default
+        elif cast is not None:
             val = cast(val)
         sections[section][attr] = val
 

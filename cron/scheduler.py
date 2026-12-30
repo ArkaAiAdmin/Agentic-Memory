@@ -274,6 +274,10 @@ _REAP_STALE_PENDING_DAYS = 7
 _REAP_DEAD_LETTER_DAYS = 7
 _REAP_HEARTBEAT_TIMEOUT_S = 300  # coordination.durability.HEARTBEAT_TIMEOUT
 
+# NOTE (schema v91 frozen): agent_messages (indexes: to_agent+status, from_agent, tenant_id)
+# and agent_heartbeats (PK: agent_id) perform table scans here, matching the subprocess
+# cron_reap_stale_tasks.py; acceptable residual on small coordination tables without a new migration.
+# shared_tasks uses idx_shared_tasks_status; file_locks uses covering idx_file_locks_expires.
 _REAP_HAS_WORK_SQL = """
 SELECT EXISTS (
     SELECT 1 FROM shared_tasks WHERE status = 'active' AND updated_at < ?
@@ -314,6 +318,20 @@ def _resolve_memory_dir_for_precheck(env_extra: dict[str, str]) -> Path | None:
     from infra.infrastructure import resolve_active_memory_dir
 
     return resolve_active_memory_dir()
+
+
+def _resolve_cron_db_path_for_precheck(
+    env_extra: dict[str, str],
+    mem_dir: Path | None,
+) -> Path | None:
+    """Resolve the exact ``cron_runs`` DB path for a pre-check, preserving custom filenames."""
+    if "MEMORY_DB_PATH" in env_extra:
+        raw = env_extra["MEMORY_DB_PATH"].strip()
+        return _resolve_repo_path(raw) if raw else None
+    env_db = os.environ.get("MEMORY_DB_PATH", "").strip()
+    if env_db:
+        return _resolve_repo_path(env_db)
+    return (mem_dir / "memory.db") if mem_dir is not None else None
 
 
 def _record_precheck_complete(
@@ -378,6 +396,9 @@ def _run_daemon_watchdog_precheck(
         return None
     if args:
         return None
+    env_db = os.environ.get("MEMORY_DB_PATH", "").strip()
+    if env_db and not Path(env_db).is_absolute() and Path.cwd().resolve() != REPO_ROOT.resolve():
+        return None
 
     t0 = time.perf_counter()
     try:
@@ -385,9 +406,8 @@ def _run_daemon_watchdog_precheck(
 
         if not is_daemon_running():
             return None
-        cron_db_path = _resolve_memory_dir_for_precheck(env_extra)
-        if cron_db_path is not None:
-            cron_db_path = cron_db_path / "memory.db"
+        mem_dir = _resolve_memory_dir_for_precheck(env_extra)
+        cron_db_path = _resolve_cron_db_path_for_precheck(env_extra, mem_dir)
     except Exception:
         return None
 
@@ -425,7 +445,7 @@ def _run_sync_usage_precheck(
         if mem_dir is None:
             return None
         cloud_db = mem_dir / "cloud_state.db"
-        cron_db_path = mem_dir / "memory.db"
+        cron_db_path = _resolve_cron_db_path_for_precheck(env_extra, mem_dir)
 
         if not cloud_db.exists():
             output = "skipped: cloud_state.db not found"
@@ -479,8 +499,8 @@ def _run_reap_stale_tasks_precheck(
         mem_dir = _resolve_memory_dir_for_precheck(env_extra)
         if mem_dir is None:
             return None
-        memory_db = mem_dir / "memory.db"
-        if not memory_db.exists():
+        memory_db = _resolve_cron_db_path_for_precheck(env_extra, mem_dir)
+        if memory_db is None or not memory_db.exists():
             return None
 
         now = time.time()
