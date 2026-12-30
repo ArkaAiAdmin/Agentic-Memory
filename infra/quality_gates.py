@@ -403,6 +403,7 @@ def quality_stats(conn: AnyConnection) -> dict:
             "COALESCE(SUM(CASE WHEN len < ? THEN 1 ELSE 0 END), 0), "
             "COALESCE(AVG(len), 0.0) "
             "FROM ("
+            # Assumes NUL-free UTF-8 text; SQLite text functions stop at '\x00'.
             "SELECT LENGTH(TRIM(COALESCE(content, ''), ?)) AS len "
             f"FROM {table} WHERE deleted_at IS NULL LIMIT 10000"
             ")"

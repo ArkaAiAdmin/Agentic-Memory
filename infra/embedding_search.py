@@ -771,7 +771,7 @@ class EmbeddingSearch:
         # Maps query_text -> embedding_vector (numpy array).
         self._query_cache: OrderedDict = OrderedDict()
         self._query_cache_lock = threading.Lock()
-        self._query_inflight: dict[tuple, threading.Event] = {}
+        self._query_inflight: dict[tuple, tuple[threading.Event, int]] = {}
         from infra._lazy_imports import get_config
         self._QUERY_CACHE_MAX = get_config().query_cache_max
         self._QUERY_CACHE_ENABLED = get_config().query_cache
@@ -1027,7 +1027,7 @@ class EmbeddingSearch:
 
         return parts[0] if len(parts) == 1 else np_mod.vstack(parts)
 
-    def _get_query_cache_state(self) -> tuple[threading.Lock, dict[tuple, threading.Event]]:
+    def _get_query_cache_state(self) -> tuple[threading.Lock, dict[tuple, tuple[threading.Event, int]]]:
         lock = getattr(self, "_query_cache_lock", None)
         inflight = getattr(self, "_query_inflight", None)
         if lock is None or inflight is None:
@@ -1044,11 +1044,15 @@ class EmbeddingSearch:
 
     def _embed_query(self, query: str, category: str = "", tags: Optional[list] = None, source_file: str = "") -> Any:
         """Get query embedding with optional thread-safe LRU cache, singleflight, and daemon proxy fallback."""
+        def _copy_vec(vec: Any) -> Any:
+            return vec.copy() if hasattr(vec, "copy") else vec
+
         key = self._cache_key(query, category, tags, source_file)
-        query_cache_enabled = bool(self._QUERY_CACHE_ENABLED)
+        query_cache_enabled = bool(self._QUERY_CACHE_ENABLED) and int(self._QUERY_CACHE_MAX) > 0
         cache_lock: threading.Lock | None = None
-        inflight: dict[tuple, threading.Event] | None = None
+        inflight: dict[tuple, tuple[threading.Event, int]] | None = None
         event: threading.Event | None = None
+        tid = threading.get_ident()
         is_leader = False
         if query_cache_enabled:
             cache_lock, inflight = self._get_query_cache_state()
@@ -1056,14 +1060,19 @@ class EmbeddingSearch:
                 with cache_lock:
                     if key in self._query_cache:
                         self._query_cache.move_to_end(key)
-                        return self._query_cache[key]
+                        return _copy_vec(self._query_cache[key])
                     existing = inflight.get(key)
                     if existing is None:
                         event = threading.Event()
-                        inflight[key] = event
+                        inflight[key] = (event, tid)
                         is_leader = True
                         break
-                existing.wait()
+                    existing_event, owner_tid = existing
+                    if owner_tid == tid:
+                        # Same-thread re-entrancy (e.g., encoder hook/callback):
+                        # compute directly instead of deadlocking on our own event.
+                        break
+                existing_event.wait()
 
         try:
             text = _embed_text_with_context(query, category=category, tags=tags, source_file=source_file)
@@ -1080,17 +1089,21 @@ class EmbeddingSearch:
                     query_vec = query_vec.reshape(1, -1)
                 query_vec = query_vec[0]  # shape (dim,)
             if query_cache_enabled and cache_lock is not None:
+                cached_vec = _copy_vec(query_vec)
+                if hasattr(cached_vec, "setflags"):
+                    cached_vec.setflags(write=False)
                 with cache_lock:
                     if self._QUERY_CACHE_MAX > 0:
-                        self._query_cache[key] = query_vec
+                        self._query_cache[key] = cached_vec
                         self._query_cache.move_to_end(key)
                         while len(self._query_cache) > self._QUERY_CACHE_MAX:
                             self._query_cache.popitem(last=False)
+                return _copy_vec(cached_vec)
             return query_vec
         finally:
             if is_leader and cache_lock is not None and inflight is not None and event is not None:
                 with cache_lock:
-                    if inflight.get(key) is event:
+                    if inflight.get(key) == (event, tid):
                         del inflight[key]
                 event.set()
 

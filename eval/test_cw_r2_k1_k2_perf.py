@@ -133,9 +133,10 @@ class TestR2K1ChunkVecCrossJoin(unittest.TestCase):
         self._tmpdir.cleanup()
 
     def test_eqp_drives_from_chunk_vec_keys_integer_pk_before_memories(self):
-        # Populate enough active default-tenant rows that SQLite's planner
-        # strongly prefers scanning idx_memories_tenant_fitness_active unless
-        # CROSS JOIN pins the join order.
+        # Populate enough active default-tenant rows that we verify CROSS JOIN
+        # pins memory_chunk_vec_keys ahead of memories with index SEARCH on both
+        # tables (with 6 candidate keys on SQLite 3.55.0, plain JOIN happens to
+        # pick the same plan, so we also assert the explicit CROSS JOIN SQL).
         memories = [(f"m-{i}", "default", float(i), f"note {i}", None) for i in range(600)]
         keys = [(i + 1, i + 1000, f"m-{i}") for i in range(600)]
         self.conn.executemany(
@@ -179,6 +180,7 @@ class TestR2K1ChunkVecCrossJoin(unittest.TestCase):
         self.assertIsNotNone(m_idx, f"Expected memories in EQP: {details}")
         self.assertLess(k_idx, m_idx, f"Expected k before m in EQP: {details}")
         self.assertIn("INTEGER PRIMARY KEY", details[k_idx], f"EQP: {details}")
+        self.assertIn("SEARCH", details[m_idx], f"EQP: {details}")
 
     def test_multi_tenant_include_global_soft_delete_and_nonfinite_parity(self):
         rows = [
@@ -256,11 +258,43 @@ class TestR2K1ChunkVecCrossJoin(unittest.TestCase):
 
 
 class TestR2K1EmbedQuerySingleflight(unittest.TestCase):
+    @staticmethod
+    def _make_tracking_event_cls(expected_waiters: int, all_waiters_entered: threading.Event):
+        orig_event = threading.Event
+        waiters_lock = threading.Lock()
+        waiters_waiting = 0
+
+        class _TrackingEvent:
+            def __init__(self):
+                self._ev = orig_event()
+
+            def set(self):
+                return self._ev.set()
+
+            def is_set(self):
+                return self._ev.is_set()
+
+            def clear(self):
+                return self._ev.clear()
+
+            def wait(self, timeout=None):
+                nonlocal waiters_waiting
+                with waiters_lock:
+                    waiters_waiting += 1
+                    if waiters_waiting >= expected_waiters:
+                        all_waiters_entered.set()
+                return self._ev.wait(timeout=timeout)
+
+        return _TrackingEvent
+
     def test_concurrent_cold_query_encodes_exactly_once(self):
+        from infra import embedding_search
+
         es = _make_es(cache_enabled=True, cache_max=16)
         n_threads = 4
         start_barrier = threading.Barrier(n_threads)
         encoder_entered = threading.Event()
+        all_waiters_entered = threading.Event()
         release_encoder = threading.Event()
         count_lock = threading.Lock()
         call_count = 0
@@ -287,17 +321,21 @@ class TestR2K1EmbedQuerySingleflight(unittest.TestCase):
                 errors.append(exc)
 
         threads = [threading.Thread(target=worker, args=(i,)) for i in range(n_threads)]
-        for t in threads:
-            t.start()
+        tracking_event = self._make_tracking_event_cls(n_threads - 1, all_waiters_entered)
+        with mock.patch.object(embedding_search.threading, "Event", tracking_event):
+            for t in threads:
+                t.start()
 
-        # Wait until the leader is inside slow_encode, giving waiters time to block on inflight.
-        self.assertTrue(encoder_entered.wait(timeout=5.0))
-        threading.Event().wait(0.05)
-        release_encoder.set()
+            self.assertTrue(encoder_entered.wait(timeout=5.0))
+            self.assertTrue(
+                all_waiters_entered.wait(timeout=5.0),
+                "waiter threads did not enter singleflight Event.wait()",
+            )
+            release_encoder.set()
 
-        for t in threads:
-            t.join(timeout=5.0)
-            self.assertFalse(t.is_alive(), "worker thread deadlocked")
+            for t in threads:
+                t.join(timeout=5.0)
+                self.assertFalse(t.is_alive(), "worker thread deadlocked")
 
         self.assertEqual(errors, [])
         self.assertEqual(call_count, 1)
@@ -307,9 +345,12 @@ class TestR2K1EmbedQuerySingleflight(unittest.TestCase):
         self.assertEqual(es._query_inflight, {})
 
     def test_encoder_exception_wakes_waiters_and_retry_succeeds(self):
+        from infra import embedding_search
+
         es = _make_es(cache_enabled=True, cache_max=16)
         start_barrier = threading.Barrier(2)
         entered_first = threading.Event()
+        all_waiters_entered = threading.Event()
         release_first = threading.Event()
         count_lock = threading.Lock()
         call_count = 0
@@ -342,17 +383,22 @@ class TestR2K1EmbedQuerySingleflight(unittest.TestCase):
 
         t1 = threading.Thread(target=worker)
         t2 = threading.Thread(target=worker)
-        t1.start()
-        t2.start()
+        tracking_event = self._make_tracking_event_cls(1, all_waiters_entered)
+        with mock.patch.object(embedding_search.threading, "Event", tracking_event):
+            t1.start()
+            t2.start()
 
-        self.assertTrue(entered_first.wait(timeout=5.0))
-        threading.Event().wait(0.05)
-        release_first.set()
+            self.assertTrue(entered_first.wait(timeout=5.0))
+            self.assertTrue(
+                all_waiters_entered.wait(timeout=5.0),
+                "waiter thread did not enter singleflight Event.wait()",
+            )
+            release_first.set()
 
-        t1.join(timeout=5.0)
-        t2.join(timeout=5.0)
-        self.assertFalse(t1.is_alive())
-        self.assertFalse(t2.is_alive())
+            t1.join(timeout=5.0)
+            t2.join(timeout=5.0)
+            self.assertFalse(t1.is_alive())
+            self.assertFalse(t2.is_alive())
 
         # Exactly one thread hit the transient exception, the woken waiter retried and succeeded.
         statuses = sorted(s for s, _ in outcomes)
@@ -364,6 +410,107 @@ class TestR2K1EmbedQuerySingleflight(unittest.TestCase):
         cached = es._embed_query("flaky query")
         self.assertTrue(np.array_equal(cached, np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float32)))
         self.assertEqual(call_count, 2)
+
+    def test_cache_caller_mutation_does_not_corrupt_cached_vector(self):
+        es = _make_es(cache_enabled=True, cache_max=16)
+        expected = np.array([0.25, 0.5, 0.75, 1.0], dtype=np.float32)
+        es.model.encode.side_effect = lambda texts: np.array([expected], dtype=np.float32)
+
+        v1 = es._embed_query("mut-test")
+        self.assertTrue(v1.flags.writeable)
+        v1[:] = 999.0
+
+        key = es._cache_key("mut-test", "", None, "")
+        cached_entry = es._query_cache[key]
+        self.assertFalse(cached_entry.flags.writeable)
+        self.assertTrue(np.array_equal(cached_entry, expected))
+
+        v2 = es._embed_query("mut-test")
+        self.assertIsNot(v1, v2)
+        self.assertIsNot(v2, cached_entry)
+        self.assertTrue(v2.flags.writeable)
+        self.assertTrue(np.array_equal(v2, expected))
+        v2[:] = -1.0
+
+        v3 = es._embed_query("mut-test")
+        self.assertTrue(np.array_equal(v3, expected))
+        self.assertEqual(es.model.encode.call_count, 1)
+
+    def test_same_thread_reentrant_embed_query_does_not_deadlock(self):
+        es = _make_es(cache_enabled=True, cache_max=16)
+        reentered = False
+        inner_vec = None
+        outer_vec = None
+        errors: list[BaseException] = []
+        call_count = 0
+
+        def reentrant_encode(texts):
+            nonlocal reentered, inner_vec, call_count
+            call_count += 1
+            if not reentered:
+                reentered = True
+                inner_vec = es._embed_query("reenter")
+                return np.array([[2.0, 2.0, 2.0, 2.0]], dtype=np.float32)
+            return np.array([[1.0, 1.0, 1.0, 1.0]], dtype=np.float32)
+
+        es.model.encode.side_effect = reentrant_encode
+
+        def run():
+            nonlocal outer_vec
+            try:
+                outer_vec = es._embed_query("reenter")
+            except BaseException as exc:  # pragma: no cover - surfaced below
+                errors.append(exc)
+
+        t = threading.Thread(target=run)
+        t.start()
+        t.join(timeout=5.0)
+        self.assertFalse(t.is_alive(), "same-thread re-entrant _embed_query deadlocked")
+        self.assertEqual(errors, [])
+        self.assertEqual(call_count, 2)
+        self.assertTrue(np.array_equal(inner_vec, np.array([1.0, 1.0, 1.0, 1.0], dtype=np.float32)))
+        self.assertTrue(np.array_equal(outer_vec, np.array([2.0, 2.0, 2.0, 2.0], dtype=np.float32)))
+        self.assertEqual(es._query_inflight, {})
+
+        # Subsequent call hits cache without re-invoking encoder.
+        cached = es._embed_query("reenter")
+        self.assertTrue(np.array_equal(cached, np.array([2.0, 2.0, 2.0, 2.0], dtype=np.float32)))
+        self.assertEqual(call_count, 2)
+
+    def test_zero_max_cache_skips_singleflight_serialization(self):
+        es = _make_es(cache_enabled=True, cache_max=0)
+        both_in_encoder = threading.Barrier(2)
+        errors: list[BaseException] = []
+        results: list = [None, None]
+
+        def concurrent_encode(texts):
+            # If singleflight serialized callers when cache_max <= 0, this barrier
+            # would deadlock until timeout.
+            both_in_encoder.wait(timeout=5.0)
+            return np.array([[0.5, 0.5, 0.5, 0.5]], dtype=np.float32)
+
+        es.model.encode.side_effect = concurrent_encode
+
+        def worker(idx: int):
+            try:
+                results[idx] = es._embed_query("uncached-concurrent")
+            except BaseException as exc:  # pragma: no cover - surfaced below
+                errors.append(exc)
+
+        t1 = threading.Thread(target=worker, args=(0,))
+        t2 = threading.Thread(target=worker, args=(1,))
+        t1.start()
+        t2.start()
+        t1.join(timeout=5.0)
+        t2.join(timeout=5.0)
+        self.assertFalse(t1.is_alive())
+        self.assertFalse(t2.is_alive())
+        self.assertEqual(errors, [])
+        self.assertEqual(es.model.encode.call_count, 2)
+        self.assertEqual(len(es._query_cache), 0)
+        self.assertFalse(hasattr(es, "_query_inflight"))
+        for r in results:
+            self.assertTrue(np.array_equal(r, np.array([0.5, 0.5, 0.5, 0.5], dtype=np.float32)))
 
     def test_none_return_does_not_poison_cache_or_inflight(self):
         es = _make_es(cache_enabled=True, cache_max=4)
@@ -394,7 +541,7 @@ class TestR2K1EmbedQuerySingleflight(unittest.TestCase):
         vec = es_zero._embed_query("x")
         self.assertIsNotNone(vec)
         self.assertEqual(len(es_zero._query_cache), 0)
-        self.assertEqual(es_zero._query_inflight, {})
+        self.assertFalse(hasattr(es_zero, "_query_inflight"))
 
 
 class TestR2K2QualityStats(unittest.TestCase):
