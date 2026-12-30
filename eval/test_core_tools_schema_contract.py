@@ -187,6 +187,7 @@ def _collect_core_tools(tmp_path: Path) -> tuple[list[str], dict[str, dict]]:
     """Reflect CORE_TOOLS from this exact worktree inside an isolated subprocess."""
     script = r"""
 import json, os, sys
+from pathlib import Path
 wt = os.path.realpath(sys.argv[1])
 sys.path.insert(0, wt)
 import memory_mcp
@@ -196,17 +197,15 @@ if main_dir != wt:
     sys.path[:] = [wt] + [p for p in sys.path if os.path.realpath(p or ".") not in (main_dir, wt)]
 import tool_registry
 import mcp_surface.mcp_instance as mi
-assert os.path.realpath(mi.__file__).startswith(wt), f"Loaded wrong checkout: {mi.__file__}"
+assert Path(mi.__file__).resolve().is_relative_to(Path(wt).resolve()), f"Loaded wrong checkout: {mi.__file__}"
 core = list(tool_registry.CORE_TOOLS)
-core_set = set(core)
 tools = {}
 for t in memory_mcp.mcp._tool_manager.list_tools():
-    if t.name in core_set:
-        tools[t.name] = {
-            "name": t.name,
-            "description": t.description,
-            "inputSchema": t.parameters,
-        }
+    tools[t.name] = {
+        "name": t.name,
+        "description": t.description,
+        "inputSchema": t.parameters,
+    }
 print("__JSON_START__")
 print(json.dumps({"core": core, "tools": tools}, sort_keys=True, ensure_ascii=False))
 """

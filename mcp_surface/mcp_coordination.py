@@ -41,10 +41,7 @@ def memory_coordinate(
     key: str | None = None,
     value: str | None = None,
 ) -> str:
-    """Multi-agent tasks, file locks, and messaging.
-    Actions: create_task|claim_task|update_task_status|release_task|complete_task|list_tasks|lock_file|unlock_file|check_lock|send_message|read_messages|get_project_state|update_project_state.
-    Model: messages notify; update_task_status is the ack (no separate ack channel).
-    """
+    """Multi-agent tasks, file locks, and messaging. Actions: create_task|claim_task|update_task_status|release_task|complete_task|list_tasks|lock_file|unlock_file|check_lock|send_message|read_messages|get_project_state|update_project_state. Model: messages notify; update_task_status is the ack (no separate ack channel)."""
     try:
         conn = _get_conn()
         agent_id = _get_agent_id()

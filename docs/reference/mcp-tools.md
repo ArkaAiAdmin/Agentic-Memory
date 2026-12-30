@@ -148,9 +148,7 @@ Record implicit search CTR feedback (result delivered/seen) in ctr_feedback for 
 
 ### `memory_coordinate`
 
-Multi-agent tasks, file locks, and messaging.
-    Actions: create_task|claim_task|update_task_status|release_task|complete_task|list_tasks|lock_file|unlock_file|check_lock|send_message|read_messages|get_project_state|update_project_state.
-    Model: messages notify; update_task_status is the ack (no separate ack channel).
+Multi-agent tasks, file locks, and messaging. Actions: create_task|claim_task|update_task_status|release_task|complete_task|list_tasks|lock_file|unlock_file|check_lock|send_message|read_messages|get_project_state|update_project_state. Model: messages notify; update_task_status is the ack (no separate ack channel).
 
 *(Source: `mcp_surface/mcp_coordination.py`)*
 
