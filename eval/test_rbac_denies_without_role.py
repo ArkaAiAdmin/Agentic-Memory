@@ -18,7 +18,7 @@ import sqlite3
 import sys
 import tempfile
 from pathlib import Path
-from typing import Generator, cast
+from typing import Generator
 
 import pytest
 

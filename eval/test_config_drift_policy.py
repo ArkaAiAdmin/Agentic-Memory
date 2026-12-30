@@ -6,12 +6,15 @@ import os
 import subprocess
 import tempfile
 import unittest
+import sys
 from pathlib import Path
 
 WORKTREE = Path(__file__).resolve().parent.parent
 VENV_PYTHON = WORKTREE / ".venv" / "bin" / "python"
 if not VENV_PYTHON.exists():
     VENV_PYTHON = WORKTREE / "venv" / "bin" / "python"
+if not VENV_PYTHON.exists():
+    VENV_PYTHON = Path(sys.executable)
 
 # Empty TOML so subprocess tests don't inherit the worktree's memory.toml
 # (which has [drift] tier_modes that would override default policies).

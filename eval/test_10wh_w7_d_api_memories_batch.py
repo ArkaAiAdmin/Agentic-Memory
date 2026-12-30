@@ -175,31 +175,20 @@ class TestTenantSchemaProbeCache(unittest.TestCase):
     def test_invalidation_on_unlink_and_recreate(self) -> None:
         db_path = self._make_db("recreate.db", with_memories=True)
         c1 = sqlite3.connect(str(db_path))
+        self.addCleanup(c1.close)
         r1 = api_memories._get_tenant_scoped_tables(c1, str(db_path))
         self.assertEqual(r1, frozenset({"memories"}))
-        c1.close()
 
         old_ino = os.stat(db_path).st_ino
         os.unlink(db_path)
 
-        # Recreate DB at the exact same path with a different schema (sessions only)
+        # Keep c1 open across recreate so POSIX cannot immediately reuse old_ino.
         c2 = sqlite3.connect(str(db_path))
         self.addCleanup(c2.close)
         c2.execute("CREATE TABLE sessions (id TEXT PRIMARY KEY, tenant_id TEXT)")
         c2.commit()
         new_ino = os.stat(db_path).st_ino
-
-        # Sanity: if OS happens to reuse inode immediately, create a temp decoy first
-        if new_ino == old_ino:
-            decoy = Path(self.tmp_dir.name) / "decoy.db"
-            decoy.write_bytes(b"x")
-            c2.close()
-            os.unlink(db_path)
-            c2 = sqlite3.connect(str(db_path))
-            self.addCleanup(c2.close)
-            c2.execute("CREATE TABLE sessions (id TEXT PRIMARY KEY, tenant_id TEXT)")
-            c2.commit()
-            new_ino = os.stat(db_path).st_ino
+        c1.close()
         self.assertNotEqual(old_ino, new_ino)
 
         r2 = api_memories._get_tenant_scoped_tables(c2, str(db_path))

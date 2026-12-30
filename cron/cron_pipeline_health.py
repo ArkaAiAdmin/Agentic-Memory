@@ -242,6 +242,10 @@ def _try_start_worker() -> bool:
     try:
         repo_root = Path(__file__).resolve().parent.parent
         venv_py = repo_root / "venv" / "bin" / "python"
+        if not venv_py.exists():
+            venv_py = repo_root / ".venv" / "bin" / "python"
+        if not venv_py.exists():
+            venv_py = Path(sys.executable)
         worker = repo_root / "background" / "background_worker.py"
         if venv_py.exists() and worker.exists():
             subprocess.Popen(

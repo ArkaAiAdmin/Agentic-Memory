@@ -23,13 +23,6 @@ _wrong_modules = [k for k in sys.modules if k in ("metrics", "longmemeval_s.metr
 for k in _wrong_modules:
     del sys.modules[k]
 
-from infra.memory_common import (
-    run_db_migrations,
-    _migrate_kg_tables,
-    _migrate_memory_audit_log,
-)
-from fact import ensure_facts_schema
-from adaptive_retention import ensure_adaptive_schema
 
 sys.path.insert(0, _project_root)
 from eval._fixtures import bootstrap_temp_db_clean

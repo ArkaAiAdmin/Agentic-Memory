@@ -42,9 +42,7 @@ from search_pipeline import (
     ScoreContext,
     _graph_rag_expand,
     _bb2_record_turn,
-    _bb2_resolve,
     _BB2_TURNS,
-    _BB2_LOCK,
     _RERANK_WEIGHTS,
 )
 from infra.embedding_search import get_embedding_search

@@ -352,6 +352,38 @@ def test_fresh_db_and_unlink_recreate(tmp_path):
         conn2.close()
 
 
+def test_same_inode_empty_recreate_reruns_ddl(tmp_path, monkeypatch):
+    """Even when POSIX reuses the exact same (st_dev, st_ino) for a 0-byte DB, DDL runs."""
+    db_path = tmp_path / "same_ino.db"
+    conn1 = sqlite3.connect(str(db_path))
+    try:
+        _ensure_all(conn1)
+        _assert_all_schema_objects(conn1)
+        st1 = os.stat(os.path.realpath(str(db_path)))
+    finally:
+        conn1.close()
+
+    # Simulate immediate inode reuse: unlink + recreate empty DB, and pin st_ino/st_dev.
+    db_path.unlink()
+    conn2 = sqlite3.connect(str(db_path))
+    try:
+        orig_stat = os.stat
+
+        def _fake_stat(path, *args, **kwargs):
+            st = orig_stat(path, *args, **kwargs)
+            if os.path.realpath(str(path)) == os.path.realpath(str(db_path)):
+                return os.stat_result(
+                    (st.st_mode, st1.st_ino, st1.st_dev, st.st_nlink, st.st_uid, st.st_gid, st.st_size, st.st_atime, st.st_mtime, st.st_ctime)
+                )
+            return st
+
+        monkeypatch.setattr(kg_schema.os, "stat", _fake_stat)
+        _ensure_all(conn2)
+        _assert_all_schema_objects(conn2)
+    finally:
+        conn2.close()
+
+
 def test_in_memory_connections_never_alias():
     """Repeated :memory: sqlite3.Connection instances always initialize cleanly."""
     for _ in range(10):

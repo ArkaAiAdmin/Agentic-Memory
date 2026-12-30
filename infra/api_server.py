@@ -13,6 +13,7 @@ import logging
 import os
 import re
 import socket
+import socketserver
 import sys
 import threading
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
@@ -1293,6 +1294,13 @@ class APIServer(WebSocketServerMixin, ThreadingHTTPServer):
         super().__init__((host, port), APIRequestHandler)
         # Update self.port with actual assigned port (in case port was 0 / ephemeral)
         self.port = self.server_address[1]
+
+    def server_bind(self) -> None:
+        """Bind socket without reverse-DNS lookup (socket.getfqdn can hang on macOS)."""
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = str(host)
+        self.server_port = int(port)
 
     def _cleanup_unix_socket(self) -> None:
         from infra.api_unix_daemon import cleanup_unix_socket_path

@@ -236,13 +236,23 @@ class TestExplainQueryPlan:
                     and "id<?" in first
                 ), f"Expected PK range seek for {sql}: {details}"
 
-            # Minority tenant + broad prefix: SQLite chooses idx_memories_tenant_id (optimal)
+            # Minority tenant + broad prefix: SQLite chooses an indexed seek
+            # (idx_memories_tenant_id on newer SQLite; sqlite_autoindex_memories_1
+            # range seek on older STAT1-only SQLite where tenant cardinality averages 125).
             min_eqp = _eqp_details(
                 raw,
                 "SELECT id, tenant_id FROM memories WHERE id >= ? AND id < ? AND tenant_id = ?",
                 ("2026-01/", "2026-010", "tenant-b"),
             )
-            assert "idx_memories_tenant_id" in min_eqp[0], min_eqp
+            assert not min_eqp[0].startswith("SCAN memories"), min_eqp
+            assert (
+                "idx_memories_tenant_id" in min_eqp[0]
+                or (
+                    "sqlite_autoindex_memories_1" in min_eqp[0]
+                    and "id>?" in min_eqp[0]
+                    and "id<?" in min_eqp[0]
+                )
+            ), min_eqp
 
             # Hit path: DELETE always uses chunked PK IN (...) seek, never a second range/LIKE scan
             _insert_memory(raw, "2026-01/0001", "hit row", tenant_id="tenant-a")

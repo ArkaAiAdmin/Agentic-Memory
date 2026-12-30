@@ -185,6 +185,15 @@ class TestMpsAutoFallback(unittest.TestCase):
         import os
 
         os.environ.pop(self.OPT_IN_ENV, None)
+        if self._prev_disabled is None:
+            os.environ.pop("MEMORY_RERANKER_DISABLED", None)
+        else:
+            os.environ["MEMORY_RERANKER_DISABLED"] = self._prev_disabled
+
+    def setUp(self):
+        import os
+
+        self._prev_disabled = os.environ.pop("MEMORY_RERANKER_DISABLED", None)
 
     def test_mps_refuses_load_by_default(self):
         import os

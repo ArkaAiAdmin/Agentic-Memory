@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 from pathlib import Path
 from unittest.mock import patch
@@ -255,6 +256,7 @@ def test_scoring_hoist_answer_rerank_cap_and_reranker_memoize() -> None:
         return real_import(name, *args, **kwargs)
 
     with (
+        patch.dict(os.environ, {"MEMORY_RERANKER_DISABLED": "0"}, clear=False),
         patch.object(rr, "_resolve_device", return_value="cpu"),
         patch("builtins.__import__", side_effect=fake_import),
         patch.object(reranker_mod.logger, "info") as mock_info,
@@ -612,6 +614,7 @@ def test_r2_reranker_submodule_error_does_not_trip_missing_flag() -> None:
         AutoModelForSequenceClassification=_FakeSeqCls,
     )
     with (
+        patch.dict(os.environ, {"MEMORY_RERANKER_DISABLED": "0"}, clear=False),
         patch.dict("sys.modules", {"transformers": fake_tf}),
         patch.object(rr, "_resolve_device", return_value="cpu"),
         patch.object(rr, "_load_bge", return_value=False) as mock_bge,

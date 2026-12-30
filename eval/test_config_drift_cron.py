@@ -6,12 +6,15 @@ import json
 import os
 import subprocess
 import unittest
+import sys
 from pathlib import Path
 
 WORKTREE = Path(__file__).resolve().parent.parent
 VENV_PYTHON = WORKTREE / ".venv" / "bin" / "python"
 if not VENV_PYTHON.exists():
     VENV_PYTHON = WORKTREE / "venv" / "bin" / "python"
+if not VENV_PYTHON.exists():
+    VENV_PYTHON = Path(sys.executable)
 
 CRON_SCRIPT = str(WORKTREE / "cron" / "cron_check_config_drift.py")
 

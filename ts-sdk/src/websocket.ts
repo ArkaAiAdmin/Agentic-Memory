@@ -1,5 +1,7 @@
 import { MemoryEvent } from './types';
 
+declare const require: (id: string) => any;
+
 export class StreamingClient {
   private wsUrl: string;
   private token: string;

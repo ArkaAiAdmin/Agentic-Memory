@@ -10,7 +10,6 @@ See commit ab22973a for the fixes that these tests guard against.
 
 from __future__ import annotations
 
-import inspect
 import json
 import os
 import sqlite3

@@ -262,7 +262,9 @@ class TestMigration089:
                     "WHERE LOWER(entity_type) = ? AND tenant_id = ? "
                     "ORDER BY mentions DESC LIMIT 500",
                     ("person", "default"),
-                    "USING COVERING INDEX idx_kg_entities_lower_type",
+                    # Newer SQLite marks expression+rowid indexes COVERING; older
+                    # Ubuntu SQLite emits USING INDEX while still avoiding sorts.
+                    ("USING COVERING INDEX idx_kg_entities_lower_type", "USING INDEX idx_kg_entities_lower_type"),
                     True,
                 ),
                 (
@@ -323,9 +325,14 @@ class TestMigration089:
             for label, sql, params, expected_frag, forbid_temp_btree in cases:
                 eqp_rows = conn.execute(f"EXPLAIN QUERY PLAN {sql}", params).fetchall()
                 plan = " | ".join(str(r[3]) for r in eqp_rows)
-                assert expected_frag in plan, (
-                    f"{label} (analyze={run_analyze}): expected {expected_frag!r} in {plan!r}"
-                )
+                if isinstance(expected_frag, tuple):
+                    assert any(frag in plan for frag in expected_frag), (
+                        f"{label} (analyze={run_analyze}): expected one of {expected_frag!r} in {plan!r}"
+                    )
+                else:
+                    assert expected_frag in plan, (
+                        f"{label} (analyze={run_analyze}): expected {expected_frag!r} in {plan!r}"
+                    )
                 if forbid_temp_btree:
                     assert "TEMP B-TREE" not in plan, (
                         f"{label} (analyze={run_analyze}): unexpected TEMP B-TREE in {plan!r}"

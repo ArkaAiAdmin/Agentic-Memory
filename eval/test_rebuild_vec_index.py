@@ -26,11 +26,7 @@ for k in _wrong_modules:
 
 from infra.memory_common import (
     open_db,
-    run_db_migrations,
-    _migrate_kg_tables,
 )
-from fact import ensure_facts_schema
-from adaptive_retention import ensure_adaptive_schema
 
 # Import rebuild_vec_index functions
 sys.path.insert(0, _project_root)

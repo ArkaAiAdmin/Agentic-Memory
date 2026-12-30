@@ -8,12 +8,11 @@ Covers:
   5. FTS5 cache_stats() returns expected shape.
   6. cache_stats() with TTL enabled/disabled.
 """
-import os
 import sys
 import unittest
 from collections import OrderedDict
 from pathlib import Path
-from unittest.mock import patch, MagicMock
+from unittest.mock import MagicMock
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))

@@ -14,7 +14,6 @@ No production DB (memory/memory.db) is touched.
 """
 import sqlite3
 import sys
-import time
 from pathlib import Path
 
 import pytest

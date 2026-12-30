@@ -9,7 +9,6 @@ from unittest import mock
 from agentic_memory.client import MemoryClient
 from eval._fixtures import bootstrap_temp_db_clean
 from infra.api_server import APIServer
-from infra.config import APIConfig, _build_config_from_toml
 from infra.memory_common import connection_pool
 from infra.write_journal import (
     _get_journal_conn,

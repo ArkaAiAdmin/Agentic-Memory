@@ -137,10 +137,15 @@ class TestApplyCERerankWithDeep(unittest.TestCase):
 
     def setUp(self):
         self._orig_resolve = _isolate_active_db()
+        self._prev_disabled = os.environ.pop("MEMORY_RERANKER_DISABLED", None)
         reranker.reset_reranker_for_tests()
 
     def tearDown(self):
         reranker.reset_reranker_for_tests()
+        if self._prev_disabled is None:
+            os.environ.pop("MEMORY_RERANKER_DISABLED", None)
+        else:
+            os.environ["MEMORY_RERANKER_DISABLED"] = self._prev_disabled
         memory_mcp.GLOBAL_MEM_DIR = PROD_MEM_DIR
         if self._orig_resolve is not None:
             memory_mcp.resolve_active_memory_dir = self._orig_resolve

@@ -271,7 +271,6 @@ def test_memory_toml_ghost_flags_disabled_honestly() -> None:
     data = tomllib.loads((REPO_ROOT / "memory.toml").read_text(encoding="utf-8"))
     search = data["search"]
     features = data["features"]
-    hybrid = data["hybrid"]
 
     for key in (
         "contextual_retrieval",
@@ -299,7 +298,22 @@ def test_hybrid_with_chunk_vec_recovers_buried_long_doc_and_paraphrases() -> Non
     Running in a clean subprocess prevents pytest conftest's _MockEmbeddingModel
     from shadowing the real minishlab/potion-base-8M backend (Hard Rule 20).
     """
+    import importlib.util
     import subprocess
+
+    if importlib.util.find_spec("model2vec") is None:
+        pytest.skip("model2vec not installed — skipping real embedding e2e check")
+    if os.environ.get("HF_HUB_OFFLINE") in ("1", "true", "TRUE", "yes"):
+        try:
+            from huggingface_hub import try_to_load_from_cache
+
+            cached = try_to_load_from_cache("minishlab/potion-base-8M", "config.json")
+        except Exception:
+            cached = None
+        if not isinstance(cached, str):
+            pytest.skip(
+                "minishlab/potion-base-8M not cached locally and HF_HUB_OFFLINE=1"
+            )
 
     script = r'''
 import os, shutil, sqlite3, sys, tempfile

@@ -11,7 +11,7 @@ from unittest.mock import MagicMock, patch
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
 
-from summarization import is_llm_summarization_available, summarize_text_via_llm, summarize_text
+from summarization import is_llm_summarization_available, summarize_text
 
 
 class TestLLMSummarization(unittest.TestCase):

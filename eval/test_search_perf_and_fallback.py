@@ -1,6 +1,5 @@
 """Integration tests for memory search performance and phrase relaxation."""
 
-import time
 import pytest
 
 from search.orchestrator import search_memories

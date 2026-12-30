@@ -8,7 +8,6 @@ Covers:
 - main() CLI parses --commit-every and --progress-every
 """
 
-import inspect
 import os
 import sqlite3
 import sys

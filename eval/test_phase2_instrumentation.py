@@ -24,7 +24,6 @@ from search.orchestrator import (
     _apply_quality_gates,
     _apply_user_profiling,
     _apply_safety_demoting,
-    _hybrid_fusion,
     _record_last_accessed,
 )
 from typing import cast as _tcast

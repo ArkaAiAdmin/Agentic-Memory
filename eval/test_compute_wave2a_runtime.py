@@ -366,6 +366,7 @@ def test_reranker_micro_batching_qwen3_bge_and_ce(monkeypatch: pytest.MonkeyPatc
     import infra.reranker as rr_mod
     import search.rerankers as ce_mod
 
+    monkeypatch.delenv("MEMORY_RERANKER_DISABLED", raising=False)
     monkeypatch.delenv("MEMORY_RERANKER_QWEN3_BATCH", raising=False)
     monkeypatch.delenv("MEMORY_RERANKER_BGE_BATCH", raising=False)
     monkeypatch.delenv("MEMORY_CE_BATCH_SIZE", raising=False)

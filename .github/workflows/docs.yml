@@ -35,8 +35,6 @@ jobs:
     runs-on: ubuntu-slim
     # ubuntu-slim enforces a non-overridable 15-minute hard cap; switch to ubuntu-latest if runtime approaches it.
     timeout-minutes: 15
-    env:
-      UV_CACHE_DIR: ${{ runner.temp }}/uv-cache
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -61,12 +59,16 @@ jobs:
             uv-${{ runner.os }}-${{ runner.arch }}-docs-py3.11-
 
       - name: Install dependencies
+        env:
+          UV_CACHE_DIR: ${{ runner.temp }}/uv-cache
         run: |
           set -euo pipefail
           uv pip install --system --python "$(command -v python)" -r requirements.txt -e ".[docs]"
 
       - name: Prune uv cache
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.uv_cache.outputs.cache-hit != 'true'
+        env:
+          UV_CACHE_DIR: ${{ runner.temp }}/uv-cache
         run: |
           set -euo pipefail
           uv cache prune --ci

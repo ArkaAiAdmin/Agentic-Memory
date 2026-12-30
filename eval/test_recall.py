@@ -30,12 +30,6 @@ _wrong_modules = [k for k in sys.modules if k in ("metrics", "longmemeval_s.metr
 for k in _wrong_modules:
     del sys.modules[k]
 
-from infra.memory_common import (
-    run_db_migrations,
-    _migrate_kg_tables,
-)
-from fact import ensure_facts_schema
-from adaptive_retention import ensure_adaptive_schema
 
 # Import recall module
 sys.path.insert(0, _project_root)
@@ -51,12 +45,6 @@ from recall.recall import (
     _item_meta,
     _estimate_tokens,
     _empty_result,
-    MAX_ITEMS_TOTAL,
-    MAX_PINNED,
-    MAX_RECENT,
-    MAX_IMPORTANT,
-    MAX_RELEVANT,
-    HIGH_IMPORTANCE_THRESHOLD,
     RECAP_LINE_MAX_CHARS,
     RECAP_TIER4_MAX_CHARS,
     RECAP_TOTAL_MAX_CHARS,

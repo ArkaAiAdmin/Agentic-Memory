@@ -7,6 +7,7 @@ in that environment.
 
 from __future__ import annotations
 
+import importlib.util
 import os
 import tempfile
 import unittest
@@ -15,7 +16,8 @@ from pathlib import Path
 import pytest
 
 try:
-    from crewai.tools import BaseTool
+    if importlib.util.find_spec("crewai.tools") is None:
+        raise ImportError("crewai.tools not available")
     from agentic_memory.integrations.crewai.tool import (
         AgenticMemorySearchTool,
         AgenticMemorySaveTool,

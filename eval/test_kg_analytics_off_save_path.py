@@ -12,7 +12,6 @@ from __future__ import annotations
 import sqlite3
 import tempfile
 from pathlib import Path
-from unittest import mock
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent

@@ -19,7 +19,6 @@ All tests use a temp directory — no production DB is touched.
 import json
 import os
 import shutil
-import sqlite3
 import sys
 import tempfile
 import time

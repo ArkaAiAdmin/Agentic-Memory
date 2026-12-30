@@ -23,8 +23,6 @@ jobs:
   extended:
     runs-on: ubuntu-latest
     timeout-minutes: 45
-    env:
-      UV_CACHE_DIR: ${{ runner.temp }}/uv-cache
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -49,6 +47,8 @@ jobs:
             uv-${{ runner.os }}-${{ runner.arch }}-py3.12-
 
       - name: Install dependencies
+        env:
+          UV_CACHE_DIR: ${{ runner.temp }}/uv-cache
         run: |
           set -euo pipefail
           uv pip install --system --python "$(command -v python)" -e ".[dev,auth]"
@@ -56,6 +56,8 @@ jobs:
 
       - name: Prune uv cache
         if: github.ref == 'refs/heads/main' && steps.uv_cache.outputs.cache-hit != 'true'
+        env:
+          UV_CACHE_DIR: ${{ runner.temp }}/uv-cache
         run: |
           set -euo pipefail
           uv cache prune --ci

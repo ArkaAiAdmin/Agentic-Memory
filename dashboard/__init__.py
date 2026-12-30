@@ -12,10 +12,18 @@ import sqlite3
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
-import pandas as pd
-import plotly.express as px
 import streamlit as st
+
+if TYPE_CHECKING:
+    import pandas as pd
+
+px: Any
+try:
+    import plotly.express as px
+except ImportError:  # optional [dashboard] extra
+    px = None
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 logger = logging.getLogger(__name__)
@@ -339,7 +347,8 @@ CSS = """
 """
 
 # ── Plotly style ─────────────────────────────────────────────────────────
-px.defaults.template = "plotly_dark"
+if px is not None:
+    px.defaults.template = "plotly_dark"
 DARK = dict(
     paper_bgcolor="#0e1117",
     plot_bgcolor="#0e1117",
@@ -396,6 +405,8 @@ def get_conn(db_path: "Path | str | None" = None):
 
 def query(sql: str, params=(), db_path: Path | None = None) -> pd.DataFrame | None:
     try:
+        import pandas as pd
+
         return pd.read_sql_query(sql, get_conn(db_path), params=params)
     except Exception as e:
         logger.warning("query failed: %s", e)

@@ -36,8 +36,8 @@ def _current_schema_version() -> int:
         return 0
 
 
-def _resolve_db_key(conn: AnyConnection) -> DbKey | None:
-    """Return ``(resolved_path, st_dev, st_ino, schema_version)`` for file-backed DBs, else ``None``."""
+def _resolve_db_key_and_size(conn: AnyConnection) -> tuple[DbKey, int] | None:
+    """Return ``((resolved_path, st_dev, st_ino, schema_version), st_size)`` for file-backed DBs, else ``None``."""
     try:
         rows = conn.execute("PRAGMA database_list").fetchall()
     except Exception:
@@ -56,7 +56,16 @@ def _resolve_db_key(conn: AnyConnection) -> DbKey | None:
         st = os.stat(resolved)
     except OSError:
         return None
-    return (resolved, int(st.st_dev), int(st.st_ino), _current_schema_version())
+    return (
+        (resolved, int(st.st_dev), int(st.st_ino), _current_schema_version()),
+        int(st.st_size),
+    )
+
+
+def _resolve_db_key(conn: AnyConnection) -> DbKey | None:
+    """Return ``(resolved_path, st_dev, st_ino, schema_version)`` for file-backed DBs, else ``None``."""
+    pair = _resolve_db_key_and_size(conn)
+    return None if pair is None else pair[0]
 
 
 class _SchemaInitGuard:
@@ -78,6 +87,9 @@ class _SchemaInitGuard:
       ``WeakKeyDictionary`` only when outside an active transaction.
     """
 
+    _ALL_GUARDS: weakref.WeakSet[_SchemaInitGuard] = weakref.WeakSet()
+    _ALL_GUARDS_LOCK = threading.Lock()
+
     def __init__(
         self,
         required_objects: tuple[str, ...],
@@ -92,6 +104,21 @@ class _SchemaInitGuard:
         self._mem_initialized: weakref.WeakKeyDictionary[Any, set[int]] = (
             weakref.WeakKeyDictionary()
         )
+        with _SchemaInitGuard._ALL_GUARDS_LOCK:
+            _SchemaInitGuard._ALL_GUARDS.add(self)
+
+    def invalidate_key(self, key: DbKey) -> None:
+        with self._lock:
+            self._generation += 1
+            self._initialized.discard(key)
+            self._pending.discard(key)
+
+    @classmethod
+    def _invalidate_key_all(cls, key: DbKey) -> None:
+        with cls._ALL_GUARDS_LOCK:
+            guards = list(cls._ALL_GUARDS)
+        for guard in guards:
+            guard.invalidate_key(key)
 
     def clear(self) -> None:
         with self._lock:
@@ -133,28 +160,47 @@ class _SchemaInitGuard:
             if in_outer is None
             else in_outer
         )
-        key: DbKey | None = (
-            _resolve_db_key(conn) if isinstance(db_key, _UnsetType) else db_key
-        )
+        st_size: int | None = None
+        if isinstance(db_key, _UnsetType):
+            pair = _resolve_db_key_and_size(conn)
+            if pair is None:
+                key: DbKey | None = None
+            else:
+                key, st_size = pair
+        else:
+            key = db_key
+            if key is not None:
+                try:
+                    st_size = int(os.stat(key[0]).st_size)
+                except OSError:
+                    st_size = None
         if key is not None:
-            with self._lock:
-                gen = self._generation
-                if key in self._initialized:
-                    return
-                is_pending = key in self._pending
-            if is_pending and self._committed_objects_present(key[0]):
+            # A 0-byte DB file cannot already hold committed schema objects;
+            # evicting across all guards prevents immediate POSIX inode-reuse
+            # hits where the first guard grows the file before later guards run.
+            if st_size == 0:
+                self._invalidate_key_all(key)
                 with self._lock:
-                    if self._generation != gen:
+                    gen = self._generation
+            else:
+                with self._lock:
+                    gen = self._generation
+                    if key in self._initialized:
                         return
-                    self._pending.discard(key)
-                    if len(self._initialized) >= self._max_size:
-                        self._initialized.clear()
-                    self._initialized.add(key)
-                return
-            if is_pending:
-                with self._lock:
-                    if self._generation == gen:
+                    is_pending = key in self._pending
+                if is_pending and self._committed_objects_present(key[0]):
+                    with self._lock:
+                        if self._generation != gen:
+                            return
                         self._pending.discard(key)
+                        if len(self._initialized) >= self._max_size:
+                            self._initialized.clear()
+                        self._initialized.add(key)
+                    return
+                if is_pending:
+                    with self._lock:
+                        if self._generation == gen:
+                            self._pending.discard(key)
             if init_fn(conn) is False:
                 return
             still_in_txn = bool(getattr(conn, "in_transaction", False))

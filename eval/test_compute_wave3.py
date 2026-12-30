@@ -324,6 +324,15 @@ def test_compute_slot_node_python_interop(tmp_path: Path) -> None:
     from eval import _compute_slot as cs
 
     mjs_path = REPO_ROOT / "scripts" / "lib" / "computeSlot.mjs"
+    ci_clear = {
+        "CI": "",
+        "GITHUB_ACTIONS": "",
+        "GITLAB_CI": "",
+        "BUILDKITE": "",
+        "CIRCLECI": "",
+        "TF_BUILD": "",
+        "JENKINS_URL": "",
+    }
     # Python acquires slot -> Node recognizes token as re-entrant
     env: dict[str, str] = {"AMI_COMPUTE_SLOT_DIR": str(tmp_path), "AMI_COMPUTE_SLOTS": "1"}
     with cs.compute_slot(env=env, label="py-parent", install_signal_handlers=False) as py_slot:
@@ -335,7 +344,7 @@ def test_compute_slot_node_python_interop(tmp_path: Path) -> None:
         )
         out = subprocess.check_output(
             ["node", "--input-type=module", "-e", node_code],
-            env={**os.environ, **env, "CI": ""},
+            env={**os.environ, **ci_clear, **env},
             text=True,
             timeout=15,
         )
@@ -442,8 +451,12 @@ def test_check_worktrees_rule16_active_t3_and_violations(tmp_path: Path) -> None
 # ---------------------------------------------------------------------------
 
 
-def test_rerankers_all_predict_calls_route_through_ce_chunk_predict() -> None:
+def test_rerankers_all_predict_calls_route_through_ce_chunk_predict(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     import search.rerankers as rr
+
+    monkeypatch.delenv("MEMORY_RERANKER_DISABLED", raising=False)
 
     src_path = REPO_ROOT / "search" / "rerankers.py"
     tree = ast.parse(src_path.read_text(encoding="utf-8"))

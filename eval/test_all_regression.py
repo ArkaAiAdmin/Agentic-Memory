@@ -20,7 +20,6 @@ import adaptive_retention
 import config as cfg
 from eval._fixtures import bootstrap_temp_db_clean
 from eval.test_safety_wiring import _ProdDBGuarded
-from infra import db_migrations, migration_runner
 from infra.db import open_db
 from save_pipeline import save_memory
 from search_pipeline import ScoreContext, _compute_final_score, search_memories

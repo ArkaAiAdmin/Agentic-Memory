@@ -22,12 +22,15 @@ import os
 import subprocess
 import textwrap
 import unittest
+import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 VENV_PYTHON = REPO_ROOT / ".venv" / "bin" / "python"
 if not VENV_PYTHON.exists():
     VENV_PYTHON = REPO_ROOT / "venv" / "bin" / "python"
+if not VENV_PYTHON.exists():
+    VENV_PYTHON = Path(sys.executable)
 
 
 def _run_subprocess(code: str, extra_env: dict | None = None) -> subprocess.CompletedProcess:

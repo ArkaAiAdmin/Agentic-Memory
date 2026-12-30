@@ -25,7 +25,6 @@ sys.path.insert(0, str(INSTALL_DIR))
 
 import fact.fact_temporal as ft
 from llm_extraction import (
-    score_fact_contradiction_via_llm,
     _parse_contradiction_score,
 )
 

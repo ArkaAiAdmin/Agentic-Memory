@@ -1,9 +1,8 @@
 import os
-import threading
 import unittest
 import numpy as np
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import search.scoring as scoring
 from infra.rate_limiter import RATE_LIMITERS, configure_rate_limits, check_rate_limit, get_retry_after

@@ -7,7 +7,6 @@ D. Async pipeline
 
 import asyncio
 import os
-import sqlite3
 import sys
 import shutil
 import tempfile
@@ -56,7 +55,6 @@ class _TempDirMixin:
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from rebuild_index import rebuild_index
 from infra.memory_common import reset_rate_limiter
 
 

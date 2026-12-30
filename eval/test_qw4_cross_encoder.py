@@ -17,6 +17,7 @@ Verifies that:
  13. Integration: search_memories uses the CE (smoke test)
 """
 
+import os
 import sys
 import unittest
 import tempfile
@@ -101,6 +102,15 @@ class TestCrossEncoderBasics(unittest.TestCase):
 
 
 class TestApplyCrossEncoderRerank(unittest.TestCase):
+    def setUp(self):
+        self._prev_disabled = os.environ.pop("MEMORY_RERANKER_DISABLED", None)
+
+    def tearDown(self):
+        if self._prev_disabled is None:
+            os.environ.pop("MEMORY_RERANKER_DISABLED", None)
+        else:
+            os.environ["MEMORY_RERANKER_DISABLED"] = self._prev_disabled
+
     def _make_result(self, note_id, content, score):
         """Build a scored-result 10-tuple."""
         return (

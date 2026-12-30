@@ -110,17 +110,6 @@ class TestProductionDBRowCount:
         ids, _contents, count = prod_entries
         if count == 0:
             pytest.skip("Production DB has 0 rows (unpopulated dev environment).")
-        core_ids = [
-            id_
-            for id_ in ids
-            if not (
-                id_.startswith("sessions/auto-")
-                or id_.startswith("sessions/compaction-save-")
-                or id_.startswith("sessions/idle-")
-                or id_.startswith("sessions/end-")
-                or id_.startswith("sessions/archive/")
-            )
-        ]
         assert count <= 50000, f"Production DB has {count} rows — expected <= 50000"
 
 

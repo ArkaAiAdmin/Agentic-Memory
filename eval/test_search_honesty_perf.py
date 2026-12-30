@@ -15,7 +15,6 @@ Verifies:
 
 from __future__ import annotations
 
-import inspect
 import sqlite3
 import subprocess
 import sys

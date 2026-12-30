@@ -533,15 +533,25 @@ class TestTelemetryPathCacheAndBatching:
         orig_stat = os.stat
         fake_st = os.stat_result((0o100644, ino_first, 999999, 1, 0, 0, 0, 0, 0, 0))
         res_calls = 0
+        stat_injected = False
+        target_paths = {os.path.abspath(str(db_path)), r_first}
+
+        def _fake_stat(p, *a, **kw):
+            nonlocal stat_injected
+            if not stat_injected and str(p) in target_paths:
+                stat_injected = True
+                return fake_st
+            return orig_stat(p, *a, **kw)
 
         def _counting_resolve_dev(self: Path, strict: bool = False) -> Path:
             nonlocal res_calls
             res_calls += 1
             return orig_resolve(self, strict=strict)
 
-        with patch.object(telemetry.os, "stat", side_effect=[fake_st, orig_stat(db_path)]):
+        with patch.object(telemetry.os, "stat", side_effect=_fake_stat):
             with patch.object(telemetry.Path, "resolve", _counting_resolve_dev):
                 r_second, ino_second = telemetry._resolve_path_and_inode(db_path)
+        assert stat_injected
         assert res_calls == 1
         assert r_second == r_first
         assert ino_second == ino_first
@@ -599,11 +609,12 @@ class TestTelemetryPathCacheAndBatching:
             "default",
         )
         orig_stat = os.stat
+        target_resolved = str(db_path.resolve())
         stat_count = 0
 
         def count_stat(p, *a, **kw):
             nonlocal stat_count
-            if str(p) == str(db_path.resolve()):
+            if str(p) == target_resolved:
                 stat_count += 1
             return orig_stat(p, *a, **kw)
 

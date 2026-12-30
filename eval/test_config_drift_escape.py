@@ -9,12 +9,15 @@ from __future__ import annotations
 import os
 import subprocess
 import unittest
+import sys
 from pathlib import Path
 
 WORKTREE = Path(__file__).resolve().parent.parent
 VENV_PYTHON = WORKTREE / ".venv" / "bin" / "python"
 if not VENV_PYTHON.exists():
     VENV_PYTHON = WORKTREE / "venv" / "bin" / "python"
+if not VENV_PYTHON.exists():
+    VENV_PYTHON = Path(sys.executable)
 
 
 def _run(code: str) -> subprocess.CompletedProcess:

@@ -7,7 +7,6 @@ Covers: _sgd_train, _load_examples structure, cold-start guard.
 import sys
 import unittest
 from pathlib import Path
-from unittest import mock
 
 INSTALL_DIR = Path.home() / ".config" / "agentic-memory"
 sys.path.insert(0, str(INSTALL_DIR))

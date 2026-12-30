@@ -141,6 +141,10 @@ def _seed_fk_graph(conn: sqlite3.Connection, n: int = 200) -> None:
         ],
     )
     conn.executemany(
+        "UPDATE kg_facts SET superseded_by = ? WHERE id = ?",
+        [(i + 1, i) for i in range(1, n)],
+    )
+    conn.executemany(
         "INSERT INTO belief_assertions "
         "(id, fact_id, memory_id, belief_status, confidence, epistemic_source, "
         "rationale, created_at, updated_at, supersedes, superseded_by, tenant_id) "

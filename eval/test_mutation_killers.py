@@ -8,7 +8,6 @@ constants, or boolean logic.
 
 import os
 import sys
-import math
 import sqlite3
 import tempfile
 import unittest

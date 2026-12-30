@@ -25,6 +25,11 @@ from search.rerankers import (
 )
 
 
+@pytest.fixture(autouse=True)
+def _enable_reranker_for_ce_unit_tests(monkeypatch):
+    monkeypatch.delenv("MEMORY_RERANKER_DISABLED", raising=False)
+
+
 # -- synthetic result factory -------------------------------------------------
 
 
