@@ -2345,6 +2345,7 @@ def _save_memory_core(
                 (safety_wiring and not defer_expensive),
                 _start_time,
                 conn=None,
+                tenant_id=tenant_id,
             )
             _enqueue_background_tasks(db_path_obj, note_id, conn=None)
             if _is_crdt_enabled():

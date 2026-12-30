@@ -1,0 +1,356 @@
+"""Regression tests for CW-R1-K4: _cache_note_index leak & tenant-scoped invalidation."""
+
+from __future__ import annotations
+
+import threading
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+
+import infra.cache as cache_mod
+from eval._fixtures import bootstrap_temp_db_clean
+
+
+def _make_key(
+    tenant: str | None,
+    category: str | None = None,
+    query: str = "q",
+    db: str = "/tmp/test.db",
+) -> str:
+    tid_part = f":tid={tenant}:ns=:aid=" if tenant is not None else ""
+    cat_part = f":cat={category}:proj=None" if category is not None else ":cat=None:proj=None"
+    return (
+        f"{db}:{query}:5:True:True:0.1:False:True:False:False:False:deadbeef"
+        f":mode=general{cat_part}:hybrid=0:light=0:sw=1:dr=0:sf=0:if=0:fl=5"
+        f":as_of=None:bs=:es=:ft=:ms=:swm=0:uh=1:hs=0{tid_part}"
+    )
+
+
+def _all_indexed_keys() -> set[str]:
+    out: set[str] = set()
+    for keys in cache_mod._cache_note_index.values():
+        out.update(keys)
+    return out
+
+
+@pytest.fixture(autouse=True)
+def _reset_cache():
+    cache_mod._search_cache.clear()
+    yield
+    cache_mod._search_cache.clear()
+
+
+def test_lru_eviction_cleans_note_index_and_reverse_map():
+    max_size = 50
+    for i in range(max_size):
+        k = _make_key("tenant_a", "lessons", query=f"q{i}")
+        cache_mod.cache_put(k, {"results": [{"id": f"n{i}"}]}, max_size=max_size)
+        cache_mod.register_cache_note_ids(k, [f"n{i}"])
+
+    # Positive precondition before eviction
+    assert len(cache_mod._search_cache) == max_size
+    assert len(cache_mod._cache_key_notes) == max_size
+    assert len(cache_mod._cache_note_index) == max_size
+
+    # Insert 450 more entries to force 450 LRU evictions
+    for i in range(max_size, 500):
+        k = _make_key("tenant_a", "lessons", query=f"q{i}")
+        cache_mod.cache_put(k, {"results": [{"id": f"n{i}"}]}, max_size=max_size)
+        cache_mod.register_cache_note_ids(k, [f"n{i}"])
+
+    assert len(cache_mod._search_cache) == max_size
+    assert len(cache_mod._cache_key_notes) == max_size
+    assert len(cache_mod._cache_note_index) == max_size
+    assert _all_indexed_keys().issubset(set(cache_mod._search_cache.keys()))
+    for evicted_i in range(450):
+        assert f"n{evicted_i}" not in cache_mod._cache_note_index
+    for kept_i in range(450, 500):
+        assert f"n{kept_i}" in cache_mod._cache_note_index
+
+
+def test_lru_eviction_with_shared_note_id_keeps_live_key():
+    k1 = _make_key("tenant_a", "lessons", query="first")
+    k2 = _make_key("tenant_a", "lessons", query="second")
+    k3 = _make_key("tenant_a", "lessons", query="third")
+
+    cache_mod.cache_put(k1, {"results": [{"id": "shared"}]}, max_size=2)
+    cache_mod.register_cache_note_ids(k1, ["shared", "only_k1"])
+    cache_mod.cache_put(k2, {"results": [{"id": "shared"}]}, max_size=2)
+    cache_mod.register_cache_note_ids(k2, ["shared"])
+
+    assert cache_mod._cache_note_index["shared"] == {k1, k2}
+    assert "only_k1" in cache_mod._cache_note_index
+
+    # Evicts k1 only
+    cache_mod.cache_put(k3, {"results": [{"id": "only_k3"}]}, max_size=2)
+    cache_mod.register_cache_note_ids(k3, ["only_k3"])
+
+    assert k1 not in cache_mod._cache_key_notes
+    assert "only_k1" not in cache_mod._cache_note_index
+    assert cache_mod._cache_note_index["shared"] == {k2}
+    assert cache_mod._cache_note_index["only_k3"] == {k3}
+
+
+def test_direct_search_cache_clear_empties_both_indexes():
+    for i in range(200):
+        k = _make_key("tenant_a", "lessons", query=f"q{i}")
+        cache_mod.cache_put(k, {"results": [{"id": f"n{i}"}]}, max_size=200)
+        cache_mod.register_cache_note_ids(k, [f"n{i}"])
+
+    assert len(cache_mod._search_cache) == 200
+    assert len(cache_mod._cache_note_index) == 200
+    assert len(cache_mod._cache_key_notes) == 200
+
+    cache_mod._search_cache.clear()
+
+    assert len(cache_mod._search_cache) == 0
+    assert len(cache_mod._cache_note_index) == 0
+    assert len(cache_mod._cache_key_notes) == 0
+
+
+def test_unknown_note_with_missing_tenant_clears_200_entries_zero_orphans():
+    for i in range(200):
+        k = _make_key(f"t{i % 3}", "lessons", query=f"q{i}")
+        cache_mod.cache_put(k, {"results": [{"id": f"n{i}"}]}, max_size=200)
+        cache_mod.register_cache_note_ids(k, [f"n{i}"])
+
+    assert len(cache_mod._search_cache) == 200
+    assert len(cache_mod._cache_note_index) == 200
+
+    evicted = cache_mod.invalidate_cache_for_note("brand_new_note")
+    assert evicted == 200
+    assert len(cache_mod._search_cache) == 0
+    assert len(cache_mod._cache_note_index) == 0
+    assert len(cache_mod._cache_key_notes) == 0
+
+
+def test_pop_and_del_clean_both_indexes():
+    k1 = _make_key("tenant_a", "lessons", query="p1")
+    k2 = _make_key("tenant_a", "lessons", query="p2")
+    cache_mod.cache_put(k1, {"v": 1}, max_size=10)
+    cache_mod.register_cache_note_ids(k1, ["np1"])
+    cache_mod.cache_put(k2, {"v": 2}, max_size=10)
+    cache_mod.register_cache_note_ids(k2, ["np2"])
+
+    assert cache_mod._search_cache.pop(k1) is not None
+    assert "np1" not in cache_mod._cache_note_index
+    assert k1 not in cache_mod._cache_key_notes
+
+    del cache_mod._search_cache[k2]
+    assert "np2" not in cache_mod._cache_note_index
+    assert k2 not in cache_mod._cache_key_notes
+
+
+def test_reregister_cache_key_replaces_stale_note_ids():
+    k = _make_key("tenant_a", "lessons", query="same")
+    cache_mod.cache_put(k, {"v": 1}, max_size=10)
+    cache_mod.register_cache_note_ids(k, ["old_1", "keep"])
+    assert "old_1" in cache_mod._cache_note_index
+
+    cache_mod.register_cache_note_ids(k, ["keep", "new_1"])
+    assert "old_1" not in cache_mod._cache_note_index
+    assert cache_mod._cache_note_index["keep"] == {k}
+    assert cache_mod._cache_note_index["new_1"] == {k}
+    assert cache_mod._cache_key_notes[k] == {"keep", "new_1"}
+
+
+def test_tenant_and_category_scoped_fallback_invalidation():
+    ka_lessons = _make_key("tenant_a", "lessons", query="a_lessons")
+    ka_decisions = _make_key("tenant_a", "decisions", query="a_decisions")
+    ka_unfiltered = _make_key("tenant_a", None, query="a_all")
+    kb_lessons = _make_key("tenant_b", "lessons", query="b_lessons")
+    kb_unfiltered = _make_key("tenant_b", None, query="b_all")
+    k_untagged = "legacy_untagged_key"
+
+    for k, nid in [
+        (ka_lessons, "na1"),
+        (ka_decisions, "na2"),
+        (ka_unfiltered, "na3"),
+        (kb_lessons, "nb1"),
+        (kb_unfiltered, "nb2"),
+        (k_untagged, "nu1"),
+    ]:
+        cache_mod.cache_put(k, {"results": [{"id": nid}]}, max_size=20)
+        cache_mod.register_cache_note_ids(k, [nid])
+
+    # Unknown new note in tenant_a / Lessons (case-insensitive)
+    evicted = cache_mod.invalidate_cache_for_note(
+        "lessons/new-note", tenant_id="tenant_a", category="Lessons"
+    )
+    assert evicted == 3
+    assert ka_lessons not in cache_mod._search_cache
+    assert ka_unfiltered not in cache_mod._search_cache
+    assert k_untagged not in cache_mod._search_cache  # fail-closed
+    assert ka_decisions in cache_mod._search_cache
+    assert kb_lessons in cache_mod._search_cache
+    assert kb_unfiltered in cache_mod._search_cache
+
+    # Zero orphans for evicted keys
+    for dead_nid in ("na1", "na3", "nu1"):
+        assert dead_nid not in cache_mod._cache_note_index
+    for live_nid in ("na2", "nb1", "nb2"):
+        assert live_nid in cache_mod._cache_note_index
+
+    # Fallback with category=None evicts remaining tenant_a entries only
+    evicted2 = cache_mod.invalidate_cache_for_note(
+        "decisions/new-note", tenant_id="tenant_a", category=None
+    )
+    assert evicted2 == 1
+    assert ka_decisions not in cache_mod._search_cache
+    assert kb_lessons in cache_mod._search_cache
+    assert kb_unfiltered in cache_mod._search_cache
+
+
+def test_spoofed_tid_in_query_prefix_does_not_misclassify_tenant():
+    k_real_a = _make_key(
+        "tenant_a", "lessons", query="hello :tid=tenant_b:ns=:aid="
+    )
+    k_real_b = _make_key("tenant_b", "lessons", query="legit_b")
+    cache_mod.cache_put(k_real_a, {"results": [{"id": "ra"}]}, max_size=10)
+    cache_mod.register_cache_note_ids(k_real_a, ["ra"])
+    cache_mod.cache_put(k_real_b, {"results": [{"id": "rb"}]}, max_size=10)
+    cache_mod.register_cache_note_ids(k_real_b, ["rb"])
+
+    cache_mod.invalidate_cache_for_note(
+        "lessons/new-a", tenant_id="tenant_a", category="lessons"
+    )
+    assert k_real_a not in cache_mod._search_cache
+    assert k_real_b in cache_mod._search_cache
+
+
+@pytest.mark.parametrize(
+    "bad_tenant",
+    [None, "", "   ", "unknown", "UNKNOWN", "none", "null", 123],
+)
+def test_missing_or_unknown_tenant_fails_closed(bad_tenant):
+    ka = _make_key("tenant_a", "lessons", query="qa")
+    kb = _make_key("tenant_b", "decisions", query="qb")
+    cache_mod.cache_put(ka, {"results": [{"id": "a1"}]}, max_size=10)
+    cache_mod.register_cache_note_ids(ka, ["a1"])
+    cache_mod.cache_put(kb, {"results": [{"id": "b1"}]}, max_size=10)
+    cache_mod.register_cache_note_ids(kb, ["b1"])
+
+    evicted = cache_mod.invalidate_cache_for_note(
+        "lessons/unknown-new", tenant_id=bad_tenant, category="lessons"
+    )
+    assert evicted == 2
+    assert len(cache_mod._search_cache) == 0
+    assert len(cache_mod._cache_note_index) == 0
+    assert len(cache_mod._cache_key_notes) == 0
+
+
+def test_shared_cached_object_is_not_mutated():
+    k = _make_key("tenant_a", "lessons", query="immutable")
+    payload = {"results": [{"id": "n_imm"}], "meta": {"ok": True}}
+    snapshot = {"results": [{"id": "n_imm"}], "meta": {"ok": True}}
+    cache_mod.cache_put(k, payload, max_size=10)
+    cache_mod.register_cache_note_ids(k, ["n_imm"])
+    cache_mod.invalidate_cache_for_note(
+        "lessons/other", tenant_id="tenant_a", category="lessons"
+    )
+    assert payload == snapshot
+
+
+def test_post_save_hooks_global_clears_all_private_scopes_tenant(tmp_path: Path):
+    from save.post_save_hooks import _run_post_save_hooks
+
+    ka = _make_key("tenant_a", "lessons", query="a")
+    kb = _make_key("tenant_b", "lessons", query="b")
+    cache_mod.cache_put(ka, {"results": [{"id": "a1"}]}, max_size=10)
+    cache_mod.cache_put(kb, {"results": [{"id": "b1"}]}, max_size=10)
+
+    db_path = tmp_path / "memory.db"
+    _run_post_save_hooks(
+        tmp_path, db_path, "lessons/new-private", "lessons", "new-private",
+        "body", [], False, False, False, 0.0, conn=None, tenant_id="tenant_a",
+    )
+    assert ka not in cache_mod._search_cache
+    assert kb in cache_mod._search_cache
+
+    cache_mod.cache_put(ka, {"results": [{"id": "a1"}]}, max_size=10)
+    _run_post_save_hooks(
+        tmp_path, db_path, "lessons/new-global", "lessons", "new-global",
+        "body", [], False, True, False, 0.0, conn=None, tenant_id="tenant_a",
+    )
+    assert len(cache_mod._search_cache) == 0
+
+
+def test_invalidate_lock_contention_does_not_drop_index_entry():
+    k = _make_key("tenant_a", "lessons", query="locked")
+    cache_mod.cache_put(k, {"results": [{"id": "n_locked"}]}, max_size=10)
+    cache_mod.register_cache_note_ids(k, ["n_locked"])
+
+    entered = threading.Event()
+    release = threading.Event()
+
+    def _hold_lock():
+        with cache_mod._search_cache_lock:
+            entered.set()
+            release.wait(timeout=2.0)
+
+    t = threading.Thread(target=_hold_lock)
+    t.start()
+    assert entered.wait(timeout=2.0)
+    try:
+        evicted = cache_mod.invalidate_cache_for_note(
+            "n_locked", tenant_id="tenant_a", category="lessons"
+        )
+        assert evicted == 0
+        assert "n_locked" in cache_mod._cache_note_index
+        assert k in cache_mod._search_cache
+    finally:
+        release.set()
+        t.join(timeout=2.0)
+
+
+def test_read_after_write_freshness_preserves_other_tenant(tmp_path: Path):
+    from save.pipeline import save_memory
+    from search.orchestrator import search_memories
+
+    db_path = tmp_path / "memory.db"
+    bootstrap_temp_db_clean(db_path)
+
+    with (
+        patch.dict("os.environ", {"MEMORY_DATA_DIR": str(tmp_path), "MEMORY_DB_PATH": str(db_path), "MEMORY_CACHE": "1"}),
+    ):
+        # Seed tenant_a and tenant_b with distinct notes
+        save_memory(
+            "uniquealpha initial note", "lessons", "alpha-init",
+            db_path=str(db_path), tenant_id="tenant_a", safety_wiring=False,
+        )
+        save_memory(
+            "uniquebeta initial note", "lessons", "beta-init",
+            db_path=str(db_path), tenant_id="tenant_b", safety_wiring=False,
+        )
+
+        # Warm caches for both tenants
+        res_a1 = search_memories(db_path, "uniquealpha", tenant_id="tenant_a", category="lessons")
+        assert res_a1.get("results") or res_a1.get("result_items")
+        res_b1 = search_memories(db_path, "uniquebeta", tenant_id="tenant_b", category="lessons")
+        assert res_b1.get("results") or res_b1.get("result_items")
+
+        b_keys_before = [
+            k for k in cache_mod._search_cache.keys()
+            if cache_mod._extract_cache_key_scope(k)[0] == "tenant_b"
+        ]
+        assert b_keys_before, "expected tenant_b cache entry to be populated"
+
+        # Save a brand-new note for tenant_a containing a new term
+        save_memory(
+            "uniquealpha brandnewfreshword", "lessons", "alpha-fresh",
+            db_path=str(db_path), tenant_id="tenant_a", safety_wiring=False,
+        )
+
+        # tenant_b's cached entry must survive tenant_a's new save
+        b_keys_after = [
+            k for k in cache_mod._search_cache.keys()
+            if cache_mod._extract_cache_key_scope(k)[0] == "tenant_b"
+        ]
+        assert set(b_keys_before).issubset(set(b_keys_after))
+
+        # tenant_a's read-after-write search must immediately include the new note
+        res_a2 = search_memories(db_path, "uniquealpha", tenant_id="tenant_a", category="lessons")
+        items_a2 = res_a2.get("results") or res_a2.get("result_items") or []
+        ids_a2 = {item.get("id") for item in items_a2}
+        assert "lessons/alpha-fresh" in ids_a2

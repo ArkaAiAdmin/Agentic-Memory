@@ -257,7 +257,11 @@ def _recalculate_fitness_scores(
                 logger.warning("Failed to safely close DB after fitness recalculation")
 
 
-def _hook_invalidate_search_cache(note_id):
+def _hook_invalidate_search_cache(
+    note_id,
+    tenant_id: str | None = None,
+    category: str | None = None,
+):
     """Invalidate the search cache for the just-saved note.
 
     Best-effort: falls back to a full cache clear on any failure so
@@ -266,7 +270,7 @@ def _hook_invalidate_search_cache(note_id):
     try:
         from infra.cache import invalidate_cache_for_note
 
-        invalidate_cache_for_note(note_id)
+        invalidate_cache_for_note(note_id, tenant_id=tenant_id, category=category)
     except Exception as e:
         logger.warning("Unhandled exception in _hook_invalidate_search_cache: %s", e)
         _search_cache.clear()
@@ -624,6 +628,7 @@ def _run_post_save_hooks(
     safety_wiring,
     start_time,
     conn=None,
+    tenant_id: str | None = None,
 ):
     """Orchestrate all post-save hook work as a sequence of named steps.
 
@@ -634,7 +639,11 @@ def _run_post_save_hooks(
     """
     deferred_writes = []
     _hook_update_memory_md_index(target_base, category, title_slug)
-    _hook_invalidate_search_cache(note_id)
+    _hook_invalidate_search_cache(
+        note_id,
+        tenant_id=None if is_global else tenant_id,
+        category=category,
+    )
     if safety_wiring:
         contradictions = _hook_run_contradiction_check(db_path_obj, content, note_id)
         _hook_audit_contradictions(db_path_obj, content, note_id, contradictions)
