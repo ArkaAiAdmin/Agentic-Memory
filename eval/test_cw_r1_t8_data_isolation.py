@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -54,18 +55,48 @@ class TestMemoryDataDirResolvers:
         monkeypatch.setenv("MEMORY_HOME", str(home))
         assert get_global_memory_dir() == home / "data"
 
-    def test_resolve_active_memory_dir_honors_memory_data_dir_over_cwd(
+    def test_get_global_memory_dir_honors_explicit_memory_home_over_memory_data_dir(
+        self, tmp_path, monkeypatch
+    ):
+        from infra.memory_config import get_global_memory_dir
+
+        home = tmp_path / "explicit_home"
+        other_data = tmp_path / "other_data"
+        monkeypatch.delenv("GLOBAL_MEM_DIR", raising=False)
+        monkeypatch.setenv("MEMORY_HOME", str(home))
+        monkeypatch.setenv("MEMORY_DATA_DIR", str(other_data))
+        assert get_global_memory_dir() == home / "data"
+
+    def test_resolve_active_memory_dir_preserves_local_first_and_falls_back_to_data_dir(
         self, tmp_path, monkeypatch
     ):
         from infra.infrastructure import resolve_active_memory_dir
 
         target = tmp_path / "isolated_data"
         monkeypatch.delenv("MEMORY_DB_PATH", raising=False)
+        monkeypatch.delenv("MEMORY_HOME", raising=False)
+        monkeypatch.delenv("GLOBAL_MEM_DIR", raising=False)
         monkeypatch.setenv("MEMORY_DATA_DIR", str(target))
-        # Even when CWD is the repo root, MEMORY_DATA_DIR must win when
-        # MEMORY_DB_PATH is unset so hook-errors.jsonl never routes to prod.
-        monkeypatch.chdir(Path(__file__).resolve().parent.parent)
+
+        # Project with local memory/memory.db must win (local-first contract).
+        proj_with_db = tmp_path / "proj_with_db"
+        local_mem = proj_with_db / "memory"
+        local_mem.mkdir(parents=True, exist_ok=True)
+        (local_mem / "memory.db").write_text("")
+        monkeypatch.chdir(proj_with_db)
+        assert resolve_active_memory_dir() == local_mem
+
+        # Project without local memory/memory.db falls back to MEMORY_DATA_DIR.
+        proj_empty = tmp_path / "proj_empty"
+        proj_empty.mkdir(parents=True, exist_ok=True)
+        monkeypatch.chdir(proj_empty)
         assert resolve_active_memory_dir() == target
+
+    def test_import_time_global_mem_dir_is_isolated_from_live_prod(self):
+        from infra.memory_config import GLOBAL_MEM_DIR
+
+        assert GLOBAL_MEM_DIR.name == "data"
+        assert not GLOBAL_MEM_DIR.resolve().is_relative_to(LIVE_PROD_DATA_DIR.resolve())
 
     def test_conftest_autouse_sets_temp_memory_data_dir(self, tmp_path):
         env_dir = Path(os.environ["MEMORY_DATA_DIR"]).resolve()
@@ -207,15 +238,52 @@ class TestConfigDriftAuditIsolation:
         with pytest.raises(ValueError, match="symlink"):
             _resolve_audit_path("memory/config_drift_audit.jsonl")
 
+    def test_relative_audit_path_strips_blank_and_blocks_symlinks_for_global_and_home(
+        self, tmp_path, monkeypatch
+    ):
+        from infra.config_drift_audit import _resolve_audit_path
+
+        data_dir = tmp_path / "blank_cfg_data"
+        monkeypatch.setenv("MEMORY_DATA_DIR", str(data_dir))
+        monkeypatch.delenv("MEMORY_INSTALL_ROOT", raising=False)
+        monkeypatch.delenv("GLOBAL_MEM_DIR", raising=False)
+        monkeypatch.delenv("MEMORY_HOME", raising=False)
+        assert _resolve_audit_path("   ") == (
+            data_dir.resolve() / "config_drift_audit.jsonl"
+        )
+
+        outside = tmp_path / "outside_escape.jsonl"
+        outside.write_text("")
+
+        global_dir = tmp_path / "global_drift"
+        global_dir.mkdir(parents=True, exist_ok=True)
+        (global_dir / "config_drift_audit.jsonl").symlink_to(outside)
+        monkeypatch.delenv("MEMORY_DATA_DIR", raising=False)
+        monkeypatch.setenv("GLOBAL_MEM_DIR", str(global_dir))
+        with pytest.raises(ValueError, match="GLOBAL_MEM_DIR"):
+            _resolve_audit_path("memory/config_drift_audit.jsonl")
+
+        home_dir = tmp_path / "home_drift"
+        (home_dir / "data").mkdir(parents=True, exist_ok=True)
+        (home_dir / "data" / "config_drift_audit.jsonl").symlink_to(outside)
+        monkeypatch.delenv("GLOBAL_MEM_DIR", raising=False)
+        monkeypatch.setenv("MEMORY_HOME", str(home_dir))
+        with pytest.raises(ValueError, match="MEMORY_HOME"):
+            _resolve_audit_path("memory/config_drift_audit.jsonl")
+
 
 class TestHookErrorsIsolation:
-    def test_tool_complete_writes_hook_errors_to_memory_data_dir(
+    def test_tool_complete_writes_hook_errors_to_memory_data_dir_even_with_local_db(
         self, tmp_path, monkeypatch
     ):
         import background.auto_save as auto_save
         import background.tool_complete as tc
 
         data_dir = tmp_path / "hook_data"
+        local_proj = tmp_path / "local_proj"
+        (local_proj / "memory").mkdir(parents=True, exist_ok=True)
+        (local_proj / "memory" / "memory.db").write_text("")
+        monkeypatch.chdir(local_proj)
         monkeypatch.delenv("MEMORY_DB_PATH", raising=False)
         monkeypatch.setenv("MEMORY_DATA_DIR", str(data_dir))
         monkeypatch.setenv("MEMORY_ASYNC_AUTOSAVE", "0")
@@ -231,6 +299,7 @@ class TestHookErrorsIsolation:
         assert "isolated boom" in res["error"]
         err_log = data_dir / "hook-errors.jsonl"
         assert err_log.exists()
+        assert not (local_proj / "memory" / "hook-errors.jsonl").exists()
         rows = [json.loads(line) for line in err_log.read_text().splitlines() if line]
         assert len(rows) == 1
         assert "isolated boom" in rows[0]["error"]
@@ -238,16 +307,42 @@ class TestHookErrorsIsolation:
     def test_auto_save_health_check_uses_memory_data_dir_hook_errors(
         self, tmp_path, monkeypatch
     ):
+        import sqlite3
         import background.auto_save as auto_save
 
         data_dir = tmp_path / "health_data"
-        data_dir.mkdir(parents=True, exist_ok=True)
+        sessions_dir = data_dir / "sessions"
+        sessions_dir.mkdir(parents=True, exist_ok=True)
         err_log = data_dir / "hook-errors.jsonl"
         err_log.write_text('{"ts":1,"error":"e1"}\n{"ts":2,"error":"e2"}\n')
+        db_path = data_dir / "memory.db"
+        conn = sqlite3.connect(str(db_path))
+        conn.execute("CREATE TABLE IF NOT EXISTS t (id INTEGER PRIMARY KEY)")
+        conn.commit()
+        conn.close()
+
         monkeypatch.setenv("MEMORY_DATA_DIR", str(data_dir))
         monkeypatch.setattr(auto_save, "GLOBAL_MEM_DIR", auto_save._IMPORT_GLOBAL_MEM_DIR)
+        monkeypatch.setattr(auto_save, "_get_sessions_dir", lambda: sessions_dir)
+        monkeypatch.setattr(auto_save, "get_db_path", lambda: db_path)
 
         assert auto_save._resolve_hook_errors_log() == err_log
+        report = auto_save.health_check()
+        assert report["hook_failure_count"] == 2
+        assert report["db_writable"] is True
+
+    def test_resolve_hook_errors_log_falls_back_to_dynamic_global_memory_dir(
+        self, tmp_path, monkeypatch
+    ):
+        import background.auto_save as auto_save
+
+        home = tmp_path / "dyn_home"
+        monkeypatch.delenv("MEMORY_DATA_DIR", raising=False)
+        monkeypatch.delenv("GLOBAL_MEM_DIR", raising=False)
+        monkeypatch.setenv("MEMORY_HOME", str(home))
+        monkeypatch.setattr(auto_save, "GLOBAL_MEM_DIR", auto_save._IMPORT_GLOBAL_MEM_DIR)
+
+        assert auto_save._resolve_hook_errors_log() == home / "data" / "hook-errors.jsonl"
 
 
 class TestProdWriteGuard:
@@ -258,12 +353,71 @@ class TestProdWriteGuard:
         with pytest.raises(RuntimeError, match="CW-R1-T8"):
             prod_file.open("w")
 
-    def test_guard_blocks_write_through_legacy_symlink_to_live_prod(self):
-        legacy_link = LIVE_PROD_LEGACY_MEM_DIR / "hook-errors.jsonl"
-        if not legacy_link.exists():
-            pytest.skip("legacy symlink not present on this host")
+    def test_guard_blocks_write_through_neutral_symlinks_and_os_ops(self, tmp_path):
+        neutral_dir = tmp_path / "neutral_link"
+        neutral_dir.symlink_to(LIVE_PROD_DATA_DIR)
+        src_file = tmp_path / "src.tmp"
+        src_file.write_text("ok")
+
+        # Both .jsonl and non-.jsonl names through a neutral symlink must fail.
+        for name in ("hook-errors.jsonl", "config_drift_audit.jsonl.1", "hooks.log"):
+            with pytest.raises(RuntimeError, match="CW-R1-T8"):
+                open(neutral_dir / name, "a")
+            with pytest.raises(RuntimeError, match="CW-R1-T8"):
+                (neutral_dir / name).open("w")
+
+        # Direct file symlink with a neutral name targeting a non-.jsonl file.
+        neutral_file = tmp_path / "innocent.log"
+        neutral_file.symlink_to(LIVE_PROD_DATA_DIR / "notes.log")
         with pytest.raises(RuntimeError, match="CW-R1-T8"):
-            open(legacy_link, "a")
+            open(neutral_file, "w")
+
+        # os.open write flags and destructive os operations through neutral symlink.
+        for flags in (
+            os.O_WRONLY | os.O_CREAT,
+            os.O_RDWR | os.O_CREAT,
+            os.O_WRONLY | os.O_TRUNC,
+            os.O_WRONLY | os.O_APPEND,
+        ):
+            with pytest.raises(RuntimeError, match="CW-R1-T8"):
+                os.open(str(neutral_dir / "raw.log"), flags)
+
+        with pytest.raises(RuntimeError, match="CW-R1-T8"):
+            os.unlink(neutral_dir / "hook-errors.jsonl")
+        with pytest.raises(RuntimeError, match="CW-R1-T8"):
+            os.remove(neutral_dir / "hooks.log")
+        with pytest.raises(RuntimeError, match="CW-R1-T8"):
+            os.rename(src_file, neutral_dir / "moved.log")
+        with pytest.raises(RuntimeError, match="CW-R1-T8"):
+            os.replace(src_file, neutral_dir / "replaced.log")
+
+        # Mixed-case APFS path must also be blocked on macOS, while sibling
+        # prefixes like .../data2 must NOT match.
+        if sys.platform == "darwin":
+            mixed_case = (
+                Path.home()
+                / "Library"
+                / "Application Support"
+                / "agenticmemory"
+                / "Data"
+                / "hooks.log"
+            )
+            with pytest.raises(RuntimeError, match="CW-R1-T8"):
+                open(mixed_case, "a")
+            with pytest.raises(RuntimeError, match="CW-R1-T8"):
+                os.open(str(mixed_case), os.O_WRONLY | os.O_CREAT)
+
+        import conftest as _conftest
+
+        assert not _conftest._is_prod_data_write_target(
+            LIVE_PROD_DATA_DIR.parent / "data2" / "allowed.log"
+        )
+        assert _conftest._is_prod_data_write_target(
+            _conftest._REPO_ROOT_RESOLVED / "memory" / "hook-errors.jsonl"
+        )
+        assert _conftest._is_prod_data_write_target(
+            _conftest._REPO_ROOT_RESOLVED / "data" / "hooks.log"
+        )
 
     def test_guard_allows_read_only_open_and_all_writers_leave_prod_untouched(
         self, tmp_path, monkeypatch

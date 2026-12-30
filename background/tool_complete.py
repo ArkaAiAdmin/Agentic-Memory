@@ -530,8 +530,8 @@ def tool_complete(
         try:
             import json as _json
             import datetime as _dt
-            from infra.infrastructure import resolve_active_memory_dir
-            _err_path = resolve_active_memory_dir() / "hook-errors.jsonl"
+            from background.auto_save import _resolve_hook_errors_log
+            _err_path = _resolve_hook_errors_log()
             _err_path.parent.mkdir(parents=True, exist_ok=True)
             _entry = {
                 "ts": int(_dt.datetime.now().timestamp() * 1000),

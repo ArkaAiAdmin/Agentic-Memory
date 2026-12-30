@@ -47,6 +47,7 @@ def _strip_leading_memory_dir(p: Path) -> Path:
 
 
 def _resolve_audit_path(configured: str) -> Path:
+    configured = (configured or "").strip()
     if not configured:
         configured = "memory/config_drift_audit.jsonl"
     if "\x00" in configured:
@@ -57,20 +58,22 @@ def _resolve_audit_path(configured: str) -> Path:
         install_root = os.environ.get("MEMORY_INSTALL_ROOT", "").strip()
         global_dir = os.environ.get("GLOBAL_MEM_DIR", "").strip()
         mem_home = os.environ.get("MEMORY_HOME", "").strip()
-        strict_symlink_check = False
+        strict_symlink_env: str | None = None
         if data_dir:
             base = Path(data_dir).expanduser().resolve()
             rel = _strip_leading_memory_dir(p)
-            strict_symlink_check = True
+            strict_symlink_env = "MEMORY_DATA_DIR"
         elif install_root:
             base = Path(install_root).expanduser().resolve()
             rel = p
         elif global_dir:
             base = Path(global_dir).expanduser().resolve()
             rel = _strip_leading_memory_dir(p)
+            strict_symlink_env = "GLOBAL_MEM_DIR"
         elif mem_home:
             base = (Path(mem_home).expanduser() / "data").resolve()
             rel = _strip_leading_memory_dir(p)
+            strict_symlink_env = "MEMORY_HOME"
         else:
             base = Path(os.path.expanduser("~/.config/agentic-memory")).resolve()
             rel = p
@@ -83,12 +86,12 @@ def _resolve_audit_path(configured: str) -> Path:
                 f"Audit path {configured!r} escapes base directory {base_norm}"
             ) from exc
         p = cand_norm.resolve()
-        if strict_symlink_check:
+        if strict_symlink_env:
             try:
                 p.relative_to(base)
             except ValueError as exc:
                 raise ValueError(
-                    f"Audit path {configured!r} escapes MEMORY_DATA_DIR via symlink"
+                    f"Audit path {configured!r} escapes {strict_symlink_env} via symlink"
                 ) from exc
     p.parent.mkdir(parents=True, exist_ok=True)
     return p

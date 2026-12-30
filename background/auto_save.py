@@ -177,7 +177,7 @@ def _log_structured(level: str, event: str, **fields: Any) -> None:
     getattr(logger, level)(_json.dumps(log_entry))
 
 
-from infra.memory_config import GLOBAL_MEM_DIR
+from infra.memory_config import GLOBAL_MEM_DIR, get_global_memory_dir
 
 _IMPORT_GLOBAL_MEM_DIR = GLOBAL_MEM_DIR
 
@@ -189,7 +189,7 @@ def _resolve_hook_errors_log() -> Path:
     env_data_dir = os.environ.get("MEMORY_DATA_DIR", "").strip()
     if env_data_dir:
         return Path(env_data_dir).expanduser() / "hook-errors.jsonl"
-    return GLOBAL_MEM_DIR / "hook-errors.jsonl"
+    return get_global_memory_dir() / "hook-errors.jsonl"
 
 ARCHIVE_DIR_NAME = "archive"
 

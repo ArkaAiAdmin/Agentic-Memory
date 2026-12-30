@@ -67,21 +67,26 @@ def get_global_memory_dir() -> Path:
 
     Resolution order:
     1. ``GLOBAL_MEM_DIR`` environment variable if set and non-blank.
-    2. ``MEMORY_DATA_DIR`` environment variable if set and non-blank.
-    3. ``<MEMORY_HOME>/data`` if it exists or if ``MEMORY_HOME`` is explicitly set.
-    4. Legacy ``~/.config/agentic-memory/memory`` if it contains data or exists.
-    5. Fallback to ``<MEMORY_HOME>/data``.
+    2. ``MEMORY_HOME`` environment variable if set and non-blank (``<MEMORY_HOME>/data``).
+    3. ``MEMORY_DATA_DIR`` environment variable if set and non-blank.
+    4. ``<MEMORY_HOME>/data`` if it contains ``memory.db``.
+    5. Legacy ``~/.config/agentic-memory/memory`` if it contains ``memory.db``.
+    6. Fallback to ``<MEMORY_HOME>/data``.
     """
     env_global = os.environ.get("GLOBAL_MEM_DIR", "").strip()
     if env_global:
         return Path(env_global).expanduser()
+
+    env_home = os.environ.get("MEMORY_HOME", "").strip()
+    if env_home:
+        return Path(env_home).expanduser() / "data"
 
     env_data = os.environ.get("MEMORY_DATA_DIR", "").strip()
     if env_data:
         return Path(env_data).expanduser()
 
     home_data = get_memory_home() / "data"
-    if os.environ.get("MEMORY_HOME", "").strip() or (home_data / "memory.db").exists():
+    if (home_data / "memory.db").exists():
         return home_data
 
     legacy_dir = Path.home() / ".config" / "agentic-memory" / "memory"
