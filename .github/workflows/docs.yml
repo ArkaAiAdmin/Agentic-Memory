@@ -33,6 +33,7 @@ concurrency:
 jobs:
   docs-freshness:
     runs-on: ubuntu-slim
+    # ubuntu-slim enforces a non-overridable 15-minute hard cap; switch to ubuntu-latest if runtime approaches it.
     timeout-minutes: 15
     env:
       UV_CACHE_DIR: ${{ runner.temp }}/uv-cache
