@@ -213,31 +213,9 @@ def memory_search(
     light: bool = True,
     rerank: bool = False,
 ) -> str:
-    """Search memories by semantic + FTS5 hybrid search.
+    """Search memories (primary recall; checks pending CQRS journal entries if main returns empty).
 
-    The primary recall tool. Returns ranked memories matching the query.
-    When the CQRS write journal is enabled, pending (not-yet-materialized)
-    entries are also checked and surfaced as a supplement when the main
-    search returns no results.
-
-    Args:
-        query: Natural-language search query (required).
-        category: Filter to a category (e.g. "lessons", "decisions").
-        limit: Max results (default 5).
-        include_global: Include global memories (default True for default agent,
-            scoped for non-default agents).
-        mode: "fts" (default), "hybrid", "semantic", "facts", "graph".
-        belief_status: Filter KG facts by belief status (active, retracted, deprecated, unconfirmed).
-        epistemic_source: Filter KG facts by epistemic source (agent, auto_save, hook, import, cron).
-        fact_type: Filter KG facts by type (observation, agent_inference, external_stated, hypothesis, derived).
-        memory_source: Filter memories by source type ("agent", "auto_save", "import"). Only returns
-            memories whose source file category matches the given type.
-        shared_with_me: If True, also include memories explicitly shared with
-            the current agent (via the shared pool's target_agent_id).
-        tags: Optional list of tag strings to filter memories by.
-        project: Optional project slug to filter memories by (metadata.project).
-        light: Skip expensive cross-encoder reranking pass (default True).
-        rerank: Enable cross-encoder reranking when light=False (default False).
+    query: natural-language (req). category: e.g. lessons/decisions. limit: max (5). include_global: global scope (True for default agent). mode: fts|hybrid|semantic|facts|graph. belief_status: active|retracted|deprecated|unconfirmed. epistemic_source: agent|auto_save|hook|import|cron. fact_type: observation|agent_inference|external_stated|hypothesis|derived. memory_source: agent|auto_save|import. shared_with_me: include shared pool. tags: filter list. project: metadata.project slug. light: skip rerank (True). rerank: cross-encoder when light=False.
     """
     auth_err = _check_authorization("search", "memory")
     if auth_err:
@@ -437,20 +415,7 @@ def memory_save(
     idempotency_key: str | None = None,
     **kwargs: Any,
 ) -> str:
-    """Save a memory note with sensible defaults.
-
-    Args:
-        content: The memory content (markdown).
-        category: lessons / decisions / projects / preferences / sessions (default: lessons).
-        title_slug: URL-friendly slug (auto-generated if empty).
-        tags: Optional keyword tags.
-        pinned: Pin to hot tier (default False).
-        importance: 1-5 (default 3).
-        is_global: Save to global memory (default False).
-        safety_wiring: Must remain True on the MCP verb surface; callers cannot
-            disable prompt-injection scanning (SEC-015).
-        idempotency_key: Optional UUIDv4 client key for request deduplication.
-    """
+    """Save a memory note. category: lessons|decisions|projects|preferences|sessions. title_slug: auto if empty. pinned: hot tier. importance: 1-5. is_global: global store. safety_wiring: must stay True (SEC-015). idempotency_key: optional UUIDv4 dedup key."""
     auth_err = _check_authorization("write", "memory")
     if auth_err:
         return auth_err
@@ -520,18 +485,7 @@ def memory_review_beliefs(
     tenant_id: str = "default",
     **kwargs: Any,
 ) -> str:
-    """Review beliefs that may need agent attention — low confidence, old, or stale.
-
-    Returns a structured list of belief assertions with subject/predicate/object
-    for the agent to confirm, supersede, retract, or reinforce.
-
-    Args:
-        min_confidence: Maximum confidence threshold (returns beliefs BELOW this).
-        belief_status: Filter by status (default "active").
-        older_than_days: Only return beliefs last reviewed more than this many days ago (default 30.0).
-        limit: Max results (default 20, clamped to 1..500).
-        tenant_id: Tenant identity for tenant-scoped belief review (default "default").
-    """
+    """List low-confidence or stale beliefs (subject/predicate/object) for review. min_confidence: upper threshold (<). belief_status: default active. older_than_days: stale cutoff. limit: 1..500. tenant_id: scope."""
     auth_err = _check_authorization("search", "memory")
     if auth_err:
         return auth_err
@@ -642,18 +596,7 @@ def memory_curate_autosave(
     note_ids: list[str] | None = None,
     category: str = "lessons",
 ) -> str:
-    """Review auto-saved tool invocations and promote or discard them.
-
-    The agent can list auto-saved notes, then batch-promote them into
-    intentional lessons or decisions with ``epistemic_source='agent'``.
-
-    Args:
-        start_date: ISO date filter start (e.g. "2026-06-01"). Empty = no start bound.
-        end_date: ISO date filter end (e.g. "2026-07-01"). Empty = no end bound.
-        action: "list" | "promote" | "discard".
-        note_ids: List of note IDs to promote/discard (required for promote/discard).
-        category: Target category for promotion (default "lessons").
-    """
+    """Review auto-saved notes and promote (epistemic_source='agent') or discard them. action: list|promote|discard. start_date/end_date: ISO bounds (empty=open). note_ids: req for promote/discard. category: promotion target."""
     auth_err = _check_authorization("write", "memory")
     if auth_err:
         return auth_err
@@ -786,23 +729,7 @@ def memory_note(
     tenant_id: str = "default",
     **kwargs: Any,
 ) -> str:
-    """CRUD operations on a specific memory note.
-
-    Sprint 2 additions: ``patch``, ``revert_supersede`` actions + ``rationale`` capture.
-
-    Args:
-        note_id: The note ID (e.g. "lessons/my-note").
-        action: "read" | "update" | "delete" | "restore" | "supersede" | "patch" | "revert_supersede".
-        content: New content (required for update).
-        category: New category (for update).
-        title_slug: New slug (for update/supersede target).
-        tags: New tags (for update).
-        importance: Importance level 1..5 for update (default 3).
-        rationale: Reason for the action (required for supersede, patch, revert_supersede; recommended for delete).
-        additions: Text segments to insert (for patch action).
-        deletions: Text segments to remove by content match (for patch action).
-        tenant_id: Tenant identity for tenant-scoped operations (default "default").
-    """
+    """CRUD on a note by note_id (e.g. "lessons/my-note"). action: read|update|delete|restore|supersede|patch|revert_supersede. content/category/title_slug/tags/importance(1..5): update (title_slug also supersede). rationale: req for supersede/patch/revert_supersede; rec for delete. additions/deletions: patch segments. tenant_id: scope."""
     # Map note actions to RBAC actions
     _note_action_map = {
         "read": "search",
@@ -1042,15 +969,7 @@ def memory_audit(
     limit: int = 20,
     include_errors: bool = True,
 ) -> str:
-    """Review recent memory activity, errors, and system health.
-
-    Combines audit_query + circuit_breaker_status into one call.
-
-    Args:
-        hours: Look back window (default 24h).
-        limit: Max results (default 20).
-        include_errors: Include error entries (default True).
-    """
+    """Return recent audit log + circuit-breaker status. hours: lookback. limit: max. include_errors: include errors."""
     auth_err = _check_authorization("search", "memory")
     if auth_err:
         return auth_err
@@ -1082,19 +1001,7 @@ def memory_organize(
     dry_run: bool = False,
     confirm: bool = False,
 ) -> str:
-    """Run safe memory maintenance batch.
-
-    Targets:
-      safe_default: compact + consolidate + rewrite_links
-      full: safe_default + backfill + dedup + purge_expired
-      compact: FTS5 compact only
-      dedup: KG entity dedup only
-
-    Args:
-        target: Which batch to run (default: safe_default).
-        dry_run: Preview without changes (default False).
-        confirm: Required when target='full' and dry_run=False (purge is destructive).
-    """
+    """Run maintenance batch. target: safe_default (compact+consolidate+rewrite_links)|full (+backfill+dedup+purge_expired)|compact|dedup. dry_run: preview. confirm: req for target='full' when dry_run=False."""
     auth_err = _check_authorization("admin", "maintenance")
     if auth_err:
         return auth_err
@@ -1156,13 +1063,7 @@ def memory_share(
     share_with: str = "",
     action: str = "list",
 ) -> str:
-    """Share memories with other agents or view shared pool.
-
-    Args:
-        note_id: Memory to share (required for action=share/import).
-        share_with: Target agent ID (for action=share/import).
-        action: "list" | "share" | "import" | "stats".
-    """
+    """Share memories or inspect shared pool. action: list|share|import|stats. note_id/share_with: for share/import."""
     auth_err = _check_authorization("admin", "memory")
     if auth_err:
         return auth_err
@@ -1216,16 +1117,7 @@ def memory_graph(
     tenant_id: str = "default",
     **kwargs,
 ) -> str:
-    """Explore the knowledge graph.
-
-    Args:
-        query: Natural language KG query (for action=explore).
-        start: Starting entity/node ID (for action=traverse).
-        edge_patterns: Edge type filter (for action=traverse).
-        max_depth: Max traversal depth (default 2).
-        action: "explore" | "traverse" | "shortest_path" | "stats".
-        tenant_id: Tenant identity for tenant-scoped graph operations (default "default").
-    """
+    """Explore knowledge graph. action: explore|traverse|shortest_path|stats. query: explore. start/edge_patterns: traverse (source/target for shortest_path). max_depth: hop cap. tenant_id: scope."""
     auth_err = _check_authorization("search", "memory")
     if auth_err:
         return auth_err
@@ -1262,12 +1154,7 @@ def memory_profile(
     action: str = "stats",
     agent_id: str = "",
 ) -> str:
-    """View user profile, agent scopes, ARC stats, and cached skills.
-
-    Args:
-        action: "stats" | "user" | "agents" | "skills" | "arc".
-        agent_id: Agent ID (for action=agents).
-    """
+    """View profile/scopes/stats. action: stats|user|agents|skills|arc. agent_id: for agents."""
     auth_err = _check_authorization("search", "memory")
     if auth_err:
         return auth_err
@@ -1305,17 +1192,7 @@ def memory_list_revisions(
     limit: int = 20,
     revision_type: str = "",
 ) -> str:
-    """List revision-log entries for a memory or across the store.
-
-    Surfaces supersede / amend / revert / delete events recorded in
-    ``memory_revision_log`` so the operator can audit what changed.
-
-    Args:
-        memory_id: Filter to a specific memory id (empty = all).
-        limit: Max results (default 20).
-        revision_type: Filter by type: supersede, amend, revert, delete
-            (empty = all types).
-    """
+    """List memory_revision_log entries. memory_id: filter (empty=all). limit: max. revision_type: supersede|amend|revert|delete (empty=all)."""
     auth_err = _check_authorization("read", "memory")
     if auth_err:
         return auth_err
@@ -1364,11 +1241,7 @@ def memory_list_revisions(
 @mcp.tool()
 @with_audit("memory_session_start")
 def memory_session_start(query: str = "") -> str:
-    """Retrieve the session startup briefing.
-
-    Args:
-        query: Optional topic to scope the briefing to.
-    """
+    """Get session startup briefing. query: optional topic scope."""
     auth_err = _check_authorization("search", "memory")
     if auth_err:
         return auth_err
@@ -1384,20 +1257,7 @@ def memory_session_start(query: str = "") -> str:
 @mcp.tool()
 @with_audit("memory_advanced")
 def memory_advanced(operation: str, tenant_id: str | None = None, **kwargs: str) -> str:
-    """Power user escape hatch — pass through to any memory_maintenance operation.
-
-    Use this when a verb doesn't cover your use case.
-
-    Args:
-        operation: Any memory_maintenance operation name.
-        tenant_id: Tenant identity for tenant-scoped operations.
-        **kwargs: Operation-specific parameters.
-
-    Security: this delegates to ``memory_maintenance``, so the confirmation
-    gate on destructive operations applies here too. A destructive op
-    (e.g. ``purge_expired``, ``okf_export``, ``crdt_sync``) called without
-    ``confirm=True`` is refused; pass ``confirm=True`` to proceed.
-    """
+    """Escape hatch delegating to any memory_maintenance operation (with optional tenant_id and **kwargs). Destructive ops (purge_expired, okf_export, crdt_sync) still enforce confirm=True."""
     auth_err = _check_authorization("admin", "maintenance")
     if auth_err:
         return auth_err
@@ -1442,19 +1302,7 @@ def memory_skills(
     secondary_triggers: list[str] | None = None,
     **kwargs: Any,
 ) -> str:
-    """Consolidated agent skill management tool (list, extract, compile).
-
-    Args:
-        action: 'list' | 'extract' | 'compile' (default: 'list').
-        limit: Max skills to return (for action='list', default 50).
-        dry_run: If True, preview extraction without writing (for action='extract').
-        since: Only extract memories updated after this timestamp (for action='extract').
-        memory_id: Specific memory ID to extract (for action='extract').
-        lesson_slug: Lesson note slug to compile (for action='compile').
-        skill_name: Target skill directory name (for action='compile').
-        primary_triggers: Primary keyword triggers (for action='compile').
-        secondary_triggers: Secondary keyword triggers (for action='compile').
-    """
+    """Manage agent skills. action: list|extract|compile. list: limit(50). extract: dry_run, since (timestamp), memory_id. compile: lesson_slug, skill_name, primary_triggers, secondary_triggers."""
     act = (action or "list").lower().strip()
     if act == "list":
         from mcp_surface.mcp_maintenance_ops import _op_list_skills

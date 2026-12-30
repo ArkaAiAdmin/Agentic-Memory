@@ -37,35 +37,7 @@ def memory_record_ctr_feedback(
     source: Optional[str] = None,
     ranking_params: Optional[str] = None,
 ) -> str:
-    """Record click-through rate feedback for a search result.
-
-    G4 fix (2026-06-22): ``memory_record_ctr_feedback`` (this tool)
-    and ``memory_reinforce`` (mcp_memory.py) record two different
-    signals on purpose — they are not interchangeable.
-
-    * ``memory_record_ctr_feedback`` records the **implicit**
-      signal: "the user *saw* this result in the response."  Writes
-      a row to ``ctr_feedback`` with action=returned/clicked/etc.
-      The search re-ranker reads this table to adjust ranking over
-      time.  Use this when a search result is **delivered** to the
-      user, regardless of whether the user does anything with it.
-
-    * ``memory_reinforce`` records the **explicit** signal: "the
-      user *judged* this memory useful (or not)."  Updates
-      ``success_score`` and recomputes ``fitness_score``.  Use this
-      when a user *acts on* a memory — e.g. cites it in a lesson,
-      marks a decision as right, or undoes a save because the
-      memory was wrong.  Skipping ``memory_reinforce`` on every
-      "user saw it" event would over-credit the success score.
-
-    In short: ``record_ctr_feedback`` = "delivered to user",
-    ``reinforce`` = "user acted on it positively".  Call both when
-    a user follows up on a search hit.  Call only
-    ``record_ctr_feedback`` when the user just sees the result.
-    Call only ``reinforce`` when the success/failure signal comes
-    from outside the search path (e.g. a downstream agent confirms
-    the memory was correct).
-    """
+    """Record implicit search CTR feedback (result delivered/seen) in ctr_feedback for re-ranking. Not interchangeable with memory_reinforce (explicit usefulness judgment updating success/fitness scores). Call both when a user follows up on a search hit."""
     target_base = _resolve_memory_dir()
     db_path = target_base / "memory.db"
     if not db_path.exists():
