@@ -41,28 +41,7 @@ def memory_coordinate(
     key: str | None = None,
     value: str | None = None,
 ) -> str:
-    """Multi-agent coordination tool for task management, file locking, and messaging.
-
-    Actions:
-        create_task: Create a new task
-        claim_task: Reserve a task for this agent
-        update_task_status: Update task status (the primary coordination primitive)
-        release_task: Release a task back to the pool
-        complete_task: Mark task done, share result
-        list_tasks: List tasks for a project
-        lock_file: Acquire exclusive lock on a file
-        unlock_file: Release file lock
-        check_lock: Check if a file is locked
-        send_message: Send message to another agent
-        read_messages: Read pending messages
-        get_project_state: See what others are doing
-        update_project_state: Share what you're doing
-
-    Coordination model:
-        Messages are notifications. Task status transitions are the ack.
-        When Agent B reads a message and calls update_task_status, that IS
-        the acknowledgement. No separate ack channel needed.
-    """
+    """Multi-agent tasks, file locks, and messaging. Actions: create_task|claim_task|update_task_status|release_task|complete_task|list_tasks|lock_file|unlock_file|check_lock|send_message|read_messages|get_project_state|update_project_state. Model: messages notify; update_task_status is the ack (no separate ack channel)."""
     try:
         conn = _get_conn()
         agent_id = _get_agent_id()

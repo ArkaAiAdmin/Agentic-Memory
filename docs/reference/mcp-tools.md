@@ -28,7 +28,7 @@ Save a memory note to persistent offline storage and update the search index.
 
 ### `memory_note`
 
-CRUD operations on a specific memory note.
+CRUD on a note by note_id (e.g. "lessons/my-note"). action: read|update|delete|restore|supersede|patch|revert_supersede. content/category/title_slug/tags/importance(1..5): update (title_slug also supersede). rationale: req for supersede/patch/revert_supersede; rec for delete. additions/deletions: patch segments. tenant_id: scope.
 
 *(Source: `mcp_surface/mcp_verbs.py`)*
 
@@ -44,7 +44,7 @@ Audit memory system health using SRMA-inspired metrics.
 
 ### `memory_organize`
 
-Run safe memory maintenance batch.
+Run maintenance batch. target: safe_default (compact+consolidate+rewrite_links)|full (+backfill+dedup+purge_expired)|compact|dedup. dry_run: preview. confirm: req for target='full' when dry_run=False.
 
 *(Source: `mcp_surface/mcp_verbs.py`)*
 
@@ -60,7 +60,7 @@ Share a memory to the cross-agent shared pool.
 
 ### `memory_graph`
 
-Explore the knowledge graph.
+Explore knowledge graph. action: explore|traverse|shortest_path|stats. query: explore. start/edge_patterns: traverse (source/target for shortest_path). max_depth: hop cap. tenant_id: scope.
 
 *(Source: `mcp_surface/mcp_verbs.py`)*
 
@@ -68,7 +68,7 @@ Explore the knowledge graph.
 
 ### `memory_profile`
 
-View user profile, agent scopes, ARC stats, and cached skills.
+View profile/scopes/stats. action: stats|user|agents|skills|arc. agent_id: for agents.
 
 *(Source: `mcp_surface/mcp_verbs.py`)*
 
@@ -92,7 +92,7 @@ End a session, save summary, defer open threads.
 
 ### `memory_list_revisions`
 
-List revision-log entries for a memory or across the store.
+List memory_revision_log entries. memory_id: filter (empty=all). limit: max. revision_type: supersede|amend|revert|delete (empty=all).
 
 *(Source: `mcp_surface/mcp_verbs.py`)*
 
@@ -100,7 +100,7 @@ List revision-log entries for a memory or across the store.
 
 ### `memory_advanced`
 
-Power user escape hatch — pass through to any memory_maintenance operation.
+Escape hatch delegating to any memory_maintenance operation (with optional tenant_id and **kwargs). Destructive ops (purge_expired, okf_export, crdt_sync) still enforce confirm=True.
 
 *(Source: `mcp_surface/mcp_verbs.py`)*
 
@@ -108,7 +108,7 @@ Power user escape hatch — pass through to any memory_maintenance operation.
 
 ### `memory_review_beliefs`
 
-Review beliefs that may need agent attention — low confidence, old, or stale.
+List low-confidence or stale beliefs (subject/predicate/object) for review. min_confidence: upper threshold (<). belief_status: default active. older_than_days: stale cutoff. limit: 1..500. tenant_id: scope.
 
 *(Source: `mcp_surface/mcp_verbs.py`)*
 
@@ -116,7 +116,7 @@ Review beliefs that may need agent attention — low confidence, old, or stale.
 
 ### `memory_curate_autosave`
 
-Review auto-saved tool invocations and promote or discard them.
+Review auto-saved notes and promote (epistemic_source='agent') or discard them. action: list|promote|discard. start_date/end_date: ISO bounds (empty=open). note_ids: req for promote/discard. category: promotion target.
 
 *(Source: `mcp_surface/mcp_verbs.py`)*
 
@@ -124,7 +124,7 @@ Review auto-saved tool invocations and promote or discard them.
 
 ### `memory_health_check`
 
-Unified health-check: returns a JSON dict summarising subsystem state.
+Return subsystem health (DB, vec/FTS sync, pool, worker, disk, CQRS journal). format: 'json' (full) | 'traffic_light' (green/yellow/red).
 
 *(Source: `mcp_surface/mcp_maintenance.py`)*
 
@@ -132,7 +132,7 @@ Unified health-check: returns a JSON dict summarising subsystem state.
 
 ### `memory_recall_context`
 
-Assemble a structured memory recall briefing for agent cold-start or session continuity.
+Assemble cold-start/continuity recall briefing. deep_rerank: True runs Qwen3/BGE-m3 reranker (1-5s; default False <100ms). Auto-disabled on Apple MPS (hang risk); opt in via MEMORY_RERANKER_MPS_ENABLED=1. MEMORY_RERANKER_DISABLED disables everywhere.
 
 *(Source: `mcp_surface/mcp_search.py`)*
 
@@ -140,7 +140,7 @@ Assemble a structured memory recall briefing for agent cold-start or session con
 
 ### `memory_record_ctr_feedback`
 
-Record click-through rate feedback for a search result.
+Record implicit search CTR feedback (result delivered/seen) in ctr_feedback for re-ranking. Not interchangeable with memory_reinforce (explicit usefulness judgment updating success/fitness scores). Call both when a user follows up on a search hit.
 
 *(Source: `mcp_surface/mcp_ctr_drift.py`)*
 
@@ -148,7 +148,7 @@ Record click-through rate feedback for a search result.
 
 ### `memory_coordinate`
 
-Multi-agent coordination tool for task management, file locking, and messaging.
+Multi-agent tasks, file locks, and messaging. Actions: create_task|claim_task|update_task_status|release_task|complete_task|list_tasks|lock_file|unlock_file|check_lock|send_message|read_messages|get_project_state|update_project_state. Model: messages notify; update_task_status is the ack (no separate ack channel).
 
 *(Source: `mcp_surface/mcp_coordination.py`)*
 
@@ -156,7 +156,7 @@ Multi-agent coordination tool for task management, file locking, and messaging.
 
 ### `memory_skills`
 
-Consolidated agent skill management tool (list, extract, compile).
+Manage agent skills. action: list|extract|compile. list: limit(50). extract: dry_run, since (timestamp), memory_id. compile: lesson_slug, skill_name, primary_triggers, secondary_triggers.
 
 *(Source: `mcp_surface/mcp_verbs.py`)*
 
@@ -230,7 +230,7 @@ All admin operations go through the `memory_maintenance` grouped tool, dispatche
 | `memory_quality_filter` | Search and apply quality gates (validation + deduplication) to results. |
 | `memory_quality_stats` | Return quality gate statistics (note counts, content length distribution). |
 | `memory_rebuild` | Rebuild the SQLite FTS5 (full-text search) index from the source markdown files. |
-| `memory_recall_stats` | Assemble a structured memory recall briefing for agent cold-start or session continuity. |
+| `memory_recall_stats` | Assemble cold-start/continuity recall briefing. deep_rerank: True runs Qwen3/BGE-m3 reranker (1-5s; default False <100ms). Auto-disabled on Apple MPS (hang risk); opt in via MEMORY_RERANKER_MPS_ENABLED=1. MEMORY_RERANKER_DISABLED disables everywhere. |
 | `memory_reinforce` | Reinforce memory success scores based on outcome. |
 | `memory_resolve_contradiction` | Explicitly resolve a detected contradiction between two notes. |
 | `memory_resolve_thread` | Resolve or close a decision thread. |

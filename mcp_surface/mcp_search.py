@@ -320,18 +320,7 @@ def memory_recall_context(
     include_global: bool = True,
     **kwargs: Any,
 ) -> str:
-    """Assemble a structured memory recall briefing for agent cold-start or session continuity.
-
-    deep_rerank: when True, runs the Qwen3-0.6B / BGE-m3 deep reranker on
-    the relevant-memories section (1-5s extra CPU, best ranking quality).
-    Default False so the briefing is bounded to <100ms. On Apple Silicon
-    (MPS) the deep reranker is auto-disabled by default — a PyTorch MPS
-    kernel can hang the process indefinitely (2026-06-19 incident: PIDs
-    68335, 10086) — and the call falls back to the lightweight weak
-    cross-encoder. Opt in with the env var MEMORY_RERANKER_MPS_ENABLED=1;
-    MEMORY_RERANKER_DISABLED / `reranker_disabled = true` in memory.toml
-    still fully disable the reranker everywhere.
-    """
+    """Assemble cold-start/continuity recall briefing. deep_rerank: True runs Qwen3/BGE-m3 reranker (1-5s; default False <100ms). Auto-disabled on Apple MPS (hang risk); opt in via MEMORY_RERANKER_MPS_ENABLED=1. MEMORY_RERANKER_DISABLED disables everywhere."""
     from recall.recall import recall_context
 
     target_base = _resolve_memory_dir()

@@ -111,15 +111,7 @@ def _compute_overall_status(
 @with_audit("memory_health_check")
 @with_memory_connection
 def memory_health_check(conn, format: str = "json") -> str:
-    """Unified health-check: returns a JSON dict summarising subsystem state.
-
-    Checks DB availability, row counts, vec-index drift, FTS sync status,
-    connection-pool depth, background-worker liveness, disk space, and
-    CQRS write-journal health.
-
-    Args:
-        format: Output format ('json' for full JSON status, 'traffic_light' for green/yellow/red summary).
-    """
+    """Return subsystem health (DB, vec/FTS sync, pool, worker, disk, CQRS journal). format: 'json' (full) | 'traffic_light' (green/yellow/red)."""
     if format == "traffic_light":
         try:
             from mcp_surface.mcp_health import memory_system_health
