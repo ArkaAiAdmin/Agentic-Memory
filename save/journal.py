@@ -707,6 +707,7 @@ def _materialize_journal_once(
             req.pinned, req.is_global,
             (req.safety_wiring and not req.defer_expensive),
             time.time(), conn=None,
+            tenant_id=entry.get("tenant_id") or None,
         )
         if _p()._is_crdt_enabled():
             _p()._project_sql_to_crdt(_db_path_parsed, note_id, conn=None)

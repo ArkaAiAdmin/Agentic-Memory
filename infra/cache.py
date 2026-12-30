@@ -16,6 +16,7 @@ import logging
 logger = logging.getLogger(__name__)
 
 import hashlib
+import re
 import sys
 import threading
 import time
@@ -46,14 +47,10 @@ _SEARCH_CACHE_QUERY_MAX: int = 128
 # (or set this constant back to False at the top of their module).
 safety_wiring: bool = True
 
-# The actual LRU cache instance.  Importable and directly mutated by
-# search/save/clear paths in search_pipeline, save_pipeline, etc.
-# Preserve existing container/lock identity across importlib.reload() so
-# callers holding references to _search_cache stay synchronized.
+# The actual LRU cache instance is instantiated below once
+# _IndexedSearchCache is defined.  Preserve existing container/lock identity
+# across importlib.reload() so callers holding references stay synchronized.
 _prev_search_cache = globals().get("_search_cache")
-_search_cache: OrderedDict = (
-    _prev_search_cache if _prev_search_cache is not None else OrderedDict()
-)
 _prev_search_cache_lock = globals().get("_search_cache_lock")
 _search_cache_lock: threading.RLock = (
     _prev_search_cache_lock if _prev_search_cache_lock is not None else threading.RLock()
@@ -67,9 +64,168 @@ _prev_cache_note_index = globals().get("_cache_note_index")
 _cache_note_index: dict[str, set[str]] = (
     _prev_cache_note_index if _prev_cache_note_index is not None else {}
 )
+# Forward index: maps cache_key → set of note_ids registered for that entry.
+# Keeps LRU eviction and clear() O(k) with zero orphan entries in
+# _cache_note_index.
+_prev_cache_key_notes = globals().get("_cache_key_notes")
+_cache_key_notes: dict[str, set[str]] = (
+    _prev_cache_key_notes if _prev_cache_key_notes is not None else {}
+)
 _prev_cache_note_index_lock = globals().get("_cache_note_index_lock")
 _cache_note_index_lock: threading.Lock = (
     _prev_cache_note_index_lock if _prev_cache_note_index_lock is not None else threading.Lock()
+)
+
+_MISSING = object()
+_UNKNOWN_TENANTS = frozenset({"", "unknown", "none", "null"})
+_TID_ANCHOR_RE = re.compile(r":swm=[01]:uh=[01](?::hs=[01])?:tid=")
+_MODE_CAT_RE = re.compile(r":mode=[^:]*:cat=(?P<cat>.*?):proj=", re.DOTALL)
+_SCOPE_SENTINELS = (":tid=", ":ns=", ":aid=")
+
+
+def _clear_index_entries() -> None:
+    """Clear both note→keys and key→notes indexes (never acquires cache lock)."""
+    with _cache_note_index_lock:
+        _cache_note_index.clear()
+        _cache_key_notes.clear()
+
+
+def _unlink_cache_key(cache_key) -> None:
+    """Remove ``cache_key`` from ``_cache_key_notes`` and ``_cache_note_index``."""
+    with _cache_note_index_lock:
+        nids = _cache_key_notes.pop(cache_key, None)
+        if not nids:
+            return
+        for nid in nids:
+            keys = _cache_note_index.get(nid)
+            if keys is not None:
+                keys.discard(cache_key)
+                if not keys:
+                    _cache_note_index.pop(nid, None)
+
+
+def _normalize_tenant_id(tenant_id: str | None) -> str | None:
+    """Return stripped tenant_id, or None when missing/empty/unknown."""
+    if not isinstance(tenant_id, str):
+        return None
+    cleaned = tenant_id.strip()
+    if cleaned.lower() in _UNKNOWN_TENANTS:
+        return None
+    return cleaned
+
+
+def _normalize_category(category: str | None) -> str | None:
+    """Return stripped lowercase category, or None when unfiltered/empty."""
+    if not isinstance(category, str):
+        return None
+    cleaned = category.strip().lower()
+    if not cleaned or cleaned == "none":
+        return None
+    return cleaned
+
+
+def _extract_cache_key_scope(cache_key: object) -> tuple[str | None, str | None]:
+    """Extract ``(tenant_id, category)`` from the canonical cache key suffix.
+
+    Fails closed (returns ``None`` for either component) when the expected
+    structural delimiters are absent or appear ambiguously.
+    """
+    if not isinstance(cache_key, str):
+        return (None, None)
+
+    anchors = list(_TID_ANCHOR_RE.finditer(cache_key))
+    if len(anchors) != 1:
+        return (None, None)
+    anchor = anchors[0]
+    prefix = cache_key[: anchor.start()]
+    tail = cache_key[anchor.end() :]
+
+    ns_idx = tail.find(":ns=")
+    if ns_idx == -1:
+        return (None, None)
+    raw_tid = tail[:ns_idx]
+    after_ns = tail[ns_idx + 4 :]
+
+    aid_idx = after_ns.find(":aid=")
+    if aid_idx == -1:
+        return (None, None)
+    raw_ns = after_ns[:aid_idx]
+    raw_aid = after_ns[aid_idx + 5 :]
+
+    if any(
+        s in part
+        for s in _SCOPE_SENTINELS
+        for part in (raw_tid, raw_ns, raw_aid)
+    ):
+        tid = None
+    else:
+        tid = _normalize_tenant_id(raw_tid)
+
+    cat: str | None = None
+    cat_matches = list(_MODE_CAT_RE.finditer(prefix))
+    if len(cat_matches) == 1:
+        raw_cat = cat_matches[0].group("cat")
+        if ":cat=" not in raw_cat and ":proj=" not in raw_cat:
+            cat = _normalize_category(raw_cat)
+
+    return (tid, cat)
+
+
+class _IndexedSearchCache(OrderedDict):
+    """OrderedDict subclass keeping note/key reverse indexes synchronized."""
+
+    def clear(self) -> None:
+        with _search_cache_lock:
+            super().clear()
+            _clear_index_entries()
+
+    def pop(self, key, default=_MISSING):
+        with _search_cache_lock:
+            val = super().pop(key, _MISSING)
+            if val is _MISSING:
+                if default is _MISSING:
+                    raise KeyError(key)
+                return default
+            _unlink_cache_key(key)
+            return val
+
+    def popitem(self, last: bool = True):
+        with _search_cache_lock:
+            key, val = super().popitem(last=last)
+            _unlink_cache_key(key)
+            return key, val
+
+    def __delitem__(self, key) -> None:
+        with _search_cache_lock:
+            super().__delitem__(key)
+            _unlink_cache_key(key)
+
+    def __setitem__(self, key, value) -> None:
+        with _search_cache_lock:
+            if key in self:
+                _unlink_cache_key(key)
+            super().__setitem__(key, value)
+
+    def update(self, *args, **kwargs) -> None:
+        with _search_cache_lock:
+            if len(args) > 1:
+                raise TypeError(
+                    f"update expected at most 1 argument, got {len(args)}"
+                )
+            if args:
+                other = args[0]
+                if hasattr(other, "keys"):
+                    for key in other.keys():
+                        self[key] = other[key]
+                else:
+                    for key, value in other:
+                        self[key] = value
+            for key, value in kwargs.items():
+                self[key] = value
+
+
+_search_cache: OrderedDict = (
+    _prev_search_cache if _prev_search_cache is not None else _IndexedSearchCache()
 )
 
 
@@ -176,43 +332,101 @@ def register_cache_note_ids(cache_key: str, note_ids: list[str]) -> None:
     Called after a successful cache put so that selective invalidation
     can evict only the entries affected by a write.
     """
-    if not note_ids:
+    clean_ids = (
+        {nid for nid in note_ids if isinstance(nid, str) and nid}
+        if note_ids
+        else set()
+    )
+    if not clean_ids:
+        with _search_cache_lock:
+            _unlink_cache_key(cache_key)
         return
-    with _cache_note_index_lock:
-        for nid in note_ids:
-            _cache_note_index.setdefault(nid, set()).add(cache_key)
+    with _search_cache_lock:
+        if cache_key not in _search_cache:
+            return
+        with _cache_note_index_lock:
+            prev_ids = _cache_key_notes.pop(cache_key, None)
+            if prev_ids:
+                for old_nid in prev_ids:
+                    if old_nid not in clean_ids:
+                        keys = _cache_note_index.get(old_nid)
+                        if keys is not None:
+                            keys.discard(cache_key)
+                            if not keys:
+                                _cache_note_index.pop(old_nid, None)
+            _cache_key_notes[cache_key] = set(clean_ids)
+            for nid in clean_ids:
+                _cache_note_index.setdefault(nid, set()).add(cache_key)
 
 
-def invalidate_cache_for_note(note_id: str) -> int:
+def invalidate_cache_for_note(
+    note_id: str,
+    tenant_id: str | None = None,
+    category: str | None = None,
+) -> int:
     """Evict all cache entries that contain the given note_id.
 
-    Returns the number of entries evicted.  Falls back to a full clear
-    if the note is not tracked (e.g. cache was populated before this
-    function was wired up).
+    Returns the number of entries evicted.  When ``note_id`` is not tracked
+    (e.g. a newly saved note), falls back to tenant-scoped invalidation:
+    evicting same-tenant entries matching ``category`` or unfiltered (plus
+    any entries lacking a valid tenant tag, fail-closed).  If ``tenant_id``
+    is missing/empty/unknown, clears the entire search cache fail-closed.
 
     Uses try_lock to avoid blocking searcher threads — if the lock is
     already held, the invalidation is skipped (the cache may be stale
     but the system won't deadlock).
     """
-    with _cache_note_index_lock:
-        keys = _cache_note_index.pop(note_id, None)
-    if keys is None:
-        if _search_cache_lock.acquire(blocking=False):
-            try:
-                _search_cache.clear()
-            finally:
-                _search_cache_lock.release()
+    if not _search_cache_lock.acquire(blocking=False):
         return 0
     evicted = 0
-    if _search_cache_lock.acquire(blocking=False):
-        try:
-            for k in keys:
-                if k in _search_cache:
-                    _search_cache.pop(k, None)
-                    evicted += 1
-        finally:
-            _search_cache_lock.release()
-    return evicted
+    try:
+        norm_tenant = _normalize_tenant_id(tenant_id)
+        if norm_tenant is None:
+            evicted = len(_search_cache)
+            _search_cache.clear()
+            _clear_index_entries()
+            return evicted
+
+        candidate_keys: list[str] = []
+        if isinstance(note_id, str) and note_id:
+            with _cache_note_index_lock:
+                keys = _cache_note_index.get(note_id)
+                if keys:
+                    for k in list(keys):
+                        key_tid, _ = _extract_cache_key_scope(k)
+                        if key_tid is None or key_tid == norm_tenant:
+                            keys.discard(k)
+                            candidate_keys.append(k)
+                    if not keys:
+                        _cache_note_index.pop(note_id, None)
+
+        for k in candidate_keys:
+            if k in _search_cache:
+                _search_cache.pop(k, None)
+                evicted += 1
+            else:
+                _unlink_cache_key(k)
+
+        if evicted > 0:
+            return evicted
+
+        norm_category = _normalize_category(category)
+        fallback_keys: list[str] = []
+        for k in list(_search_cache.keys()):
+            key_tid, key_cat = _extract_cache_key_scope(k)
+            if key_tid is None:
+                fallback_keys.append(k)
+            elif key_tid == norm_tenant:
+                if norm_category is None or key_cat is None or key_cat == norm_category:
+                    fallback_keys.append(k)
+
+        for k in fallback_keys:
+            if k in _search_cache:
+                _search_cache.pop(k, None)
+                evicted += 1
+        return evicted
+    finally:
+        _search_cache_lock.release()
 
 
 def clear_all_caches() -> None:
@@ -220,9 +434,8 @@ def clear_all_caches() -> None:
     global _fts5_cache_cleared
     with _search_cache_lock:
         _search_cache.clear()
+        _clear_index_entries()
         _fts5_cache_cleared = True
-    with _cache_note_index_lock:
-        _cache_note_index.clear()
     try:
         from infra.embedding_search import clear_vec_cache
 
@@ -269,12 +482,15 @@ def clear_all_caches() -> None:
 
 
 def cache_put(key, value, max_size: int = SEARCH_CACHE_MAX) -> None:
-    """Thread-safe cache insertion with LRU eviction."""
+    """Thread-safe cache insertion with LRU eviction and index cleanup."""
     with _search_cache_lock:
+        _unlink_cache_key(key)
         _search_cache[key] = (time.time(), value)
         _search_cache.move_to_end(key)
-        while len(_search_cache) > max_size:
-            _search_cache.popitem(last=False)
+        limit = max(0, max_size)
+        while _search_cache and len(_search_cache) > limit:
+            evicted_key, _ = _search_cache.popitem(last=False)
+            _unlink_cache_key(evicted_key)
 
 
 def cache_touch(key) -> None:
