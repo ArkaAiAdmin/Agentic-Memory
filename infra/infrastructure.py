@@ -89,9 +89,10 @@ def resolve_active_memory_dir(base_dir: Path | None = None) -> Path:
 
     Resolution order:
     1. ``base_dir`` if explicitly provided.
-    2. ``MEMORY_DB_PATH`` env var if set.
+    2. ``MEMORY_DB_PATH`` env var if set and non-blank.
     3. Local project memory dir if it contains a ``memory.db`` file.
-    4. Global memory dir.
+    4. Global memory dir (which honors ``GLOBAL_MEM_DIR``, ``MEMORY_HOME``,
+       and ``MEMORY_DATA_DIR``).
 
     The previous row-count heuristic (pick the DB with the most rows) is
     removed because it caused a chicken-and-egg problem: a fresh local DB
@@ -107,8 +108,8 @@ def resolve_active_memory_dir(base_dir: Path | None = None) -> Path:
     if base_dir is not None:
         return base_dir
 
-    env_path = os.environ.get("MEMORY_DB_PATH")
-    if env_path is not None:
+    env_path = os.environ.get("MEMORY_DB_PATH", "").strip()
+    if env_path:
         return Path(env_path).parent
 
     _, local_mem, global_mem = get_memory_paths()

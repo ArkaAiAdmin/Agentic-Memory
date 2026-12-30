@@ -40,16 +40,59 @@ _audit_lock = threading.Lock()
 _max_bytes: int = 50_102_400
 
 
+def _strip_leading_memory_dir(p: Path) -> Path:
+    if p.parts and p.parts[0] == "memory" and len(p.parts) > 1:
+        return Path(*p.parts[1:])
+    return p
+
+
 def _resolve_audit_path(configured: str) -> Path:
+    configured = (configured or "").strip()
     if not configured:
         configured = "memory/config_drift_audit.jsonl"
-    p = Path(configured)
+    if "\x00" in configured:
+        raise ValueError(f"Invalid audit path (null byte): {configured!r}")
+    p = Path(configured).expanduser()
     if not p.is_absolute():
-        install_root = os.environ.get(
-            "MEMORY_INSTALL_ROOT",
-            os.path.expanduser("~/.config/agentic-memory"),
-        )
-        p = (Path(install_root) / p).resolve()
+        data_dir = os.environ.get("MEMORY_DATA_DIR", "").strip()
+        install_root = os.environ.get("MEMORY_INSTALL_ROOT", "").strip()
+        global_dir = os.environ.get("GLOBAL_MEM_DIR", "").strip()
+        mem_home = os.environ.get("MEMORY_HOME", "").strip()
+        strict_symlink_env: str | None = None
+        if data_dir:
+            base = Path(data_dir).expanduser().resolve()
+            rel = _strip_leading_memory_dir(p)
+            strict_symlink_env = "MEMORY_DATA_DIR"
+        elif install_root:
+            base = Path(install_root).expanduser().resolve()
+            rel = p
+        elif global_dir:
+            base = Path(global_dir).expanduser().resolve()
+            rel = _strip_leading_memory_dir(p)
+            strict_symlink_env = "GLOBAL_MEM_DIR"
+        elif mem_home:
+            base = (Path(mem_home).expanduser() / "data").resolve()
+            rel = _strip_leading_memory_dir(p)
+            strict_symlink_env = "MEMORY_HOME"
+        else:
+            base = Path(os.path.expanduser("~/.config/agentic-memory")).resolve()
+            rel = p
+        base_norm = Path(os.path.normpath(str(base)))
+        cand_norm = Path(os.path.normpath(str(base_norm / rel)))
+        try:
+            cand_norm.relative_to(base_norm)
+        except ValueError as exc:
+            raise ValueError(
+                f"Audit path {configured!r} escapes base directory {base_norm}"
+            ) from exc
+        p = cand_norm.resolve()
+        if strict_symlink_env:
+            try:
+                p.relative_to(base)
+            except ValueError as exc:
+                raise ValueError(
+                    f"Audit path {configured!r} escapes {strict_symlink_env} via symlink"
+                ) from exc
     p.parent.mkdir(parents=True, exist_ok=True)
     return p
 

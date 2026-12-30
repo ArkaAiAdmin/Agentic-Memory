@@ -11,11 +11,27 @@ What this does:
 """
 
 import os
+import shutil
 import signal
 import sys
+import tempfile
 from pathlib import Path
 
 WORKTREE_ROOT = str(Path(__file__).resolve().parent.parent)
+
+# CW-R1-T8: seed a session-scoped temp MEMORY_DATA_DIR BEFORE any infra or test
+# modules are imported so import-time GLOBAL_MEM_DIR consumers never freeze to
+# live ~/Library/Application Support/AgenticMemory/data/. Restored in
+# pytest_unconfigure.
+_ami_saved_top_level_env = {
+    k: os.environ.get(k) for k in ("MEMORY_DATA_DIR", "MEMORY_HOME", "GLOBAL_MEM_DIR")
+}
+_SESSION_DATA_DIR_ROOT = tempfile.mkdtemp(prefix="ami-pytest-data-")
+_SESSION_DATA_DIR = Path(_SESSION_DATA_DIR_ROOT) / "data"
+_SESSION_DATA_DIR.mkdir(parents=True, exist_ok=True)
+os.environ.pop("MEMORY_HOME", None)
+os.environ.pop("GLOBAL_MEM_DIR", None)
+os.environ["MEMORY_DATA_DIR"] = str(_SESSION_DATA_DIR)
 
 # Auth mode: tests exercise functionality, not auth enforcement. The secure
 # default for deployments is "closed" (fail-closed authorizer); the test
@@ -336,9 +352,161 @@ def _ami_patched_connect(*args, **kwargs):
 _sqlite3.connect = _ami_patched_connect
 
 
+# ---------------------------------------------------------------------------
+# CW-R1-T8 hard guard: block test file writes to live AgenticMemory/data/
+# or ~/.config/agentic-memory/memory/ (including via symlinks).
+# ---------------------------------------------------------------------------
+import builtins as _builtins
+import io as _io
+
+_ami_original_open = _builtins.open
+_ami_original_io_open = _io.open
+_ami_original_os_open = os.open
+_ami_original_os_unlink = os.unlink
+_ami_original_os_remove = os.remove
+_ami_original_os_rename = os.rename
+_ami_original_os_replace = os.replace
+_OS_WRITE_FLAGS = (
+    os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND
+)
+_PROD_DATA_WRITE_DIRS: tuple[Path, ...] = (
+    (Path.home() / "Library" / "Application Support" / "AgenticMemory" / "data").resolve(),
+    (Path.home() / "Library" / "Application Support" / "AgenticMemory" / "memory").resolve(),
+    (_DEFAULT_PROD_CONFIG_DIR / "data").resolve(),
+    (_DEFAULT_PROD_CONFIG_DIR / "memory").resolve(),
+    (_REPO_ROOT_RESOLVED / "memory").resolve(),
+    (_REPO_ROOT_RESOLVED / "data").resolve(),
+)
+_PROD_DATA_WRITE_DIRS_CF: tuple[str, ...] = tuple(
+    str(p).rstrip("/").casefold() for p in _PROD_DATA_WRITE_DIRS
+)
+
+
+def _is_write_open_mode(mode) -> bool:
+    return isinstance(mode, str) and any(ch in mode for ch in ("w", "a", "x", "+"))
+
+
+def _resolve_guard_path(raw: str, *, follow_symlinks: bool) -> Path:
+    p = Path(raw).expanduser()
+    if follow_symlinks or p.name in ("", ".", ".."):
+        return p.resolve()
+    return p.parent.resolve() / p.name
+
+
+def _is_prod_data_write_target(file_arg, *, follow_symlinks: bool = True) -> bool:
+    if not isinstance(file_arg, (str, bytes, os.PathLike)):
+        return False
+    try:
+        raw = os.fsdecode(file_arg)
+    except TypeError:
+        return False
+    if not raw or "\x00" in raw:
+        return False
+    try:
+        resolved = _resolve_guard_path(raw, follow_symlinks=follow_symlinks)
+    except Exception:
+        return False
+    if sys.platform == "darwin":
+        resolved_cf = str(resolved).rstrip("/").casefold()
+        return any(
+            resolved_cf == prot_cf or resolved_cf.startswith(prot_cf + "/")
+            for prot_cf in _PROD_DATA_WRITE_DIRS_CF
+        )
+    for protected in _PROD_DATA_WRITE_DIRS:
+        try:
+            resolved.relative_to(protected)
+            return True
+        except ValueError:
+            continue
+    return False
+
+
+def _make_guarded_open(orig_open):
+    def _guarded_open(file, mode="r", *args, **kwargs):
+        if _is_write_open_mode(mode) and _is_prod_data_write_target(file):
+            raise RuntimeError(
+                f"CW-R1-T8: refusing write/append open to live production data "
+                f"path {file!r} (mode={mode!r}) during tests. Redirect writes "
+                "via MEMORY_DATA_DIR or tmp_path."
+            )
+        return orig_open(file, mode, *args, **kwargs)
+
+    return _guarded_open
+
+
+def _guarded_os_open(path, flags, *args, **kwargs):
+    if (
+        isinstance(flags, int)
+        and (flags & _OS_WRITE_FLAGS)
+        and _is_prod_data_write_target(path)
+    ):
+        raise RuntimeError(
+            f"CW-R1-T8: refusing os.open write to live production data "
+            f"path {path!r} (flags={flags!r}) during tests. Redirect writes "
+            "via MEMORY_DATA_DIR or tmp_path."
+        )
+    return _ami_original_os_open(path, flags, *args, **kwargs)
+
+
+def _make_guarded_remove(orig_fn, name: str):
+    def _guarded_remove(path, *args, **kwargs):
+        if _is_prod_data_write_target(path, follow_symlinks=False):
+            raise RuntimeError(
+                f"CW-R1-T8: refusing {name} on live production data "
+                f"path {path!r} during tests. Redirect writes "
+                "via MEMORY_DATA_DIR or tmp_path."
+            )
+        return orig_fn(path, *args, **kwargs)
+
+    return _guarded_remove
+
+
+def _make_guarded_rename(orig_fn, name: str):
+    def _guarded_rename(src, dst, *args, **kwargs):
+        if _is_prod_data_write_target(src, follow_symlinks=False) or _is_prod_data_write_target(
+            dst, follow_symlinks=False
+        ):
+            raise RuntimeError(
+                f"CW-R1-T8: refusing {name} touching live production data "
+                f"({src!r} -> {dst!r}) during tests. Redirect writes "
+                "via MEMORY_DATA_DIR or tmp_path."
+            )
+        return orig_fn(src, dst, *args, **kwargs)
+
+    return _guarded_rename
+
+
+_ami_guarded_open = _make_guarded_open(_ami_original_open)
+_ami_guarded_io_open = _make_guarded_open(_ami_original_io_open)
+_ami_guarded_os_unlink = _make_guarded_remove(_ami_original_os_unlink, "os.unlink")
+_ami_guarded_os_remove = _make_guarded_remove(_ami_original_os_remove, "os.remove")
+_ami_guarded_os_rename = _make_guarded_rename(_ami_original_os_rename, "os.rename")
+_ami_guarded_os_replace = _make_guarded_rename(_ami_original_os_replace, "os.replace")
+_builtins.open = _ami_guarded_open
+_io.open = _ami_guarded_io_open
+os.open = _guarded_os_open
+os.unlink = _ami_guarded_os_unlink
+os.remove = _ami_guarded_os_remove
+os.rename = _ami_guarded_os_rename
+os.replace = _ami_guarded_os_replace
+
+
 def pytest_unconfigure(config):
-    """Restore the global sqlite3.connect monkey-patch and cancel faulthandler."""
+    """Restore global monkey-patches, top-level env vars, and cancel faulthandler."""
     _sqlite3.connect = _ami_original_connect
+    _builtins.open = _ami_original_open
+    _io.open = _ami_original_io_open
+    os.open = _ami_original_os_open
+    os.unlink = _ami_original_os_unlink
+    os.remove = _ami_original_os_remove
+    os.rename = _ami_original_os_rename
+    os.replace = _ami_original_os_replace
+    for k, v in _ami_saved_top_level_env.items():
+        if v is None:
+            os.environ.pop(k, None)
+        else:
+            os.environ[k] = v
+    shutil.rmtree(_SESSION_DATA_DIR_ROOT, ignore_errors=True)
     try:
         faulthandler.cancel_dump_traceback_later()
     except Exception:
@@ -519,6 +687,19 @@ def _test_session_env():
     for k, v in _TEST_ENV_VARS.items():
         _saved[k] = os.environ.get(k)
         os.environ[k] = v
+    # CW-R1-T8: isolate runtime JSONL/data writers away from live
+    # ~/Library/Application Support/AgenticMemory/data/ even for subprocesses
+    # that inherit os.environ without using a per-test tmp_path fixture.
+    for k in (
+        "MEMORY_DRIFT_AUDIT_PATH",
+        "MEMORY_AUDIT_DEAD_LETTER_PATH",
+        "MEMORY_HOME",
+        "GLOBAL_MEM_DIR",
+    ):
+        _saved[k] = os.environ.get(k)
+        os.environ.pop(k, None)
+    _saved["MEMORY_DATA_DIR"] = os.environ.get("MEMORY_DATA_DIR")
+    os.environ["MEMORY_DATA_DIR"] = str(_SESSION_DATA_DIR)
     # H12 fix: set embedding env vars in fixture with cleanup
     if _TEST_EMBEDDING:
         for k, v in {
@@ -534,6 +715,19 @@ def _test_session_env():
             os.environ.pop(k, None)
         else:
             os.environ[k] = v
+
+
+@pytest.fixture(autouse=True)
+def isolate_test_data_dir(tmp_path, monkeypatch):
+    """Autouse fixture: point MEMORY_DATA_DIR at a per-test temp directory."""
+    data_dir = tmp_path / "data"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("MEMORY_DATA_DIR", str(data_dir))
+    monkeypatch.delenv("MEMORY_HOME", raising=False)
+    monkeypatch.delenv("GLOBAL_MEM_DIR", raising=False)
+    monkeypatch.delenv("MEMORY_DRIFT_AUDIT_PATH", raising=False)
+    monkeypatch.delenv("MEMORY_AUDIT_DEAD_LETTER_PATH", raising=False)
+    yield data_dir
 
 
 @pytest.fixture(autouse=True)

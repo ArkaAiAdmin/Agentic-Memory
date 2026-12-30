@@ -265,8 +265,10 @@ class TestGetMemoryPathsMutationKillers(unittest.TestCase):
         self.assertIsInstance(global_mem, Path)
 
     def test_third_element_is_global_mem_dir(self):
+        from infra.memory_config import get_global_memory_dir
+
         project_root, local_mem, global_mem = get_memory_paths()
-        self.assertEqual(global_mem, GLOBAL_MEM_DIR)
+        self.assertEqual(global_mem, get_global_memory_dir())
 
     def test_second_element_ends_with_memory(self):
         old_val = os.environ.get("MEMORY_DB_PATH")

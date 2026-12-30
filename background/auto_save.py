@@ -177,7 +177,19 @@ def _log_structured(level: str, event: str, **fields: Any) -> None:
     getattr(logger, level)(_json.dumps(log_entry))
 
 
-from infra.memory_config import GLOBAL_MEM_DIR
+from infra.memory_config import GLOBAL_MEM_DIR, get_global_memory_dir
+
+_IMPORT_GLOBAL_MEM_DIR = GLOBAL_MEM_DIR
+
+
+def _resolve_hook_errors_log() -> Path:
+    """Resolve hook-errors.jsonl respecting test overrides and MEMORY_DATA_DIR."""
+    if GLOBAL_MEM_DIR != _IMPORT_GLOBAL_MEM_DIR:
+        return GLOBAL_MEM_DIR / "hook-errors.jsonl"
+    env_data_dir = os.environ.get("MEMORY_DATA_DIR", "").strip()
+    if env_data_dir:
+        return Path(env_data_dir).expanduser() / "hook-errors.jsonl"
+    return get_global_memory_dir() / "hook-errors.jsonl"
 
 ARCHIVE_DIR_NAME = "archive"
 
@@ -516,7 +528,7 @@ def health_check(minutes: int = _DEFAULT_HEALTH_CHECK_MINUTES) -> dict:
 
     # Hook failure count from error log
     hook_failure_count = 0
-    error_log = GLOBAL_MEM_DIR / "hook-errors.jsonl"
+    error_log = _resolve_hook_errors_log()
     if error_log.exists():
         try:
             hook_failure_count = sum(1 for _ in error_log.open())
