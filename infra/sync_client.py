@@ -239,6 +239,35 @@ def _json_post(url: str, data: dict, timeout: int = _HTTP_TIMEOUT) -> Optional[d
 # ---------------------------------------------------------------------------
 
 
+def _load_local_tombstones(
+    db_path: str | Path,
+    tenant_id: str,
+) -> tuple[set[str], set[str]]:
+    """Return ``(note_ids, subject_hashes)`` from local ``gdpr_erasure_tombstones``."""
+    db = Path(db_path)
+    if not db.exists():
+        return set(), set()
+    try:
+        from infra.db import open_db
+
+        with open_db(db, timeout=5.0, pooled=True, write=False) as conn:
+            exists = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='gdpr_erasure_tombstones'"
+            ).fetchone()
+            if not exists:
+                return set(), set()
+            rows = conn.execute(
+                "SELECT note_id, data_subject_hash FROM gdpr_erasure_tombstones WHERE tenant_id = ?",
+                (tenant_id,),
+            ).fetchall()
+            note_ids = {str(r[0]) for r in rows if r[0]}
+            subj_hashes = {str(r[1]) for r in rows if r[1]}
+            return note_ids, subj_hashes
+    except Exception as exc:
+        logger.debug("sync_client: tombstone lookup skipped: %s", exc)
+        return set(), set()
+
+
 def pull_from_peer(
     db_path: str | Path,
     peer_url: str,
@@ -247,6 +276,7 @@ def pull_from_peer(
     local_agent_id: str,
     since: float = 0.0,
     limit: int = 200,
+    tenant_id: str | None = None,
 ) -> dict:
     """Pull changes from a peer server and merge them into local storage.
 
@@ -288,11 +318,48 @@ def pull_from_peer(
         return {"applied": 0, "conflict": 0, "rejected": 0, "total": 0}
 
     from crdt.crdt_merge import crdt_save
+    import hashlib
+
+    eff_tenant = (
+        tenant_id
+        or os.environ.get("MEMORY_CRON_TENANT_ID")
+        or os.environ.get("MEMORY_TENANT_ID")
+        or "default"
+    )
+    tombstoned_notes, tombstoned_hashes = _load_local_tombstones(db_path, eff_tenant)
+    rejected_tombstones: list[str] = []
 
     applied = conflict = rejected = 0
     for note in changes:
         note_id = note.get("id", "")
         if not note_id:
+            continue
+        # DP-6 anti-resurrection: skip tombstoned notes/subjects even with higher clocks.
+        is_tombstoned = note_id in tombstoned_notes
+        if not is_tombstoned and tombstoned_hashes:
+            raw_h = note.get("data_subject_hash")
+            if isinstance(raw_h, str) and raw_h.strip() in tombstoned_hashes:
+                is_tombstoned = True
+            raw_sub = note.get("data_subject_sub")
+            if not is_tombstoned and isinstance(raw_sub, str) and raw_sub.strip():
+                sub = raw_sub.strip()
+                note_tid = note.get("tenant_id") or eff_tenant
+                hmac_h: str | None = None
+                try:
+                    from infra.gdpr import subject_hash_if_key_exists
+
+                    hmac_h = subject_hash_if_key_exists(sub, note_tid, db_path=db_path)
+                except Exception:
+                    pass
+                if (
+                    hashlib.sha256(sub.encode("utf-8")).hexdigest() in tombstoned_hashes
+                    or hashlib.sha256(f"{note_tid}:{sub}".encode("utf-8")).hexdigest() in tombstoned_hashes
+                    or (hmac_h and hmac_h in tombstoned_hashes)
+                ):
+                    is_tombstoned = True
+        if is_tombstoned:
+            rejected += 1
+            rejected_tombstones.append(note_id)
             continue
         # 2026-06-20 (v13): prefer the per-field LWWES path when
         # the server includes field_crdt in the response. The
@@ -384,12 +451,15 @@ def pull_from_peer(
         changes_pulled=len(changes),
         duration_ms=duration,
     )
-    return {
+    res: dict = {
         "applied": applied,
         "conflict": conflict,
         "rejected": rejected,
         "total": len(changes),
     }
+    if rejected_tombstones:
+        res["rejected_tombstones"] = rejected_tombstones
+    return res
 
 
 # ---------------------------------------------------------------------------
@@ -497,6 +567,101 @@ def push_to_peer(
     }
 
 
+def push_gdpr_tombstones(
+    db_path: str | Path,
+    peer_url: str,
+    peer_name: str,
+    peer_agent_id: str,
+    local_agent_id: str,
+    *,
+    tombstones: list[dict] | None = None,
+    tenant_id: str = "default",
+) -> dict:
+    """Replicate ``gdpr_erasure_tombstones`` to a peer via ``POST /crdt/gdpr-tombstones``."""
+    start = time.time()
+    payload_rows: list[dict]
+    if tombstones is not None:
+        payload_rows = list(tombstones)
+    else:
+        try:
+            from infra.db import open_db
+
+            db = Path(db_path)
+            if not db.exists():
+                return {"error": "local memory.db not found"}
+            with open_db(db, timeout=10.0, pooled=True, write=False) as conn:
+                exists = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='gdpr_erasure_tombstones'"
+                ).fetchone()
+                if not exists:
+                    return {"persisted": 0, "erased_local": 0, "total": 0}
+                rows = conn.execute(
+                    """SELECT id, tenant_id, note_id, data_subject_hash,
+                              request_id, erased_at, origin_agent_id
+                       FROM gdpr_erasure_tombstones
+                       WHERE tenant_id = ?""",
+                    (tenant_id,),
+                ).fetchall()
+            payload_rows = [
+                {
+                    "id": r[0],
+                    "tenant_id": r[1],
+                    "note_id": r[2],
+                    "data_subject_hash": r[3],
+                    "request_id": r[4],
+                    "erased_at": r[5],
+                    "origin_agent_id": r[6],
+                }
+                for r in rows
+            ]
+        except Exception as e:
+            return {"error": f"Local tombstone query failed: {e}"}
+
+    if not payload_rows:
+        return {"persisted": 0, "erased_local": 0, "total": 0}
+
+    url = f"{peer_url.rstrip('/')}/crdt/gdpr-tombstones"
+    resp = _json_post(
+        url,
+        {
+            "agent_id": local_agent_id,
+            "tenant_id": tenant_id,
+            "tombstones": payload_rows,
+        },
+    )
+    duration = int((time.time() - start) * 1000)
+    if resp is None:
+        _log_sync_result(
+            db_path,
+            peer_name,
+            peer_url,
+            peer_agent_id,
+            "push",
+            False,
+            error_message=f"Failed to push tombstones to {url}",
+            error_count=1,
+            duration_ms=duration,
+        )
+        return {"error": f"Failed to push tombstones to {url}"}
+
+    _log_sync_result(
+        db_path,
+        peer_name,
+        peer_url,
+        peer_agent_id,
+        "push",
+        True,
+        changes_pushed=len(payload_rows),
+        duration_ms=duration,
+    )
+    return {
+        "persisted": resp.get("persisted", 0),
+        "erased_local": resp.get("erased_local", 0),
+        "total": len(payload_rows),
+        "response": resp,
+    }
+
+
 # ---------------------------------------------------------------------------
 # Full sync: push then pull
 # ---------------------------------------------------------------------------
@@ -509,15 +674,25 @@ def sync_with_peer(
     peer_agent_id: str = "",
     local_agent_id: str = "",
     limit: int = 200,
+    tenant_id: str | None = None,
 ) -> dict:
-    """Run a full two-way sync with a peer (push local, then pull remote).
+    """Run a full two-way sync with a peer (tombstones, push local, pull remote).
 
-    Returns aggregated results for both directions.
+    Returns aggregated results for tombstone replication and both directions.
     """
     start = time.time()
+    eff_tenant = (tenant_id or os.environ.get("MEMORY_TENANT_ID", "") or "default").strip() or "default"
     last_push_ts = _get_last_push_timestamp(db_path, peer_name)
     last_pull_ts = _get_last_pull_timestamp(db_path, peer_name)
 
+    tombstone_result = push_gdpr_tombstones(
+        db_path,
+        peer_url,
+        peer_name,
+        peer_agent_id,
+        local_agent_id,
+        tenant_id=eff_tenant,
+    )
     push_result = push_to_peer(
         db_path,
         peer_url,
@@ -526,6 +701,7 @@ def sync_with_peer(
         local_agent_id,
         since=last_push_ts,
         limit=limit,
+        tenant_id=eff_tenant,
     )
     pull_result = pull_from_peer(
         db_path,
@@ -535,11 +711,14 @@ def sync_with_peer(
         local_agent_id,
         since=last_pull_ts,
         limit=limit,
+        tenant_id=eff_tenant,
     )
 
     duration = int((time.time() - start) * 1000)
-    success = ("error" not in push_result or not push_result.get("error")) and (
-        "error" not in pull_result or not pull_result.get("error")
+    success = (
+        ("error" not in tombstone_result or not tombstone_result.get("error"))
+        and ("error" not in push_result or not push_result.get("error"))
+        and ("error" not in pull_result or not pull_result.get("error"))
     )
 
     _log_sync_result(
@@ -551,13 +730,19 @@ def sync_with_peer(
         success,
         changes_pushed=push_result.get("total", 0),
         changes_pulled=pull_result.get("total", 0),
-        error_message=push_result.get("error", "") or pull_result.get("error", ""),
-        error_count=(1 if push_result.get("error") else 0)
+        error_message=(
+            tombstone_result.get("error", "")
+            or push_result.get("error", "")
+            or pull_result.get("error", "")
+        ),
+        error_count=(1 if tombstone_result.get("error") else 0)
+        + (1 if push_result.get("error") else 0)
         + (1 if pull_result.get("error") else 0),
         duration_ms=duration,
     )
 
     return {
+        "tombstones": tombstone_result,
         "push": push_result,
         "pull": pull_result,
         "duration_ms": duration,
@@ -580,6 +765,7 @@ def sync_once(
     peer_agent_id: str | None = None,
     local_agent_id: str | None = None,
     limit: int = 200,
+    tenant_id: str | None = None,
 ) -> dict:
     """Run a one-shot two-way sync to a single peer.
 
@@ -626,6 +812,7 @@ def sync_once(
                     peer_agent_id=p["agent_id"],
                     local_agent_id=local_agent_id or "local",
                     limit=limit,
+                    tenant_id=tenant_id,
                 )
                 results.append(r)
             success = all(r.get("success", False) for r in results)
@@ -683,6 +870,7 @@ def sync_once(
         peer_agent_id=peer_agent_id,
         local_agent_id=local_agent_id,
         limit=limit,
+        tenant_id=tenant_id,
     )
 
 

@@ -1069,6 +1069,8 @@ class _SyncHandler(BaseHTTPRequestHandler):
 
         if path == "/crdt/push":
             self._handle_push()
+        elif path == "/crdt/gdpr-tombstones":
+            self._handle_gdpr_tombstones()
         elif path == "/crdt/kg/push":
             # S2 (2026-06-23): receive KG CRDT ops from peers.
             self._handle_kg_push()
@@ -1638,6 +1640,7 @@ class _SyncHandler(BaseHTTPRequestHandler):
             return
 
         # SEC-010: block PK collision overwrites against another tenant's rows.
+        tombstoned_ids: set[str] = set()
         if notes and Path(self.db_path).exists():
             try:
                 _tconn = sqlite3.connect(str(self.db_path), timeout=10.0)
@@ -1646,6 +1649,9 @@ class _SyncHandler(BaseHTTPRequestHandler):
                         _tconn, "memories", "id", list(notes.keys())
                     ):
                         return
+                    tombstoned_ids = self._find_tombstoned_notes(
+                        _tconn, remote_notes, list(notes.keys())
+                    )
                 finally:
                     _tconn.close()
             except sqlite3.OperationalError as _texc:
@@ -1658,6 +1664,24 @@ class _SyncHandler(BaseHTTPRequestHandler):
             except Exception as _texc:
                 logger.warning("sync_server: failing closed on unexpected tenant ownership check error: %s", _texc)
                 self._error("Tenant ownership check unavailable", 503)
+                return
+
+        if tombstoned_ids:
+            for tid_note in tombstoned_ids:
+                notes.pop(tid_note, None)
+                field_crdt_map.pop(tid_note, None)
+            if not notes:
+                self._json_response(
+                    {
+                        "applied": 0,
+                        "conflict": 0,
+                        "rejected": len(tombstoned_ids),
+                        "rejected_tombstones": sorted(tombstoned_ids),
+                        "total": len(tombstoned_ids),
+                        "field_crdt_applied": 0,
+                        "field_crdt_skipped": 0,
+                    }
+                )
                 return
 
         try:
@@ -1747,10 +1771,361 @@ class _SyncHandler(BaseHTTPRequestHandler):
 
             result["field_crdt_applied"] = field_applied
             result["field_crdt_skipped"] = field_skipped
+            if tombstoned_ids:
+                result["rejected_tombstones"] = sorted(tombstoned_ids)
+                result["rejected"] = int(result.get("rejected", 0)) + len(tombstoned_ids)
             self._json_response(result)
         except Exception as e:
             logger.error("sync_server: push merge failed: %s", e)
             self._error("Push merge failed", 500)
+
+    def _find_tombstoned_notes(
+        self,
+        conn: sqlite3.Connection,
+        remote_notes: dict[str, Any],
+        note_ids: list[str],
+    ) -> set[str]:
+        """Return any *note_ids* blocked by ``gdpr_erasure_tombstones`` (DP-6)."""
+        import hashlib
+
+        exists = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='gdpr_erasure_tombstones'"
+        ).fetchone()
+        if not exists:
+            return set()
+        tombstoned: set[str] = set()
+        for i in range(0, len(note_ids), 900):
+            chunk = note_ids[i : i + 900]
+            ph = ",".join("?" for _ in chunk)
+            rows = conn.execute(
+                f"SELECT note_id FROM gdpr_erasure_tombstones "
+                f"WHERE tenant_id = ? AND note_id IN ({ph})",
+                (self.server_tenant_id, *chunk),
+            ).fetchall()
+            for (nid,) in rows:
+                if nid:
+                    tombstoned.add(str(nid))
+
+        # Check optional subject hash/sub carried by incoming entries.
+        entry_hashes: dict[str, set[str]] = {}
+        all_hashes: set[str] = set()
+        for nid in note_ids:
+            if nid in tombstoned:
+                continue
+            entry = remote_notes.get(nid)
+            if not isinstance(entry, dict):
+                continue
+            hs: set[str] = set()
+            raw_h = entry.get("data_subject_hash")
+            if isinstance(raw_h, str) and raw_h.strip():
+                hs.add(raw_h.strip())
+            raw_sub = entry.get("data_subject_sub")
+            if isinstance(raw_sub, str) and raw_sub.strip():
+                sub = raw_sub.strip()
+                hs.add(hashlib.sha256(sub.encode("utf-8")).hexdigest())
+                hs.add(hashlib.sha256(f"{self.server_tenant_id}:{sub}".encode("utf-8")).hexdigest())
+                try:
+                    from infra.gdpr import subject_hash_if_key_exists
+
+                    hmac_h = subject_hash_if_key_exists(sub, self.server_tenant_id, db_path=self.db_path)
+                    if hmac_h:
+                        hs.add(hmac_h)
+                except Exception:
+                    pass
+            if hs:
+                entry_hashes[nid] = hs
+                all_hashes.update(hs)
+
+        if all_hashes:
+            matched_hashes: set[str] = set()
+            hash_list = list(all_hashes)
+            for i in range(0, len(hash_list), 900):
+                chunk = hash_list[i : i + 900]
+                ph = ",".join("?" for _ in chunk)
+                rows = conn.execute(
+                    f"SELECT data_subject_hash FROM gdpr_erasure_tombstones "
+                    f"WHERE tenant_id = ? AND data_subject_hash IN ({ph})",
+                    (self.server_tenant_id, *chunk),
+                ).fetchall()
+                for (dh,) in rows:
+                    if dh:
+                        matched_hashes.add(str(dh))
+            for nid, hs in entry_hashes.items():
+                if hs & matched_hashes:
+                    tombstoned.add(nid)
+        return tombstoned
+
+    def _handle_gdpr_tombstones(self) -> None:
+        """POST /crdt/gdpr-tombstones — persist erasure tombstones & hard-delete local notes."""
+        import hashlib
+        import uuid
+
+        data = self._authorize_push_request()
+        if data is None:
+            return
+        tombstones = data.get("tombstones")
+        if not isinstance(tombstones, list) or not tombstones:
+            self._error("'tombstones' must be a non-empty list", 400)
+            return
+        if not self._validate_tenant_claims(tombstones, "tombstones"):
+            return
+
+        origin_agent = str(data.get("agent_id") or "")
+        conn = _open_server_db(self.db_path, tenant_id=self.server_tenant_id)
+        try:
+            exists = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='gdpr_erasure_tombstones'"
+            ).fetchone()
+            if not exists:
+                self._error("gdpr_erasure_tombstones table unavailable", 503)
+                return
+
+            persisted = 0
+            note_ids: set[str] = set()
+            subject_hashes: set[str] = set()
+            now_iso = datetime.now(timezone.utc).isoformat()
+            for entry in tombstones:
+                if not isinstance(entry, dict):
+                    self._error("Each tombstone entry must be a JSON object", 400)
+                    return
+                for str_field in (
+                    "id",
+                    "note_id",
+                    "data_subject_hash",
+                    "data_subject_sub",
+                    "request_id",
+                    "erased_at",
+                    "origin_agent_id",
+                ):
+                    if str_field in entry and entry[str_field] is not None:
+                        if not isinstance(entry[str_field], str):
+                            self._error(f"Tombstone field '{str_field}' must be a string", 400)
+                            return
+
+                raw_tid = entry.get("id")
+                t_id = raw_tid.strip() if isinstance(raw_tid, str) and raw_tid.strip() else uuid.uuid4().hex
+                note_id = entry.get("note_id")
+                note_id_str = note_id.strip() if isinstance(note_id, str) and note_id.strip() else None
+                sub_hash = entry.get("data_subject_hash")
+                if not isinstance(sub_hash, str) or not sub_hash.strip():
+                    raw_sub = entry.get("data_subject_sub")
+                    if isinstance(raw_sub, str) and raw_sub.strip():
+                        sub_hash = hashlib.sha256(
+                            f"{self.server_tenant_id}:{raw_sub.strip()}".encode("utf-8")
+                        ).hexdigest()
+                    else:
+                        self._error("Each tombstone requires data_subject_hash or data_subject_sub", 400)
+                        return
+                sub_hash = sub_hash.strip()
+                raw_req_id = entry.get("request_id")
+                req_id = raw_req_id.strip() if isinstance(raw_req_id, str) and raw_req_id.strip() else "sync"
+                raw_erased_at = entry.get("erased_at")
+                erased_at = raw_erased_at.strip() if isinstance(raw_erased_at, str) and raw_erased_at.strip() else now_iso
+                raw_origin = entry.get("origin_agent_id")
+                origin_val = raw_origin.strip() if isinstance(raw_origin, str) and raw_origin.strip() else origin_agent
+                origin = origin_val.strip() or None
+
+                cur = conn.execute(
+                    """INSERT OR IGNORE INTO gdpr_erasure_tombstones
+                       (id, tenant_id, note_id, data_subject_hash, request_id, erased_at, origin_agent_id)
+                       VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                    (t_id, self.server_tenant_id, note_id_str, sub_hash, req_id, erased_at, origin),
+                )
+                if cur.rowcount and cur.rowcount > 0:
+                    persisted += int(cur.rowcount)
+                if note_id_str:
+                    note_ids.add(note_id_str)
+                subject_hashes.add(sub_hash)
+
+            # Find local matching memories to hard-delete.
+            local_ids: list[str] = []
+            matched_subs: set[str] = set()
+            md_paths: list[str] = []
+            seen: set[str] = set()
+            should_invalidate_usearch = False
+            mem_exists = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='memories'"
+            ).fetchone()
+            if mem_exists:
+                mem_cols = {
+                    r[1] for r in conn.execute("PRAGMA table_info(memories)").fetchall()
+                }
+                has_src = "source_file" in mem_cols
+                has_sub = "data_subject_sub" in mem_cols
+                if note_ids:
+                    nid_list = sorted(note_ids)
+                    sel_parts = ["id"]
+                    if has_src:
+                        sel_parts.append("source_file")
+                    if has_sub:
+                        sel_parts.append("data_subject_sub")
+                    sel = ", ".join(sel_parts)
+                    for i in range(0, len(nid_list), 900):
+                        chunk = nid_list[i : i + 900]
+                        ph = ",".join("?" for _ in chunk)
+                        rows = conn.execute(
+                            f"SELECT {sel} FROM memories WHERE tenant_id = ? AND id IN ({ph})",
+                            (self.server_tenant_id, *chunk),
+                        ).fetchall()
+                        for r in rows:
+                            mid = str(r[0])
+                            if mid not in seen:
+                                seen.add(mid)
+                                local_ids.append(mid)
+                                col_idx = 1
+                                if has_src:
+                                    if r[col_idx]:
+                                        md_paths.append(str(r[col_idx]))
+                                    col_idx += 1
+                                if has_sub and r[col_idx]:
+                                    matched_subs.add(str(r[col_idx]).strip())
+                if subject_hashes and has_sub:
+                    sel = "id, data_subject_sub, source_file" if has_src else "id, data_subject_sub"
+                    rows = conn.execute(
+                        f"SELECT {sel} FROM memories WHERE tenant_id = ? AND data_subject_sub IS NOT NULL",
+                        (self.server_tenant_id,),
+                    ).fetchall()
+                    for r in rows:
+                        mid = str(r[0])
+                        sub_val = str(r[1]).strip() if r[1] else ""
+                        if not sub_val or mid in seen:
+                            continue
+                        raw_h = hashlib.sha256(sub_val.encode("utf-8")).hexdigest()
+                        salted_h = hashlib.sha256(
+                            f"{self.server_tenant_id}:{sub_val}".encode("utf-8")
+                        ).hexdigest()
+                        hmac_h: str | None = None
+                        try:
+                            from infra.gdpr import subject_hash_if_key_exists
+
+                            hmac_h = subject_hash_if_key_exists(
+                                sub_val, self.server_tenant_id, db_path=self.db_path
+                            )
+                        except Exception:
+                            pass
+                        if (
+                            raw_h in subject_hashes
+                            or salted_h in subject_hashes
+                            or (hmac_h and hmac_h in subject_hashes)
+                        ):
+                            seen.add(mid)
+                            local_ids.append(mid)
+                            matched_subs.add(sub_val)
+                            if has_src and r[2]:
+                                md_paths.append(str(r[2]))
+
+                if local_ids:
+                    from save.cleanup import (
+                        collect_affected_kg_ids,
+                        delete_memories_by_ids,
+                        purge_fts5_if_no_trigger,
+                        purge_subject_derived_rows,
+                        rebuild_triggerless_fts5_after_delete,
+                    )
+
+                    for emb_tbl, col in (
+                        ("memory_embeddings", "memory_id"),
+                        ("memory_chunk_embeddings", "parent_id"),
+                    ):
+                        has_emb = conn.execute(
+                            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                            (emb_tbl,),
+                        ).fetchone()
+                        if has_emb:
+                            for i in range(0, len(local_ids), 900):
+                                chunk = local_ids[i : i + 900]
+                                ph = ",".join("?" for _ in chunk)
+                                try:
+                                    hit = conn.execute(
+                                        f"SELECT 1 FROM {emb_tbl} WHERE {col} IN ({ph}) LIMIT 1",
+                                        chunk,
+                                    ).fetchone()
+                                    if hit is not None:
+                                        should_invalidate_usearch = True
+                                        break
+                                except sqlite3.OperationalError:
+                                    pass
+                        if should_invalidate_usearch:
+                            break
+
+                    kg_ids = collect_affected_kg_ids(conn, local_ids, self.server_tenant_id)
+                    purge_fts5_if_no_trigger(conn, local_ids, rebuild_derived=False)
+                    derived_counts = purge_subject_derived_rows(
+                        conn,
+                        local_ids,
+                        self.server_tenant_id,
+                        md_paths=md_paths or None,
+                        kg_ids=kg_ids,
+                    )
+                    delete_memories_by_ids(conn, local_ids, self.server_tenant_id)
+                    rebuild_triggerless_fts5_after_delete(conn, derived_counts)
+                    has_ev = conn.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_events'"
+                    ).fetchone()
+                    if has_ev:
+                        for i in range(0, len(local_ids), 900):
+                            chunk = local_ids[i : i + 900]
+                            ph = ",".join("?" for _ in chunk)
+                            conn.execute(
+                                f"DELETE FROM memory_events WHERE note_id IN ({ph})",
+                                chunk,
+                            )
+                    if should_invalidate_usearch:
+                        from infra.gdpr import _invalidate_usearch_db_rows
+
+                        _invalidate_usearch_db_rows(conn)
+
+            conn.commit()
+        except Exception as exc:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            logger.error("sync_server: gdpr-tombstones failed: %s", exc)
+            self._error("Failed to process GDPR tombstones", 500)
+            return
+        finally:
+            conn.close()
+
+        if local_ids and md_paths:
+            try:
+                from memory_delete import _unlink_contained_memory_files
+
+                _unlink_contained_memory_files(self.db_path, md_paths)
+            except Exception as exc:
+                logger.warning("sync_server: tombstone file unlink failed: %s", exc)
+        if local_ids:
+            try:
+                from infra.gdpr import _invalidate_usearch_files_and_cache
+
+                _invalidate_usearch_files_and_cache(Path(str(self.db_path)).resolve())
+            except Exception as exc:
+                logger.warning("sync_server: tombstone usearch invalidation failed: %s", exc)
+            try:
+                from infra.write_journal import purge_journal_for_subject
+
+                jpath = Path(str(self.db_path)).resolve().parent / "journal.db"
+                if jpath.exists():
+                    subs_list = sorted(s for s in matched_subs if s)
+                    if subs_list:
+                        for s_val in subs_list:
+                            purge_journal_for_subject(
+                                jpath, self.server_tenant_id, s_val, memory_ids=local_ids
+                            )
+                    else:
+                        purge_journal_for_subject(
+                            jpath, self.server_tenant_id, "", memory_ids=local_ids
+                        )
+            except Exception as exc:
+                logger.warning("sync_server: tombstone journal purge failed: %s", exc)
+
+        self._json_response(
+            {
+                "persisted": persisted,
+                "erased_local": len(local_ids),
+                "tenant_id": self.server_tenant_id,
+            }
+        )
 
     # ------------------------------------------------------------------
     # S2 (2026-06-23): KG CRDT endpoints
@@ -1875,10 +2250,15 @@ class _SyncHandler(BaseHTTPRequestHandler):
 
         entity_ops = data.get("entity_ops", [])
         edge_ops = data.get("edge_ops", [])
-        if not isinstance(entity_ops, list) or not isinstance(edge_ops, list):
-            self._error("'entity_ops' and 'edge_ops' must be lists", 400)
+        kg_facts_ops = data.get("kg_facts", [])
+        if (
+            not isinstance(entity_ops, list)
+            or not isinstance(edge_ops, list)
+            or not isinstance(kg_facts_ops, list)
+        ):
+            self._error("'entity_ops', 'edge_ops', and 'kg_facts' must be lists", 400)
             return
-        if not self._validate_tenant_claims((*entity_ops, *edge_ops), "KG op entries"):
+        if not self._validate_tenant_claims((*entity_ops, *edge_ops, *kg_facts_ops), "KG op entries"):
             return
 
         try:
@@ -1888,6 +2268,57 @@ class _SyncHandler(BaseHTTPRequestHandler):
             conn = _open_server_db(db_path, tenant_id=self.server_tenant_id)
             try:
                 ensure_kg_crdt_schema(conn)
+                # Filter incoming kg_facts/ops against gdpr_erasure_tombstones.note_id.
+                tombstoned_sources: set[str] = set()
+                has_tomb_tbl = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='gdpr_erasure_tombstones'"
+                ).fetchone()
+                if has_tomb_tbl:
+                    src_candidates = {
+                        str(op.get("source_memory")).strip()
+                        for op in (*entity_ops, *edge_ops, *kg_facts_ops)
+                        if isinstance(op, dict) and isinstance(op.get("source_memory"), str) and op.get("source_memory").strip()
+                    }
+                    src_list = sorted(src_candidates)
+                    for i in range(0, len(src_list), 900):
+                        chunk = src_list[i : i + 900]
+                        ph = ",".join("?" for _ in chunk)
+                        rows = conn.execute(
+                            f"SELECT note_id FROM gdpr_erasure_tombstones "
+                            f"WHERE tenant_id = ? AND note_id IN ({ph})",
+                            (self.server_tenant_id, *chunk),
+                        ).fetchall()
+                        tombstoned_sources.update(str(r[0]) for r in rows if r[0])
+
+                rejected_tombstones = 0
+                if tombstoned_sources:
+                    entity_kept = []
+                    for op in entity_ops:
+                        sm = op.get("source_memory") if isinstance(op, dict) else None
+                        if isinstance(sm, str) and sm.strip() in tombstoned_sources:
+                            rejected_tombstones += 1
+                            continue
+                        entity_kept.append(op)
+                    entity_ops = entity_kept
+
+                    edge_kept = []
+                    for op in edge_ops:
+                        sm = op.get("source_memory") if isinstance(op, dict) else None
+                        if isinstance(sm, str) and sm.strip() in tombstoned_sources:
+                            rejected_tombstones += 1
+                            continue
+                        edge_kept.append(op)
+                    edge_ops = edge_kept
+
+                    facts_kept = []
+                    for op in kg_facts_ops:
+                        sm = op.get("source_memory") if isinstance(op, dict) else None
+                        if isinstance(sm, str) and sm.strip() in tombstoned_sources:
+                            rejected_tombstones += 1
+                            continue
+                        facts_kept.append(op)
+                    kg_facts_ops = facts_kept
+
                 # SEC-010: reject PK collisions with another tenant before any write.
                 entity_ids = [
                     op.get("entity_id") for op in entity_ops if op.get("entity_id") is not None
@@ -1961,6 +2392,7 @@ class _SyncHandler(BaseHTTPRequestHandler):
                         "applied": n_entities + n_edges,
                         "entity_ops": n_entities,
                         "edge_ops": n_edges,
+                        "rejected_tombstones": rejected_tombstones,
                         "projected": projected,
                     }
                 )

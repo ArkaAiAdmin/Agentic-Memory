@@ -60,6 +60,7 @@ def memory_save(
     is_global: bool = False,
     importance: int = 3,
     idempotency_key: Optional[str] = None,
+    data_subject_sub: Optional[str] = None,
     **kwargs: Any,
 ) -> str:
     """Save a memory note to persistent offline storage and update the search index.
@@ -95,6 +96,14 @@ def memory_save(
         )
     if len(content) > 100_000:
         return _err(ErrorCode.INVALID_PARAMS, f"content exceeds 100,000 character limit ({len(content)} chars)")
+    _norm_subject: Optional[str] = None
+    if data_subject_sub is not None:
+        from infra.gdpr import validate_data_subject_sub
+
+        try:
+            _norm_subject = validate_data_subject_sub(data_subject_sub)
+        except ValueError as exc:
+            return _err(ErrorCode.INVALID_PARAMS, str(exc))
 
     # RBAC: check write authorization before saving
     try:
@@ -194,6 +203,7 @@ def memory_save(
             context="mcp",
             note_id="",
             tenant_id=effective_tenant,
+            data_subject_sub=_norm_subject,
             defer_expensive=True,
             safety_wiring=True,
         )

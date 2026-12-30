@@ -295,7 +295,10 @@ def _migration_lock(conn: "AnyConnection | None" = None):
 # (+tenant_id, resource_id, effect), re-point role_gdpr_erase to
 # ('gdpr','compliance'), formalize memory_archive/sso_idp_cache, ensure
 # scoped kg_entities_fts triggers (Wave 0 P1-22).
-SCHEMA_VERSION = 92
+# 2026-12-31: bumped to 93 — GDPR lifecycle columns on gdpr_requests,
+# gdpr_legal_holds, gdpr_erasure_tombstones, and redacted
+# after_delete_memories_events trigger (Wave 1 P0-06/P3-01).
+SCHEMA_VERSION = 93
 
 # Schema is locked at the version above. Set to False when a new
 # migration is intentionally added, then back to True once the

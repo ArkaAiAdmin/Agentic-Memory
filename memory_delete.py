@@ -928,18 +928,162 @@ def list_trash(db_path, include_expired: bool = False, *, tenant_id: str | None 
         return []
 
 
+def _is_cross_domain_path(raw: str) -> bool:
+    """Return True if *raw* looks like a Windows drive or UNC path on POSIX."""
+    if "\\" in raw:
+        return True
+    if raw.startswith("//"):
+        return True
+    if len(raw) >= 2 and raw[0].isalpha() and raw[1] == ":":
+        return True
+    return False
+
+
+def _resolve_contained_memory_path(mem_root: Path, raw: str) -> Path | None:
+    """Resolve *raw* strictly beneath *mem_root*, rejecting symlinks/traversal."""
+    if not raw or not isinstance(raw, str) or "\x00" in raw or _is_cross_domain_path(raw):
+        return None
+    raw_p = Path(raw)
+    if ".." in raw_p.parts:
+        return None
+    try:
+        root_resolved = mem_root.resolve(strict=False)
+    except OSError:
+        root_resolved = mem_root
+    if raw_p.is_absolute():
+        rel_check: Path | None = None
+        for root_cand in (mem_root, root_resolved):
+            try:
+                rel_check = raw_p.relative_to(root_cand)
+                break
+            except ValueError:
+                continue
+        if rel_check is None:
+            # Handle OS symlinked root aliases (e.g. macOS /var -> /private/var).
+            try:
+                parent_resolved = raw_p.parent.resolve(strict=False)
+                if parent_resolved == root_resolved or parent_resolved.is_relative_to(root_resolved):
+                    rel_parent = parent_resolved.relative_to(root_resolved)
+                    rel_check = rel_parent / raw_p.name
+                else:
+                    return None
+            except (ValueError, OSError):
+                return None
+        candidate = root_resolved / rel_check
+    else:
+        rel_check = raw_p
+        candidate = root_resolved / rel_check
+    # Reject symlinks along any path segment inside root_resolved.
+    cur = root_resolved
+    for part in rel_check.parts:
+        cur = cur / part
+        if cur.is_symlink():
+            return None
+    try:
+        resolved = candidate.resolve(strict=False)
+    except OSError:
+        return None
+    if resolved == root_resolved or not resolved.is_relative_to(root_resolved):
+        return None
+    return resolved
+
+
+def _unlink_contained_memory_files(db_path: Any, md_paths: list[str]) -> int:
+    """Unlink contained ``.md`` files and sibling ``*.conflict-*`` files."""
+    if not db_path or not md_paths:
+        return 0
+    try:
+        mem_root = Path(str(db_path)).parent.resolve()
+    except OSError:
+        return 0
+    unlinked = 0
+    for raw in dict.fromkeys(p for p in md_paths if p):
+        resolved = _resolve_contained_memory_path(mem_root, raw)
+        if resolved is None:
+            logger.warning("purge_expired: rejected uncontained path %r", raw)
+            continue
+        if resolved.exists() and not resolved.is_symlink() and resolved.is_file():
+            try:
+                resolved.unlink()
+                unlinked += 1
+            except OSError as exc:
+                logger.warning("purge_expired: failed to unlink %s: %s", resolved, exc)
+        # Remove sibling conflict files preserving containment and symlink checks.
+        try:
+            parent = resolved.parent
+            if parent.exists() and not parent.is_symlink() and parent.is_relative_to(mem_root):
+                for sib in parent.glob(f"{resolved.name}.conflict-*"):
+                    if sib.is_symlink() or not sib.is_file():
+                        continue
+                    sib_resolved = sib.resolve(strict=False)
+                    if sib_resolved != mem_root and sib_resolved.is_relative_to(mem_root):
+                        try:
+                            sib.unlink()
+                            unlinked += 1
+                        except OSError as exc:
+                            logger.warning("purge_expired: failed to unlink conflict %s: %s", sib, exc)
+        except OSError as exc:
+            logger.warning("purge_expired: conflict scan failed for %s: %s", resolved, exc)
+    return unlinked
+
+
+def _active_legal_hold_hashes(conn: AnyConnection, tenant_id: str) -> set[str]:
+    """Return active ``gdpr_legal_holds.data_subject_hash`` values for *tenant_id*."""
+    if not _has_table(conn, "gdpr_legal_holds"):
+        return set()
+    try:
+        has_tid = _has_column(conn, "gdpr_legal_holds", "tenant_id")
+        sql = (
+            "SELECT data_subject_hash FROM gdpr_legal_holds "
+            "WHERE status = 'active' AND (expires_at IS NULL OR datetime(expires_at) IS NULL OR datetime(expires_at) > datetime('now'))"
+        )
+        params: list[Any] = []
+        if has_tid:
+            sql += " AND tenant_id = ?"
+            params.append(tenant_id)
+        return {str(r[0]) for r in conn.execute(sql, params).fetchall() if r[0]}
+    except sqlite3.OperationalError as exc:
+        logger.warning("purge_expired: legal hold lookup failed (failing closed): %s", exc)
+        raise
+
+
+def _subject_hold_matches(
+    tenant_id: str,
+    data_subject_sub: str | None,
+    hold_hashes: set[str],
+    *,
+    db_path: Path | str | None = None,
+) -> bool:
+    """Return True if *data_subject_sub* matches any hash in *hold_hashes*."""
+    if not hold_hashes or not data_subject_sub:
+        return False
+    import hashlib
+
+    sub = str(data_subject_sub).strip()
+    if not sub:
+        return False
+    raw_h = hashlib.sha256(sub.encode("utf-8")).hexdigest()
+    salted_h = hashlib.sha256(f"{tenant_id}:{sub}".encode("utf-8")).hexdigest()
+    if raw_h in hold_hashes or salted_h in hold_hashes:
+        return True
+    try:
+        from infra.gdpr import subject_hash_if_key_exists
+
+        hmac_h = subject_hash_if_key_exists(sub, tenant_id, db_path=db_path)
+        if hmac_h and hmac_h in hold_hashes:
+            return True
+    except Exception:
+        pass
+    return False
+
+
 def purge_expired(db_path, dry_run: bool = False, *, tenant_id: str | None = None) -> int:
     """Hard-delete all soft-deleted notes whose 30-day window has elapsed.
 
-    Full cascade removal per note:
-        1. ``memories`` row (fires ``memories_ad`` trigger → FTS5 removal).
-        2. ``backlinks`` where source_id or target_id matches.
-        3. ``memory_chunks`` where parent_id matches (triggers clean FTS5).
-        4. ``memory_embeddings`` where memory_id matches.
-        5. ``memory_vec_keys`` where memory_id matches.
-        6. ``kg_facts`` where source_memory matches.
-        7. ``kg_edges`` referencing KG entities that become orphaned.
-        8. ``kg_entities`` that become orphaned (no remaining edges/facts).
+    Skips subjects under active ``gdpr_legal_holds``, delegates derived-table
+    cleanup to ``save.cleanup.purge_subject_derived_rows``, cleans FTS5 when
+    delete triggers are absent, and unlinks contained ``.md`` + ``.conflict-*``
+    files after commit.
 
     Args:
         db_path: Path to the memory DB.
@@ -947,10 +1091,11 @@ def purge_expired(db_path, dry_run: bool = False, *, tenant_id: str | None = Non
         tenant_id: If provided, only purge notes belonging to this tenant.
 
     Returns:
-        Count of notes purged. 0 if none are expired or on any DB
-        error.
+        Count of notes purged. 0 if none are expired, unauthorized, or on any
+        DB/auth error.
     """
-    # Defense-in-depth RBAC check
+    effective_tid = tenant_id if tenant_id is not None else _resolve_tenant()
+    # Defense-in-depth RBAC check (fail-closed).
     try:
         from infra.authorizer import mcp_authorize
         principal_id = None
@@ -963,153 +1108,126 @@ def purge_expired(db_path, dry_run: bool = False, *, tenant_id: str | None = Non
                 principal_id = getattr(_AGENT_CONTEXT, "principal_id", None)
         except (ImportError, AttributeError):
             pass
-        if not mcp_authorize(principal_id, "admin", "memory", str(db_path) if db_path else None):
-            logger.warning("RBAC denied: principal=%s action=admin resource=memory", principal_id or "anonymous")
+        if not mcp_authorize(
+            principal_id,
+            "admin",
+            "memory",
+            str(db_path) if db_path else None,
+            tenant_id=effective_tid,
+        ):
+            logger.warning(
+                "RBAC denied: principal=%s action=admin resource=memory tenant=%s",
+                principal_id or "anonymous",
+                effective_tid,
+            )
             return 0
     except Exception as _rbac_exc:
-        logger.warning("RBAC check failed (fail-open) in purge_expired: %s", _rbac_exc)
+        logger.warning("RBAC check failed (fail-closed) in purge_expired: %s", _rbac_exc)
+        return 0
     try:
-        effective_tid = tenant_id if tenant_id is not None else _resolve_tenant()
+        from save.cleanup import (
+            collect_affected_kg_ids,
+            purge_fts5_if_no_trigger,
+            purge_subject_derived_rows,
+        )
+
+        md_paths_to_unlink: list[str] = []
+        purged_count = 0
         with open_db(db_path) as conn:
             cutoff = _now_dt() - _dt.timedelta(seconds=RESTORE_WINDOW_SECONDS)
             cutoff_iso = cutoff.isoformat()
             mem_has_tid = _has_column(conn, "memories", "tenant_id")
+            mem_has_src = _has_column(conn, "memories", "source_file")
+            mem_has_sub = _has_column(conn, "memories", "data_subject_sub")
             t_clause = " AND tenant_id = ?" if mem_has_tid else ""
             t_args = (effective_tid,) if mem_has_tid else ()
 
+            sel_cols = ["id"]
+            if mem_has_src:
+                sel_cols.append("source_file")
+            if mem_has_sub:
+                sel_cols.append("data_subject_sub")
             cur = conn.execute(
-                f"SELECT id FROM memories WHERE deleted_at IS NOT NULL AND deleted_at < ?{t_clause}",
+                f"SELECT {', '.join(sel_cols)} FROM memories "
+                f"WHERE deleted_at IS NOT NULL AND deleted_at < ?{t_clause}",
                 (cutoff_iso,) + t_args,
             )
-            expired_ids = [r[0] for r in cur.fetchall()]
+            rows = cur.fetchall()
+            if not rows:
+                return 0
+
+            # Skip subjects covered by an active legal hold (Art. 17(3) / Art. 18).
+            hold_hashes = _active_legal_hold_hashes(conn, effective_tid)
+            expired_ids: list[str] = []
+            for r in rows:
+                idx = 0
+                mid = str(r[idx])
+                idx += 1
+                src = str(r[idx]) if mem_has_src and r[idx] else ""
+                if mem_has_src:
+                    idx += 1
+                sub = str(r[idx]) if mem_has_sub and r[idx] else None
+                if _subject_hold_matches(effective_tid, sub, hold_hashes, db_path=db_path):
+                    logger.info("purge_expired: skipping %s due to active legal hold", mid)
+                    continue
+                expired_ids.append(mid)
+                if src:
+                    md_paths_to_unlink.append(src)
+
             if not expired_ids:
                 return 0
             if dry_run:
                 return len(expired_ids)
-            placeholders = ",".join("?" for _ in expired_ids)
 
-            # ── 1. Backlinks ───────────────────────────────────
-            b_has_tid = _has_column(conn, "backlinks", "tenant_id")
-            b_clause = " AND tenant_id = ?" if b_has_tid else ""
-            b_args = (effective_tid,) if b_has_tid else ()
-            conn.execute(
-                f"DELETE FROM backlinks WHERE (source_id IN ({placeholders}) OR target_id IN ({placeholders})){b_clause}",
-                tuple(expired_ids + expired_ids) + b_args,
+            raw_conn = cast(sqlite3.Connection, conn)
+            from save.cleanup import rebuild_triggerless_fts5_after_delete
+
+            # Collect KG IDs BEFORE deleting facts or memories.
+            kg_ids = collect_affected_kg_ids(raw_conn, expired_ids, effective_tid)
+
+            # Delete FTS5 entries BEFORE deleting memories rows (need rowid lookup).
+            purge_fts5_if_no_trigger(raw_conn, expired_ids, rebuild_derived=False)
+
+            # Delegate derived-table cleanup (strict FK-safe order, Rule 1 exempt).
+            derived_counts = purge_subject_derived_rows(
+                raw_conn,
+                expired_ids,
+                effective_tid,
+                md_paths=md_paths_to_unlink or None,
+                kg_ids=kg_ids,
             )
 
-            # ── 2. Chunks (memory_chunks_ad trigger cleans FTS5) ─
-            if _has_table(conn, "memory_chunks"):
-                mc_has_tid = _has_column(conn, "memory_chunks", "tenant_id")
-                mc_clause = " AND tenant_id = ?" if mc_has_tid else ""
-                mc_args = (effective_tid,) if mc_has_tid else ()
+            # Delete memories rows.
+            for i in range(0, len(expired_ids), 900):
+                chunk = expired_ids[i : i + 900]
+                placeholders = ",".join("?" for _ in chunk)
                 conn.execute(
-                    f"DELETE FROM memory_chunks WHERE parent_id IN ({placeholders}){mc_clause}",
-                    tuple(expired_ids) + mc_args,
+                    f"DELETE FROM memories WHERE id IN ({placeholders}){t_clause}",
+                    tuple(chunk) + t_args,
                 )
 
-            # ── 3. Embeddings ──────────────────────────────────
-            if _has_table(conn, "memory_embeddings"):
-                me_has_tid = _has_column(conn, "memory_embeddings", "tenant_id")
-                me_clause = " AND tenant_id = ?" if me_has_tid else ""
-                me_args = (effective_tid,) if me_has_tid else ()
-                conn.execute(
-                    f"DELETE FROM memory_embeddings WHERE memory_id IN ({placeholders}){me_clause}",
-                    tuple(expired_ids) + me_args,
-                )
-
-            # ── 4. Vec index keys ──────────────────────────────
-            if _has_table(conn, "memory_vec_keys"):
-                vk_has_tid = _has_column(conn, "memory_vec_keys", "tenant_id")
-                vk_clause = " AND tenant_id = ?" if vk_has_tid else ""
-                vk_args = (effective_tid,) if vk_has_tid else ()
-                conn.execute(
-                    f"DELETE FROM memory_vec_keys WHERE memory_id IN ({placeholders}){vk_clause}",
-                    tuple(expired_ids) + vk_args,
-                )
-
-            # ── 5. KG facts ────────────────────────────────────
-            if _has_table(conn, "kg_facts"):
-                kf_has_tid = _has_column(conn, "kg_facts", "tenant_id")
-                kf_clause = " AND tenant_id = ?" if kf_has_tid else ""
-                kf_args = (effective_tid,) if kf_has_tid else ()
-                conn.execute(
-                    f"DELETE FROM kg_facts WHERE source_memory IN ({placeholders}){kf_clause}",
-                    tuple(expired_ids) + kf_args,
-                )
-            if _has_table(conn, "kg_fact_extraction_state"):
-                conn.execute(
-                    f"DELETE FROM kg_fact_extraction_state WHERE memory_id IN ({placeholders})",
-                    tuple(expired_ids),
-                )
-
-            # ── 6. KG edges referencing orphaned entities ───────
-            if _has_table(conn, "kg_edges") and _has_table(conn, "kg_facts"):
-                ke_has_tid = _has_column(conn, "kg_edges", "tenant_id")
-                ke_t_where = "WHERE e.tenant_id = ? " if ke_has_tid else ""
-                ke_f_where = "AND f.tenant_id = ?" if ke_has_tid else ""
-                del_t_where = " AND tenant_id = ?" if ke_has_tid else ""
-                ke_args = (effective_tid, effective_tid, effective_tid, effective_tid, effective_tid) if ke_has_tid else ()
-                try:
-                    conn.execute(f"""
-                        DELETE FROM kg_edges WHERE (source_id IN (
-                            SELECT e.id FROM kg_entities e
-                            {ke_t_where}AND NOT EXISTS (SELECT 1 FROM kg_facts f WHERE (f.subject = e.name OR f.object = e.name) {ke_f_where})
-                        ) OR target_id IN (
-                            SELECT e.id FROM kg_entities e
-                            {ke_t_where}AND NOT EXISTS (SELECT 1 FROM kg_facts f WHERE (f.subject = e.name OR f.object = e.name) {ke_f_where})
-                        )){del_t_where}
-                    """, ke_args)
-                except sqlite3.OperationalError as e:
-                    logger.warning("step 6 (kg_edges) in purge_expired: %s", e)
-
-            # ── 7. Orphaned KG entities ────────────────────────
-            if _has_table(conn, "kg_entities") and _has_table(conn, "kg_facts") and _has_table(conn, "kg_edges"):
-                ent_has_tid = _has_column(conn, "kg_entities", "tenant_id")
-                ent_where = "WHERE e.tenant_id = ? " if ent_has_tid else ""
-                ent_e_where = "AND e2.tenant_id = ?" if ent_has_tid else ""
-                ent_f_where = "AND f.tenant_id = ?" if ent_has_tid else ""
-                ent_del_where = " AND tenant_id = ?" if ent_has_tid else ""
-                ent_args = (effective_tid, effective_tid, effective_tid, effective_tid) if ent_has_tid else ()
-                try:
-                    conn.execute(f"""
-                        DELETE FROM kg_entities WHERE id IN (
-                            SELECT e.id FROM kg_entities e
-                            {ent_where}
-                            AND NOT EXISTS (SELECT 1 FROM kg_edges e2 WHERE (e2.source_id = e.id OR e2.target_id = e.id) {ent_e_where})
-                            AND NOT EXISTS (SELECT 1 FROM kg_facts f WHERE (f.subject = e.name OR f.object = e.name) {ent_f_where})
-                        ){ent_del_where}
-                    """, ent_args)
-                except sqlite3.OperationalError as e:
-                    logger.warning("step 7 (kg_entities) in purge_expired: %s", e)
-
-            # ── 8. FTS index ───────────────────────────────────
-            trigger_exists = _has_trigger(conn, "memories_ad")
-
-            # Delete FTS5 entries BEFORE deleting memories rows (need rowid lookup)
-            if not trigger_exists:
-                for nid in expired_ids:
-                    try:
-                        conn.execute(
-                            f"DELETE FROM memories_fts WHERE rowid = ("
-                            f"  SELECT m.rowid FROM memories m WHERE m.id = ?{t_clause}"
-                            f")",
-                            (nid,) + t_args,
-                        )
-                    except Exception as exc:
-                        logger.warning(
-                            "manual FTS5 delete in purge_expired(%s): %s",
-                            nid,
-                            exc,
-                        )
-
-            # ── 9. Memories row ────────────────────────────────
-            conn.execute(
-                f"DELETE FROM memories WHERE id IN ({placeholders}){t_clause}",
-                tuple(expired_ids) + t_args,
-            )
-
+            rebuild_triggerless_fts5_after_delete(raw_conn, derived_counts)
             conn.commit()
-            return len(expired_ids)
+            purged_count = len(expired_ids)
+
+        if md_paths_to_unlink:
+            _unlink_contained_memory_files(db_path, md_paths_to_unlink)
+        if purged_count > 0:
+            try:
+                from infra.gdpr import _invalidate_usearch_files_and_cache
+
+                _invalidate_usearch_files_and_cache(Path(str(db_path)).resolve())
+            except Exception as exc:
+                logger.warning("purge_expired: usearch invalidation failed: %s", exc)
+            try:
+                from infra.write_journal import purge_journal_for_subject
+
+                jpath = Path(str(db_path)).resolve().parent / "journal.db"
+                if jpath.exists():
+                    purge_journal_for_subject(jpath, effective_tid, "", memory_ids=expired_ids)
+            except Exception as exc:
+                logger.warning("purge_expired: journal purge failed: %s", exc)
+        return purged_count
     except Exception as e:
         logger.warning("purge_expired failed: %s", e)
         return 0

@@ -91,7 +91,7 @@ class TestOKFRoundTrip(unittest.TestCase):
 
         out = self.tmpdir / "out"
         okf_export(self.db_path, out)
-        result = okf_import(out, db_path=self.db_path)
+        result = okf_import(out, db_path=self.db_path, overwrite=True)
         self.assertEqual(result["imported"], 1)
         self.assertEqual(result["errors"], 0)
 
@@ -110,7 +110,7 @@ class TestOKFRoundTrip(unittest.TestCase):
 
         out = self.tmpdir / "out2"
         okf_export(self.db_path, out)
-        result = okf_import(out, db_path=self.db_path)
+        result = okf_import(out, db_path=self.db_path, overwrite=True)
         self.assertEqual(result["imported"], 1)
 
         self.conn = sqlite3.connect(str(self.db_path))
@@ -223,7 +223,7 @@ class TestOKFV02Fields(unittest.TestCase):
         assert "by: process:agentic-memory-export" in md
         assert "at: 2026-01-02T00:00:00" in md
 
-        okf_import(out, db_path=self.db_path)
+        okf_import(out, db_path=self.db_path, overwrite=True)
         self.conn = sqlite3.connect(str(self.db_path))
         row = self.conn.execute(
             "SELECT metadata FROM memories WHERE id = ?", ("decisions/generated-check",)

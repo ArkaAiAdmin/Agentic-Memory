@@ -38,11 +38,17 @@ __all__ = [
     "remove_backlinks_for_note",
     "remove_backlinks_selective",
     "remove_chunks_and_embeddings_for_note",
+    "collect_affected_kg_ids",
+    "purge_subject_derived_rows",
+    "purge_fts5_if_no_trigger",
+    "rebuild_triggerless_fts5_after_delete",
 ]
 
+import json
 import logging
+import re
 import sqlite3
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from infra.db import AnyConnection
@@ -1025,3 +1031,1025 @@ def cleanup_orphaned_kg_rows(
         stats["orphaned_kg_entities"] = "no table"
 
     return stats
+
+
+def _has_trigger(conn: AnyConnection, trigger_name: str) -> bool:
+    """Return True if SQLite trigger *trigger_name* exists."""
+    return (
+        conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='trigger' AND name=?",
+            (trigger_name,),
+        ).fetchone()
+        is not None
+    )
+
+
+def _exec_delete_count(conn: AnyConnection, sql: str, params: list[Any] | tuple[Any, ...]) -> int:
+    """Execute a DELETE/UPDATE statement and return non-negative rowcount."""
+    cur = conn.execute(sql, params)
+    return _positive_rowcount(cur.rowcount)
+
+
+def collect_affected_kg_ids(
+    conn: AnyConnection,
+    memory_ids: list[str],
+    tenant_id: str,
+) -> dict[str, list[Any]]:
+    """Collect KG fact/entity/edge IDs linked to *memory_ids* BEFORE deleting facts.
+
+    Must run prior to deleting ``kg_facts`` so shared/private entity IDs and
+    dependent ``entailment_chains`` / ``belief_assertions`` / ``kg_edges`` are
+    captured accurately.
+    """
+    mem_ids = list(dict.fromkeys(str(m) for m in memory_ids if m))
+    fact_ids: set[int] = set()
+    entity_ids: set[int] = set()
+    entity_names: set[str] = set()
+    edge_ids: set[int] = set()
+
+    if not mem_ids:
+        return {"fact_ids": [], "entity_ids": [], "edge_ids": []}
+
+    if _table_exists(conn, "kg_facts"):
+        fact_has_tenant = _has_column(conn, "kg_facts", "tenant_id")
+        has_subj_id = _has_column(conn, "kg_facts", "subject_entity_id")
+        has_obj_id = _has_column(conn, "kg_facts", "object_entity_id")
+        sel_cols = ["id"]
+        if has_subj_id:
+            sel_cols.append("subject_entity_id")
+        if has_obj_id:
+            sel_cols.append("object_entity_id")
+        has_subj_name = _has_column(conn, "kg_facts", "subject")
+        has_obj_name = _has_column(conn, "kg_facts", "object")
+        if has_subj_name:
+            sel_cols.append("subject")
+        if has_obj_name:
+            sel_cols.append("object")
+
+        for chunk in _iter_chunks(mem_ids, 900):
+            ph = ",".join("?" for _ in chunk)
+            sql = f"SELECT {', '.join(sel_cols)} FROM kg_facts WHERE source_memory IN ({ph})"
+            params: list[Any] = list(chunk)
+            if fact_has_tenant and tenant_id:
+                sql += " AND tenant_id = ?"
+                params.append(tenant_id)
+            try:
+                for row in conn.execute(sql, params).fetchall():
+                    idx = 0
+                    fid = row[idx]
+                    idx += 1
+                    if fid is not None:
+                        fact_ids.add(int(fid))
+                    if has_subj_id:
+                        sid = row[idx]
+                        idx += 1
+                        if sid is not None:
+                            entity_ids.add(int(sid))
+                    if has_obj_id:
+                        oid = row[idx]
+                        idx += 1
+                        if oid is not None:
+                            entity_ids.add(int(oid))
+                    if has_subj_name:
+                        sname = row[idx]
+                        idx += 1
+                        if sname:
+                            entity_names.add(str(sname))
+                    if has_obj_name:
+                        oname = row[idx]
+                        idx += 1
+                        if oname:
+                            entity_names.add(str(oname))
+            except sqlite3.OperationalError as exc:
+                logger.warning("collect_affected_kg_ids kg_facts: %r", exc)
+
+    if _table_exists(conn, "kg_entities"):
+        ent_has_tenant = _has_column(conn, "kg_entities", "tenant_id")
+        if entity_names:
+            for chunk in _iter_chunks(entity_names, 900):
+                ph = ",".join("?" for _ in chunk)
+                sql = f"SELECT id FROM kg_entities WHERE name IN ({ph})"
+                params = list(chunk)
+                if ent_has_tenant and tenant_id:
+                    sql += " AND tenant_id = ?"
+                    params.append(tenant_id)
+                try:
+                    for (eid,) in conn.execute(sql, params).fetchall():
+                        entity_ids.add(int(eid))
+                except sqlite3.OperationalError as exc:
+                    logger.warning("collect_affected_kg_ids entity names: %r", exc)
+        # Include memory-typed entities directly representing erased notes.
+        if _has_column(conn, "kg_entities", "entity_type"):
+            for chunk in _iter_chunks(mem_ids, 900):
+                ph = ",".join("?" for _ in chunk)
+                sql = f"SELECT id FROM kg_entities WHERE entity_type = 'memory' AND name IN ({ph})"
+                params = list(chunk)
+                if ent_has_tenant and tenant_id:
+                    sql += " AND tenant_id = ?"
+                    params.append(tenant_id)
+                try:
+                    for (eid,) in conn.execute(sql, params).fetchall():
+                        entity_ids.add(int(eid))
+                except sqlite3.OperationalError as exc:
+                    logger.warning("collect_affected_kg_ids memory entities: %r", exc)
+
+    if entity_ids and _table_exists(conn, "kg_edges"):
+        edge_has_tenant = _has_column(conn, "kg_edges", "tenant_id")
+        for chunk in _iter_chunks(entity_ids, 450):
+            ph = ",".join("?" for _ in chunk)
+            sql = f"SELECT id FROM kg_edges WHERE (source_id IN ({ph}) OR target_id IN ({ph}))"
+            params = [*chunk, *chunk]
+            if edge_has_tenant and tenant_id:
+                sql += " AND tenant_id = ?"
+                params.append(tenant_id)
+            try:
+                for (ed_id,) in conn.execute(sql, params).fetchall():
+                    edge_ids.add(int(ed_id))
+            except sqlite3.OperationalError as exc:
+                logger.warning("collect_affected_kg_ids kg_edges: %r", exc)
+
+    return {
+        "fact_ids": sorted(fact_ids),
+        "entity_ids": sorted(entity_ids),
+        "edge_ids": sorted(edge_ids),
+    }
+
+
+def _has_fts_after_delete_trigger(
+    conn: AnyConnection,
+    parent_table: str,
+    fts_table: str,
+) -> bool:
+    """Return True if *parent_table* has an AFTER DELETE trigger updating *fts_table*."""
+    try:
+        rows = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='trigger' AND tbl_name=?",
+            (parent_table,),
+        ).fetchall()
+    except sqlite3.OperationalError:
+        return False
+    fts_low = fts_table.lower()
+    for (sql,) in rows:
+        if not sql:
+            continue
+        if fts_low in sql.lower() and re.search(r"\bAFTER\s+DELETE\b", sql, re.IGNORECASE):
+            return True
+    return False
+
+
+def _is_external_content_fts_table(conn: AnyConnection, fts_table: str) -> bool:
+    """Return True if *fts_table* was created with an external ``content=`` table."""
+    try:
+        row = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name=?",
+            (fts_table,),
+        ).fetchone()
+    except sqlite3.OperationalError:
+        return False
+    if not row or not row[0]:
+        return False
+    return bool(re.search(r"\bcontent\s*=", str(row[0]), re.IGNORECASE))
+
+
+def _json_contains_any(raw: object, needles: set[str]) -> bool:
+    """Return True if *raw* (JSON string or text) strictly matches any token in *needles*.
+
+    On valid JSON, performs exact DFS matching over parsed keys and scalar values
+    and returns ``False`` on miss (never falls back to substring matching).
+    Word/token-bounded regex fallback runs only when ``json.loads()`` raises.
+    """
+    if not raw or not needles:
+        return False
+    text = str(raw)
+    try:
+        parsed = json.loads(text)
+    except (TypeError, ValueError):
+        for n in needles:
+            if not n:
+                continue
+            if re.search(rf"(?<![A-Za-z0-9_]){re.escape(n)}(?![A-Za-z0-9_])", text):
+                return True
+        return False
+    stack: list[Any] = [parsed]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, dict):
+            stack.extend(cur.values())
+            stack.extend(cur.keys())
+        elif isinstance(cur, list):
+            stack.extend(cur)
+        elif cur is not None and str(cur) in needles:
+            return True
+    return False
+
+
+def _untenant_json_matches(
+    raw: object,
+    tenant_id: str,
+    mem_id_set: set[str],
+    text_needles: set[str],
+) -> bool:
+    """Tenant-safe matcher for JSON payloads in tables without a ``tenant_id`` column.
+
+    If the payload parses to a dict with ``tenant_id``, requires an exact match
+    before checking *text_needles*. Otherwise matches only exact *mem_id_set*
+    tokens (never bare subject strings across tenants).
+    """
+    if not raw:
+        return False
+    text = str(raw)
+    try:
+        parsed = json.loads(text)
+    except (TypeError, ValueError):
+        return bool(mem_id_set) and _json_contains_any(text, mem_id_set)
+    if isinstance(parsed, dict) and "tenant_id" in parsed:
+        row_tid = parsed.get("tenant_id")
+        if not isinstance(row_tid, str) or row_tid.strip() != tenant_id:
+            return False
+        return _json_contains_any(text, text_needles)
+    if not mem_id_set:
+        return False
+    return _json_contains_any(text, mem_id_set)
+
+
+def _delete_by_in(
+    conn: AnyConnection,
+    table: str,
+    col: str,
+    values: list[Any] | set[Any],
+    *,
+    tenant_id: str | None = None,
+) -> int:
+    """Delete rows from *table* matching ``col IN (values)`` with optional tenant scope."""
+    if not values or not _table_exists(conn, table) or not _has_column(conn, table, col):
+        return 0
+    has_tid = tenant_id is not None and bool(tenant_id) and _has_column(conn, table, "tenant_id")
+    total = 0
+    for chunk in _iter_chunks(values, 900):
+        ph = ",".join("?" for _ in chunk)
+        sql = f"DELETE FROM {table} WHERE {col} IN ({ph})"
+        params: list[Any] = list(chunk)
+        if has_tid:
+            sql += " AND tenant_id = ?"
+            params.append(tenant_id)
+        try:
+            total += _exec_delete_count(conn, sql, params)
+        except sqlite3.OperationalError as exc:
+            logger.warning("purge_subject_derived_rows %s.%s: %r", table, col, exc)
+    return total
+
+
+def _fts_table_columns(conn: AnyConnection, fts_table: str) -> list[str]:
+    try:
+        cols = conn.execute(f"PRAGMA table_info({fts_table})").fetchall()
+        return [str(c[1]) for c in cols if c[1]]
+    except sqlite3.OperationalError:
+        return []
+
+
+def _delete_external_fts_pre_delete(
+    conn: AnyConnection,
+    fts_table: str,
+    parent_table: str,
+    target_rowids: list[int],
+) -> tuple[int, bool]:
+    """Delete *target_rowids* from external-content *fts_table* before parent delete.
+
+    Returns ``(deleted_count, needs_rebuild)``.
+    """
+    if not target_rowids:
+        return 0, False
+    fts_cols = _fts_table_columns(conn, fts_table)
+    parent_cols = set(_fts_table_columns(conn, parent_table))
+    if not fts_cols or not all(c in parent_cols for c in fts_cols):
+        return 0, True
+
+    col_list = ", ".join(fts_cols)
+    ph_cols = ", ".join("?" for _ in fts_cols)
+    cnt = 0
+    found_rowids: set[int] = set()
+    for chunk in _iter_chunks(target_rowids, 900):
+        ph = ",".join("?" for _ in chunk)
+        try:
+            rows = conn.execute(
+                f"SELECT rowid, {col_list} FROM {parent_table} WHERE rowid IN ({ph})",
+                list(chunk),
+            ).fetchall()
+            for row in rows:
+                rid = int(row[0])
+                found_rowids.add(rid)
+                conn.execute(
+                    f"INSERT INTO {fts_table}({fts_table}, rowid, {col_list}) "
+                    f"VALUES('delete', ?, {ph_cols})",
+                    [rid, *row[1:]],
+                )
+                cnt += 1
+        except sqlite3.OperationalError as exc:
+            logger.warning("purge_fts5_if_no_trigger %s delete cmd: %r", fts_table, exc)
+            return cnt, True
+
+    missing = set(target_rowids) - found_rowids
+    if missing and _table_exists(conn, f"{fts_table}_docsize"):
+        for chunk in _iter_chunks(sorted(missing), 900):
+            ph = ",".join("?" for _ in chunk)
+            try:
+                hit = conn.execute(
+                    f"SELECT 1 FROM {fts_table}_docsize WHERE id IN ({ph}) LIMIT 1",
+                    list(chunk),
+                ).fetchone()
+                if hit is not None:
+                    return cnt, True
+            except sqlite3.OperationalError:
+                return cnt, True
+    return cnt, False
+
+
+_DERIVED_FTS_PARENT_MAP: tuple[tuple[str, str], ...] = (
+    ("memory_chunks_fts", "memory_chunks"),
+    ("kg_entities_fts", "kg_entities"),
+    ("kg_facts_fts", "kg_facts"),
+    ("ui_state_inventory_fts", "ui_state_inventory"),
+)
+
+
+def rebuild_triggerless_fts5_after_delete(
+    conn: AnyConnection,
+    deleted_counts: dict[str, int] | None = None,
+    *,
+    force_tables: set[str] | None = None,
+) -> dict[str, int]:
+    """Rebuild or prune triggerless derived FTS5 tables AFTER parent row deletes.
+
+    Detects ``AFTER DELETE`` triggers dynamically from ``sqlite_master`` by
+    ``tbl_name``. External-content FTS5 tables cannot drop tokens via ``DELETE``
+    after their content rows vanish, so this runs ``VALUES('rebuild')``.
+    """
+    rebuilt: dict[str, int] = {}
+    forced = force_tables or set()
+
+    if "memories_fts" in forced and _table_exists(conn, "memories_fts"):
+        if not _has_fts_after_delete_trigger(conn, "memories", "memories_fts"):
+            try:
+                if _is_external_content_fts_table(conn, "memories_fts"):
+                    conn.execute("INSERT INTO memories_fts(memories_fts) VALUES('rebuild')")
+                    rebuilt["memories_fts"] = 1
+            except sqlite3.OperationalError as exc:
+                logger.warning("rebuild_triggerless_fts5_after_delete memories_fts: %r", exc)
+
+    for fts_table, parent_table in _DERIVED_FTS_PARENT_MAP:
+        if not _table_exists(conn, fts_table):
+            continue
+        if _has_fts_after_delete_trigger(conn, parent_table, fts_table):
+            continue
+        should_run = (
+            fts_table in forced
+            or deleted_counts is None
+            or deleted_counts.get(parent_table, 0) > 0
+            or not _table_exists(conn, parent_table)
+        )
+        if not should_run:
+            continue
+        cnt = 0
+        try:
+            if not _table_exists(conn, parent_table):
+                if _is_external_content_fts_table(conn, fts_table):
+                    conn.execute(f"INSERT INTO {fts_table}({fts_table}) VALUES('delete-all')")
+                else:
+                    cnt += _exec_delete_count(conn, f"DELETE FROM {fts_table}", ())
+                cnt = max(cnt, 1)
+            elif _is_external_content_fts_table(conn, fts_table):
+                conn.execute(f"INSERT INTO {fts_table}({fts_table}) VALUES('rebuild')")
+                cnt = 1
+            else:
+                orphan_rows = conn.execute(
+                    f"SELECT rowid FROM {fts_table} WHERE rowid NOT IN (SELECT rowid FROM {parent_table})"
+                ).fetchall()
+                orphan_ids = [int(r[0]) for r in orphan_rows]
+                for chunk in _iter_chunks(orphan_ids, 900):
+                    ph = ",".join("?" for _ in chunk)
+                    cnt += _exec_delete_count(
+                        conn,
+                        f"DELETE FROM {fts_table} WHERE rowid IN ({ph})",
+                        list(chunk),
+                    )
+        except sqlite3.OperationalError as exc:
+            logger.warning("rebuild_triggerless_fts5_after_delete %s: %r", fts_table, exc)
+        rebuilt[fts_table] = cnt
+
+    return rebuilt
+
+
+def purge_fts5_if_no_trigger(
+    conn: AnyConnection,
+    memory_ids: list[str],
+    rowids: list[int] | None = None,
+    *,
+    rebuild_derived: bool = True,
+) -> dict[str, int]:
+    """Remove stale FTS5 rows when corresponding AFTER DELETE triggers are absent.
+
+    For external-content ``memories_fts``, issues FTS5 ``'delete'`` commands
+    pre-delete (while ``memories`` rows still exist) and falls back to
+    ``'rebuild'`` if rowids are missing from the content table or still present
+    in ``memories_fts_docsize``. For triggerless derived external-content FTS5
+    tables, callers deleting derived rows afterward should invoke
+    :func:`rebuild_triggerless_fts5_after_delete` post-delete.
+    """
+    deleted: dict[str, int] = {}
+    mem_ids = list(dict.fromkeys(str(m) for m in memory_ids if m))
+
+    # memories_fts
+    if _table_exists(conn, "memories_fts") and not _has_fts_after_delete_trigger(
+        conn, "memories", "memories_fts"
+    ):
+        target_rowids: list[int] = list(
+            dict.fromkeys(int(r) for r in (rowids or []) if r is not None)
+        )
+        if not target_rowids and mem_ids and _table_exists(conn, "memories"):
+            for chunk in _iter_chunks(mem_ids, 900):
+                ph = ",".join("?" for _ in chunk)
+                try:
+                    rows = conn.execute(
+                        f"SELECT rowid FROM memories WHERE id IN ({ph})",
+                        list(chunk),
+                    ).fetchall()
+                    target_rowids.extend(int(r[0]) for r in rows)
+                except sqlite3.OperationalError as exc:
+                    logger.warning("purge_fts5_if_no_trigger memories rowids: %r", exc)
+        cnt = 0
+        if _is_external_content_fts_table(conn, "memories_fts"):
+            cnt, needs_rebuild = _delete_external_fts_pre_delete(
+                conn, "memories_fts", "memories", target_rowids
+            )
+            if needs_rebuild:
+                try:
+                    conn.execute("INSERT INTO memories_fts(memories_fts) VALUES('rebuild')")
+                    cnt = max(cnt, 1)
+                except sqlite3.OperationalError as exc:
+                    logger.warning("purge_fts5_if_no_trigger memories_fts rebuild: %r", exc)
+        else:
+            for chunk in _iter_chunks(target_rowids, 900):
+                ph = ",".join("?" for _ in chunk)
+                try:
+                    cnt += _exec_delete_count(
+                        conn,
+                        f"DELETE FROM memories_fts WHERE rowid IN ({ph})",
+                        list(chunk),
+                    )
+                except sqlite3.OperationalError as exc:
+                    logger.warning("purge_fts5_if_no_trigger memories_fts: %r", exc)
+        deleted["memories_fts"] = cnt
+
+    if rebuild_derived:
+        rebuilt = rebuild_triggerless_fts5_after_delete(conn, deleted_counts=None)
+        deleted.update(rebuilt)
+
+    return deleted
+
+
+def purge_subject_derived_rows(
+    conn: AnyConnection,
+    memory_ids: list[str],
+    tenant_id: str,
+    *,
+    md_paths: list[str] | None = None,
+    kg_ids: dict[str, list[Any]] | None = None,
+    data_subject_sub: str | None = None,
+) -> dict[str, int]:
+    """Delete all subject/memory-derived rows in strict FK-safe order (Schema 92).
+
+    Returns ``{table_name: rows_deleted}``. Every table is guarded with
+    ``_table_exists`` and column checks so legacy schemas work cleanly.
+    """
+    counts: dict[str, int] = {}
+
+    def _add(tbl: str, n: int) -> None:
+        if n:
+            counts[tbl] = counts.get(tbl, 0) + int(n)
+
+    mem_ids = list(dict.fromkeys(str(m) for m in (memory_ids or []) if m))
+    slug_ids = list(dict.fromkeys(m.split("/", 1)[-1] for m in mem_ids))
+    bl_ids = list(dict.fromkeys(mem_ids + slug_ids))
+    sub = data_subject_sub.strip() if isinstance(data_subject_sub, str) and data_subject_sub.strip() else None
+    text_needles = set(mem_ids)
+    if sub:
+        text_needles.add(sub)
+
+    if kg_ids is None:
+        kg_ids = collect_affected_kg_ids(conn, mem_ids, tenant_id)
+    fact_ids = [int(x) for x in kg_ids.get("fact_ids", []) if x is not None]
+    fact_id_strs = {str(x) for x in fact_ids}
+    entity_ids = {int(x) for x in kg_ids.get("entity_ids", []) if x is not None}
+    # 1. entailment_chains (FK NO ACTION -> must delete BEFORE kg_facts)
+    if fact_ids and _table_exists(conn, "entailment_chains"):
+        _add(
+            "entailment_chains",
+            _delete_by_in(conn, "entailment_chains", "derived_fact_id", fact_ids, tenant_id=tenant_id),
+        )
+        if _has_column(conn, "entailment_chains", "source_fact_ids"):
+            ec_has_tid = bool(tenant_id) and _has_column(conn, "entailment_chains", "tenant_id")
+            sql = "SELECT id, source_fact_ids FROM entailment_chains"
+            params: list[Any] = []
+            if ec_has_tid:
+                sql += " WHERE tenant_id = ?"
+                params.append(tenant_id)
+            ec_ids: list[Any] = []
+            try:
+                for row_id, src_json in conn.execute(sql, params).fetchall():
+                    if _json_contains_any(src_json, fact_id_strs):
+                        ec_ids.append(row_id)
+            except sqlite3.OperationalError as exc:
+                logger.warning("purge_subject_derived_rows entailment_chains scan: %r", exc)
+            _add("entailment_chains", _delete_by_in(conn, "entailment_chains", "id", ec_ids, tenant_id=tenant_id))
+
+    # 2. belief_review_queue & belief_assertions (BEFORE kg_facts)
+    matching_belief_ids: set[Any] = set()
+    if _table_exists(conn, "belief_assertions"):
+        ba_has_tid = bool(tenant_id) and _has_column(conn, "belief_assertions", "tenant_id")
+        if mem_ids and _has_column(conn, "belief_assertions", "memory_id"):
+            for chunk in _iter_chunks(mem_ids, 900):
+                ph = ",".join("?" for _ in chunk)
+                sql = f"SELECT id FROM belief_assertions WHERE memory_id IN ({ph})"
+                params = list(chunk)
+                if ba_has_tid:
+                    sql += " AND tenant_id = ?"
+                    params.append(tenant_id)
+                try:
+                    matching_belief_ids.update(r[0] for r in conn.execute(sql, params).fetchall())
+                except sqlite3.OperationalError as exc:
+                    logger.warning("purge_subject_derived_rows belief_assertions mem: %r", exc)
+        if fact_ids and _has_column(conn, "belief_assertions", "fact_id"):
+            for chunk in _iter_chunks(fact_ids, 900):
+                ph = ",".join("?" for _ in chunk)
+                sql = f"SELECT id FROM belief_assertions WHERE fact_id IN ({ph})"
+                params = list(chunk)
+                if ba_has_tid:
+                    sql += " AND tenant_id = ?"
+                    params.append(tenant_id)
+                try:
+                    matching_belief_ids.update(r[0] for r in conn.execute(sql, params).fetchall())
+                except sqlite3.OperationalError as exc:
+                    logger.warning("purge_subject_derived_rows belief_assertions fact: %r", exc)
+
+    if _table_exists(conn, "belief_review_queue"):
+        _add(
+            "belief_review_queue",
+            _delete_by_in(conn, "belief_review_queue", "fact_id", fact_ids, tenant_id=tenant_id),
+        )
+        _add(
+            "belief_review_queue",
+            _delete_by_in(conn, "belief_review_queue", "belief_id", matching_belief_ids, tenant_id=tenant_id),
+        )
+    if _table_exists(conn, "belief_assertions"):
+        _add(
+            "belief_assertions",
+            _delete_by_in(conn, "belief_assertions", "id", matching_belief_ids, tenant_id=tenant_id),
+        )
+        _add(
+            "belief_assertions",
+            _delete_by_in(conn, "belief_assertions", "memory_id", mem_ids, tenant_id=tenant_id),
+        )
+        _add(
+            "belief_assertions",
+            _delete_by_in(conn, "belief_assertions", "fact_id", fact_ids, tenant_id=tenant_id),
+        )
+
+    # 3 & 4. kg_facts, kg_fact_extraction_state, kg_extraction_stats
+    # (CRDT append rows are deleted right before their orphaned parent edges/entities in steps 5 & 6
+    # so shared cross-tenant entities retain their CRDT append history.)
+    if mem_ids:
+        _add("kg_facts", _delete_by_in(conn, "kg_facts", "source_memory", mem_ids, tenant_id=tenant_id))
+        _add("kg_fact_extraction_state", _delete_by_in(conn, "kg_fact_extraction_state", "memory_id", mem_ids))
+        _add("kg_extraction_stats", _delete_by_in(conn, "kg_extraction_stats", "memory_id", mem_ids))
+
+    # 5. Tenant-scoped kg_edges: delete ONLY edges where tenant_id = ? and an endpoint entity
+    # is no longer referenced by any surviving kg_facts (NULL-safe NOT EXISTS — never NOT IN!).
+    memory_entity_ids: set[int] = set()
+    if mem_ids and _table_exists(conn, "kg_entities") and _has_column(conn, "kg_entities", "entity_type"):
+        ent_has_tid = bool(tenant_id) and _has_column(conn, "kg_entities", "tenant_id")
+        for chunk in _iter_chunks(mem_ids, 900):
+            ph = ",".join("?" for _ in chunk)
+            sql = f"SELECT id FROM kg_entities WHERE entity_type = 'memory' AND name IN ({ph})"
+            params = list(chunk)
+            if ent_has_tid:
+                sql += " AND tenant_id = ?"
+                params.append(tenant_id)
+            try:
+                memory_entity_ids.update(int(r[0]) for r in conn.execute(sql, params).fetchall())
+            except sqlite3.OperationalError as exc:
+                logger.warning("purge_subject_derived_rows memory_entity_ids: %r", exc)
+
+    orphan_edge_ids: set[int] = set()
+    if entity_ids and _table_exists(conn, "kg_edges"):
+        edge_has_tid = bool(tenant_id) and _has_column(conn, "kg_edges", "tenant_id")
+        facts_exist = _table_exists(conn, "kg_facts")
+        fact_has_tid = facts_exist and bool(tenant_id) and _has_column(conn, "kg_facts", "tenant_id")
+        has_subj_id = facts_exist and _has_column(conn, "kg_facts", "subject_entity_id")
+        has_obj_id = facts_exist and _has_column(conn, "kg_facts", "object_entity_id")
+        entities_exist = _table_exists(conn, "kg_entities")
+
+        # Identify which candidate entity_ids have zero surviving kg_facts (NULL-safe).
+        unreferenced_eids: set[int] = set(memory_entity_ids)
+        if facts_exist and entities_exist:
+            ref_parts = ["(f.subject = e.name AND e.name IS NOT NULL)", "(f.object = e.name AND e.name IS NOT NULL)"]
+            if has_subj_id:
+                ref_parts.append("(f.subject_entity_id = e.id AND f.subject_entity_id IS NOT NULL)")
+            if has_obj_id:
+                ref_parts.append("(f.object_entity_id = e.id AND f.object_entity_id IS NOT NULL)")
+            ref_sql = " OR ".join(ref_parts)
+            ft_clause = " AND f.tenant_id = ?" if fact_has_tid else ""
+            for chunk in _iter_chunks(entity_ids, 900):
+                ph = ",".join("?" for _ in chunk)
+                sql = (
+                    f"SELECT e.id FROM kg_entities e WHERE e.id IN ({ph}) "
+                    f"AND NOT EXISTS (SELECT 1 FROM kg_facts f WHERE ({ref_sql}){ft_clause})"
+                )
+                params = list(chunk)
+                if fact_has_tid:
+                    params.append(tenant_id)
+                try:
+                    unreferenced_eids.update(int(r[0]) for r in conn.execute(sql, params).fetchall())
+                except sqlite3.OperationalError as exc:
+                    logger.warning("purge_subject_derived_rows unreferenced_eids: %r", exc)
+        else:
+            unreferenced_eids.update(entity_ids)
+
+        if unreferenced_eids:
+            for chunk in _iter_chunks(unreferenced_eids, 450):
+                ph = ",".join("?" for _ in chunk)
+                sql = f"SELECT id FROM kg_edges WHERE (source_id IN ({ph}) OR target_id IN ({ph}))"
+                params = [*chunk, *chunk]
+                if edge_has_tid:
+                    sql += " AND tenant_id = ?"
+                    params.append(tenant_id)
+                try:
+                    orphan_edge_ids.update(int(r[0]) for r in conn.execute(sql, params).fetchall())
+                except sqlite3.OperationalError as exc:
+                    logger.warning("purge_subject_derived_rows orphan_edge_ids: %r", exc)
+
+    # Delete CRDT append rows for orphan edges BEFORE dropping kg_edges
+    if orphan_edge_ids:
+        _, edge_app_del = _delete_crdt_append_rows(conn, set(), orphan_edge_ids, tenant_id)
+        _add("kg_edge_crdt_append", edge_app_del)
+        _add("kg_edge_crdt", _delete_by_in(conn, "kg_edge_crdt", "edge_id", orphan_edge_ids, tenant_id=tenant_id))
+        _add("kg_edges", _delete_by_in(conn, "kg_edges", "id", orphan_edge_ids, tenant_id=tenant_id))
+
+    # 6. Orphaned kg_entities (tenant-scoped, NULL-safe NOT EXISTS on both kg_facts & kg_edges)
+    deleted_entity_names: set[str] = set()
+    orphan_entity_ids: set[int] = set()
+    if entity_ids and _table_exists(conn, "kg_entities"):
+        ent_has_tid = bool(tenant_id) and _has_column(conn, "kg_entities", "tenant_id")
+        facts_exist = _table_exists(conn, "kg_facts")
+        edges_exist = _table_exists(conn, "kg_edges")
+        has_subj_id = facts_exist and _has_column(conn, "kg_facts", "subject_entity_id")
+        has_obj_id = facts_exist and _has_column(conn, "kg_facts", "object_entity_id")
+
+        where_parts: list[str] = []
+        if facts_exist:
+            fact_refs = []
+            if has_subj_id:
+                fact_refs.append("(f.subject_entity_id = e.id AND f.subject_entity_id IS NOT NULL)")
+            if has_obj_id:
+                fact_refs.append("(f.object_entity_id = e.id AND f.object_entity_id IS NOT NULL)")
+            if _has_column(conn, "kg_facts", "subject"):
+                fact_refs.append("(f.subject = e.name AND e.name IS NOT NULL)")
+            if _has_column(conn, "kg_facts", "object"):
+                fact_refs.append("(f.object = e.name AND e.name IS NOT NULL)")
+            if fact_refs:
+                where_parts.append(f"NOT EXISTS (SELECT 1 FROM kg_facts f WHERE {' OR '.join(fact_refs)})")
+        if edges_exist:
+            # Check ALL surviving edges (across tenants) so shared entity IDs never orphan another tenant's edge.
+            where_parts.append(
+                "NOT EXISTS (SELECT 1 FROM kg_edges ed WHERE (ed.source_id = e.id OR ed.target_id = e.id))"
+            )
+
+        for chunk in _iter_chunks(entity_ids, 900):
+            ph = ",".join("?" for _ in chunk)
+            sql = f"SELECT e.id, e.name FROM kg_entities e WHERE e.id IN ({ph})"
+            params = list(chunk)
+            if ent_has_tid:
+                sql += " AND e.tenant_id = ?"
+                params.append(tenant_id)
+            if where_parts:
+                sql += " AND " + " AND ".join(where_parts)
+            try:
+                for eid, ename in conn.execute(sql, params).fetchall():
+                    orphan_entity_ids.add(int(eid))
+                    if ename:
+                        deleted_entity_names.add(str(ename))
+            except sqlite3.OperationalError as exc:
+                logger.warning("purge_subject_derived_rows orphan_entity_ids: %r", exc)
+
+        if orphan_entity_ids:
+            ent_app_del, _ = _delete_crdt_append_rows(conn, orphan_entity_ids, set(), tenant_id)
+            _add("kg_entity_crdt_append", ent_app_del)
+            _add(
+                "kg_entity_crdt",
+                _delete_by_in(conn, "kg_entity_crdt", "entity_id", orphan_entity_ids, tenant_id=tenant_id),
+            )
+            if _table_exists(conn, "kg_entity_redirect"):
+                _add(
+                    "kg_entity_redirect",
+                    _delete_by_in(conn, "kg_entity_redirect", "loser_id", orphan_entity_ids, tenant_id=tenant_id),
+                )
+                _add(
+                    "kg_entity_redirect",
+                    _delete_by_in(conn, "kg_entity_redirect", "winner_id", orphan_entity_ids, tenant_id=tenant_id),
+                )
+            _add("kg_entities", _delete_by_in(conn, "kg_entities", "id", orphan_entity_ids, tenant_id=tenant_id))
+
+    # Scrub/invalidate graph_snapshots mentioning deleted entity names
+    if deleted_entity_names and _table_exists(conn, "graph_snapshots"):
+        gs_has_tid = bool(tenant_id) and _has_column(conn, "graph_snapshots", "tenant_id")
+        sql = "SELECT id, top_entities, new_entities, removed_entities FROM graph_snapshots"
+        params = []
+        if gs_has_tid:
+            sql += " WHERE tenant_id = ?"
+            params.append(tenant_id)
+        gs_ids: list[Any] = []
+        try:
+            for gid, top_e, new_e, rem_e in conn.execute(sql, params).fetchall():
+                if (
+                    _json_contains_any(top_e, deleted_entity_names)
+                    or _json_contains_any(new_e, deleted_entity_names)
+                    or _json_contains_any(rem_e, deleted_entity_names)
+                ):
+                    gs_ids.append(gid)
+        except sqlite3.OperationalError as exc:
+            logger.warning("purge_subject_derived_rows graph_snapshots: %r", exc)
+        _add("graph_snapshots", _delete_by_in(conn, "graph_snapshots", "id", gs_ids, tenant_id=tenant_id))
+
+    # 7. Chunks, embeddings, vec keys, sparse/late-interaction tokens, and HNSW BLOB invalidation
+    mem_vec_removed = 0
+    chunk_vec_removed = 0
+    if mem_ids:
+        _add("memory_chunks", _delete_by_in(conn, "memory_chunks", "parent_id", mem_ids))
+        emb_del = _delete_by_in(conn, "memory_embeddings", "memory_id", mem_ids, tenant_id=tenant_id)
+        vk_del = _delete_by_in(conn, "memory_vec_keys", "memory_id", mem_ids, tenant_id=tenant_id)
+        _add("memory_embeddings", emb_del)
+        _add("memory_vec_keys", vk_del)
+        mem_vec_removed = emb_del + vk_del
+
+        c_vk_del = _delete_by_in(conn, "memory_chunk_vec_keys", "parent_id", mem_ids)
+        c_emb_del = _delete_by_in(conn, "memory_chunk_embeddings", "parent_id", mem_ids)
+        _add("memory_chunk_vec_keys", c_vk_del)
+        _add("memory_chunk_embeddings", c_emb_del)
+        chunk_vec_removed = c_emb_del + c_vk_del
+
+        _add("colbert_tokens", _delete_by_in(conn, "colbert_tokens", "memory_id", mem_ids, tenant_id=tenant_id))
+        _add("splade_tokens", _delete_by_in(conn, "splade_tokens", "memory_id", mem_ids, tenant_id=tenant_id))
+
+    if mem_vec_removed and _table_exists(conn, "memory_vec_idx"):
+        try:
+            _add("memory_vec_idx", _exec_delete_count(conn, "DELETE FROM memory_vec_idx", ()))
+        except sqlite3.OperationalError as exc:
+            logger.warning("purge_subject_derived_rows memory_vec_idx: %r", exc)
+    if chunk_vec_removed and _table_exists(conn, "memory_chunk_vec_idx"):
+        try:
+            _add("memory_chunk_vec_idx", _exec_delete_count(conn, "DELETE FROM memory_chunk_vec_idx", ()))
+        except sqlite3.OperationalError as exc:
+            logger.warning("purge_subject_derived_rows memory_chunk_vec_idx: %r", exc)
+
+    # 8. Backlinks (match BOTH full memory_id AND slug suffix on source_id and target_id)
+    if bl_ids and _table_exists(conn, "backlinks"):
+        _add("backlinks", _delete_by_in(conn, "backlinks", "source_id", bl_ids, tenant_id=tenant_id))
+        _add("backlinks", _delete_by_in(conn, "backlinks", "target_id", bl_ids, tenant_id=tenant_id))
+
+    # 9. CRDT, archive, revision log, outbox events
+    if mem_ids:
+        _add("memory_field_crdt", _delete_by_in(conn, "memory_field_crdt", "memory_id", mem_ids, tenant_id=tenant_id))
+        _add("memory_archive", _delete_by_in(conn, "memory_archive", "id", mem_ids, tenant_id=tenant_id))
+        _add("memory_revision_log", _delete_by_in(conn, "memory_revision_log", "memory_id", mem_ids))
+        _add("memory_events", _delete_by_in(conn, "memory_events", "note_id", mem_ids))
+    if sub and _table_exists(conn, "memory_archive") and _has_column(conn, "memory_archive", "data_subject_sub"):
+        sql = "DELETE FROM memory_archive WHERE data_subject_sub = ?"
+        params = [sub]
+        if tenant_id and _has_column(conn, "memory_archive", "tenant_id"):
+            sql += " AND tenant_id = ?"
+            params.append(tenant_id)
+        try:
+            _add("memory_archive", _exec_delete_count(conn, sql, params))
+        except sqlite3.OperationalError as exc:
+            logger.warning("purge_subject_derived_rows memory_archive sub: %r", exc)
+
+    # 10. Sessions & coordination FKs (NO ACTION!)
+    if mem_ids:
+        _add("thread_events", _delete_by_in(conn, "thread_events", "memory_id", mem_ids, tenant_id=tenant_id))
+    if _table_exists(conn, "session_compaction_log"):
+        if mem_ids:
+            _add(
+                "session_compaction_log",
+                _delete_by_in(conn, "session_compaction_log", "summary_note_id", mem_ids, tenant_id=tenant_id),
+            )
+        if mem_ids and _has_column(conn, "session_compaction_log", "recovered_note_ids"):
+            scl_has_tid = bool(tenant_id) and _has_column(conn, "session_compaction_log", "tenant_id")
+            sql = "SELECT id, recovered_note_ids FROM session_compaction_log"
+            params = []
+            if scl_has_tid:
+                sql += " WHERE tenant_id = ?"
+                params.append(tenant_id)
+            scl_ids: list[Any] = []
+            try:
+                for row_id, rec in conn.execute(sql, params).fetchall():
+                    if _json_contains_any(rec, set(mem_ids)):
+                        scl_ids.append(row_id)
+            except sqlite3.OperationalError as exc:
+                logger.warning("purge_subject_derived_rows session_compaction_log scan: %r", exc)
+            _add(
+                "session_compaction_log",
+                _delete_by_in(conn, "session_compaction_log", "id", scl_ids, tenant_id=tenant_id),
+            )
+
+    sess_ids: set[Any] = set()
+    if _table_exists(conn, "sessions"):
+        s_has_tid = bool(tenant_id) and _has_column(conn, "sessions", "tenant_id")
+        if mem_ids and _has_column(conn, "sessions", "summary_note_id"):
+            for chunk in _iter_chunks(mem_ids, 900):
+                ph = ",".join("?" for _ in chunk)
+                sql = f"SELECT id FROM sessions WHERE summary_note_id IN ({ph})"
+                params = list(chunk)
+                if s_has_tid:
+                    sql += " AND tenant_id = ?"
+                    params.append(tenant_id)
+                try:
+                    sess_ids.update(r[0] for r in conn.execute(sql, params).fetchall())
+                except sqlite3.OperationalError as exc:
+                    logger.warning("purge_subject_derived_rows sessions mem: %r", exc)
+        if sub and _has_column(conn, "sessions", "agent_id"):
+            sql = "SELECT id FROM sessions WHERE agent_id = ?"
+            params = [sub]
+            if s_has_tid:
+                sql += " AND tenant_id = ?"
+                params.append(tenant_id)
+            try:
+                sess_ids.update(r[0] for r in conn.execute(sql, params).fetchall())
+            except sqlite3.OperationalError as exc:
+                logger.warning("purge_subject_derived_rows sessions agent: %r", exc)
+    if sess_ids:
+        _add("thread_events", _delete_by_in(conn, "thread_events", "session_id", sess_ids, tenant_id=tenant_id))
+        _add("decision_threads", _delete_by_in(conn, "decision_threads", "session_id", sess_ids, tenant_id=tenant_id))
+        _add(
+            "session_compaction_log",
+            _delete_by_in(conn, "session_compaction_log", "session_id", sess_ids, tenant_id=tenant_id),
+        )
+        _add("sessions", _delete_by_in(conn, "sessions", "id", sess_ids, tenant_id=tenant_id))
+
+    if _table_exists(conn, "agent_messages"):
+        if sub:
+            _add("agent_messages", _delete_by_in(conn, "agent_messages", "from_agent", [sub], tenant_id=tenant_id))
+            _add("agent_messages", _delete_by_in(conn, "agent_messages", "to_agent", [sub], tenant_id=tenant_id))
+        if text_needles and _has_column(conn, "agent_messages", "payload"):
+            am_has_tid = bool(tenant_id) and _has_column(conn, "agent_messages", "tenant_id")
+            sql = "SELECT id, payload FROM agent_messages"
+            params = []
+            if am_has_tid:
+                sql += " WHERE tenant_id = ?"
+                params.append(tenant_id)
+            am_ids: list[Any] = []
+            try:
+                for row_id, payload in conn.execute(sql, params).fetchall():
+                    if _json_contains_any(payload, text_needles):
+                        am_ids.append(row_id)
+            except sqlite3.OperationalError as exc:
+                logger.warning("purge_subject_derived_rows agent_messages scan: %r", exc)
+            _add("agent_messages", _delete_by_in(conn, "agent_messages", "id", am_ids, tenant_id=tenant_id))
+
+    if _table_exists(conn, "shared_tasks"):
+        if sub:
+            _add("shared_tasks", _delete_by_in(conn, "shared_tasks", "assigned_to", [sub], tenant_id=tenant_id))
+            _add("shared_tasks", _delete_by_in(conn, "shared_tasks", "created_by", [sub], tenant_id=tenant_id))
+        if mem_ids and _has_column(conn, "shared_tasks", "description"):
+            st_has_tid = bool(tenant_id) and _has_column(conn, "shared_tasks", "tenant_id")
+            sql = "SELECT id, description FROM shared_tasks"
+            params = []
+            if st_has_tid:
+                sql += " WHERE tenant_id = ?"
+                params.append(tenant_id)
+            st_ids: list[Any] = []
+            try:
+                for row_id, desc in conn.execute(sql, params).fetchall():
+                    if desc and any(m in str(desc) for m in mem_ids):
+                        st_ids.append(row_id)
+            except sqlite3.OperationalError as exc:
+                logger.warning("purge_subject_derived_rows shared_tasks scan: %r", exc)
+            _add("shared_tasks", _delete_by_in(conn, "shared_tasks", "id", st_ids, tenant_id=tenant_id))
+
+    mem_id_set = set(mem_ids)
+    if _table_exists(conn, "dead_letter_messages"):
+        dl_has_tid = bool(tenant_id) and _has_column(conn, "dead_letter_messages", "tenant_id")
+        if sub:
+            _add(
+                "dead_letter_messages",
+                _delete_by_in(conn, "dead_letter_messages", "from_agent", [sub], tenant_id=tenant_id),
+            )
+            _add(
+                "dead_letter_messages",
+                _delete_by_in(conn, "dead_letter_messages", "to_agent", [sub], tenant_id=tenant_id),
+            )
+        if text_needles and _has_column(conn, "dead_letter_messages", "payload"):
+            dl_ids: list[Any] = []
+            sql = "SELECT id, payload FROM dead_letter_messages"
+            params: list[Any] = []
+            if dl_has_tid:
+                sql += " WHERE tenant_id = ?"
+                params.append(tenant_id)
+            try:
+                for row_id, payload in conn.execute(sql, params).fetchall():
+                    matched = (
+                        _json_contains_any(payload, text_needles)
+                        if dl_has_tid
+                        else _untenant_json_matches(payload, tenant_id, mem_id_set, text_needles)
+                    )
+                    if matched:
+                        dl_ids.append(row_id)
+            except sqlite3.OperationalError as exc:
+                logger.warning("purge_subject_derived_rows dead_letter_messages scan: %r", exc)
+            _add(
+                "dead_letter_messages",
+                _delete_by_in(conn, "dead_letter_messages", "id", dl_ids, tenant_id=tenant_id),
+            )
+
+    # 11. Derived / UI / Queue / Feedback / Access logs / file_mtimes
+    if mem_ids:
+        _add("shared_memories", _delete_by_in(conn, "shared_memories", "source_note_id", mem_ids, tenant_id=tenant_id))
+        _add("memory_skills", _delete_by_in(conn, "memory_skills", "source_memory_id", mem_ids, tenant_id=tenant_id))
+        _add(
+            "ui_state_inventory",
+            _delete_by_in(conn, "ui_state_inventory", "source_memory", mem_ids, tenant_id=tenant_id),
+        )
+        _add("answer_rerank_cache", _delete_by_in(conn, "answer_rerank_cache", "memory_id", mem_ids))
+        _add("drift_alarms", _delete_by_in(conn, "drift_alarms", "memory_id", mem_ids, tenant_id=tenant_id))
+        _add("memory_ctr_feedback", _delete_by_in(conn, "memory_ctr_feedback", "id", mem_ids))
+        _add(
+            "memory_search_interaction",
+            _delete_by_in(conn, "memory_search_interaction", "memory_id", mem_ids, tenant_id=tenant_id),
+        )
+        _add("review_schedule", _delete_by_in(conn, "review_schedule", "memory_id", mem_ids, tenant_id=tenant_id))
+        _add("user_access_log", _delete_by_in(conn, "user_access_log", "note_id", mem_ids, tenant_id=tenant_id))
+        _add(
+            "user_profile_access_log",
+            _delete_by_in(conn, "user_profile_access_log", "note_id", mem_ids, tenant_id=tenant_id),
+        )
+        _add("arc_ghosts", _delete_by_in(conn, "arc_ghosts", "memory_id", mem_ids))
+
+    if _table_exists(conn, "task_queue"):
+        tq_has_tid = bool(tenant_id) and _has_column(conn, "task_queue", "tenant_id")
+        if mem_ids:
+            _add(
+                "task_queue",
+                _delete_by_in(conn, "task_queue", "source_note_id", mem_ids, tenant_id=tenant_id),
+            )
+        if text_needles and _has_column(conn, "task_queue", "payload"):
+            tq_ids: list[Any] = []
+            sql = "SELECT id, payload FROM task_queue"
+            params = []
+            if tq_has_tid:
+                sql += " WHERE tenant_id = ?"
+                params.append(tenant_id)
+            try:
+                for row_id, payload in conn.execute(sql, params).fetchall():
+                    matched = (
+                        _json_contains_any(payload, text_needles)
+                        if tq_has_tid
+                        else _untenant_json_matches(payload, tenant_id, mem_id_set, text_needles)
+                    )
+                    if matched:
+                        tq_ids.append(row_id)
+            except sqlite3.OperationalError as exc:
+                logger.warning("purge_subject_derived_rows task_queue scan: %r", exc)
+            _add(
+                "task_queue",
+                _delete_by_in(conn, "task_queue", "id", tq_ids, tenant_id=tenant_id),
+            )
+
+    if md_paths and _table_exists(conn, "file_mtimes"):
+        norm_paths = list(dict.fromkeys(str(p) for p in md_paths if p))
+        _add("file_mtimes", _delete_by_in(conn, "file_mtimes", "path", norm_paths))
+
+    return counts
+
+
+def delete_memories_by_ids(
+    conn: AnyConnection,
+    memory_ids: list[str],
+    tenant_id: str,
+) -> int:
+    """Delete ``memories`` rows matching *memory_ids* scoped strictly to *tenant_id*.
+
+    Centralised in ``save.cleanup`` (Rule 1 exempt) so callers such as
+    ``infra/sync_server.py`` do not issue raw ``DELETE FROM memories`` SQL.
+    """
+    mem_ids = list(dict.fromkeys(str(m) for m in (memory_ids or []) if m))
+    if not mem_ids or not _table_exists(conn, "memories"):
+        return 0
+    has_tid = bool(tenant_id) and _has_column(conn, "memories", "tenant_id")
+    deleted = 0
+    for chunk in _iter_chunks(mem_ids, 900):
+        ph = ",".join("?" for _ in chunk)
+        sql = f"DELETE FROM memories WHERE id IN ({ph})"
+        params: list[Any] = list(chunk)
+        if has_tid:
+            sql += " AND tenant_id = ?"
+            params.append(tenant_id)
+        deleted += _exec_delete_count(conn, sql, params)
+    return deleted

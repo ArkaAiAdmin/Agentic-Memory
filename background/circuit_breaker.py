@@ -350,6 +350,7 @@ def _record_circuit_skip(entry: dict) -> None:
     """Record a skipped entry due to circuit breaker being open."""
     try:
         from infra.db import open_db
+        from infra.pii import redact_payload
 
         with open_db(_get_db_path(), timeout=5.0) as conn:
             conn.execute(
@@ -359,7 +360,7 @@ def _record_circuit_skip(entry: dict) -> None:
                 (
                     time.time(),
                     "auto_save_circuit_skip",
-                    json.dumps(entry, default=str),
+                    json.dumps(redact_payload(entry), default=str),
                     0,
                     0.0,
                 ),
@@ -372,6 +373,7 @@ def _persist_circuit_state(event: str, *, details: dict) -> None:
     """Append a circuit-breaker event to memory_audit_log."""
     try:
         from infra.db import open_db
+        from infra.pii import redact_payload
 
         with open_db(_get_db_path(), timeout=5.0) as conn:
             conn.execute(
@@ -381,7 +383,7 @@ def _persist_circuit_state(event: str, *, details: dict) -> None:
                 (
                     time.time(),
                     f"auto_save_circuit_{event}",
-                    json.dumps(details, default=str),
+                    json.dumps(redact_payload(details), default=str),
                     1,
                     0.0,
                 ),

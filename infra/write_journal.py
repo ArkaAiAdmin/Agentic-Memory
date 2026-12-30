@@ -1009,6 +1009,146 @@ def purge_applied(journal_path: Path, max_age_days: int = 7) -> int:
     return purged
 
 
+def _journal_payload_matches(
+    raw_json: Any,
+    subject: str,
+    memory_id_set: set[str],
+) -> bool:
+    """Return True if a JSON metadata/payload value references *subject* or *memory_id_set*."""
+    if not raw_json:
+        return False
+    try:
+        parsed = json.loads(raw_json) if isinstance(raw_json, str) else raw_json
+    except (TypeError, ValueError):
+        return False
+    needles = set(memory_id_set)
+    if subject:
+        needles.add(subject)
+    if not needles:
+        return False
+    stack: list[Any] = [parsed]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, dict):
+            for k, v in cur.items():
+                if k in ("data_subject_sub", "subject", "memory_id", "note_id", "id") and v is not None:
+                    if str(v) in needles:
+                        return True
+                stack.append(v)
+        elif isinstance(cur, list):
+            stack.extend(cur)
+        elif cur is not None and str(cur) in memory_id_set:
+            return True
+    return False
+
+
+def purge_journal_for_subject(
+    journal_path: Path | str | None,
+    tenant_id: str,
+    data_subject_sub: str,
+    memory_ids: list[str] | None = None,
+) -> int:
+    """Delete pending/applied/failed journal rows belonging to a GDPR subject.
+
+    Matches rows in ``write_journal`` and ``journal_failed`` scoped to
+    *tenant_id* where ``data_subject_sub`` matches (when the column exists),
+    ``note_id`` is in *memory_ids*, or JSON ``metadata``/``payload``
+    references *data_subject_sub* or an erased ``memory_id``.
+    """
+    if journal_path is None:
+        return 0
+    tenant = str(tenant_id or "").strip()
+    if not tenant:
+        raise ValueError("tenant_id is required")
+    jp = Path(journal_path)
+    if not jp.exists():
+        return 0
+    sub = str(data_subject_sub or "").strip()
+    mem_set = {str(m) for m in (memory_ids or []) if m}
+    if not sub and not mem_set:
+        return 0
+
+    conn = _get_journal_conn(jp)
+    total_deleted = 0
+    try:
+        for table in ("write_journal", "journal_failed"):
+            exists = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                (table,),
+            ).fetchone()
+            if not exists:
+                continue
+            cols = {
+                r[1]
+                for r in conn.execute(f"PRAGMA table_info({table})").fetchall()
+            }
+            if "id" not in cols:
+                continue
+            has_tid = "tenant_id" in cols and bool(tenant)
+            has_sub = "data_subject_sub" in cols
+            has_note = "note_id" in cols
+            json_cols = [c for c in ("metadata", "payload") if c in cols]
+
+            matched_ids: set[int] = set()
+            if has_sub and sub:
+                sql = f"SELECT id FROM {table} WHERE data_subject_sub = ?"
+                params: list[Any] = [sub]
+                if has_tid:
+                    sql += " AND tenant_id = ?"
+                    params.append(tenant)
+                matched_ids.update(int(r[0]) for r in conn.execute(sql, params).fetchall())
+
+            if has_note and mem_set:
+                mem_list = list(mem_set)
+                for i in range(0, len(mem_list), 900):
+                    chunk = mem_list[i : i + 900]
+                    ph = ",".join("?" for _ in chunk)
+                    sql = f"SELECT id FROM {table} WHERE note_id IN ({ph})"
+                    params = list(chunk)
+                    if has_tid:
+                        sql += " AND tenant_id = ?"
+                        params.append(tenant)
+                    matched_ids.update(int(r[0]) for r in conn.execute(sql, params).fetchall())
+
+            if json_cols:
+                sel_cols = ", ".join(["id", *json_cols])
+                sql = f"SELECT {sel_cols} FROM {table}"
+                params = []
+                if has_tid:
+                    sql += " WHERE tenant_id = ?"
+                    params.append(tenant)
+                for row in conn.execute(sql, params).fetchall():
+                    rid = int(row[0])
+                    if rid in matched_ids:
+                        continue
+                    for jval in row[1:]:
+                        if _journal_payload_matches(jval, sub, mem_set):
+                            matched_ids.add(rid)
+                            break
+
+            if matched_ids:
+                id_list = sorted(matched_ids)
+                for i in range(0, len(id_list), 900):
+                    chunk = id_list[i : i + 900]
+                    ph = ",".join("?" for _ in chunk)
+                    sql = f"DELETE FROM {table} WHERE id IN ({ph})"
+                    params = list(chunk)
+                    if has_tid:
+                        sql += " AND tenant_id = ?"
+                        params.append(tenant)
+                    cur = conn.execute(sql, params)
+                    if cur.rowcount and cur.rowcount > 0:
+                        total_deleted += int(cur.rowcount)
+        conn.commit()
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise
+    return total_deleted
+
+
 def journal_stats(journal_path: Path) -> dict[str, int]:
     """Return counts by status for monitoring."""
     conn = _get_journal_conn(journal_path)

@@ -259,14 +259,17 @@ def process_dead_letters(conn: sqlite3.Connection, max_age_days: int = 7) -> int
     if not rows:
         return 0
 
+    from infra.pii import redact_payload
+
     count = 0
     for r in rows:
         msg_id, from_agent, to_agent, msg_type, payload, created_at = r
+        safe_payload = redact_payload(payload)
         try:
             conn.execute(
                 "INSERT INTO dead_letter_messages (original_id, from_agent, to_agent, message_type, payload, status, created_at, dead_lettered_at, reason) "
                 "VALUES (?, ?, ?, ?, ?, 'dead', ?, ?, 'ttl_expired')",
-                (msg_id, from_agent, to_agent, msg_type, payload, created_at, now),
+                (msg_id, from_agent, to_agent, msg_type, safe_payload, created_at, now),
             )
             conn.execute(
                 "UPDATE agent_messages SET status='dead_lettered' WHERE id=?",

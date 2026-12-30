@@ -18,12 +18,17 @@ from __future__ import annotations
 
 import base64
 import binascii
+import hashlib
 import os
+import stat
 from pathlib import Path
 
-from cryptography.exceptions import InvalidTag
+from cryptography.exceptions import InvalidSignature, InvalidTag
 from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+    Ed25519PrivateKey,
+    Ed25519PublicKey,
+)
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 ENCRYPTED_PREFIX = "enc:v1:"
@@ -182,3 +187,172 @@ def generate_ed25519_keypair() -> tuple[bytes, bytes]:
         format=serialization.PublicFormat.SubjectPublicKeyInfo,
     )
     return private_pem, public_pem
+
+
+def ed25519_key_id(public_pem: bytes) -> str:
+    """Return the 16-hex-char fingerprint for an Ed25519 public PEM."""
+    if not isinstance(public_pem, (bytes, bytearray)) or not public_pem:
+        raise CryptoError("Ed25519 public PEM must be non-empty bytes")
+    return hashlib.sha256(bytes(public_pem)).hexdigest()[:16]
+
+
+def _default_gdpr_signing_key_path() -> Path:
+    from infra.infrastructure import resolve_active_memory_dir
+
+    return resolve_active_memory_dir() / ".gdpr_signing_key"
+
+
+def _parse_ed25519_private_pem(raw_pem: bytes, *, source: str) -> tuple[bytes, bytes, str]:
+    """Parse an Ed25519 PKCS8 private PEM and return ``(priv_pem, pub_pem, key_id)``."""
+    try:
+        key_obj = serialization.load_pem_private_key(raw_pem, password=None)
+    except (ValueError, TypeError) as exc:
+        raise CryptoError(f"Invalid Ed25519 private key from {source}") from exc
+    if not isinstance(key_obj, Ed25519PrivateKey):
+        raise CryptoError(f"Signing key from {source} is not an Ed25519 private key")
+    private_pem = key_obj.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.NoEncryption(),
+    )
+    public_pem = key_obj.public_key().public_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PublicFormat.SubjectPublicKeyInfo,
+    )
+    return private_pem, public_pem, ed25519_key_id(public_pem)
+
+
+def _decode_env_ed25519_key(env_raw: str) -> bytes:
+    """Decode ``MEMORY_GDPR_SIGNING_KEY`` from PEM, ``enc:v1:``, or base64 PEM."""
+    text = env_raw.strip()
+    if is_encrypted_secret(text):
+        return decrypt_secret(text).encode("ascii")
+    if text.startswith("-----BEGIN "):
+        return text.encode("ascii")
+    try:
+        return base64.b64decode(text.encode("ascii"), validate=True)
+    except (ValueError, binascii.Error, UnicodeEncodeError) as exc:
+        raise CryptoError("MEMORY_GDPR_SIGNING_KEY must be PEM, enc:v1:, or base64 PEM") from exc
+
+
+def _enforce_0600(path: Path, label: str) -> None:
+    mode = stat.S_IMODE(path.stat().st_mode)
+    if mode & 0o077:
+        try:
+            os.chmod(path, 0o600)
+            mode = stat.S_IMODE(path.stat().st_mode)
+        except OSError as exc:
+            raise CryptoError(
+                f"{label} at {path} has insecure permissions {oct(mode)} and chmod 0600 failed: {exc}"
+            ) from exc
+        if mode & 0o077:
+            raise CryptoError(f"{label} at {path} must have 0600 permissions, got {oct(mode)}")
+
+
+def load_or_create_ed25519_signing_key(
+    *,
+    key_path: Path | str | None = None,
+    create: bool = True,
+    ignore_env: bool = False,
+) -> tuple[bytes, bytes, str]:
+    """Load or create the encrypted Ed25519 signing key.
+
+    Checks ``MEMORY_GDPR_SIGNING_KEY`` unconditionally first (matching
+    :func:`load_master_key`) unless *ignore_env* is True (for isolated
+    file-only tests). Persists the private PEM wrapped with
+    :func:`encrypt_secret` using mode ``0600`` and atomic ``O_CREAT|O_EXCL``.
+
+    Returns ``(private_pem, public_pem, key_id)``.
+    """
+    if not ignore_env:
+        env_raw = os.environ.get("MEMORY_GDPR_SIGNING_KEY")
+        if env_raw is not None and env_raw.strip():
+            raw_pem = _decode_env_ed25519_key(env_raw)
+            return _parse_ed25519_private_pem(raw_pem, source="MEMORY_GDPR_SIGNING_KEY")
+
+    path = Path(key_path) if key_path is not None else _default_gdpr_signing_key_path()
+    kek_path = path.parent / ".master_key"
+    if path.exists():
+        _enforce_0600(path, "Ed25519 signing key")
+        envelope = path.read_text(encoding="utf-8").strip()
+        if not is_encrypted_secret(envelope):
+            raise CryptoError(f"Ed25519 signing key at {path} must be enc:v1: encrypted")
+        kek = load_master_key(key_path=kek_path, create=False)
+        priv_str = decrypt_secret(envelope, kek=kek)
+        return _parse_ed25519_private_pem(priv_str.encode("ascii"), source=str(path))
+
+    if not create:
+        raise CryptoError("Ed25519 signing key not configured and key file does not exist")
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    private_pem, public_pem = generate_ed25519_keypair()
+    key_id = ed25519_key_id(public_pem)
+    kek = load_master_key(key_path=kek_path, create=True)
+    envelope = encrypt_secret(private_pem.decode("ascii"), kek=kek)
+    try:
+        fd = os.open(
+            str(path),
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+            0o600,
+        )
+        try:
+            os.write(fd, envelope.encode("ascii"))
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        return private_pem, public_pem, key_id
+    except FileExistsError:
+        _enforce_0600(path, "Ed25519 signing key")
+        winner = path.read_text(encoding="utf-8").strip()
+        if not is_encrypted_secret(winner):
+            raise CryptoError(f"Ed25519 signing key at {path} must be enc:v1: encrypted")
+        winner_kek = load_master_key(key_path=kek_path, create=False)
+        priv_str = decrypt_secret(winner, kek=winner_kek)
+        return _parse_ed25519_private_pem(priv_str.encode("ascii"), source=str(path))
+    except OSError as exc:
+        raise CryptoError(f"Failed to persist Ed25519 signing key at {path}: {exc}") from exc
+
+
+def sign_ed25519(payload: bytes, private_pem: bytes) -> str:
+    """Sign *payload* bytes with an Ed25519 private PEM and return base64 signature."""
+    if not isinstance(payload, (bytes, bytearray)):
+        raise CryptoError("Signature payload must be bytes")
+    if not isinstance(private_pem, (bytes, bytearray)) or not private_pem:
+        raise CryptoError("Ed25519 private PEM must be non-empty bytes")
+    try:
+        key_obj = serialization.load_pem_private_key(bytes(private_pem), password=None)
+    except (ValueError, TypeError) as exc:
+        raise CryptoError("Invalid Ed25519 private PEM") from exc
+    if not isinstance(key_obj, Ed25519PrivateKey):
+        raise CryptoError("Signing key must be an Ed25519 private key")
+    sig = key_obj.sign(bytes(payload))
+    return base64.b64encode(sig).decode("ascii")
+
+
+def verify_ed25519(payload: bytes, signature_b64: str, public_pem: bytes) -> bool:
+    """Verify an Ed25519 base64 signature over *payload*. Fails closed (returns False)."""
+    if (
+        not isinstance(payload, (bytes, bytearray))
+        or not isinstance(signature_b64, str)
+        or not signature_b64.strip()
+        or not isinstance(public_pem, (bytes, bytearray))
+        or not public_pem
+    ):
+        return False
+    try:
+        sig = base64.b64decode(signature_b64.strip().encode("ascii"), validate=True)
+    except (ValueError, binascii.Error, UnicodeEncodeError):
+        return False
+    if len(sig) != 64:
+        return False
+    try:
+        key_obj = serialization.load_pem_public_key(bytes(public_pem))
+    except (ValueError, TypeError):
+        return False
+    if not isinstance(key_obj, Ed25519PublicKey):
+        return False
+    try:
+        key_obj.verify(sig, bytes(payload))
+        return True
+    except InvalidSignature:
+        return False

@@ -928,6 +928,8 @@ def audit_fact_temporal_event(
     if new_fact_id is not None:
         payload["new_fact_id"] = new_fact_id
     try:
+        from infra.pii import redact_payload
+
         conn.execute(
             "INSERT INTO memory_audit_log "
             "(ts, tool, args, results_count, top1_id, latency_ms, error, request_id) "
@@ -935,7 +937,7 @@ def audit_fact_temporal_event(
             (
                 time.time(),
                 "kg_fact_temporal",
-                json.dumps(payload),
+                json.dumps(redact_payload(payload), default=str),
                 1,
                 None,
                 0.0,

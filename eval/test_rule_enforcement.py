@@ -127,8 +127,8 @@ _LIFECYCLE_WRITE_ENGINES: dict[str, int] = {
     "_scripts/backfill_split_brain.py": 1,
     "belief/belief_lifecycle.py": 19,
     "crdt/crdt_merge.py": 11,
-    "infra/gdpr.py": 6,
-    "memory_delete.py": 16,
+    "infra/gdpr.py": 2,
+    "memory_delete.py": 12,
     "reasoning/compile.py": 6,
     "rebuild_index.py": 2,
 }

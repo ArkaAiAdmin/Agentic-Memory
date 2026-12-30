@@ -252,11 +252,13 @@ def _get_handlers() -> dict:
                 "memory_crdt_sync"
             ](agent_id=agent_id, remote_notes_json=remote_notes_json),
             MaintenanceOp.CRDT_STATUS: lambda **_: t["memory_crdt_status"](),
-            MaintenanceOp.OKF_EXPORT: lambda *, output_dir, include_deleted=False, overwrite=False, **_: (
+            MaintenanceOp.OKF_EXPORT: lambda *, output_dir, include_deleted=False, overwrite=False, confirm=False, data_subject_sub=None, **_: (
                 t["memory_okf_export"](
                     output_dir=output_dir,
                     include_deleted=include_deleted,
                     overwrite=overwrite,
+                    confirm=confirm,
+                    data_subject_sub=data_subject_sub,
                 )
             ),
             MaintenanceOp.OKF_IMPORT: lambda *, input_dir, is_global=False, dry_run=False, overwrite=False, confirm=False, **_: (
@@ -310,11 +312,42 @@ def _get_handlers() -> dict:
             MaintenanceOp.COMPLIANCE_CHECK: lambda *, session_id="", **_: t[
                 "memory_compliance_check"
             ](session_id=session_id),
-            MaintenanceOp.GDPR_ERASE: lambda *, principal_id="", data_subject_sub="", tenant_id="default", confirm=False, **_: _op_gdpr_erase(
+            MaintenanceOp.GDPR_ERASE: lambda *, principal_id="", data_subject_sub="", tenant_id="", confirm=False, request_id=None, **_: _op_gdpr_erase(
                 principal_id=principal_id,
                 data_subject_sub=data_subject_sub,
                 tenant_id=tenant_id,
                 confirm=confirm,
+                request_id=request_id,
+            ),
+            MaintenanceOp.GDPR_EXPORT: lambda *, principal_id="", data_subject_sub="", tenant_id="", request_id=None, **_: _op_gdpr_export(
+                principal_id=principal_id,
+                data_subject_sub=data_subject_sub,
+                tenant_id=tenant_id,
+                request_id=request_id,
+            ),
+            MaintenanceOp.GDPR_HOLD_PLACE: lambda *, principal_id="", data_subject_sub="", tenant_id="", reason="", expires_at=None, **_: _op_gdpr_hold_place(
+                principal_id=principal_id,
+                data_subject_sub=data_subject_sub,
+                tenant_id=tenant_id,
+                reason=reason,
+                expires_at=expires_at,
+            ),
+            MaintenanceOp.GDPR_HOLD_RELEASE: lambda *, principal_id="", hold_id="", tenant_id="", **_: _op_gdpr_hold_release(
+                principal_id=principal_id,
+                hold_id=hold_id,
+                tenant_id=tenant_id,
+            ),
+            MaintenanceOp.GDPR_HOLD_LIST: lambda *, principal_id="", tenant_id="", status=None, limit=100, **_: _op_gdpr_hold_list(
+                principal_id=principal_id,
+                tenant_id=tenant_id,
+                status=status,
+                limit=limit,
+            ),
+            MaintenanceOp.GDPR_VERIFY_CERTIFICATE: lambda *, principal_id="", tenant_id="", certificate=None, public_pem=None, **_: _op_gdpr_verify_certificate(
+                principal_id=principal_id,
+                tenant_id=tenant_id,
+                certificate=certificate,
+                public_pem=public_pem,
             ),
             MaintenanceOp.PURGE_AUTO_SAVES: lambda *, dry_run=False, **_: t[
                 "memory_purge_auto_saves"
@@ -1530,78 +1563,304 @@ def _op_background_task_status(memory_id: str) -> str:
         return _err(classify_exception(e), str(e))
 
 
-def _op_gdpr_erase(
-    principal_id: str = "",
-    data_subject_sub: str = "",
-    tenant_id: str = "default",
-    confirm: bool = False,
-) -> str:
-    """Cascading GDPR Right-to-Be-Forgotten erase for a data subject.
+def _resolve_gdpr_db_path() -> Path | None:
+    db_path_env = os.environ.get("MEMORY_DB_PATH")
+    if db_path_env:
+        return Path(db_path_env)
+    from mcp_surface.mcp_common import _resolve_memory_dir
+    memory_dir = _resolve_memory_dir()
+    if memory_dir:
+        candidate = Path(memory_dir) / "memory.db"
+        if candidate.exists():
+            return candidate
+    return None
 
-    Gated by confirm=True (destructive operation) and RBAC role
-    ``compliance:gdpr-erase``.
+
+def _authorize_gdpr_mcp(
+    caller_principal_id: Any,
+    caller_tenant_id: Any,
+) -> tuple[str, str, Path] | str:
+    """Fail-closed auth & identity derivation for GDPR MCP maintenance ops.
+
+    Derives ``principal_id`` and ``tenant_id`` solely from ``get_agent()``.
+    Rejects missing context or any caller attempt to override identity.
     """
-    if not data_subject_sub:
-        return _err(ErrorCode.INVALID_PARAMS, "data_subject_sub is required")
-    if not confirm:
-        return _err(ErrorCode.INVALID_PARAMS, "GDPR erase is destructive and requires confirm=True")
+    from agent_context import get_agent
+    from infra.authorizer import log_authorization_decision, mcp_authorize
+
+    ctx = get_agent()
+    ctx_principal = getattr(ctx, "principal_id", None) if ctx is not None else None
+    ctx_tenant = getattr(ctx, "tenant_id", None) if ctx is not None else None
+
+    if not isinstance(ctx_principal, str) or not ctx_principal.strip():
+        return _err(ErrorCode.AUTHORIZATION_DENIED, "Authenticated principal_id is required")
+    if not isinstance(ctx_tenant, str) or not ctx_tenant.strip():
+        return _err(ErrorCode.AUTHORIZATION_DENIED, "Authenticated tenant_id is required")
+
+    resolved_principal = ctx_principal.strip()
+    resolved_tenant = ctx_tenant.strip()
+
+    if caller_principal_id not in (None, ""):
+        if not isinstance(caller_principal_id, str) or caller_principal_id.strip() != resolved_principal:
+            return _err(ErrorCode.AUTHORIZATION_DENIED, "Caller cannot override authenticated principal_id")
+    if caller_tenant_id not in (None, ""):
+        if not isinstance(caller_tenant_id, str) or caller_tenant_id.strip() != resolved_tenant:
+            return _err(ErrorCode.AUTHORIZATION_DENIED, "Caller cannot override authenticated tenant_id")
+
+    db_path = _resolve_gdpr_db_path()
+    if not db_path or not db_path.exists():
+        return _err(ErrorCode.DB_ERROR, "Memory database not found")
+
+    allowed = mcp_authorize(
+        principal_id=resolved_principal,
+        action="compliance",
+        resource="gdpr-erase",
+        db_path=str(db_path),
+        tenant_id=resolved_tenant,
+    )
     try:
-        from infra.authorizer import mcp_authorize, log_authorization_decision
-        from agent_context import get_agent
-
-        ctx = get_agent()
-        resolved_principal = principal_id or getattr(ctx, "principal_id", None)
-
-        from pathlib import Path
-        from infra.db import open_db
-
-        db_path_env = os.environ.get("MEMORY_DB_PATH")
-        db_path: Path | None = None
-        if db_path_env:
-            db_path = Path(db_path_env)
-        else:
-            from mcp_surface.mcp_common import _resolve_memory_dir
-            memory_dir = _resolve_memory_dir()
-            if memory_dir:
-                candidate = Path(memory_dir) / "memory.db"
-                if candidate.exists():
-                    db_path = candidate
-
-        if not db_path or not db_path.exists():
-            return _err(ErrorCode.DB_ERROR, "Memory database not found")
-
-        allowed = mcp_authorize(
+        log_authorization_decision(
             principal_id=resolved_principal,
             action="compliance",
             resource="gdpr-erase",
+            allowed=bool(allowed),
             db_path=str(db_path),
+            tenant_id=resolved_tenant,
         )
-        if not allowed:
-            log_authorization_decision(
-                principal_id=resolved_principal,
-                action="compliance",
-                resource="gdpr-erase",
-                allowed=False,
-                db_path=str(db_path),
-            )
-            return _err(
-                ErrorCode.AUTHORIZATION_DENIED,
-                f"Not authorized for compliance:gdpr-erase. "
-                f"Principal '{resolved_principal or 'anonymous'}' lacks the required role.",
-            )
+    except Exception as exc:
+        logger.debug("gdpr mcp auth decision audit failed: %s", exc)
+    if not allowed:
+        return _err(
+            ErrorCode.AUTHORIZATION_DENIED,
+            "Not authorized for compliance:gdpr-erase in this tenant.",
+        )
+    return resolved_principal, resolved_tenant, db_path
 
+
+def _op_gdpr_erase(
+    principal_id: str = "",
+    data_subject_sub: str = "",
+    tenant_id: str = "",
+    confirm: bool = False,
+    request_id: str | None = None,
+) -> str:
+    """Cascading GDPR Right-to-Be-Forgotten erase for a data subject.
+
+    Gated by literal ``confirm is True`` and RBAC role
+    ``compliance:gdpr-erase`` scoped to the authenticated tenant.
+    """
+    from infra.gdpr import DuplicateRequestError, gdpr_erase, validate_data_subject_sub
+
+    if confirm is not True:
+        return _err(ErrorCode.INVALID_PARAMS, "GDPR erase is destructive and requires confirm=True")
+    try:
+        sub = validate_data_subject_sub(data_subject_sub)
+    except ValueError as exc:
+        return _err(ErrorCode.INVALID_PARAMS, str(exc))
+
+    try:
+        auth = _authorize_gdpr_mcp(principal_id, tenant_id)
+        if isinstance(auth, str):
+            return auth
+        resolved_principal, resolved_tenant, db_path = auth
+
+        from infra.db import open_db
         with open_db(db_path) as conn:
-            from infra.gdpr import gdpr_erase
             result = gdpr_erase(
                 conn=cast(sqlite3.Connection, conn),
-                principal_id=resolved_principal or "anonymous",
-                data_subject_sub=data_subject_sub,
-                tenant_id=tenant_id,
+                principal_id=resolved_principal,
+                data_subject_sub=sub,
+                tenant_id=resolved_tenant,
+                request_id=request_id,
+                db_path=db_path,
             )
         return json.dumps(result, default=str)
-    except Exception as e:
-        logger.warning("Unhandled exception in GDPR erase: %s", e)
-        return _err(classify_exception(e), str(e))
+    except DuplicateRequestError:
+        return _err(ErrorCode.INVALID_PARAMS, "Duplicate GDPR request_id")
+    except ValueError as exc:
+        return _err(ErrorCode.INVALID_PARAMS, str(exc))
+    except Exception as exc:
+        logger.warning("Unhandled exception in GDPR erase: %s", type(exc).__name__)
+        return _err(classify_exception(exc), "GDPR erase failed")
+
+
+def _op_gdpr_export(
+    principal_id: str = "",
+    data_subject_sub: str = "",
+    tenant_id: str = "",
+    request_id: str | None = None,
+) -> str:
+    """Art. 15/20 DSAR export scoped to the authenticated tenant and subject."""
+    from infra.gdpr import DuplicateRequestError, gdpr_export_subject, validate_data_subject_sub
+
+    try:
+        sub = validate_data_subject_sub(data_subject_sub)
+    except ValueError as exc:
+        return _err(ErrorCode.INVALID_PARAMS, str(exc))
+
+    try:
+        auth = _authorize_gdpr_mcp(principal_id, tenant_id)
+        if isinstance(auth, str):
+            return auth
+        resolved_principal, resolved_tenant, db_path = auth
+
+        from infra.db import open_db
+        with open_db(db_path) as conn:
+            result = gdpr_export_subject(
+                conn=cast(sqlite3.Connection, conn),
+                principal_id=resolved_principal,
+                data_subject_sub=sub,
+                tenant_id=resolved_tenant,
+                request_id=request_id,
+                db_path=db_path,
+            )
+        return json.dumps(result, default=str)
+    except DuplicateRequestError:
+        return _err(ErrorCode.INVALID_PARAMS, "Duplicate GDPR request_id")
+    except ValueError as exc:
+        return _err(ErrorCode.INVALID_PARAMS, str(exc))
+    except Exception as exc:
+        logger.warning("Unhandled exception in GDPR export: %s", type(exc).__name__)
+        return _err(classify_exception(exc), "GDPR export failed")
+
+
+def _op_gdpr_hold_place(
+    principal_id: str = "",
+    data_subject_sub: str = "",
+    tenant_id: str = "",
+    reason: str = "",
+    expires_at: str | None = None,
+) -> str:
+    """Place an Art. 18 legal hold for a data subject in the authenticated tenant."""
+    from infra.gdpr import place_legal_hold, validate_data_subject_sub
+
+    try:
+        sub = validate_data_subject_sub(data_subject_sub)
+    except ValueError as exc:
+        return _err(ErrorCode.INVALID_PARAMS, str(exc))
+
+    try:
+        auth = _authorize_gdpr_mcp(principal_id, tenant_id)
+        if isinstance(auth, str):
+            return auth
+        resolved_principal, resolved_tenant, db_path = auth
+
+        from infra.db import open_db
+        with open_db(db_path) as conn:
+            result = place_legal_hold(
+                conn=cast(sqlite3.Connection, conn),
+                tenant_id=resolved_tenant,
+                data_subject_sub=sub,
+                reason=reason,
+                created_by=resolved_principal,
+                expires_at=expires_at,
+                db_path=db_path,
+            )
+        return json.dumps(result, default=str)
+    except ValueError as exc:
+        return _err(ErrorCode.INVALID_PARAMS, str(exc))
+    except Exception as exc:
+        logger.warning("Unhandled exception in GDPR hold place: %s", type(exc).__name__)
+        return _err(classify_exception(exc), "Failed to place legal hold")
+
+
+def _op_gdpr_hold_release(
+    principal_id: str = "",
+    hold_id: str = "",
+    tenant_id: str = "",
+) -> str:
+    """Release an Art. 18 legal hold scoped to the authenticated tenant."""
+    if not isinstance(hold_id, str) or not hold_id.strip():
+        return _err(ErrorCode.INVALID_PARAMS, "hold_id is required")
+    try:
+        auth = _authorize_gdpr_mcp(principal_id, tenant_id)
+        if isinstance(auth, str):
+            return auth
+        resolved_principal, resolved_tenant, db_path = auth
+
+        from infra.db import open_db
+        from infra.gdpr import release_legal_hold
+        with open_db(db_path) as conn:
+            result = release_legal_hold(
+                conn=cast(sqlite3.Connection, conn),
+                tenant_id=resolved_tenant,
+                hold_id=hold_id,
+                released_by=resolved_principal,
+            )
+        return json.dumps(result, default=str)
+    except ValueError as exc:
+        return _err(ErrorCode.INVALID_PARAMS, str(exc))
+    except Exception as exc:
+        logger.warning("Unhandled exception in GDPR hold release: %s", type(exc).__name__)
+        return _err(classify_exception(exc), "Failed to release legal hold")
+
+
+def _op_gdpr_hold_list(
+    principal_id: str = "",
+    tenant_id: str = "",
+    status: str | None = None,
+    limit: int = 100,
+) -> str:
+    """List Art. 18 legal holds scoped to the authenticated tenant."""
+    if isinstance(limit, bool) or not isinstance(limit, int):
+        return _err(ErrorCode.INVALID_PARAMS, "limit must be an integer")
+    try:
+        auth = _authorize_gdpr_mcp(principal_id, tenant_id)
+        if isinstance(auth, str):
+            return auth
+        _resolved_principal, resolved_tenant, db_path = auth
+
+        from infra.db import open_db
+        from infra.gdpr import list_legal_holds
+        with open_db(db_path) as conn:
+            holds = list_legal_holds(
+                conn=cast(sqlite3.Connection, conn),
+                tenant_id=resolved_tenant,
+                status=status,
+                limit=limit,
+            )
+        return json.dumps({"tenant_id": resolved_tenant, "holds": holds}, default=str)
+    except Exception as exc:
+        logger.warning("Unhandled exception in GDPR hold list: %s", type(exc).__name__)
+        return _err(classify_exception(exc), "Failed to list legal holds")
+
+
+def _op_gdpr_verify_certificate(
+    principal_id: str = "",
+    tenant_id: str = "",
+    certificate: dict[str, Any] | None = None,
+    public_pem: str | None = None,
+) -> str:
+    """Verify an Ed25519-signed GDPR deletion certificate or export manifest."""
+    if public_pem is not None:
+        return _err(
+            ErrorCode.INVALID_PARAMS,
+            "Caller-supplied public_pem is not permitted; certificates are verified against the server key",
+        )
+    if not isinstance(certificate, dict):
+        return _err(ErrorCode.INVALID_PARAMS, "certificate dict is required")
+    try:
+        auth = _authorize_gdpr_mcp(principal_id, tenant_id)
+        if isinstance(auth, str):
+            return auth
+        _resolved_principal, resolved_tenant, db_path = auth
+        cert_tenant = certificate.get("tenant_id")
+        if not isinstance(cert_tenant, str) or cert_tenant.strip() != resolved_tenant:
+            return _err(
+                ErrorCode.AUTHORIZATION_DENIED,
+                "Certificate tenant_id does not match authenticated tenant",
+            )
+
+        from infra.gdpr import verify_certificate
+        valid = verify_certificate(
+            certificate,
+            public_pem=None,
+            key_path=db_path.parent / ".gdpr_signing_key",
+        )
+        return json.dumps({"valid": bool(valid)})
+    except Exception as exc:
+        logger.warning("Unhandled exception in GDPR cert verify: %s", type(exc).__name__)
+        return _err(classify_exception(exc), "Certificate verification failed")
 
 
 MAINTENANCE_HANDLERS = _MaintenanceHandlersProxy()

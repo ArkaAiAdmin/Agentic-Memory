@@ -62,16 +62,16 @@ def _seed_tenant_data(conn: sqlite3.Connection, tenant_id: str = "tenant-a", pre
         (mem_id, f"{prefix} memory content", f"/tmp/{prefix}_memory.md", "tag1", tenant_id, data_subject_sub),
     )
     conn.execute(
-        "INSERT INTO kg_entities (name, entity_type, created_at) VALUES (?, ?, datetime('now'))",
-        (f"{prefix} Entity", "person"),
+        "INSERT INTO kg_entities (name, entity_type, created_at, tenant_id) VALUES (?, ?, datetime('now'), ?)",
+        (f"{prefix} Entity", "person", tenant_id),
     )
     ent_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
     conn.execute(
         "INSERT INTO kg_facts (subject, predicate, object, source_memory, "
-        "subject_entity_id, object_entity_id, fact_type) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+        "subject_entity_id, object_entity_id, fact_type, tenant_id) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         (f"{prefix} Subject", "works_at", f"{prefix} Corp",
-         mem_id, ent_id, ent_id, "observation"),
+         mem_id, ent_id, ent_id, "observation", tenant_id),
     )
 
 

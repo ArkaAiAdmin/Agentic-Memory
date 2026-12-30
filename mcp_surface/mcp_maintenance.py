@@ -1047,6 +1047,11 @@ class MaintenanceOp(str, Enum):
     SSO_IDP_ADD = "sso_idp_add"
     # Phase 4 GDPR — admin-only, via memory_maintenance.
     GDPR_ERASE = "gdpr_erase"
+    GDPR_EXPORT = "gdpr_export"
+    GDPR_HOLD_PLACE = "gdpr_hold_place"
+    GDPR_HOLD_RELEASE = "gdpr_hold_release"
+    GDPR_HOLD_LIST = "gdpr_hold_list"
+    GDPR_VERIFY_CERTIFICATE = "gdpr_verify_certificate"
     RESTORE = "restore"
     SUPERSEDE = "supersede"
     SDK_DEMO = "sdk_demo"
@@ -1072,6 +1077,12 @@ OP_CATEGORY: dict[MaintenanceOp, str] = {
     MaintenanceOp.SSO_SYNC_METADATA: "incubating",
     MaintenanceOp.SSO_IDP_LIST: "incubating",
     MaintenanceOp.SSO_IDP_ADD: "incubating",
+    MaintenanceOp.GDPR_ERASE: "stable",
+    MaintenanceOp.GDPR_EXPORT: "stable",
+    MaintenanceOp.GDPR_HOLD_PLACE: "stable",
+    MaintenanceOp.GDPR_HOLD_RELEASE: "stable",
+    MaintenanceOp.GDPR_HOLD_LIST: "stable",
+    MaintenanceOp.GDPR_VERIFY_CERTIFICATE: "stable",
 }
 
 OP_GROUP: dict[MaintenanceOp, str] = {
@@ -1084,6 +1095,12 @@ OP_GROUP: dict[MaintenanceOp, str] = {
     MaintenanceOp.SSO_SYNC_METADATA: "sso",
     MaintenanceOp.SSO_IDP_LIST: "sso",
     MaintenanceOp.SSO_IDP_ADD: "sso",
+    MaintenanceOp.GDPR_ERASE: "gdpr",
+    MaintenanceOp.GDPR_EXPORT: "gdpr",
+    MaintenanceOp.GDPR_HOLD_PLACE: "gdpr",
+    MaintenanceOp.GDPR_HOLD_RELEASE: "gdpr",
+    MaintenanceOp.GDPR_HOLD_LIST: "gdpr",
+    MaintenanceOp.GDPR_VERIFY_CERTIFICATE: "gdpr",
 }
 
 
@@ -1263,7 +1280,17 @@ def memory_maintenance(
     op = operation.lower().replace("-", "_")
     # Reject disallowed override keys supplied directly on ops that do not declare them.
     _db_path_ops = frozenset({"reconcile_audit", "login_url", "callback", "whoami", "rotate_key"})
-    _identity_ops = frozenset({"gdpr_erase", "set_acl_override", "remove_acl_override", "heartbeat"})
+    _identity_ops = frozenset({
+        "gdpr_erase",
+        "gdpr_export",
+        "gdpr_hold_place",
+        "gdpr_hold_release",
+        "gdpr_hold_list",
+        "gdpr_verify_certificate",
+        "set_acl_override",
+        "remove_acl_override",
+        "heartbeat",
+    })
     if "safety_wiring" in kwargs:
         return json.dumps({
             "error": "override_forbidden: disallowed override key(s): safety_wiring",

@@ -585,7 +585,9 @@ def _upsert_memory_row(
         if has_tenant:
             update_cols.append("tenant_id = excluded.tenant_id")
         if has_subject:
-            update_cols.append("data_subject_sub = excluded.data_subject_sub")
+            update_cols.append(
+                "data_subject_sub = COALESCE(NULLIF(memories.data_subject_sub, ''), excluded.data_subject_sub)"
+            )
         update_sql = ", ".join(update_cols)
         vals_list: list[Any] = [
             note_id, source_file, content, tags_json,
@@ -1547,6 +1549,8 @@ def _build_memory_file(
     note_id: Optional[str] = None,
     metadata: Optional[dict[str, Any] | str] = None,
     project: str = "",
+    tenant_id: Optional[str] = None,
+    data_subject_sub: Optional[str] = None,
 ) -> tuple[str, dict[str, Any], str, str]:
     import datetime
 
@@ -1595,10 +1599,22 @@ def _build_memory_file(
         f"---\ncreated: {now_iso}\nupdated: {now_iso}\n"
         f"observed_at: {now_iso}\ntags: [{tags_str}]\npinned: {pinned_str}"
     )
+    from okf_export import _yaml_quote_scalar
+
+    if tenant_id and str(tenant_id).strip():
+        _tid_s = str(tenant_id).strip()
+        if any(ord(c) < 0x20 or ord(c) == 0x7F for c in _tid_s):
+            raise ValueError("tenant_id must not contain control characters")
+        markdown_content += f"\ntenant_id: {_yaml_quote_scalar(_tid_s)}"
+    if data_subject_sub and str(data_subject_sub).strip():
+        _sub_s = str(data_subject_sub).strip()
+        if any(ord(c) < 0x20 or ord(c) == 0x7F for c in _sub_s):
+            raise ValueError("data_subject_sub must not contain control characters")
+        markdown_content += f"\ndata_subject_sub: {_yaml_quote_scalar(_sub_s)}"
     if _v02_disk:
         markdown_content += "\n" + "\n".join(_v02_disk)
     markdown_content += (
-        f"\nvalid_from: {now_iso}\nvalid_to: null\nsuperseded_by: null\n\n"
+        f"\nvalid_from: {now_iso}\nvalid_to: null\nsuperseded_by: null\n---\n\n"
         f"# {title_slug.replace('-', ' ').title()}\n\n{content.strip()}\n"
     )
     fm_metadata, _ = parse_frontmatter(content)
@@ -1637,6 +1653,8 @@ def _build_memory_file(
         "created",
         "updated",
         "observed_at",
+        "tenant_id",
+        "data_subject_sub",
     ):
         fm_metadata.pop(k, None)
     try:
@@ -2214,6 +2232,8 @@ def _save_memory_core(
             note_id=note_id,
             metadata=req.metadata,
             project=req.project,
+            tenant_id=tenant_id,
+            data_subject_sub=_resolved_data_subject_sub,
         )
         db_path_obj = (
             Path(db_path) if db_path is not None else target_base / "memory.db"

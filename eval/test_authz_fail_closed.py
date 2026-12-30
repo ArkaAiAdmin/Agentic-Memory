@@ -88,36 +88,45 @@ def test_gdpr_erase_ignores_body_tenant(monkeypatch):
         captured["auth"] = kwargs
         return True
 
-    def fake_erase(conn, principal_id, data_subject_sub, tenant_id):
+    def fake_erase(conn, principal_id, data_subject_sub, tenant_id, **kwargs):
         captured["erase_tenant"] = tenant_id
         return {"status": "completed"}
 
     monkeypatch.setattr(authorizer, "mcp_authorize", fake_authorize)
     monkeypatch.setattr("infra.gdpr.gdpr_erase", fake_erase)
 
-    class FakeHandler:
-        def __init__(self):
+    from infra.api_gdpr import GdprMixin
+
+    class FakeHandler(GdprMixin):
+        def __init__(self, req):
             self._principal = Principal(id="acme-admin", kind="user", tenant_id="acme")
             self._principal_id = "acme-admin"
             self.server = types.SimpleNamespace(
                 db_path=str(Path(tempfile.mktemp(suffix=".db"))),
                 bump_write_epoch=lambda *a, **kw: None,
             )
-            self._req = {"data_subject_sub": "x@y.com", "tenant_id": "globex"}
+            self._req = req
             self.result = None
 
         def _read_json_body(self):
             return self._req
 
-        def _write_json(self, data, code=200):
-            self.result = (code, data)
+        def _write_json(self, data, status_code=200):
+            self.result = (status_code, data)
 
         def _error(self, msg, code):
             self.result = (code, {"error": msg})
 
-    h = FakeHandler()
-    APIRequestHandler._handle_gdpr_erase(h)
+    # Wave 1 fail-closed contract: caller overriding tenant_id is rejected with 403.
+    h_forge = FakeHandler({"data_subject_sub": "x@y.com", "tenant_id": "globex", "confirm": True})
+    APIRequestHandler._handle_gdpr_erase(h_forge)
+    assert h_forge.result[0] == 403, f"expected 403 on tenant override, got {h_forge.result}"
+    assert "erase_tenant" not in captured
+
+    # Omitting tenant_id derives it strictly from the authenticated principal.
+    h_ok = FakeHandler({"data_subject_sub": "x@y.com", "confirm": True})
+    APIRequestHandler._handle_gdpr_erase(h_ok)
     assert captured["erase_tenant"] == "acme", (
         f"tenant must come from principal, not body: {captured}"
     )
-    assert h.result[0] == 200
+    assert h_ok.result[0] == 200

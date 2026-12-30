@@ -65,6 +65,7 @@ class MemoryClient:
         tenant_id: str | None = None,
         metadata: dict[str, Any] | None = None,
         project: str = "",
+        data_subject_sub: str | None = None,
     ) -> str:
         """Save a memory and return its note ID.
 
@@ -82,6 +83,7 @@ class MemoryClient:
                 scoped to the caller's tenant (CHANGE 5: tenant write-path
                 validation). When omitted, the pipeline falls back to the
                 agent context / "default".
+            data_subject_sub: Optional GDPR data subject identifier.
         """
         if not content or not content.strip():
             raise ValidationError("Content must be non-empty")
@@ -98,6 +100,13 @@ class MemoryClient:
             extra_kwargs["metadata"] = metadata
         if project:
             extra_kwargs["project"] = project
+        if data_subject_sub is not None:
+            from infra.gdpr import validate_data_subject_sub
+
+            try:
+                extra_kwargs["data_subject_sub"] = validate_data_subject_sub(data_subject_sub)
+            except ValueError as exc:
+                raise ValidationError(str(exc)) from exc
         note_id = save_memory_auto(
             content=content,
             category=category,

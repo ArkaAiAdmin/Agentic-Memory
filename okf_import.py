@@ -18,6 +18,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import sqlite3
 from pathlib import Path
 
 from infra.frontmatter import parse_frontmatter
@@ -53,6 +54,8 @@ OKF_STANDARD_KEYS = {
     "observed_at",
     "category",
     "title_slug",
+    "tenant_id",
+    "data_subject_sub",
 }
 
 # Keys that are internal to this memory system and should not be surfaced
@@ -60,6 +63,8 @@ OKF_STANDARD_KEYS = {
 INTERNAL_KEYS = {
     "category",
     "title_slug",
+    "tenant_id",
+    "data_subject_sub",
     "tags",
     "pinned",
     "created",
@@ -101,6 +106,51 @@ def _reconstruct_body_with_metadata(original_body: str, metadata: dict) -> str:
     return "\n".join(lines) + ("\n" + original_body if original_body else "")
 
 
+def _is_contained_non_symlink(root: Path, candidate: Path) -> bool:
+    """Return True if *candidate* stays inside *root* with no symlink escapes."""
+    root_resolved = root.resolve()
+    try:
+        rel = candidate.relative_to(root)
+    except ValueError:
+        try:
+            rel = candidate.relative_to(root_resolved)
+        except ValueError:
+            return False
+    cur = root_resolved if candidate.is_relative_to(root_resolved) else root
+    for part in rel.parts:
+        cur = cur / part
+        if cur.is_symlink():
+            return False
+    try:
+        resolved = candidate.resolve(strict=False)
+    except OSError:
+        return False
+    return resolved != root_resolved and resolved.is_relative_to(root_resolved)
+
+
+def _note_exists(db_path: Path | None, note_id: str, tenant_id: str | None) -> bool:
+    """Return True if a live note with *note_id* already exists in *db_path*."""
+    if db_path is None or not db_path.exists():
+        return False
+    conn = sqlite3.connect(str(db_path), timeout=5.0)
+    try:
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(memories)").fetchall()}
+        if not cols:
+            return False
+        sql = "SELECT 1 FROM memories WHERE id = ?"
+        params: list[object] = [note_id]
+        if "deleted_at" in cols:
+            sql += " AND deleted_at IS NULL"
+        if tenant_id and "tenant_id" in cols:
+            sql += " AND tenant_id = ?"
+            params.append(tenant_id)
+        return conn.execute(sql, params).fetchone() is not None
+    except sqlite3.OperationalError:
+        return False
+    finally:
+        conn.close()
+
+
 def okf_import(
     source_dir: str | Path,
     *,
@@ -108,12 +158,24 @@ def okf_import(
     dry_run: bool = False,
     overwrite: bool = False,
     db_path: str | Path | None = None,
+    tenant_id: str | None = None,
 ) -> dict:
     """Import all ``.md`` files from *source_dir* (except index.md) as memories.
+
+    Enforces single-domain containment on *source_dir* (rejects symlinks and
+    traversal), honors ``overwrite=False``, and preserves ``tenant_id`` and
+    ``data_subject_sub``.
 
     Returns a dict with keys: ``imported``, ``skipped``, ``errors``, ``dry_run``.
     """
     source_dir = Path(source_dir)
+    if source_dir.is_symlink():
+        return {
+            "imported": 0,
+            "skipped": 0,
+            "errors": 1,
+            "error": "OKF import source_dir must not be a symlink",
+        }
     if not source_dir.is_dir():
         return {
             "imported": 0,
@@ -121,16 +183,21 @@ def okf_import(
             "errors": 1,
             "error": f"Directory not found: {source_dir}",
         }
+    source_root = source_dir.resolve()
 
     imported = 0
     skipped = 0
     errors = 0
     error_details: list[str] = []
 
-    # Collect all .md files, excluding index.md
+    # Collect all contained non-symlink .md files, excluding index.md
     md_files: list[Path] = []
-    for entry in sorted(source_dir.rglob("*.md")):
-        rel = entry.relative_to(source_dir)
+    for entry in sorted(source_root.rglob("*.md")):
+        if not _is_contained_non_symlink(source_root, entry):
+            errors += 1
+            error_details.append(f"{entry.name}: rejected symlink or out-of-root path")
+            continue
+        rel = entry.relative_to(source_root)
         if rel == Path("index.md"):
             continue
         if entry.is_file():
@@ -140,7 +207,7 @@ def okf_import(
         return {
             "imported": 0,
             "skipped": 0,
-            "errors": 0,
+            "errors": errors,
             "error": f"No .md files found in {source_dir}",
         }
 
@@ -166,7 +233,7 @@ def okf_import(
             logger.warning("okf_import pre-check failed: %s", e)
 
     for file_path in md_files:
-        rel = file_path.relative_to(source_dir)
+        rel = file_path.relative_to(source_root)
         try:
             content = file_path.read_text(encoding="utf-8")
         except Exception as e:
@@ -179,14 +246,48 @@ def okf_import(
         if not body:
             body = content
 
-        # Determine category from directory structure
-        category = fm.get("category") or (
+        # Determine category from directory structure (reject unsafe segments)
+        raw_cat = fm.get("category") or (
             rel.parent.name if rel.parent.name != "." else "imported"
         )
+        category = str(raw_cat).strip()
+        if (
+            not category
+            or "\x00" in category
+            or "/" in category
+            or "\\" in category
+            or ".." in category
+            or category.startswith(".")
+        ):
+            errors += 1
+            error_details.append(f"{rel}: unsafe category {raw_cat!r}")
+            continue
 
         # Determine title_slug from filename
         stem = fm.get("title_slug") or rel.stem
-        title_slug = stem.strip().replace(" ", "-").replace("_", "-").lower()
+        title_slug = str(stem).strip().replace(" ", "-").replace("_", "-").lower()
+        if (
+            not title_slug
+            or "\x00" in title_slug
+            or "/" in title_slug
+            or "\\" in title_slug
+            or ".." in title_slug
+        ):
+            errors += 1
+            error_details.append(f"{rel}: unsafe title_slug {stem!r}")
+            continue
+
+        eff_tenant: str | None = (
+            str(tenant_id).strip()
+            if tenant_id is not None and str(tenant_id).strip()
+            else (str(fm.get("tenant_id")).strip() if fm.get("tenant_id") else None)
+        )
+        raw_sub = fm.get("data_subject_sub")
+        eff_subject: str | None = (
+            str(raw_sub).strip()
+            if isinstance(raw_sub, str) and raw_sub.strip() and "\x00" not in raw_sub
+            else None
+        )
 
         # Tags
         tags_raw = fm.get("tags", [])
@@ -254,6 +355,11 @@ def okf_import(
             imported += 1
             continue
 
+        if not overwrite and _note_exists(target_db, f"{category}/{title_slug}", eff_tenant):
+            logger.info("Skipping existing note %s/%s (overwrite=False)", category, title_slug)
+            skipped += 1
+            continue
+
         try:
             from save_pipeline import SaveValidationError
             try:
@@ -264,6 +370,8 @@ def okf_import(
                     tags=tags_list,
                     pinned=pinned,
                     is_global=is_global,
+                    tenant_id=eff_tenant,
+                    data_subject_sub=eff_subject,
                     safety_wiring=False,
                     db_path=str(target_db) if target_db else os.environ.get("MEMORY_DB_PATH"),
                 )

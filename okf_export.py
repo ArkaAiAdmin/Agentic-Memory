@@ -48,6 +48,8 @@ FRONTMATTER_KEYS = [
     "observed_at",
     "category",
     "title_slug",
+    "tenant_id",
+    "data_subject_sub",
 ]
 
 EXTENSION_KEYS = {
@@ -56,6 +58,8 @@ EXTENSION_KEYS = {
     "observed_at",
     "category",
     "title_slug",
+    "tenant_id",
+    "data_subject_sub",
     "related",
     "valid_from",
     "valid_to",
@@ -76,8 +80,55 @@ RESERVED_SLUGS = {"index", "log"}
 OKF_INDEX_ALLOWLIST = {"okf_version"}
 
 
+def _sanitize_category(category: str) -> str:
+    """Validate and sanitize a single-segment OKF category directory name."""
+    if not isinstance(category, str) or "\x00" in category:
+        raise ValueError(f"Invalid category: {category!r}")
+    raw = category.strip()
+    if (
+        not raw
+        or "/" in raw
+        or "\\" in raw
+        or ".." in raw
+        or raw.startswith(".")
+        or (len(raw) >= 2 and raw[0].isalpha() and raw[1] == ":")
+    ):
+        raise ValueError(f"Unsafe category path segment: {category!r}")
+    clean = "".join(c for c in raw.lower().replace(" ", "-") if c.isalnum() or c in {"-", "_"})
+    if not clean or clean in {".", ".."}:
+        raise ValueError(f"Invalid sanitized category: {category!r}")
+    return clean
+
+
+def _ensure_contained_path(root: Path, candidate: Path, label: str) -> Path:
+    """Ensure *candidate* stays strictly beneath *root* with no symlink escapes."""
+    root_resolved = root.resolve()
+    raw_str = str(candidate)
+    if "\x00" in raw_str:
+        raise ValueError(f"{label}: NUL byte in path")
+    # Reject symlinks on intermediate segments inside root.
+    try:
+        rel = candidate.relative_to(root)
+    except ValueError:
+        try:
+            rel = candidate.relative_to(root_resolved)
+        except ValueError as exc:
+            raise ValueError(f"{label}: path escapes target directory") from exc
+    cur = root_resolved if candidate.is_relative_to(root_resolved) else root
+    for part in rel.parts:
+        cur = cur / part
+        if cur.is_symlink():
+            raise ValueError(f"{label}: symlink refused at {cur}")
+    resolved = candidate.resolve(strict=False)
+    if resolved == root_resolved or not resolved.is_relative_to(root_resolved):
+        raise ValueError(f"{label}: resolved path escapes target directory")
+    return resolved
+
+
 def _sanitize_title_slug(slug: str) -> str:
     """Make a slug safe for filesystem use without colliding with reserved names."""
+    if not isinstance(slug, str) or "\x00" in slug:
+        raise ValueError(f"Invalid title_slug: {slug!r}")
     base = slug.strip().lower().replace(" ", "-").replace("_", "-")
     base = "".join(c for c in base if c.isalnum() or c in {"-", "_"})
     if not base:
@@ -118,6 +169,24 @@ def _fmt_value(value: Any, indent: int = 0) -> str:
         return value
     else:
         return json.dumps(value)
+
+
+_YAML_KEYWORDS = frozenset({"true", "false", "null", "yes", "no", "on", "off", "~"})
+
+
+def _yaml_quote_scalar(value: Any) -> str:
+    """Safely format a scalar YAML frontmatter value, preventing injection."""
+    s = str(value)
+    if (
+        not s
+        or any(ord(c) < 0x20 or ord(c) == 0x7F for c in s)
+        or s != s.strip()
+        or s.lower() in _YAML_KEYWORDS
+        or s[0] in "-?:,[]{}#&*!|>%'\"@`"
+        or any(ch in s for ch in ":#[]{},&*!|>'\"%@`\n\r")
+    ):
+        return json.dumps(s)
+    return s
 
 
 def _memory_to_okf(row: dict) -> str:
@@ -252,6 +321,12 @@ def _memory_to_okf(row: dict) -> str:
         lines.append(f"observed_at: {observed}")
     lines.append(f"category: {category}")
     lines.append(f"title_slug: {title_slug}")
+    tenant_val = row.get("tenant_id")
+    if tenant_val:
+        lines.append(f"tenant_id: {_yaml_quote_scalar(tenant_val)}")
+    subject_val = row.get("data_subject_sub")
+    if subject_val:
+        lines.append(f"data_subject_sub: {_yaml_quote_scalar(subject_val)}")
     # Preserve any extra metadata keys (round-trip support)
     for k, v in extra_keys.items():
         lines.append(f"{k}: {json.dumps(v) if not isinstance(v, str) else v}")
@@ -270,11 +345,14 @@ def okf_export(
     include_deleted: bool = False,
     overwrite: bool = False,
     validate: bool = True,
+    tenant_id: str = "default",
+    data_subject_sub: str | None = None,
 ) -> dict:
-    """Export all memories from *db_path* into an OKF v0.2 directory at *target_dir*.
+    """Export memories from *db_path* into an OKF v0.2 directory at *target_dir*.
 
-    Returns a dict with keys: ``exported``, ``skipped``, ``errors``,
-    ``index_path``, and optional ``warnings``.
+    Scoped to *tenant_id* (and optional *data_subject_sub*). Returns a dict with
+    keys: ``exported``, ``skipped``, ``errors``, ``index_path``, and optional
+    ``warnings``.
     """
     db_path = Path(db_path)
     target_dir = Path(target_dir)
@@ -287,15 +365,61 @@ def okf_export(
             "error": f"DB not found: {db_path}",
         }
 
+    from infra.gdpr import validate_data_subject_sub, validate_tenant_id
+
+    try:
+        eff_tenant = validate_tenant_id(tenant_id)
+    except ValueError:
+        return {
+            "exported": 0,
+            "skipped": 0,
+            "errors": 1,
+            "error": "Invalid tenant_id",
+        }
+    eff_subject: str | None = None
+    if data_subject_sub is not None:
+        try:
+            eff_subject = validate_data_subject_sub(data_subject_sub)
+        except ValueError:
+            return {"exported": 0, "skipped": 0, "errors": 1, "error": "Invalid data_subject_sub"}
+
+    if target_dir.is_symlink():
+        return {
+            "exported": 0,
+            "skipped": 0,
+            "errors": 1,
+            "error": "OKF export target_dir must not be a symlink",
+        }
     target_dir.mkdir(parents=True, exist_ok=True)
+    target_root = target_dir.resolve()
 
     conn = sqlite3.connect(str(db_path))
     conn.execute("PRAGMA foreign_keys=ON")
     conn.row_factory = sqlite3.Row
     try:
-        where_clause = "" if include_deleted else "WHERE deleted_at IS NULL"
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(memories)").fetchall()}
+        where_parts: list[str] = []
+        params: list[Any] = []
+        if not include_deleted and "deleted_at" in cols:
+            where_parts.append("deleted_at IS NULL")
+        if "tenant_id" in cols:
+            where_parts.append("tenant_id = ?")
+            params.append(eff_tenant)
+        if eff_subject is not None:
+            if "data_subject_sub" not in cols:
+                conn.close()
+                return {
+                    "exported": 0,
+                    "skipped": 0,
+                    "errors": 1,
+                    "error": "Schema missing data_subject_sub column",
+                }
+            where_parts.append("data_subject_sub = ?")
+            params.append(eff_subject)
+        where_clause = f"WHERE {' AND '.join(where_parts)}" if where_parts else ""
         rows = conn.execute(
-            f"SELECT * FROM memories {where_clause} ORDER BY category, id"
+            f"SELECT * FROM memories {where_clause} ORDER BY category, id",
+            params,
         ).fetchall()
     except sqlite3.OperationalError as e:
         conn.close()
@@ -317,17 +441,32 @@ def okf_export(
             skipped += 1
             continue
 
-        safe_slug = _sanitize_title_slug(title_slug)
+        try:
+            safe_category = _sanitize_category(category)
+            safe_slug = _sanitize_title_slug(title_slug)
+        except ValueError as ve:
+            logger.warning("Skipping row with unsafe path %r: %s", raw_id, ve)
+            warnings.append(f"{raw_id}: skipped unsafe path ({ve})")
+            errors += 1
+            continue
+
+        if safe_category != category:
+            warnings.append(f"{raw_id}: category sanitized to {safe_category!r}")
         if safe_slug != title_slug:
             warnings.append(f"{raw_id}: title_slug sanitized to {safe_slug!r}")
 
-        cat_dir = target_dir / category
-        cat_dir.mkdir(parents=True, exist_ok=True)
-        out_path = cat_dir / f"{safe_slug}.md"
+        try:
+            cat_dir = _ensure_contained_path(target_root, target_root / safe_category, "category")
+            cat_dir.mkdir(parents=True, exist_ok=True)
+            out_path = _ensure_contained_path(target_root, cat_dir / f"{safe_slug}.md", "output_file")
+        except ValueError as ve:
+            logger.warning("OKF export containment rejected %r: %s", raw_id, ve)
+            warnings.append(f"{raw_id}: rejected by path containment")
+            errors += 1
+            continue
 
         # Reserved-filename collision: check original slug before sanitization
         if title_slug in RESERVED_SLUGS:
-            out_path = cat_dir / f"{safe_slug}.md"
             warnings.append(f"{raw_id}: renamed to avoid reserved filename collision")
 
         if out_path.exists() and not overwrite:
@@ -341,9 +480,9 @@ def okf_export(
             index_entries.append(
                 {
                     "id": raw_id,
-                    "category": category,
+                    "category": safe_category,
                     "title_slug": title_slug,
-                    "path": f"{category}/{safe_slug}.md",
+                    "path": f"{safe_category}/{safe_slug}.md",
                     "title": _derive_title(title_slug, {}),
                     "created": row_dict.get("created_at", ""),
                     "updated": row_dict.get("updated_at", ""),
@@ -356,7 +495,22 @@ def okf_export(
             errors += 1
 
     # Write bundle-root index.md with okf_version frontmatter per spec §12
-    bundle_index = target_dir / "index.md"
+    raw_index = target_root / "index.md"
+    try:
+        if (target_dir / "index.md").is_symlink() or raw_index.is_symlink():
+            raise ValueError("index: symlink refused")
+        bundle_index = _ensure_contained_path(target_root, raw_index, "index")
+        if bundle_index.is_symlink():
+            raise ValueError("index: symlink refused")
+    except ValueError as ve:
+        conn.close()
+        return {
+            "exported": exported,
+            "skipped": skipped,
+            "errors": errors + 1,
+            "error": str(ve),
+            "warnings": warnings,
+        }
     index_lines = ["---", f"okf_version: {OKF_VERSION}", "---", "", "# OKF Memory Index", ""]
     index_lines.append(f"**{len(index_entries)} memories** exported at {__import__('datetime').datetime.now().isoformat()}.")
     index_lines.append("")

@@ -561,11 +561,14 @@ def enqueue_audit(
     _ensure_audit_thread()
     # OWASP A09-001: redact secrets from args before serializing them into
     # the audit log so plaintext credentials never hit memory_audit_log.
-    redacted_args = _redact_args(args)
+    from infra.pii import redact_payload
+
+    redacted_args = redact_payload(_redact_args(args))
     try:
         args_json = json.dumps(redacted_args, default=str) if redacted_args is not None else None
     except (TypeError, ValueError):
         args_json = repr(redacted_args)
+    safe_error = redact_payload(error) if error is not None else None
     # Resolve caller identity: explicit kwarg wins, otherwise fall back to
     # the current agent context (same logic as _resolve_principal_for_audit
     # in infra.infrastructure so the with_audit decorator and direct calls
@@ -580,7 +583,7 @@ def enqueue_audit(
         "results_count": results_count,
         "top1_id": top1_id,
         "latency_ms": float(latency_ms),
-        "error": error,
+        "error": safe_error,
         "request_id": request_id,
         "principal_id": principal_id,
         "tenant_id": tenant_id,

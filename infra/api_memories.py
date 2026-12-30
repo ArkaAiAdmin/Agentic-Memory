@@ -1010,6 +1010,18 @@ class MemoriesMixin:
         project = req.get("project", "")
         if project is not None and not isinstance(project, str):
             return 400, {"error": "project must be a string"}
+        norm_data_subject_sub: str | None = None
+        if "data_subject_sub" in req and req["data_subject_sub"] is not None:
+            from infra.gdpr import validate_data_subject_sub
+
+            try:
+                norm_data_subject_sub = validate_data_subject_sub(req["data_subject_sub"])
+            except ValueError as exc:
+                return 400, {
+                    "error": f"Error [INVALID_PARAMS]: {exc}",
+                    "code": "INVALID_PARAMS",
+                    "field": "data_subject_sub",
+                }
 
         _principal_tenant = self._resolve_tenant_id()
         from infra.idempotency import get_idempotent_result, set_idempotent_result
@@ -1020,12 +1032,14 @@ class MemoriesMixin:
                 return 201, cached
 
         with getattr(self.server, "_db_lock", threading.Lock()):
-            client = _srv().MemoryClient(db_path=self.server.db_path)
             save_extra: dict[str, Any] = {}
             if metadata is not None:
                 save_extra["metadata"] = metadata
             if project:
                 save_extra["project"] = project
+            if norm_data_subject_sub is not None:
+                save_extra["data_subject_sub"] = norm_data_subject_sub
+            client = _srv().MemoryClient(db_path=self.server.db_path)
             note_id = client.save(
                 content=content,
                 tags=tags,
@@ -1471,62 +1485,6 @@ class MemoriesMixin:
         except Exception as e:
             logger.warning("_handle_integrity: broad except swallowed: %s", e)
             self._error("Integrity check failed", 500)
-
-    def _handle_gdpr_erase(self) -> None:
-        """POST /api/v1/compliance/gdpr/erase — GDPR Right-to-Be-Forgotten.
-
-        The target tenant is resolved from the authenticated principal, never
-        from the request body (GAP 1 / GAP 5). A caller cannot erase a tenant
-        other than their own unless they hold a cross-tenant admin role.
-        """
-        try:
-            req = self._read_json_body()
-        except ValueError as e:
-            self._error(str(e), 400)
-            return
-        data_subject_sub = req.get("data_subject_sub", "")
-        if not data_subject_sub:
-            self._error("data_subject_sub is required", 400)
-            return
-        try:
-            from infra.gdpr import gdpr_erase
-            from infra.authorizer import mcp_authorize
-            from infra.db import open_db
-            from pathlib import Path
-
-            principal = getattr(self, "_principal", None)
-            # Resolve tenant from the authenticated principal, NOT the body.
-            tenant_id = principal.tenant_id if principal else "default"
-
-            # RBAC gate: compliance:gdpr-erase (tenant-scoped).
-            auth_db = str(self.server.db_path) if hasattr(self.server, "db_path") else None
-            auth_fn = self._authorize if hasattr(self, "_authorize") else mcp_authorize
-            allowed = auth_fn(
-                principal_id=getattr(self, "_principal_id", None),
-                action="compliance",
-                resource="gdpr-erase",
-                db_path=auth_db,
-                tenant_id=tenant_id,
-            )
-            if not allowed:
-                self._error(
-                    "Forbidden: requires compliance:gdpr-erase role for this tenant",
-                    403,
-                )
-                return
-
-            with open_db(Path(str(self.server.db_path))) as conn:
-                result = gdpr_erase(
-                    conn=conn,  # type: ignore[arg-type]
-                    principal_id=getattr(self, "_principal_id", "api"),
-                    data_subject_sub=data_subject_sub,
-                    tenant_id=tenant_id,
-                )
-            self.server.bump_write_epoch()
-            self._write_json(result)
-        except Exception as e:
-            logger.warning("_handle_gdpr_erase: %s", e)
-            self._error("GDPR erase failed", 500)
 
     # ── Generic read-only query ────────────────────────────────────────────
 
