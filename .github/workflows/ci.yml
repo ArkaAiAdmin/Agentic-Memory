@@ -12,7 +12,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ${{ (github.event_name == 'pull_request' && github.event.action == 'labeled' && github.event.label.name != 'ci:macos') && format('ci-ignore-label-{0}', github.run_id) || format('ci-{0}', github.ref) }}
   cancel-in-progress: true
 
 env:
@@ -32,6 +32,7 @@ env:
 jobs:
   changes:
     name: Detect Test Changes
+    if: github.event_name != 'pull_request' || github.event.action != 'labeled' || github.event.label.name == 'ci:macos'
     runs-on: ubuntu-slim
     timeout-minutes: 5
     outputs:
@@ -40,6 +41,7 @@ jobs:
       matrix_include: ${{ steps.filter.outputs.matrix_include }}
     steps:
       - name: Checkout (metadata + sparse .github)
+        if: github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'ci:macos') && !(github.event.action == 'labeled' && github.event.label.name == 'ci:macos')
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
@@ -52,6 +54,8 @@ jobs:
         shell: sh
         env:
           EVENT_NAME: ${{ github.event_name }}
+          EVENT_ACTION: ${{ github.event.action }}
+          LABEL_NAME: ${{ github.event.label.name }}
           GITHUB_REF: ${{ github.ref }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
@@ -75,41 +79,55 @@ jobs:
               migrations/*|.github/*|scripts/*|eval/*|tests/*) return 1 ;;
               CHANGELOG.md|CONTRIBUTING.md|SECURITY.md|LICENSE) return 0 ;;
               docs/*.md) return 0 ;;
-              paper_pipeline/*|paper_pipeline_*/*) return 0 ;;
+              paper_pipeline/*.md|paper_pipeline/*.pdf|paper_pipeline/*.zip|paper_pipeline/*.tex|paper_pipeline/*.bib|paper_pipeline/CITATION.cff|paper_pipeline/LICENSE|paper_pipeline/*/LICENSE) return 0 ;;
+              paper_pipeline_*/*.md|paper_pipeline_*/*.pdf|paper_pipeline_*/*.zip|paper_pipeline_*/*.tex|paper_pipeline_*/*.bib|paper_pipeline_*/CITATION.cff|paper_pipeline_*/LICENSE|paper_pipeline_*/*/LICENSE) return 0 ;;
               *) return 1 ;;
             esac
           }
 
           run_macos=false
-          if [ "${EVENT_NAME:-}" = "push" ] && [ "${GITHUB_REF:-}" = "refs/heads/main" ]; then
-            run_macos=true
-          elif [ "${EVENT_NAME:-}" = "schedule" ] || [ "${EVENT_NAME:-}" = "workflow_dispatch" ]; then
-            run_macos=true
-          elif [ "${EVENT_NAME:-}" = "pull_request" ] && [ "${HAS_MACOS_LABEL:-false}" = "true" ]; then
-            run_macos=true
-          fi
-
           run_tests=true
-          if [ "${EVENT_NAME:-}" = "pull_request" ] && [ "${HAS_MACOS_LABEL:-false}" != "true" ]; then
-            if is_sha "${BASE_SHA:-}" && is_sha "${HEAD_SHA:-}" \
-              && git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null \
-              && git cat-file -e "${HEAD_SHA}^{commit}" 2>/dev/null; then
-              if merge_base="$(git merge-base "$BASE_SHA" "$HEAD_SHA" 2>/dev/null)" && [ -n "$merge_base" ]; then
-                if diff_out="$(git diff --name-only --no-renames "$merge_base" "$HEAD_SHA" 2>/dev/null)"; then
-                  trimmed="$(printf '%s' "$diff_out" | tr -d '[:space:]')"
-                  if [ -n "$trimmed" ]; then
-                    all_skippable=true
-                    while IFS= read -r path; do
-                      [ -z "$path" ] && continue
-                      if ! is_skippable_path "$path"; then
-                        all_skippable=false
-                        break
-                      fi
-                    done <<EOF
+          if [ "${EVENT_NAME:-}" = "pull_request" ] && [ "${EVENT_ACTION:-}" = "labeled" ] && [ "${LABEL_NAME:-}" != "ci:macos" ]; then
+            run_tests=false
+          else
+            is_macos_pr=false
+            if [ "${EVENT_NAME:-}" = "pull_request" ]; then
+              if [ "${EVENT_ACTION:-}" = "labeled" ]; then
+                [ "${LABEL_NAME:-}" = "ci:macos" ] && is_macos_pr=true
+              elif [ "${HAS_MACOS_LABEL:-false}" = "true" ]; then
+                is_macos_pr=true
+              fi
+            fi
+
+            if [ "${EVENT_NAME:-}" = "push" ] && [ "${GITHUB_REF:-}" = "refs/heads/main" ]; then
+              run_macos=true
+            elif [ "${EVENT_NAME:-}" = "schedule" ] || [ "${EVENT_NAME:-}" = "workflow_dispatch" ]; then
+              run_macos=true
+            elif [ "$is_macos_pr" = "true" ]; then
+              run_macos=true
+            fi
+
+            if [ "${EVENT_NAME:-}" = "pull_request" ] && [ "$is_macos_pr" != "true" ]; then
+              if is_sha "${BASE_SHA:-}" && is_sha "${HEAD_SHA:-}" \
+                && git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null \
+                && git cat-file -e "${HEAD_SHA}^{commit}" 2>/dev/null; then
+                if merge_base="$(git merge-base "$BASE_SHA" "$HEAD_SHA" 2>/dev/null)" && [ -n "$merge_base" ]; then
+                  if diff_out="$(git diff --name-only --no-renames "$merge_base" "$HEAD_SHA" 2>/dev/null)"; then
+                    trimmed="$(printf '%s' "$diff_out" | tr -d '[:space:]')"
+                    if [ -n "$trimmed" ]; then
+                      all_skippable=true
+                      while IFS= read -r path; do
+                        [ -z "$path" ] && continue
+                        if ! is_skippable_path "$path"; then
+                          all_skippable=false
+                          break
+                        fi
+                      done <<EOF
           $diff_out
           EOF
-                    if [ "$all_skippable" = "true" ]; then
-                      run_tests=false
+                      if [ "$all_skippable" = "true" ]; then
+                        run_tests=false
+                      fi
                     fi
                   fi
                 fi
@@ -133,6 +151,7 @@ jobs:
 
   quality:
     name: Lint, Typecheck, Rules & Wheel
+    if: github.event_name != 'pull_request' || github.event.action != 'labeled' || github.event.label.name == 'ci:macos'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -166,7 +185,13 @@ jobs:
       - name: Install dependencies
         env:
           UV_CACHE_DIR: ${{ runner.temp }}/uv-cache
-        run: uv pip install --system --python "$(which python)" -e ".[dev,auth]"
+        run: uv pip install --system --python "$(command -v python)" -e ".[dev,auth]"
+
+      - name: Prune uv cache (main push only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.uv_cache.outputs.cache-hit != 'true'
+        env:
+          UV_CACHE_DIR: ${{ runner.temp }}/uv-cache
+        run: uv cache prune --ci
 
       - name: Save uv cache (main push only)
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.uv_cache.outputs.cache-hit != 'true'
@@ -200,7 +225,7 @@ jobs:
   test:
     name: Tests (${{ matrix.os }} · Python ${{ matrix.python-version }})
     needs: changes
-    if: needs.changes.outputs.run_tests == 'true'
+    if: needs.changes.outputs.run_tests == 'true' && (github.event_name != 'pull_request' || github.event.action != 'labeled' || github.event.label.name == 'ci:macos')
     timeout-minutes: 25
     strategy:
       fail-fast: false
@@ -259,10 +284,16 @@ jobs:
       - name: Install dependencies
         env:
           UV_CACHE_DIR: ${{ runner.temp }}/uv-cache
-        run: uv pip install --system --python "$(which python)" -e ".[dev,auth]"
+        run: uv pip install --system --python "$(command -v python)" -e ".[dev,auth]"
+
+      - name: Prune uv cache (main push only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.uv_cache.outputs.cache-hit != 'true' && !(matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12')
+        env:
+          UV_CACHE_DIR: ${{ runner.temp }}/uv-cache
+        run: uv cache prune --ci
 
       - name: Save uv cache (main push only)
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.uv_cache.outputs.cache-hit != 'true'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.uv_cache.outputs.cache-hit != 'true' && !(matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12')
         uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
         with:
           path: ${{ runner.temp }}/uv-cache
@@ -281,6 +312,7 @@ jobs:
         run: |
           set -eu
           RESULTS_FILE="eval/results/full_suite_results.txt"
+          rewritten=false
           valid=false
           if [ -f "$RESULTS_FILE" ] && [ ! -L "$RESULTS_FILE" ] && [ -s "$RESULTS_FILE" ]; then
             if command -v sha256sum >/dev/null 2>&1; then
@@ -289,28 +321,38 @@ jobs:
               post_hash="$(shasum -a 256 "$RESULTS_FILE" | awk '{print $1}')"
             fi
             if [ -z "${PRE_SHA256:-}" ] || [ "$post_hash" != "$PRE_SHA256" ]; then
+              rewritten=true
               if awk '
-                /^Total:[[:space:]]+[0-9]+[[:space:]]+passed/ { seen_total=1 }
-                /^All File Timings/ { if (seen_total) seen_timings=1 }
-                /^[[:space:]]+[0-9]+\.[0-9]{2}s[[:space:]]+\|[^|]+\|[[:space:]]+[0-9]+p[[:space:]]+[0-9]+f[[:space:]]+\|/ { if (seen_timings && !seen_failure) rows++ }
+                /^Total:[[:space:]]+[1-9][0-9]*[[:space:]]+passed/ { seen_total=1 }
+                /^Passed files:[[:space:]]+[0-9]+$/ { passed_files=$3+0; seen_pf=1 }
+                /^Failed\/segfault files:[[:space:]]+[0-9]+$/ { failed_files=$3+0; seen_ff=1 }
+                /^All File Timings/ { if (seen_total && seen_pf && seen_ff) seen_timings=1 }
+                /^[[:space:]]+[0-9]+\.[0-9][0-9]s[[:space:]]+\|[^|]+\|[[:space:]]+[0-9]+p[[:space:]]+[0-9]+f[[:space:]]+\|/ { if (seen_timings && !seen_failure) rows++ }
                 /^Failure details:/ { if (seen_timings && rows >= 1) seen_failure=1 }
-                END { exit (seen_total && seen_timings && rows >= 1 && seen_failure) ? 0 : 1 }
+                /WORKER ERROR: suite deadline exceeded/ { deadline_hit=1 }
+                END {
+                  expected = passed_files + failed_files
+                  exit (seen_total && seen_pf && seen_ff && seen_timings && seen_failure && !deadline_hit && rows >= 1 && rows == expected) ? 0 : 1
+                }
               ' "$RESULTS_FILE"; then
                 valid=true
               fi
             fi
           fi
-          printf 'valid=%s\n' "$valid" >> "$GITHUB_OUTPUT"
+          {
+            printf 'rewritten=%s\n' "$rewritten"
+            printf 'valid=%s\n' "$valid"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Save LPT shard timings cache (main push only)
-        if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.validate_lpt.outputs.valid == 'true'
+        if: always() && !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.validate_lpt.outputs.valid == 'true'
         uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
         with:
           path: eval/results/full_suite_results.txt
-          key: lpt-timings-${{ runner.os }}-py${{ matrix.python-version }}-${{ github.run_id }}
+          key: lpt-timings-${{ runner.os }}-py${{ matrix.python-version }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Upload full_suite_results.txt
-        if: always()
+        if: always() && steps.validate_lpt.outputs.rewritten == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: full-suite-results-${{ matrix.os }}-py${{ matrix.python-version }}
