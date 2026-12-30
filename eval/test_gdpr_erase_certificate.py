@@ -70,8 +70,9 @@ class TestGDPREraseCertificate:
         }
         assert required.issubset(result.keys()), f"Missing fields: {required - set(result)}"
 
-    def test_certificate_hash_is_non_empty(self, db_path: Path):
-        from infra.gdpr import gdpr_erase
+    def test_certificate_hash_is_non_empty(self, db_path: Path, tmp_path: Path):
+        from infra.gdpr import gdpr_erase, verify_certificate
+        key_path = tmp_path / "gdpr_signing.pem"
         conn = sqlite3.connect(str(db_path))
         conn.execute("PRAGMA foreign_keys=ON")
         conn.execute(
@@ -79,9 +80,56 @@ class TestGDPREraseCertificate:
             ("hash-mem", "data", "default", "hash-test@x.com"),
         )
         conn.commit()
-        result = gdpr_erase(conn, principal_id="p1", data_subject_sub="hash-test@x.com")
+        result = gdpr_erase(
+            conn,
+            principal_id="p1",
+            data_subject_sub="hash-test@x.com",
+            db_path=db_path,
+            key_path=key_path,
+        )
         conn.close()
         assert len(result["certificate_hash"]) == 64  # SHA-256 hex
+        assert result["signature_algorithm"] == "ed25519"
+        assert isinstance(result["signature"], str) and result["signature"].strip()
+        assert isinstance(result["key_id"], str) and result["key_id"].strip()
+        assert verify_certificate(result, key_path=key_path) is True
+
+    def test_certificate_tamper_fails_verification(self, db_path: Path, tmp_path: Path):
+        from infra.gdpr import gdpr_erase, verify_certificate
+        key_path = tmp_path / "gdpr_signing.pem"
+        conn = sqlite3.connect(str(db_path))
+        conn.execute("PRAGMA foreign_keys=ON")
+        conn.execute(
+            "INSERT INTO memories (id, content, tenant_id, data_subject_sub) VALUES (?, ?, ?, ?)",
+            ("tamper-mem", "data", "default", "tamper@x.com"),
+        )
+        conn.commit()
+        cert = gdpr_erase(
+            conn,
+            principal_id="p1",
+            data_subject_sub="tamper@x.com",
+            db_path=db_path,
+            key_path=key_path,
+        )
+        conn.close()
+
+        # Positive pre-condition: authentic cert verifies.
+        assert verify_certificate(cert, key_path=key_path) is True
+
+        # Tampering any single signed field, signature, key_id, or hash MUST fail closed.
+        for field, bad_value in (
+            ("tenant_id", "evil-tenant"),
+            ("principal_id", "attacker"),
+            ("md_files_deleted", cert["md_files_deleted"] + 1),
+            ("certificate_hash", "0" * 64),
+            ("key_id", "wrong-key-id"),
+            ("signature", cert["signature"][:-4] + ("AAAA" if not cert["signature"].endswith("AAAA") else "BBBB")),
+        ):
+            tampered = dict(cert)
+            tampered[field] = bad_value
+            assert verify_certificate(tampered, key_path=key_path) is False, (
+                f"verify_certificate must reject tampered field {field!r}"
+            )
 
     def test_certificate_hash_changes_with_content(self, db_path: Path):
         from infra.gdpr import gdpr_erase

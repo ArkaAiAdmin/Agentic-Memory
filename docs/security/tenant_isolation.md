@@ -25,7 +25,7 @@ The `tenant_id()` SQLite function is registered per-connection via `connection_p
 | Background worker | `tenant_memories` view | `background/background_worker.py` |
 | Sync server/client | `tenant_memories` view | `infra/sync_server.py`, `infra/sync_client.py` |
 
-## Schema (Migrations 042-067)
+## Schema (Migrations 042–094)
 
 - **042**: `memories.tenant_id TEXT NOT NULL DEFAULT 'default' CHECK(tenant_id != '')`
 - **043**: `principals` + `principal_identities` tables (SSO round-tripping)
@@ -34,23 +34,22 @@ The `tenant_id()` SQLite function is registered per-connection via `connection_p
 - **052**: backfills `kg_facts`/`kg_entities` `tenant_id` from parent memory
 - **055**: `kg_entity_crdt`, `kg_edge_crdt` get `tenant_id` column
 - **066**: `kg_entity_crdt`/`kg_edge_crdt` get `applied` + `kg_entity_crdt.fingerprint`
+- **092**: RBAC hardening (`policies.effect`, `'compliance'` action, `role_gdpr_erase` re-point, `principal_roles_audit` tenant columns, `sso_oidc_states`)
+- **093**: `gdpr_legal_holds` + `gdpr_erasure_tombstones` (tenant-scoped holds and anti-resurrection tombstones)
+- **094**: Append-only SHA-256 hash-chained `memory_audit_log` triggers & checkpoints
 - `memory_field_crdt` carries `tenant_id` + `last_writer_agent` (field-level LWWES)
 
-## Known Gaps (remaining)
+## Enforcement Guarantees (Wave 0–5)
 
-- Audit log `tenant_id`/`principal_id` population on writes is best-effort
-- Worker/cron now read tenant_id from task payload (Sprint 1.2), but some crons still iterate all tenants by design
+- **Audit tenant binding:** `enqueue_audit()` populates `tenant_id` and `principal_id` reliably from the active principal/agent context (no longer best-effort).
+- **Thread-local `_include_global`:** Search scope isolation is stored per-thread so concurrent requests cannot leak global visibility across tenants.
+- **`/api/v1/query` fail-closed:** Deprecated in favor of typed `/api/v1/*` endpoints (`Deprecation: true`), enforces `('read', 'memory')` RBAC, and restricts SQL via an allowlist authorizer over tenant TEMP VIEWs.
+- **No `X-Tenant-ID` spoofing:** Closed network auth (`DEFAULT_NETWORK_AUTH_MODE = "closed"`) derives tenant identity strictly from the authenticated principal; caller-supplied `tenant_id` / `X-Tenant-ID` mismatches on legacy or non-admin tokens fail closed with `403`.
+- **Worker & cron tenant context:** `background_worker.py` reads `tenant_id` from each task payload and passes `MEMORY_CRON_TENANT_ID` into cron subprocesses; cron scripts call `install_tenant_context(conn, tenant_id)`.
 
-## Sprint 3 Improvements (2026-07-16)
+## Known Scope Notes
 
-- Added `resolve_tenant_for_principal()` helper for MCP tools
-- Worker now reads tenant_id from task payload instead of hardcoding "default"
-- Cron subprocess tenant isolation: `background_worker.py` passes `MEMORY_CRON_TENANT_ID`
-  into each cron subprocess env; 10 cron scripts call `install_tenant_context(conn,
-  tenant_id)` after opening their connection so tenant-scoped views/queries apply
-  (fixes the `cron_train_ltr` crash that queried `tenant_memories` on a connection
-  that had not registered the tenant function)
-- All 75 tenant isolation tests passing
+- Some maintenance crons intentionally iterate all tenants on the host (e.g., integrity checks and global backup validation).
 
 ## Test Coverage
 

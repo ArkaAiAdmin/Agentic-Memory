@@ -39,6 +39,7 @@ function AuthenticatedApp() {
   const navigate = useCallback((ws: WorkspaceId) => {
     setActiveWorkspace(ws);
     const url = new URL(window.location.href);
+    url.search = '';
     url.searchParams.set('ws', ws);
     window.history.replaceState({}, '', url.toString());
   }, []);

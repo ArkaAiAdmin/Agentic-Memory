@@ -49,18 +49,22 @@ This plan covers:
 
 | Source | What It Catches | Alert Threshold |
 |--------|-----------------|-----------------|
-| `memory_audit_log` | Failed authorization attempts | >5 failures/hour |
-| `dead_letter.jsonl` | Audit sink failures | >10 entries/hour |
+| `memory_audit_log` | Failed authorization attempts (`tool = 'rbac_authorize'`) | >5 failures/hour |
+| `audit_sink_dead_letter.jsonl` | Audit sink failures / circuit-open drops | >10 entries/hour |
+| `GET /api/v1/audit/verify-chain` | Hash-chain tampering or deleted rows (migration `094`) | Any invalid result |
+| `MEMORY_ESCAPE_HATCH` warnings | Active config-drift escape hatch (`infra/config_drift_escape.py`) | Any unauthorized use |
 | `drift_alarms` | Concept drift events | Critical alarms |
 | `task_queue` | Failed background tasks | >3 failures/hour |
-| Compliance dashboard | Control failures | Any P1/P2 failure |
+| `/readyz` & `/metrics` | Readiness failure (`503`) or Prometheus SLI breach | Any `503` / alert fire |
 
 ### 4.2 Automated Alerts
 
-The system generates alerts via:
-- Dashboard health checks (real-time)
-- Cron job monitoring (hourly)
-- Heartbeat monitoring (minute-level)
+The system surfaces alerts via:
+- `/readyz`, `/metrics` (auth-gated Prometheus 0.0.4 on `APIServer` and port `9464`), and `GET /api/v1/observability/summary`
+- `cron_pipeline_health`, `cron_health_check`, and `cron_daemon_watchdog` (`freq: "15m"` in `cron/jobs.py`), plus `watchdog` (`freq: "30m"`)
+- `cron_policy_hash_status` (`freq: "1h"`, `--alert-stdout`) for fleet policy divergence
+- `cron_heartbeat` (`freq: "1d"`, `offset_min: 180`) for daily liveness and tier rebalance
+- `MEMORY_ESCAPE_HATCH` warning logs emitted when a time-boxed drift override is active
 
 ## 5. Response Procedure
 
@@ -75,9 +79,11 @@ The system generates alerts via:
 
 1. **Gather Evidence**:
    - Export `memory_audit_log` for affected time period
-   - Export `dead_letter.jsonl` for audit sink failures
+   - Run `GET /api/v1/audit/verify-chain` to verify hash-chain integrity (migration `094`)
+   - Export `audit_sink_dead_letter.jsonl` for redacted audit sink failures
+   - Inspect `MEMORY_ESCAPE_HATCH` logs and `GET /api/v1/compliance/policy-hash`
    - Review `drift_alarms` for related events
-   - Capture system state (DB snapshot, config files)
+   - Capture system state (DB snapshot, config files, or `POST /api/v1/compliance/evidence-pack`)
 
 2. **Root Cause Analysis**:
    - Identify how the incident occurred
@@ -176,7 +182,8 @@ Monthly technical drills:
 - Backup restoration test
 - Access control verification
 - Compliance health check
-- Dead letter log review
+- Dead letter log review (`audit_sink_dead_letter.jsonl`) and hash-chain check (`verify-chain`)
+- `MEMORY_ESCAPE_HATCH` expiry drill
 
 ---
 

@@ -33,7 +33,11 @@ sys.path.insert(0, str(install_root()))
 
 def _bootstrap_db(p: Path) -> None:
     from _fixtures import bootstrap_temp_db_clean
+    from infra.rbac import seed_default_roles
     bootstrap_temp_db_clean(p)
+    with sqlite3.connect(str(p)) as conn:
+        seed_default_roles(conn)
+        conn.commit()
 
 
 @pytest.fixture
@@ -158,20 +162,36 @@ class TestRBACMultiTenant:
             )
 
     def test_tenant_a_admin_cannot_admin_tenant_b(self, db_path: Path):
-        """An admin in tenant A should not have admin privileges in tenant B."""
+        """An admin in tenant A can admin tenant A, but must be denied on tenant B."""
+        from infra import authorizer
+
         _create_principal(db_path, "tadmin-a", tenant_id="tenant-a")
         _create_principal(db_path, "tadmin-b", tenant_id="tenant-b")
-        # Grant memory:admin in global scope (built-in)
         _grant_role(db_path, "tadmin-a", "memory:admin")
-        # tadmin-b has no roles
-        authorizer = _get_authorizer(db_path)
-        if authorizer is not None:
-            # tadmin-a can admin in its own tenant
-            r_a = authorizer.check(principal_id="tadmin-a", resource="memory", action="admin")
-            assert r_a is True or r_a == "allow"
-            # tadmin-b cannot admin (no roles)
-            r_b = authorizer.check(principal_id="tadmin-b", resource="memory", action="admin")
-            assert r_b is False or r_b == "deny"
+
+        # Positive pre-condition: tadmin-a IS allowed to admin its own tenant.
+        r_a_same = authorizer.mcp_authorize(
+            principal_id="tadmin-a",
+            action="admin",
+            resource="memory",
+            db_path=str(db_path),
+            tenant_id="tenant-a",
+        )
+        assert r_a_same is True, (
+            f"tadmin-a should be allowed to admin tenant-a, got {r_a_same}"
+        )
+
+        # Negative security assertion: tadmin-a MUST be denied on tenant-b.
+        r_a_cross = authorizer.mcp_authorize(
+            principal_id="tadmin-a",
+            action="admin",
+            resource="memory",
+            db_path=str(db_path),
+            tenant_id="tenant-b",
+        )
+        assert r_a_cross is False, (
+            f"tadmin-a must NOT be allowed to admin tenant-b, got {r_a_cross}"
+        )
 
     def test_delete_principal_cascades_bindings(self, db_path: Path):
         """Deleting a principal should cascade-delete its role bindings.

@@ -68,15 +68,83 @@ class TestHttpSinkDeadLetter:
 
     def test_no_dead_letter_on_success(self, tmp_path: Path):
         sink = _http_sink()
+        dead_letter_path = tmp_path / "audit_sink_dead_letter.jsonl"
         with patch(
             "infra.ssrf.ssrf_safe_urlopen", return_value=self._resp(200)
         ), patch(
             "infra.audit_sink._DEAD_LETTER_PATH",
-            tmp_path / "audit_sink_dead_letter.jsonl",
+            dead_letter_path,
         ):
             sink.emit(EVENT)
-        _read_dead_letters(tmp_path / "audit_sink_dead_letter.jsonl")
-        # file should not exist or be empty
+        entries = _read_dead_letters(dead_letter_path)
+        assert entries == [], f"expected no dead-letter entries on HTTP 200, got {entries}"
+        assert not dead_letter_path.exists()
+
+    def test_dead_letter_redacts_secrets_on_5xx(self, tmp_path: Path):
+        sink = _http_sink(
+            url="https://sink.example.com/event?hec_token=super-secret-query-val"
+        )
+        dead_letter_path = tmp_path / "audit_sink_dead_letter.jsonl"
+        secret_event = {
+            "ts": 1234567890.0,
+            "tool": "memory_save",
+            "args": json.dumps({
+                "content": "note body",
+                "api_key": "sk-" + "proj-AAAABBBBCCCCDDDDEEEE1111",
+                "password": "s3cr3t-password-value",
+            }),
+            "error": "auth failed with Bearer topsecretbearertoken12345",
+        }
+        with patch(
+            "infra.ssrf.ssrf_safe_urlopen", return_value=self._resp(503)
+        ), patch(
+            "infra.audit_sink._DEAD_LETTER_PATH",
+            dead_letter_path,
+        ):
+            sink.emit(secret_event)
+        raw_text = dead_letter_path.read_text(encoding="utf-8")
+        for leaked in (
+            "sk-" + "proj-AAAABBBBCCCCDDDDEEEE1111",
+            "s3cr3t-password-value",
+            "topsecretbearertoken12345",
+            "super-secret-query-val",
+        ):
+            assert leaked not in raw_text, f"secret leaked into 5xx dead letter: {leaked}"
+        entries = _read_dead_letters(dead_letter_path)
+        assert len(entries) == 1
+        assert "HTTP 503" in entries[0]["error"]
+        assert "***REDACTED***" in entries[0]["event"]["args"]
+        assert "***REDACTED***" in entries[0]["event"]["error"]
+
+    def test_dead_letter_redacts_secrets_on_4xx_without_retry(self, tmp_path: Path):
+        sink = _http_sink(max_retries=3)
+        dead_letter_path = tmp_path / "audit_sink_dead_letter.jsonl"
+        jwt_tok = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyMSJ9.signature12345678"
+        secret_event = {
+            "ts": 1234567890.0,
+            "tool": "memory_search",
+            "args": json.dumps({
+                "query": f"leak {jwt_tok}",
+                "client_secret": "sk-" + "ant-ZZZZYYYYXXXXWWWW9999",
+            }),
+            "error": None,
+        }
+        with patch(
+            "infra.ssrf.ssrf_safe_urlopen", return_value=self._resp(400)
+        ) as mock_open, patch(
+            "infra.audit_sink._DEAD_LETTER_PATH",
+            dead_letter_path,
+        ):
+            sink.emit(secret_event)
+        assert mock_open.call_count == 1, "HTTP 400 must not be retried"
+        raw_text = dead_letter_path.read_text(encoding="utf-8")
+        assert jwt_tok not in raw_text
+        assert ("sk-" + "ant-ZZZZYYYYXXXXWWWW9999") not in raw_text
+        entries = _read_dead_letters(dead_letter_path)
+        assert len(entries) == 1
+        assert entries[0]["sink"] == "HttpAuditSink"
+        assert entries[0]["error"] == "HTTP 400"
+        assert "***REDACTED***" in entries[0]["event"]["args"]
 
     def test_dead_letter_on_network_error(self, tmp_path: Path):
         sink = _http_sink()

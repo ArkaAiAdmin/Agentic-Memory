@@ -146,29 +146,43 @@ checks are strict and will reject tokens whose `kid` maps to a revoked key.
 
 ## Security Notes
 
-1. **SAML signature verification** is optional at compile time: it requires
-   `pyxmlsec` (xmlsec1) + `lxml`. When these are not installed, unsigned
-   SAML assertions are rejected (fail-closed).
+1. **Signing key encryption at rest:** Generated RSA private JWKs in
+   `idem_token_key.private_jwk` are wrapped with **AES-256-GCM AEAD** via
+   `infra.crypto.encrypt_secret(..., kek=kek)` (never stored in plaintext).
 
-2. **XXE protection:** All XML parsing uses `defusedxml` when available,
-   otherwise strips `<!DOCTYPE>` and `<!ENTITY>` declarations before parsing.
+2. **SAML signature verification & XSW protection:** `signing_cert_pem` is
+   supported (`infra/authlib_sso.py:117`). Signature verification uses
+   `pyxmlsec` (xmlsec1) + `lxml`, rejects duplicate XML IDs and signatures
+   that do not cover the parsed `Assertion` (XSW defense), and fails closed
+   when dependencies are absent.
 
-3. **Audit logging:** Every `callback` invocation writes an audit row tagged
+3. **XXE protection:** All IdP-supplied XML parsing uses `defusedxml` with
+   entity expansion disabled.
+
+4. **OIDC state, nonce & SSRF protection:** Authorization flows persist
+   state/nonce values in `sso_oidc_states` (migration `092`), verify
+   `id_token` `nonce` to block replay attacks, enforce UTC timestamps, and
+   fetch JWKS/metadata strictly through `ssrf_safe_urlopen`.
+
+5. **Fail-closed JWT validation in API server:** `_require_auth` verifies
+   SSO-issued JWTs (or `am_token` HttpOnly cookie with CSRF check), then
+   falls back to configured static bearer tokens. Unmapped or invalid JWTs
+   fail closed with `401 Unauthorized`.
+
+6. **Audit logging:** Every `callback` invocation writes an audit row tagged
    with the resolved `principal_id` for accountability.
 
-4. **JWT validation in API server:** The `_require_auth` handler in
-   `infra/api_server.py` tries JWT verification first (SSO-issued tokens),
-   then falls back to static bearer token comparison.
-
-5. **JWKS caching:** IdP JWKS / SAML metadata is fetched on demand and
-   cached in `sso_idp_cache` (DB) and `memory/.auth_cache/` (disk). Use
+7. **JWKS caching:** IdP JWKS / SAML metadata is fetched via
+   `ssrf_safe_urlopen`, cached in `sso_idp_cache` (DB, formalized in
+   migration `092`) and `memory/.auth_cache/` (disk). Use
    `sso_sync_metadata(force=True)` to refresh.
 
 ## Table Reference
 
 | Table | Migration | Purpose |
 |-------|-----------|---------|
-| `idem_token_key` | 047 | Addressable RSA signing keys (kid-indexed) |
-| `sso_idp_cache` | 047 | IdP metadata XML cache |
+| `idem_token_key` | 047 | Addressable RSA signing keys (kid-indexed; `private_jwk` AES-256-GCM encrypted) |
+| `sso_idp_cache` | 047 / 092 | IdP metadata XML cache |
+| `sso_oidc_states` | 092 | Server-side OIDC `state` / `nonce` replay-protection store |
 | `principals` | 043 | Local principal rows |
 | `principal_identities` | 043 | (provider, external_sub) → principal mapping |

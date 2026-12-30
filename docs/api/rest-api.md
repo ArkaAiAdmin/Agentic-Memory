@@ -6,70 +6,106 @@ The REST API lets any HTTP client — `curl`, Postman, browser JS, scripts — i
 
 ## Quick Reference
 
+### Core Memories & Search
 | Method | Endpoint | Description |
 |--------|----------|-------------|
 | POST | `/api/v1/memories` | Create a new memory |
-| GET | `/api/v1/memories/search?query=...` | Search memories (GET) |
-| POST | `/api/v1/memories/search` | Search memories (POST, complex queries) |
-| GET | `/api/v1/memories/{id}` | Get a single memory |
-| GET | `/api/v1/memories` | List memories |
+| GET / POST | `/api/v1/memories/search` | Search memories (`mode=fts` default, `rerank=false` default) |
+| GET / PATCH / DELETE | `/api/v1/memories/{id}` | Get, update, or soft-delete a memory |
+| GET | `/api/v1/memories` | List memories (paginated) |
+| POST | `/api/v1/memories/{id}/feedback` | Record CTR / quality feedback |
+| GET | `/api/v1/memories/quality` | Quality & staleness overview |
+| POST | `/api/v1/memories/merge` | Merge duplicate memories |
 | GET | `/api/v1/memories/stats` | System statistics |
-| DELETE | `/api/v1/memories/{id}` | Soft-delete a memory |
 | POST | `/api/v1/memories/clear` | Clear all SDK-created memories |
+| POST | `/api/v1/query` | **Deprecated** read-only SELECT (`Deprecation: true`; RBAC + allowlist authorizer over tenant TEMP VIEWs) |
+
+### Knowledge Graph
+| Method | Endpoint | Description |
+|--------|----------|-------------|
 | GET | `/api/v1/kg/nodes` | List KG entities |
 | GET | `/api/v1/kg/edges` | List KG edges |
-| POST | `/api/v1/maintenance/rebuild` | Rebuild FTS5 index |
-| POST | `/api/v1/maintenance/compact` | Compact database |
-| POST | `/api/v1/maintenance/integrity` | Run integrity check |
-| POST | `/api/v1/compliance/gdpr/erase` | GDPR right-to-be-forgotten |
-| GET | `/health` | Health check |
-| WS | `ws://localhost:9879/ws` | Real-time events |
+| GET | `/api/v1/kg/facts` | List KG facts |
+| GET | `/api/v1/kg/embeddings-2d` | 2D embedding projection |
+
+### Auth, Observability & UI
+| Method | Endpoint | Description |
+|--------|----------|-------------|
+| POST | `/api/v1/auth/login` | Exchange token for `HttpOnly` `am_token` + `am_csrf` cookies (`403` on invalid token or disallowed Origin) |
+| GET | `/api/v1/auth/me` | Current principal, tenant, and roles |
+| POST | `/api/v1/auth/logout` | Clear session and CSRF cookies |
+| GET | `/api/v1/observability/summary` | Live SLI and subsystem summary |
+| GET / HEAD | `/metrics` | Prometheus 0.0.4 metrics (auth-gated) |
+| GET / HEAD | `/healthz` | Liveness probe (200) |
+| GET / HEAD | `/readyz` | Readiness probe (200 ready / `503` degraded) |
+| GET | `/health` | Legacy kernel v1 health check |
+| GET / HEAD | `/ui` | Same-origin React + TypeScript operator SPA |
+| WS | `ws://localhost:9876/ws` | Real-time events |
+
+### Compliance, GDPR, RBAC & Audit
+| Method | Endpoint | Description |
+|--------|----------|-------------|
+| GET | `/api/v1/compliance/posture` | SOC 2 & encryption posture |
+| GET | `/api/v1/compliance/drift` | Config drift findings |
+| GET | `/api/v1/compliance/policy-hash` | Local & peer fleet policy hash |
+| GET / POST | `/api/v1/compliance/evidence-pack` | Signed SOC 2 evidence JSON bundle export |
+| GET | `/api/v1/compliance/gdpr/subjects` | Tenant-scoped subject index |
+| GET / POST | `/api/v1/compliance/gdpr/export` | Art. 15/20 DSAR export |
+| GET | `/api/v1/compliance/gdpr/requests` | Append-only GDPR request ledger |
+| POST | `/api/v1/compliance/gdpr/erase` | Art. 17 erasure (`confirm=True`, Ed25519 cert) |
+| POST | `/api/v1/compliance/gdpr/verify` | Verify Ed25519 certificate / export manifest |
+| GET / POST / DELETE | `/api/v1/compliance/gdpr/holds[/<id>]` | Art. 18 legal holds |
+| GET / POST / DELETE | `/api/v1/rbac/{principals,roles,bindings,matrix,policies}` | RBAC management & matrix (`DELETE /api/v1/rbac/bindings?principal_id=...&role_id=...`) |
+| GET / POST | `/api/v1/acl/rules` | Explicit allow/deny ACL overrides |
+| GET | `/api/v1/audit/logs` | Filtered, redacted audit log explorer |
+| GET | `/api/v1/audit/verify-chain` | Verify migration `094` SHA-256 hash chain |
+| GET | `/api/v1/audit/sinks` | Sink health and circuit-breaker status |
+| GET | `/api/v1/audit/dead-letter` | Inspect redacted `audit_sink_dead_letter.jsonl` |
+| POST | `/api/v1/audit/dead-letter/replay` | Replay dead-lettered audit events |
+
+### Operations, Coordination & Config
+| Method | Endpoint | Description |
+|--------|----------|-------------|
+| GET / POST | `/api/v1/operations/jobs` | Batched job queue listing & actions |
+| GET / POST | `/api/v1/operations/backups` | Encrypted `.db.gz.enc` backup create/list/restore |
+| GET / POST | `/api/v1/coordination/{agents,tasks,tasks/reclaim,locks,messages,audit}` | Multi-agent coordination control plane |
+| GET | `/api/v1/config` | Effective non-secret configuration (`ops:admin`, global admin) |
+| PATCH | `/api/v1/config/flags` | Audited feature-flag toggles (`ops:admin`) |
+| POST | `/api/v1/maintenance/{rebuild,compact,integrity}` | Maintenance operations |
 
 ## Base URL
 
 ```
-http://localhost:9879
+http://localhost:9876
 ```
+*(Default `api.listen_port` / `MEMORY_API_LISTEN_PORT` is `9876`; legacy examples sometimes use `9879`.)*
 
 ## Authentication
 
-All endpoints require a Bearer token (`Authorization: Bearer <token>`). The server operates securely by default (`insecure_loopback=False`). The `insecure_loopback=True` bypass is intended strictly for local development and must never be enabled in production environments.
+All API endpoints default to **fail-closed authentication** (`DEFAULT_NETWORK_AUTH_MODE = "closed"`, `insecure_loopback = False`). Clients authenticate with either `Authorization: Bearer <token>` or the `HttpOnly; SameSite=Strict` `am_token` cookie issued by `POST /api/v1/auth/login` (paired with `X-CSRF-Token` on mutating browser requests). The `insecure_loopback=True` bypass is strictly for local development and must never be enabled in production.
 
 ```bash
 export MEMORY_API_TOKEN=your-token-here
 
 # Include in every request
-curl -H "Authorization: Bearer $MEMORY_API_TOKEN" http://localhost:9879/api/v1/memories
+curl -H "Authorization: Bearer $MEMORY_API_TOKEN" http://localhost:9876/api/v1/memories
 ```
 
 ---
 
 ## Endpoints
 
-### Health Check
+### Health, Liveness, Readiness & Metrics
 
 ```
-GET /health
+GET /healthz   # Liveness probe (200 OK, no auth required)
+GET /readyz    # Readiness probe (200 OK or 503 Service Unavailable when degraded, no auth required)
+GET /health    # Legacy kernel v1 health check (no auth required)
+GET /metrics   # Strict Prometheus 0.0.4 exposition (auth-gated Bearer token; also on standalone port 9464)
 ```
 
-No authentication required.
-
-**curl:**
-```bash
-curl http://localhost:9879/health
-```
-
-**Response (200):**
-```json
-{
-  "status": "healthy",
-  "note_count": 1234
-}
-```
-
-> SEC (LOW-2): unauthenticated `/health` intentionally does not expose
-> `agent_id` or `version` — identity/metadata are stripped to avoid leaking
-> deployment info to any localhost caller.
+> SEC (LOW-2): unauthenticated `/health` intentionally omits `agent_id` and
+> `version` so deployment identity is not leaked to localhost callers.
 
 ---
 
@@ -117,8 +153,8 @@ curl -X POST http://localhost:9879/api/v1/memories \
 | Status | Meaning |
 |--------|---------|
 | 400 | Missing `content` field or invalid JSON |
-| 401 | Authorization required (no Bearer token) |
-| 403 | Invalid token |
+| 401 | Authorization required (missing or invalid Bearer token / session cookie) |
+| 403 | Forbidden (authenticated principal lacks required RBAC permission) |
 | 500 | Internal server error |
 
 ---
@@ -126,7 +162,7 @@ curl -X POST http://localhost:9879/api/v1/memories \
 ### Search Memories (GET)
 
 ```
-GET /api/v1/memories/search?query=...&limit=10&rerank=true
+GET /api/v1/memories/search?query=...&limit=10&rerank=false
 ```
 
 **Query Parameters:**
@@ -135,7 +171,8 @@ GET /api/v1/memories/search?query=...&limit=10&rerank=true
 |-----------|------|---------|-------------|
 | `query` | string | (required) | Search query |
 | `limit` | int | `10` | Max results |
-| `rerank` | bool | `true` | Enable cross-encoder reranking |
+| `rerank` | bool | `false` | Enable cross-encoder reranking |
+| `mode` | string | `"fts"` | Search mode (`fts`, `hybrid`, `semantic`) |
 | `tags` | string | — | Comma-separated tag filter |
 
 **curl:**
@@ -185,7 +222,8 @@ Use for complex queries with body parameters instead of query strings.
 |-------|------|----------|---------|-------------|
 | `query` | string | Yes | — | Search query |
 | `limit` | int | No | `10` | Max results |
-| `rerank` | boolean | No | `true` | Enable reranking |
+| `rerank` | boolean | No | `false` | Enable reranking |
+| `mode` | string | No | `"fts"` | Search mode (`fts`, `hybrid`, `semantic`) |
 | `tags` | string[] | No | — | Tag filter |
 
 **curl:**
@@ -534,37 +572,34 @@ POST /api/v1/compliance/gdpr/erase
 Content-Type: application/json
 ```
 
-GDPR Right-to-Be-Forgotten. The target tenant is resolved from the authenticated principal, not the request body.
+GDPR Article 17 Right-to-Be-Forgotten. The target tenant and acting principal are resolved strictly from the authenticated context (caller-supplied mismatches fail closed with `403`). Active Article 18 legal holds (`gdpr_legal_holds`) block erasure fail-closed (`held_legal_hold`).
 
 **Request Body:**
 
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
 | `data_subject_sub` | string | Yes | External subject identifier |
+| `confirm` | boolean | Yes | Must be `true` |
 
 **curl:**
 ```bash
-curl -X POST http://localhost:9879/api/v1/compliance/gdpr/erase \
+curl -X POST http://localhost:9876/api/v1/compliance/gdpr/erase \
   -H "Authorization: Bearer $MEMORY_API_TOKEN" \
   -H "Content-Type: application/json" \
-  -d '{"data_subject_sub": "user-12345"}'
+  -d '{"data_subject_sub": "user-12345", "confirm": true}'
 ```
 
 **Response (200):**
-```json
-{
-  "success": true,
-  "erased_count": 15
-}
-```
+Returns an Ed25519-signed `DeletionCertificate` JSON object (`request_id`, `principal_id`, `data_subject_hash`, `tenant_id`, `requested_at`, `completed_at`, `status`, `rows_deleted`, `md_files_deleted`, `certificate_hash`, `signature_algorithm` (`"ed25519"`), `signature`, `key_id`). Verify via `POST /api/v1/compliance/gdpr/verify`.
 
 **Errors:**
 
 | Status | Meaning |
 |--------|---------|
-| 400 | Missing `data_subject_sub` field |
-| 401 | Authorization required |
-| 403 | Requires `compliance:gdpr-erase` role |
+| 400 | Missing `data_subject_sub` or `confirm` not `true` |
+| 401 | Authorization required (missing or invalid token) |
+| 403 | Requires `compliance:gdpr-erase-admin` (`('gdpr-erase', 'compliance')`) or tenant/principal mismatch |
+| 409 | Active Article 18 legal hold blocks erasure (`held_legal_hold`) |
 
 ---
 
@@ -641,8 +676,8 @@ All error responses follow this format:
 | 200 | Success |
 | 201 | Created |
 | 400 | Bad request (missing fields, invalid JSON) |
-| 401 | Authorization required (no Bearer token) |
-| 403 | Forbidden (invalid token or insufficient role) |
+| 401 | Unauthorized (missing or invalid Bearer token / session cookie) |
+| 403 | Forbidden (authenticated principal lacks required RBAC permission or tenant mismatch) |
 | 404 | Resource not found |
 | 410 | Resource soft-deleted (recoverable) |
 | 500 | Internal server error |
@@ -656,10 +691,12 @@ The API server reads these environment variables:
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `MEMORY_API_TOKEN` | (none) | Bearer token for auth |
-| `MEMORY_API_CORS_ORIGINS` | `*` | Allowed CORS origins (comma-separated) |
+| `MEMORY_API_CORS_ORIGINS` | (empty) | Allowed CORS origins (comma-separated; `*` and `null` are rejected) |
 | `MEMORY_DB_PATH` | `./memory.db` | Database path |
+| `MEMORY_AUTH_MODE` | `closed` | Network auth mode (`DEFAULT_NETWORK_AUTH_MODE = "closed"`) |
+| `MEMORY_API_STRICT_TOKEN` | `true` | Fail closed on weak tokens (`infra/config.py`) |
 | `API_LISTEN_HOST` | `127.0.0.1` | Bind address |
-| `API_LISTEN_PORT` | `9879` | Bind port |
+| `MEMORY_API_LISTEN_PORT` | `9876` | Bind port (legacy alias: `API_LISTEN_PORT`) |
 
 ## CORS
 

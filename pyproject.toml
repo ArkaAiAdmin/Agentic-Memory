@@ -447,4 +447,5 @@ markers = [
     "rbac: role-based access control contract tests",
     "gdpr: GDPR export/erasure compliance tests",
     "isolate_native: tests requiring isolated subprocess due to native C/ObjC libs",
+    "e2e: rendered Playwright browser end-to-end tests against live APIServer + dashboard SPA",
 ]

@@ -36,6 +36,7 @@ export interface DataExplorerProps<T extends Record<string, unknown>> {
   exportFilename?: string;
   syncUrl?: boolean;
   refreshToken?: number;
+  closeDrawerSignal?: number;
   emptyTitle?: string;
   emptyDescription?: string;
   toolbarExtra?: React.ReactNode;
@@ -67,6 +68,21 @@ export function parseSortParam(raw: string | null): SortSpec[] {
         ? { field: tok.slice(1), dir: 'desc' as const }
         : { field: tok, dir: 'asc' as const },
     );
+}
+
+export function sanitizeSortSpecs(
+  specs: SortSpec[],
+  allowedFields: ReadonlySet<string>,
+): SortSpec[] {
+  const seen = new Set<string>();
+  const out: SortSpec[] = [];
+  for (const s of specs) {
+    const field = s.field.trim();
+    if (!field || !allowedFields.has(field) || seen.has(field)) continue;
+    seen.add(field);
+    out.push({ field, dir: s.dir === 'asc' ? 'asc' : 'desc' });
+  }
+  return out;
 }
 
 export function nextSortSpecs(
@@ -108,6 +124,7 @@ export function DataExplorer<T extends Record<string, unknown>>({
   exportFilename = 'export',
   syncUrl = true,
   refreshToken = 0,
+  closeDrawerSignal,
   emptyTitle = 'No matching records',
   emptyDescription = 'Adjust your search query or clear active filters to see results.',
   toolbarExtra,
@@ -127,10 +144,31 @@ export function DataExplorer<T extends Record<string, unknown>>({
     }
     return out;
   });
+  const allowedSortKey = columns
+    .filter((c) => c.sortable)
+    .map((c) => c.key)
+    .sort()
+    .join(',');
+  const allowedSortFields = useMemo(
+    () => new Set(allowedSortKey ? allowedSortKey.split(',') : []),
+    [allowedSortKey],
+  );
+  const defaultSortRef = useRef(defaultSort);
+  defaultSortRef.current = defaultSort;
+
   const [sorts, setSorts] = useState<SortSpec[]>(() => {
-    const parsed = parseSortParam(initialUrl.get('sort'));
-    return parsed.length > 0 ? parsed : defaultSort;
+    const parsed = sanitizeSortSpecs(parseSortParam(initialUrl.get('sort')), allowedSortFields);
+    if (parsed.length > 0) return parsed;
+    return sanitizeSortSpecs(defaultSort, allowedSortFields);
   });
+
+  useEffect(() => {
+    setSorts((curr) => {
+      const cleaned = sanitizeSortSpecs(curr, allowedSortFields);
+      if (cleaned.length === curr.length) return curr;
+      return cleaned.length > 0 ? cleaned : sanitizeSortSpecs(defaultSortRef.current, allowedSortFields);
+    });
+  }, [allowedSortKey, allowedSortFields]);
   const [limit, setLimit] = useState<number>(() => {
     const n = Number(initialUrl.get('limit'));
     return [25, 50, 100, 250].includes(n) ? n : defaultLimit;
@@ -155,6 +193,14 @@ export function DataExplorer<T extends Record<string, unknown>>({
   const drawerRef = useRef<HTMLElement | null>(null);
   const previousFocusRef = useRef<HTMLElement | null>(null);
   const wasDrawerOpenRef = useRef(false);
+  const prevCloseSignalRef = useRef(closeDrawerSignal);
+
+  useEffect(() => {
+    if (closeDrawerSignal !== undefined && closeDrawerSignal !== prevCloseSignalRef.current) {
+      prevCloseSignalRef.current = closeDrawerSignal;
+      setDrawerRow(null);
+    }
+  }, [closeDrawerSignal]);
 
   useEffect(() => {
     const isOpen = Boolean(drawerRow && renderDrawer);

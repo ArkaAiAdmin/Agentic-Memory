@@ -70,9 +70,9 @@ class TestConfigDriftTierPatching(unittest.TestCase):
             assert "MEMORY_X" not in _FLAG_TIERS, (
                 f"MEMORY_X should be removed but found in _FLAG_TIERS"
             )
-            # After the reset-based fix, runtime keys not in _HARDCODE_DEFAULTS
-            # are already absent from _FLAG_TIERS; the empty-string branch does
-            # not fire for them, so patched is empty.
+            assert len(result.patched) == 1, f"expected 1 removal patch, got {{result.patched}}"
+            assert result.patched[0].env_key == "MEMORY_X"
+            assert result.patched[0].new_tier is None
             print("PASS")
         """)
         result = _run_subprocess(code, {})
@@ -92,9 +92,9 @@ class TestConfigDriftTierPatching(unittest.TestCase):
             r2 = apply_tier_overrides_from_toml(toml2)
 
             assert len(r1.patched) == 1, f"first apply should patch 1, got {{len(r1.patched)}}"
-            # With reset-based semantics each call re-derives from defaults, so
-            # the second call also produces a patch rather than being idempotent.
-            assert len(r2.patched) == 1, f"second apply also patches 1, got {{len(r2.patched)}}"
+            assert len(r2.patched) == 0, f"identical re-apply should patch 0, got {{len(r2.patched)}}"
+            from infra.config_drift import DriftSeverity, _FLAG_TIERS
+            assert _FLAG_TIERS.get("MEMORY_X") == DriftSeverity.COMPLIANCE
             print("PASS")
         """)
         result = _run_subprocess(code, {})
@@ -103,19 +103,32 @@ class TestConfigDriftTierPatching(unittest.TestCase):
 
     def test_strict_mode_raises_on_bad_tier_value(self):
         code = textwrap.dedent(f"""
-            import sys, os
+            import sys, os, tempfile
             sys.path.insert(0, {repr(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))})
 
+            from pathlib import Path
+            from infra.config_drift import DriftSeverity, _FLAG_TIERS, set_flag_tier
             from infra.config_drift_tier_patch import apply_tier_overrides_from_toml
+
+            set_flag_tier("MEMORY_PREEXISTING", DriftSeverity.STABILITY)
+            before = dict(_FLAG_TIERS)
+            audit_path = Path(tempfile.mkdtemp()) / "strict_audit.jsonl"
 
             try:
                 apply_tier_overrides_from_toml(
-                    {{"drift_tiers": {{"MEMORY_X": "not_a_tier"}}}},
+                    {{"drift_tiers": {{"MEMORY_X": "integrity", "MEMORY_BAD": "not_a_tier"}}}},
+                    audit_enabled=True,
+                    audit_path=str(audit_path),
                     strict=True,
                 )
                 raise AssertionError("should have raised ValueError")
             except ValueError:
                 pass
+
+            assert dict(_FLAG_TIERS) == before, "strict failure must not mutate _FLAG_TIERS"
+            assert not audit_path.exists() or audit_path.read_text().strip() == "", (
+                "strict failure must not emit audit events"
+            )
             print("PASS")
         """)
         result = _run_subprocess(code, {})
@@ -201,10 +214,22 @@ class TestConfigDriftTierPatching(unittest.TestCase):
             sys.path.insert(0, {repr(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))})
 
             from pathlib import Path
+            from infra.config_drift import reset_flag_tiers
             from infra.config_drift_tier_patch import apply_tier_overrides_from_toml
 
             tmpdir = tempfile.mkdtemp()
             audit_path = Path(tmpdir) / "audit.jsonl"
+
+            # Empty overrides on a truly clean state must emit no patch or audit event.
+            empty_audit = Path(tmpdir) / "empty_audit.jsonl"
+            reset_flag_tiers()
+            empty_res = apply_tier_overrides_from_toml(
+                {{"drift_tiers": {{}}}},
+                audit_enabled=True,
+                audit_path=str(empty_audit),
+            )
+            assert empty_res.patched == [], f"expected no patches on clean state, got {{empty_res.patched}}"
+            assert not empty_audit.exists() or empty_audit.read_text().strip() == ""
 
             apply_tier_overrides_from_toml(
                 {{"drift_tiers": {{"MEMORY_X": "compliance"}}}},
@@ -219,11 +244,63 @@ class TestConfigDriftTierPatching(unittest.TestCase):
 
             events_text = audit_path.read_text().strip()
             events = [json.loads(line) for line in events_text.splitlines() if line.strip()]
-            # With reset-based semantics each call re-derives from defaults, so
-            # both calls produce a patch and an audit event.
-            assert len(events) == 2, (
-                f"expected 2 audit events, got {{len(events)}}"
+            assert len(events) == 1, (
+                f"expected 1 audit event (identical re-apply must not emit duplicate), got {{len(events)}}"
             )
+            print("PASS")
+        """)
+        result = _run_subprocess(code, {})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("PASS", result.stdout)
+
+    def test_removing_active_override_emits_patch_and_audit(self):
+        code = textwrap.dedent(f"""
+            import sys, os, tempfile, json
+            sys.path.insert(0, {repr(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))})
+
+            from pathlib import Path
+            from infra.config_drift import _FLAG_TIERS
+            from infra.config_drift_tier_patch import apply_tier_overrides_from_toml
+
+            tmpdir = tempfile.mkdtemp()
+
+            # Case 1: Omitting an active override from [drift_tiers] must emit patch + audit.
+            omit_audit = Path(tmpdir) / "omit_audit.jsonl"
+            apply_tier_overrides_from_toml(
+                {{"drift_tiers": {{"MEMORY_X": "compliance"}}}},
+                audit_enabled=True,
+                audit_path=str(omit_audit),
+            )
+            omit_res = apply_tier_overrides_from_toml(
+                {{"drift_tiers": {{}}}},
+                audit_enabled=True,
+                audit_path=str(omit_audit),
+            )
+            assert "MEMORY_X" not in _FLAG_TIERS
+            assert len(omit_res.patched) == 1
+            assert omit_res.patched[0].env_key == "MEMORY_X"
+            assert omit_res.patched[0].new_tier is None
+            omit_events = [json.loads(l) for l in omit_audit.read_text().splitlines() if l.strip()]
+            assert len(omit_events) == 2, f"expected 2 audit events (apply+omit), got {{len(omit_events)}}"
+
+            # Case 2: Setting an active override to "" must emit patch + audit.
+            empty_audit = Path(tmpdir) / "empty_audit.jsonl"
+            apply_tier_overrides_from_toml(
+                {{"drift_tiers": {{"MEMORY_X": "integrity"}}}},
+                audit_enabled=True,
+                audit_path=str(empty_audit),
+            )
+            rem_res = apply_tier_overrides_from_toml(
+                {{"drift_tiers": {{"MEMORY_X": ""}}}},
+                audit_enabled=True,
+                audit_path=str(empty_audit),
+            )
+            assert "MEMORY_X" not in _FLAG_TIERS
+            assert len(rem_res.patched) == 1
+            assert rem_res.patched[0].env_key == "MEMORY_X"
+            assert rem_res.patched[0].new_tier is None
+            rem_events = [json.loads(l) for l in empty_audit.read_text().splitlines() if l.strip()]
+            assert len(rem_events) == 2, f"expected 2 audit events (apply+remove), got {{len(rem_events)}}"
             print("PASS")
         """)
         result = _run_subprocess(code, {})

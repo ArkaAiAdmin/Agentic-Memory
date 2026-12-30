@@ -15,8 +15,8 @@ from infra.config_drift import (
     DriftSeverity,
     _FLAG_TIERS,
     _HARDCODE_DEFAULTS,
-    reset_flag_tiers,
-    set_flag_tier,
+    _drift_cache_lock,
+    clear_drift_report_cache,
 )
 from infra.config_drift_audit import append_audit_event, AuditEvent
 from infra.config_drift_policy import resolve_policy
@@ -46,10 +46,10 @@ def apply_tier_overrides_from_toml(
     strict: bool = False,
 ) -> TierPatchResult:
     overrides = toml_data.get("drift_tiers") or {}
-    reset_flag_tiers()
-    patched: list[TierPatch] = []
+    candidate_overrides: dict[str, Optional[DriftSeverity]] = {}
     rejected: list[tuple[str, str, str]] = []
 
+    # 1. Validate all overrides locally BEFORE mutating global state or auditing.
     for key, value in overrides.items():
         env_key = key.strip().upper()
         if not env_key:
@@ -60,14 +60,7 @@ def apply_tier_overrides_from_toml(
 
         if str(value).strip() == "":
             # Empty-string override = "remove the override for this flag".
-            # For a BUILT-IN flag restore the hardcoded default; only a truly
-            # runtime-added key (not present in _HARDCODE_DEFAULTS) is popped.
-            if env_key in _FLAG_TIERS:
-                if env_key in _HARDCODE_DEFAULTS:
-                    _FLAG_TIERS[env_key] = _HARDCODE_DEFAULTS[env_key]
-                else:
-                    _FLAG_TIERS.pop(env_key, None)
-                patched.append(TierPatch(env_key=env_key, new_tier=None, source="toml"))
+            candidate_overrides[env_key] = None
             continue
 
         value_lower = str(value).strip().lower()
@@ -85,10 +78,48 @@ def apply_tier_overrides_from_toml(
                 )
             continue
 
-        prev = _FLAG_TIERS.get(env_key)
-        if prev != tier:
-            set_flag_tier(env_key, tier)
-            patched.append(TierPatch(env_key=env_key, new_tier=tier, source="toml"))
+        candidate_overrides[env_key] = tier
+
+    # Fail closed with ZERO mutation and ZERO audit events in strict mode.
+    if strict and rejected:
+        raise ValueError(f"tier override(s) rejected: {rejected}")
+
+    # 2. Build the target tier table from hardcoded defaults + validated overrides.
+    target_tiers: dict[str, DriftSeverity] = dict(_HARDCODE_DEFAULTS)
+    for env_key, maybe_tier in candidate_overrides.items():
+        if maybe_tier is None:
+            if env_key in _HARDCODE_DEFAULTS:
+                target_tiers[env_key] = _HARDCODE_DEFAULTS[env_key]
+            else:
+                target_tiers.pop(env_key, None)
+        else:
+            target_tiers[env_key] = maybe_tier
+
+    # 3. Swap _FLAG_TIERS atomically under _drift_cache_lock and compute exact diff.
+    with _drift_cache_lock:
+        prev_tiers = dict(_FLAG_TIERS)
+        _FLAG_TIERS.clear()
+        _FLAG_TIERS.update(target_tiers)
+        clear_drift_report_cache()
+
+    patched: list[TierPatch] = []
+    for env_key in sorted(set(prev_tiers) | set(target_tiers)):
+        prev_val = prev_tiers.get(env_key)
+        new_val = target_tiers.get(env_key)
+        if prev_val == new_val:
+            continue
+        is_removal = (
+            new_val is None
+            or candidate_overrides.get(env_key, DriftSeverity.NEUTRAL) is None
+            or (env_key in _HARDCODE_DEFAULTS and new_val == _HARDCODE_DEFAULTS[env_key] and env_key not in candidate_overrides)
+        )
+        patched.append(
+            TierPatch(
+                env_key=env_key,
+                new_tier=None if is_removal else new_val,
+                source="toml",
+            )
+        )
 
     if audit_enabled and patched:
         try:
@@ -110,8 +141,5 @@ def apply_tier_overrides_from_toml(
             ), audit_path=audit_path)
         except Exception as e:
             logger.warning("tier_patch: audit emit failed: %s", e)
-
-    if strict and rejected:
-        raise ValueError(f"tier override(s) rejected: {rejected}")
 
     return TierPatchResult(patched=patched, rejected=rejected, timestamped_at=time.time())

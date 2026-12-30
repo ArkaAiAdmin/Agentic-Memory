@@ -31,7 +31,7 @@ This document identifies, assesses, and documents risks to the agentic-memory sy
 | **Impact** | Significant |
 | **Risk Level** | High |
 | **Description** | Unauthorized principal accesses memory data or performs unauthorized operations |
-| **Controls** | RBAC enforcement, ACL overrides, fail-closed default |
+| **Controls** | RBAC enforcement (`infra/rbac.py`), ACL overrides (deny > allow), fail-closed network default (`DEFAULT_NETWORK_AUTH_MODE = "closed"`, `insecure_loopback = False`), zero hardcoded bypass principal IDs |
 | **Mitigation** | Regular access reviews, principal lifecycle management |
 | **Residual Risk** | Medium (depends on access review frequency) |
 
@@ -44,7 +44,7 @@ This document identifies, assesses, and documents risks to the agentic-memory sy
 | **Risk Level** | High |
 | **Description** | Memory data extracted without authorization |
 | **Controls** | Tenant isolation, access logging, audit trail |
-| **Mitigation** | Encryption at rest, network isolation, monitoring |
+| **Mitigation** | **Main SQLite database is unencrypted at the application layer** and relies on OS full-disk encryption (FileVault on macOS, LUKS on Linux) plus `0600` file permissions. Backups (`.db.gz.enc`) and SSO signing keys (`idem_token_key.private_jwk`) **are** encrypted at rest with **AES-256-GCM** (via `infra/crypto.py`). |
 | **Residual Risk** | Low (single-user deployment limits exposure) |
 
 ### 3.3 Configuration Drift
@@ -67,8 +67,8 @@ This document identifies, assesses, and documents risks to the agentic-memory sy
 | **Impact** | Significant |
 | **Risk Level** | High |
 | **Description** | Failed audit sink deliveries not captured |
-| **Controls** | Dead letter log (SOC 2 CC7.2), audit logging |
-| **Mitigation** | Dead letter log monitoring, backup audit logs |
+| **Controls** | Append-only SHA-256 hash-chained `memory_audit_log` with SQLite triggers (migration `094`), `audit_sink_drops_total` metric, redacted `audit_sink_dead_letter.jsonl`, and controlled replay (`POST /api/v1/audit/dead-letter/replay`) |
+| **Mitigation** | Dead-letter monitoring, `GET /api/v1/audit/verify-chain` tamper verification, and HTTP sink circuit breaker |
 | **Residual Risk** | Low (dead letter log provides safety net) |
 
 ### 3.5 Backup Failure
@@ -91,8 +91,8 @@ This document identifies, assesses, and documents risks to the agentic-memory sy
 | **Impact** | Severe |
 | **Risk Level** | Medium |
 | **Description** | Failure to honor data subject erasure requests |
-| **Controls** | Automated GDPR erasure, deletion certificates |
-| **Mitigation** | Regular GDPR compliance checks, audit trail |
+| **Controls** | Automated multi-store GDPR erasure (`infra/gdpr.py`), Art. 18 legal holds (`gdpr_legal_holds`, migration `093`), Ed25519-signed deletion certificates (`verify_certificate()`), DSAR Art. 15/20 export, and CRDT/restore erasure tombstones (`gdpr_erasure_tombstones`) |
+| **Mitigation** | Regular GDPR compliance checks, anonymized `memory_audit_log` entries preserving hash-chain integrity, and restore-time tombstone replay |
 | **Residual Risk** | Low (automated erasure with certificates) |
 
 ### 3.7 Insider Threat

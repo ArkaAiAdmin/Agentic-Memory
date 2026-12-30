@@ -1234,3 +1234,72 @@ def test_runtime_schema_helpers_omit_083_dropped_indexes():
         "Runtime schema helper recreates index(es) dropped by migration 083:\n"
         + "\n".join(offenders)
     )
+
+
+# ---------------------------------------------------------------------------
+# Wave 6 — Compliance / Security / Dashboard Doc Truthfulness Guards
+# ---------------------------------------------------------------------------
+
+
+def test_wave6_kg_dashboard_doc_reflects_ui_spa():
+    """docs/kg_dashboard.md must describe the /ui React SPA, not active Streamlit."""
+    text = _read(REPO_ROOT / "docs/kg_dashboard.md")
+    assert "streamlit run dashboard.py" not in text.lower(), (
+        "docs/kg_dashboard.md must not claim 'streamlit run dashboard.py' is active"
+    )
+    assert "/ui" in text, "docs/kg_dashboard.md must document the same-origin /ui SPA"
+    assert "make build-dashboard" in text, (
+        "docs/kg_dashboard.md must document make build-dashboard"
+    )
+
+
+def test_wave6_rbac_and_gdpr_docs_no_stale_privileges_or_fail_open():
+    """Access control and GDPR docs must match migration 092 and closed auth default."""
+    for rel in (
+        "docs/compliance/ACCESS_CONTROL_POLICY.md",
+        "docs/security/gdpr_erase.md",
+    ):
+        text = _read(REPO_ROOT / rel)
+        assert re.search(
+            r"role_gdpr_erase[^\n]{0,80}grants[^\n]{0,40}memory:admin",
+            text,
+            re.IGNORECASE,
+        ) is None, f"{rel} must not claim role_gdpr_erase grants memory:admin"
+        assert "('gdpr-erase', 'compliance')" in text, (
+            f"{rel} must document role_gdpr_erase -> ('gdpr-erase', 'compliance')"
+        )
+        assert "fail-open" not in text.lower(), (
+            f"{rel} must not claim fail-open default network auth"
+        )
+
+
+def test_wave6_compliance_docs_dead_letter_and_no_local_paths():
+    """Incident/evidence docs must use audit_sink_dead_letter.jsonl and omit /Users/ paths."""
+    for rel in (
+        "docs/compliance/INCIDENT_RESPONSE_PLAN.md",
+        "docs/compliance/EVIDENCE_COLLECTION_GUIDE.md",
+    ):
+        text = _read(REPO_ROOT / rel)
+        assert "audit_sink_dead_letter.jsonl" in text, (
+            f"{rel} must reference audit_sink_dead_letter.jsonl"
+        )
+        bare_hits = re.findall(r"(?<!audit_sink_)dead_letter\.jsonl", text)
+        assert not bare_hits, (
+            f"{rel} contains bare dead_letter.jsonl reference(s): {bare_hits}"
+        )
+        assert "/Users/" not in text, (
+            f"{rel} must not contain hardcoded /Users/ local paths"
+        )
+
+
+def test_wave6_risk_assessment_distinguishes_os_fde_from_aead():
+    """RISK_ASSESSMENT.md must distinguish unencrypted main SQLite (OS FDE) from AES-256-GCM backups."""
+    text = _read(REPO_ROOT / "docs/compliance/RISK_ASSESSMENT.md")
+    low = text.lower()
+    assert "unencrypted" in low and ("filevault" in low or "luks" in low), (
+        "RISK_ASSESSMENT.md must state main SQLite is unencrypted at rest and relies on OS FDE (FileVault/LUKS)"
+    )
+    assert "aes-256-gcm" in low, (
+        "RISK_ASSESSMENT.md must document AES-256-GCM encryption for backups/private_jwk"
+    )
+

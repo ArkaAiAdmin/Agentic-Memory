@@ -146,17 +146,37 @@ print("OK: reaffirm_clamping")
         self.assertEqual(result.returncode, 0, msg=result.stderr)
 
     # ------------------------------------------------------------------
-    # Test 6: Hatch expiry - is_active() becomes False after duration
+    # Test 6: Hatch expiry - active_escape_hatch pins issued_at and expires
     # ------------------------------------------------------------------
 
     def test_hatch_expiry(self) -> None:
         code = SETUP + """
-with patch("infra.config_drift_escape.time.time", return_value=1000.0):
-    policy = _MockPolicy()
-    hatch = register_escape_hatch(policy, env_value="ignore-integrity;reason;op;300;60")
-assert hatch is not None, "Expected non-None hatch"
-assert hatch.is_active(now=1000.0) is True, "should be active at t=1000"
-assert hatch.is_active(now=1301.0) is False, "should NOT be active at t=1301"
+from infra.config_drift_escape import active_escape_hatch
+policy = _MockPolicy()
+os.environ["MEMORY_ESCAPE_HATCH"] = "ignore-integrity;reason;op;300;60"
+t0 = 1000.0
+with patch("infra.config_drift_escape.time.time", return_value=t0):
+    h0 = active_escape_hatch(policy=policy)
+assert h0 is not None, "Expected non-None hatch at t0"
+assert h0.issued_at == t0, f"expected issued_at={t0}, got {h0.issued_at}"
+assert h0.is_active(now=t0) is True, "should be active at t0"
+
+# Repeated call mid-window must NOT refresh issued_at.
+with patch("infra.config_drift_escape.time.time", return_value=t0 + 31.0):
+    h1 = active_escape_hatch(policy=policy)
+assert h1 is not None, "Expected non-None hatch at t0+31"
+assert h1.issued_at == t0, f"issued_at reset! expected {t0}, got {h1.issued_at}"
+assert h1.age_secs(now=t0 + 31.0) == 31
+
+# Past TTL, active_escape_hatch must expire fail-closed and stay None.
+with patch("infra.config_drift_escape.time.time", return_value=t0 + 301.0):
+    h2 = active_escape_hatch(policy=policy)
+assert h2 is None, f"Expected None at t0+301 (fail-closed expiry), got {h2}"
+assert h0.is_active(now=t0 + 301.0) is False, "should NOT be active at t0+301"
+
+# Subsequent call with unchanged env must NOT re-arm an expired hatch.
+with patch("infra.config_drift_escape.time.time", return_value=t0 + 400.0):
+    assert active_escape_hatch(policy=policy) is None
 print("OK: hatch_expiry")
 """
         result = _run(code)

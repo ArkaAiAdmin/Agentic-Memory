@@ -199,6 +199,30 @@ class TestComputeAdaptiveHalflife(unittest.TestCase):
             conn.close()
 
 
+def _create_memory_audit_log(conn: sqlite3.Connection) -> None:
+    """Create memory_audit_log matching live migration schema (044 + 094)."""
+    conn.execute(
+        "CREATE TABLE memory_audit_log ("
+        "  id            INTEGER PRIMARY KEY AUTOINCREMENT,"
+        "  ts            REAL    NOT NULL,"
+        "  tool          TEXT    NOT NULL,"
+        "  args          TEXT,"
+        "  results_count INTEGER,"
+        "  top1_id       TEXT,"
+        "  latency_ms    REAL    NOT NULL,"
+        "  error         TEXT,"
+        "  request_id    TEXT,"
+        "  tenant_id     TEXT    DEFAULT 'default',"
+        "  principal_id  TEXT,"
+        "  seq_no        INTEGER,"
+        "  prev_hash     TEXT,"
+        "  entry_hash    TEXT,"
+        "  key_id        TEXT,"
+        "  args_sha256   TEXT"
+        ")"
+    )
+
+
 class TestAuditHitsCache(unittest.TestCase):
     """The module-level _audit_hits_cache_by_db is the perf hot path."""
 
@@ -209,48 +233,41 @@ class TestAuditHitsCache(unittest.TestCase):
     def test_cache_populated_on_first_call(self):
         conn = _new_db()
         try:
-            # Seed an audit_log with a memory_search hit.
+            _create_memory_audit_log(conn)
             conn.execute(
-                "CREATE TABLE audit_log ("
-                "  id INTEGER PRIMARY KEY,"
-                "  tool_name TEXT,"
-                "  result_preview TEXT"
-                ")"
-            )
-            conn.execute(
-                "INSERT INTO audit_log VALUES (1, 'memory_search', ?)",
-                (json.dumps(["note-1"]),),
+                "INSERT INTO memory_audit_log "
+                "(ts, tool, top1_id, latency_ms, tenant_id) "
+                "VALUES (1700000000.0, 'memory_search', 'note-1', 1.2, 'default')"
             )
             conn.commit()
 
-            # First call: cache miss, populates cache.
-            adaptive_retention.compute_adaptive_halflife(
+            # First call: cache miss, reads memory_audit_log, boosts note-1.
+            hl = adaptive_retention.compute_adaptive_halflife(
                 "note-1", base_halflife=30.0, conn=conn
             )
+            self.assertGreater(hl, 30.0, "memory_audit_log hit must boost halflife")
             self.assertGreater(len(adaptive_retention._audit_hits_cache_by_db), 0)
+            cached = next(iter(adaptive_retention._audit_hits_cache_by_db.values()))
+            self.assertEqual(cached.get("note-1"), 1)
         finally:
             conn.close()
 
     def test_cache_reused_on_second_call(self):
-        """Second call must NOT re-scan the audit_log (cache hit)."""
+        """Second call must NOT re-scan memory_audit_log (cache hit)."""
         conn = _new_db()
         try:
+            _create_memory_audit_log(conn)
             conn.execute(
-                "CREATE TABLE audit_log ("
-                "  id INTEGER PRIMARY KEY,"
-                "  tool_name TEXT,"
-                "  result_preview TEXT"
-                ")"
-            )
-            conn.execute(
-                "INSERT INTO audit_log VALUES (1, 'memory_search', ?)",
-                (json.dumps(["note-1"]),),
+                "INSERT INTO memory_audit_log "
+                "(ts, tool, top1_id, latency_ms, tenant_id) "
+                "VALUES (1700000000.0, 'memory_search', 'note-1', 1.2, 'default')"
             )
             conn.commit()
 
-            adaptive_retention.compute_adaptive_halflife(
+            hl1 = adaptive_retention.compute_adaptive_halflife(
                 "note-1", base_halflife=30.0, conn=conn
             )
+            self.assertGreater(hl1, 30.0)
 
             # Patch _build_audit_hits_index to detect a cache miss.
             original = adaptive_retention._build_audit_hits_index
@@ -259,9 +276,10 @@ class TestAuditHitsCache(unittest.TestCase):
                 "_build_audit_hits_index",
                 side_effect=AssertionError("cache miss should not happen"),
             ):
-                adaptive_retention.compute_adaptive_halflife(
+                hl2 = adaptive_retention.compute_adaptive_halflife(
                     "note-1", base_halflife=30.0, conn=conn
                 )
+            self.assertEqual(hl2, hl1)
             # Restore for cleanup.
             adaptive_retention._build_audit_hits_index = original
         finally:
@@ -270,13 +288,7 @@ class TestAuditHitsCache(unittest.TestCase):
     def test_invalidate_clears_cache(self):
         conn = _new_db()
         try:
-            conn.execute(
-                "CREATE TABLE audit_log ("
-                "  id INTEGER PRIMARY KEY,"
-                "  tool_name TEXT,"
-                "  result_preview TEXT"
-                ")"
-            )
+            _create_memory_audit_log(conn)
             conn.commit()
 
             adaptive_retention.compute_adaptive_halflife(
@@ -292,13 +304,7 @@ class TestAuditHitsCache(unittest.TestCase):
     def test_invalidate_specific_db(self):
         conn = _new_db()
         try:
-            conn.execute(
-                "CREATE TABLE audit_log ("
-                "  id INTEGER PRIMARY KEY,"
-                "  tool_name TEXT,"
-                "  result_preview TEXT"
-                ")"
-            )
+            _create_memory_audit_log(conn)
             conn.commit()
 
             # Populate cache with two different keys.

@@ -83,6 +83,7 @@ export default function MemoriesWorkspace({ refreshToken }: { refreshToken: numb
   // Destructive delete modal
   const [deleteTarget, setDeleteTarget] = useState<MemoryRecord | null>(null);
   const [deleting, setDeleting] = useState(false);
+  const [closeDrawerSignal, setCloseDrawerSignal] = useState(0);
 
   // Search Workbench
   const [searchQuery, setSearchQuery] = useState('');
@@ -185,6 +186,8 @@ export default function MemoriesWorkspace({ refreshToken }: { refreshToken: numb
         method: 'DELETE',
       });
       setDeleteTarget(null);
+      setEditId(null);
+      setCloseDrawerSignal((n) => n + 1);
       setActionNotice(`Soft-deleted memory ${deleteTarget.id}.`);
       setLocalRefresh((n) => n + 1);
     } catch (err) {
@@ -364,6 +367,7 @@ export default function MemoriesWorkspace({ refreshToken }: { refreshToken: numb
           rowKey={(row) => row.id}
           exportFilename="memories"
           refreshToken={refreshToken + localRefresh}
+          closeDrawerSignal={closeDrawerSignal}
           renderDrawer={(row, close, refresh) => {
             const isEditing = editId === row.id;
             return (

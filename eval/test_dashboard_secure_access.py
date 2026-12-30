@@ -127,21 +127,33 @@ def test_get_conn_api_raises_when_no_client(api_client, monkeypatch):
 
 
 # ── 3. Auth failure never downgrades ─────────────────────────────────────
-def test_auth_failure_reraises_with_fallback_disabled(api_client, monkeypatch):
+@pytest.mark.parametrize("status_code", [401, 403])
+def test_auth_failure_reraises_with_fallback_disabled(api_client, monkeypatch, status_code):
+    import dashboard
+
     monkeypatch.delenv("DASHBOARD_ALLOW_LOCAL_FALLBACK", raising=False)
-    _set_client(_make_client_http_error(403))
-    # Security guarantee: a 403 must NOT silently fall back to local DB, and must
+    called = []
+    monkeypatch.setattr(dashboard, "query", lambda *a, **kw: called.append((a, kw)))
+    _set_client(_make_client_http_error(status_code))
+    # Security guarantee: 401/403 must NOT silently fall back to local DB, and must
     # be re-raised as _AuthError (not the raw requests.HTTPError).
     with pytest.raises(api_client._AuthError):
         api_client._query_api("SELECT 1")
+    assert called == [], f"Local DB fallback must never run on HTTP {status_code}"
 
 
-def test_auth_failure_reraises_with_fallback_enabled(api_client, monkeypatch):
+@pytest.mark.parametrize("status_code", [401, 403])
+def test_auth_failure_reraises_with_fallback_enabled(api_client, monkeypatch, status_code):
+    import dashboard
+
     monkeypatch.setenv("DASHBOARD_ALLOW_LOCAL_FALLBACK", "1")
-    _set_client(_make_client_http_error(403))
+    called = []
+    monkeypatch.setattr(dashboard, "query", lambda *a, **kw: called.append((a, kw)))
+    _set_client(_make_client_http_error(status_code))
     # Auth failure must NOT be downgraded to local DB even when fallback allowed.
     with pytest.raises(api_client._AuthError):
         api_client._query_api("SELECT 1")
+    assert called == [], f"Local DB fallback must never run on HTTP {status_code} even if enabled"
 
 
 # ── 4. Transport failure falls back only when allowed ────────────────────
@@ -160,21 +172,27 @@ def test_transport_failure_falls_back_when_allowed(api_client, monkeypatch):
     monkeypatch.setattr(dashboard, "query", spy_query)
     result = api_client._query_api("SELECT name FROM sqlite_master LIMIT 1")
     assert called == [("SELECT name FROM sqlite_master LIMIT 1", [])]
+    assert result is not None
     try:
         importlib.import_module("pandas")
     except ModuleNotFoundError:
         pass
     else:
-        assert result is not None
+        assert len(result) == 1
 
 
 def test_transport_failure_raises_when_not_allowed(api_client, monkeypatch):
+    import dashboard
+
     monkeypatch.delenv("DASHBOARD_ALLOW_LOCAL_FALLBACK", raising=False)
+    called = []
+    monkeypatch.setattr(dashboard, "query", lambda *a, **kw: called.append((a, kw)))
     _set_client(_make_client_transport_error())
     # Security guarantee: no silent local fallback. Must raise RuntimeError
     # (classified), not the raw ConnectionError, when fallback is disabled.
     with pytest.raises(RuntimeError):
         api_client._query_api("SELECT 1")
+    assert called == [], "Local DB fallback must not run when disabled"
 
 
 # ── 5. ApiClient.update_memory routes to PUT ─────────────────────────────

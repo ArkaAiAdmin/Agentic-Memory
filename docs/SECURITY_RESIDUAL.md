@@ -8,8 +8,8 @@ This document formalizes the accepted security residuals, operational risk bound
 
 | ID | Domain | Severity | Residual Description & Rationale | Mitigations & Compensating Controls |
 |---|---|---|---|---|
-| **B11** | Auth / Token | Low | **API Token Strength Warn-Only Default:** For local developer convenience, short or weak API tokens log warnings on startup rather than aborting by default. | Production environments can enforce hard startup failure by setting `MEMORY_API_STRICT_TOKEN=1`. Timing attacks are mitigated across all REST, WebSocket, and sync handlers using UTF-8 byte-encoded constant-time comparison (`timing_safe_compare` via `hmac.compare_digest`) with non-ASCII error handling to prevent 500 crashes. |
-| **B12** | Sync Plane | Low | **Loopback Sync Authentication Opt-Out:** Outbound multi-agent sync on default bind `127.0.0.1:9877` (as well as peer ports like OPENCODE on `9878` and AMI on `9880`) enforces Bearer token authentication by default across all interfaces. | Unauthenticated loopback sync can be explicitly enabled for legacy local configurations via `MEMORY_SYNC_ALLOW_UNAUTHENTICATED_LOOPBACK=1`. Non-loopback interfaces always refuse unauthenticated startup regardless of flags. |
+| **B11** | Auth / Token | Low | **API Token Strength Strict-by-Default:** `infra/config.py` now defaults `strict_token = True` (and shipped `memory.toml` tokens are scrubbed). | Production startup fails closed on weak/short tokens unless explicitly overridden via `MEMORY_API_STRICT_TOKEN=0`. Note: when no config object is attached directly to `APIServer`, the raw constructor fallback is `False` until `config` loads. Timing attacks are mitigated across REST, WebSocket, and sync handlers via UTF-8 `timing_safe_compare` (`hmac.compare_digest`). |
+| **B12** | Sync Plane | Low | **Loopback Sync Authentication Opt-Out:** Outbound multi-agent sync on default bind `127.0.0.1:9877` (and peer ports such as `9878` and `9880`) enforces Bearer token authentication by default across all interfaces. | Unauthenticated loopback sync can be explicitly enabled only for legacy local dev via `MEMORY_SYNC_ALLOW_UNAUTHENTICATED_LOOPBACK=1` (or `MEMORY_SYNC_TOKEN_REQUIRED=0`). Non-loopback interfaces always refuse unauthenticated startup regardless of flags. |
 | **B13** | CQRS Journal | Low | **Write Journal Backlog Fail-Closed:** The CQRS write journal fails closed (`write_journal_fallback_sync = false`) by default when backlog capacity is exceeded, preserving crash consistency and strict queue ordering. | Optional synchronous fallback can be enabled in `memory.toml` (`write_journal_fallback_sync = true`) if data availability is preferred over strict queue order. |
 
 ---
@@ -43,9 +43,9 @@ This document formalizes the accepted security residuals, operational risk bound
     write_journal_fallback_sync = true
     ```
 
-### D. Tenant Identity Resolution & Empty-String Collapse
-- **Behavior:** In `infra/api_server.py`, `_resolve_tenant_id()` authoritative resolution defaults to `"default"` whenever no tenant is associated with the authenticated principal or claims. Furthermore, blank or empty-string tenant identities (`""`) collapse to `"default"` by design (`or "default"`).
-- **Rationale:** This prevents the creation of orphaned, unindexed, or inaccessible zero-length tenant partitions in the database, while maintaining seamless backwards compatibility for single-tenant local configurations.
+### D. Tenant Identity Resolution (Fail-Closed on Closed Auth)
+- **Behavior:** Under the default `DEFAULT_NETWORK_AUTH_MODE = "closed"`, `infra/api_server.py` derives tenant identity from the authenticated principal/claims and rejects caller-supplied `tenant_id` / `X-Tenant-ID` spoofing with `403`. In legacy/unscoped local single-tenant configurations only, `_resolve_tenant_id()` collapses absent or blank (`""`) tenant identities to `"default"` (`or "default"`).
+- **Rationale:** Closed-mode deployments prevent cross-tenant impersonation, while single-tenant local setups avoid orphaned zero-length tenant partitions.
 
 ---
 

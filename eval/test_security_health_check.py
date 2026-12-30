@@ -421,16 +421,85 @@ def _scan_A01_broken_access_control() -> List[SecurityFinding]:
     return findings
 
 
+def _probe_api_server_requires_auth() -> bool:
+    """Behaviorally verify APIServer(insecure_loopback=False) rejects unauth requests with 401."""
+    import secrets
+    import socket
+    import tempfile
+    import urllib.error
+    import urllib.request
+    from infra.api_server import APIServer
+    from infra.db import open_db
+    from infra.migration_runner import run_migrations
+
+    saved_env = {
+        k: os.environ.get(k)
+        for k in ("MEMORY_AUTH_MODE", "MEMORY_API_RATE_LIMIT", "MEMORY_DB_PATH")
+    }
+    try:
+        with tempfile.TemporaryDirectory(prefix="sec_health_probe_") as td:
+            db_path = Path(td) / "memory.db"
+            with open_db(db_path, timeout=10.0) as conn:
+                run_migrations(conn)
+                conn.commit()
+
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.bind(("127.0.0.1", 0))
+                port = s.getsockname()[1]
+
+            token = secrets.token_hex(24)
+            os.environ["MEMORY_AUTH_MODE"] = "closed"
+            os.environ["MEMORY_API_RATE_LIMIT"] = "0"
+            os.environ["MEMORY_DB_PATH"] = str(db_path)
+
+            server = APIServer(
+                db_path=db_path,
+                agent_id="sec-health-probe",
+                host="127.0.0.1",
+                port=port,
+                token=token,
+                insecure_loopback=False,
+                auth_mode="closed",
+            )
+            server.start()
+            try:
+                base = f"http://127.0.0.1:{port}"
+                # Positive pre-condition: server responds on /healthz.
+                with urllib.request.urlopen(f"{base}/healthz", timeout=5.0) as hresp:
+                    if hresp.status != 200:
+                        return False
+                # Unauthenticated protected route MUST return 401.
+                try:
+                    with urllib.request.urlopen(f"{base}/api/v1/memories", timeout=5.0):
+                        return False
+                except urllib.error.HTTPError as exc:
+                    exc.read()
+                    return exc.code == 401
+            finally:
+                server.stop()
+                from infra._lazy_imports import connection_pool
+
+                try:
+                    connection_pool.close(str(db_path))
+                except Exception:
+                    pass
+    finally:
+        for k, v in saved_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
 def _scan_A02_crypto_failures() -> List[SecurityFinding]:
     findings: List[SecurityFinding] = []
 
-    # A02-001: REST API has no effective authentication. Secure when the
-    # loopback bypass is gated behind an explicit dev flag AND a token is
-    # either configured or auto-generated at startup.
+    # A02-001: REST API has no effective authentication. Behaviorally verify a
+    # live ephemeral APIServer(insecure_loopback=False) rejects unauthenticated
+    # requests with 401 AND a token is configured or auto-generated at startup.
     api_token = _get_memory_toml_value("api.token")
-    api_server_src = _read(REPO_ROOT / "infra" / "api_server.py")
     cli_src = _read(CLI_PY)
-    loopback_gated = "insecure_loopback" in api_server_src
+    loopback_gated = _probe_api_server_requires_auth()
     token_autogen = "token_hex" in cli_src or "secrets" in cli_src
     if (not loopback_gated) or (api_token in ('""', "", None) and not token_autogen):
         findings.append(SecurityFinding(
@@ -1113,6 +1182,9 @@ class TestSecurityHealthCheck:
             MaintenanceOp,
         )
         from mcp_surface.mcp_common import ErrorCode
+        from infra.rate_limiter import reset_rate_limiter
+
+        reset_rate_limiter("memory_maintenance")
 
         # The constant must exist and enumerate the destructive ops.
         assert DESTRUCTIVE_MAINTENANCE_OPS, "DESTRUCTIVE_MAINTENANCE_OPS is empty"
@@ -1137,6 +1209,9 @@ class TestSecurityHealthCheck:
         from mcp_surface.mcp_maintenance import MaintenanceOp
         from mcp_surface.mcp_common import ErrorCode
         from mcp_surface.mcp_verbs import memory_advanced
+        from infra.rate_limiter import reset_rate_limiter
+
+        reset_rate_limiter("memory_maintenance")
 
         # memory_advanced delegates to memory_maintenance, so the same gate
         # applies. Without confirm -> refused.

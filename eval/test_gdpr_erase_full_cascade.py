@@ -181,3 +181,142 @@ class TestGDPREraseFullCascade:
         assert rows[0][1] == '{"redacted": true}', (
             f"args must be redacted: {rows[0][1]}"
         )
+
+    def test_multi_store_canary_erased_and_tenant_b_survives(self, tmp_path: Path):
+        """Canary seeded across DB, KG, memory_events, journal.db, .md + .conflict-* is purged for Tenant A only."""
+        from infra.gdpr import gdpr_erase, verify_certificate
+        from infra.write_journal import _get_journal_conn, init_journal_db
+
+        canary = "CANARY_W6_A2B_MULTISTORE_77412"
+        keep_marker = "TENANT_B_SURVIVOR_MARKER_88123"
+        db_path = tmp_path / "memory.db"
+        journal_path = tmp_path / "journal.db"
+        key_path = tmp_path / "gdpr_signing.pem"
+        notes_dir = tmp_path / "notes"
+        notes_dir.mkdir()
+
+        a_md = notes_dir / "alice-canary.md"
+        a_conflict = notes_dir / "alice-canary.md.conflict-999-1700000000"
+        b_md = notes_dir / "bob-keep.md"
+        a_md.write_text(f"# Alice\n{canary}\n", encoding="utf-8")
+        a_conflict.write_text(f"# Conflict\n{canary}\n", encoding="utf-8")
+        b_md.write_text(f"# Bob\n{keep_marker}\n", encoding="utf-8")
+
+        _bootstrap_db(db_path)
+        init_journal_db(journal_path)
+        jconn = _get_journal_conn(journal_path)
+        try:
+            jconn.execute(
+                "INSERT INTO write_journal (note_id, agent_id, category, title_slug, content, tenant_id, data_subject_sub) "
+                "VALUES (?, 'ag', 'notes', 'alice-canary', ?, 'tenant-a', 'alice@a.com')",
+                ("a-mem-1", canary),
+            )
+            jconn.execute(
+                "INSERT INTO journal_failed (note_id, agent_id, category, title_slug, content, tenant_id, data_subject_sub, error) "
+                "VALUES (?, 'ag', 'notes', 'alice-canary', ?, 'tenant-a', 'alice@a.com', 'boom')",
+                ("a-mem-1", canary),
+            )
+            jconn.execute(
+                "INSERT INTO write_journal (note_id, agent_id, category, title_slug, content, tenant_id, data_subject_sub) "
+                "VALUES (?, 'ag', 'notes', 'bob-keep', ?, 'tenant-b', 'bob@b.com')",
+                ("b-mem-1", keep_marker),
+            )
+            jconn.commit()
+
+            conn = sqlite3.connect(str(db_path))
+            try:
+                conn.execute("PRAGMA foreign_keys=ON")
+                conn.execute(
+                    "INSERT INTO memories (id, content, source_file, tags, created_at, tenant_id, data_subject_sub) "
+                    "VALUES (?, ?, ?, 'tag1', datetime('now'), 'tenant-a', 'alice@a.com')",
+                    ("a-mem-1", f"mem {canary}", "notes/alice-canary.md"),
+                )
+                conn.execute(
+                    "INSERT INTO memories (id, content, source_file, tags, created_at, tenant_id, data_subject_sub) "
+                    "VALUES (?, ?, ?, 'tag1', datetime('now'), 'tenant-b', 'bob@b.com')",
+                    ("b-mem-1", f"mem {keep_marker}", "notes/bob-keep.md"),
+                )
+                conn.execute(
+                    "INSERT INTO kg_entities (name, entity_type, created_at, tenant_id) VALUES (?, 'person', datetime('now'), 'tenant-a')",
+                    (f"Entity {canary}",),
+                )
+                a_ent_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+                conn.execute(
+                    "INSERT INTO kg_entities (name, entity_type, created_at, tenant_id) VALUES (?, 'person', datetime('now'), 'tenant-b')",
+                    (f"Entity {keep_marker}",),
+                )
+                b_ent_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+                conn.execute(
+                    "INSERT INTO kg_facts (subject, predicate, object, source_memory, subject_entity_id, object_entity_id, fact_type, tenant_id) "
+                    "VALUES (?, 'knows', ?, 'a-mem-1', ?, ?, 'observation', 'tenant-a')",
+                    (f"Sub {canary}", canary, a_ent_id, a_ent_id),
+                )
+                conn.execute(
+                    "INSERT INTO kg_facts (subject, predicate, object, source_memory, subject_entity_id, object_entity_id, fact_type, tenant_id) "
+                    "VALUES (?, 'knows', ?, 'b-mem-1', ?, ?, 'observation', 'tenant-b')",
+                    (f"Sub {keep_marker}", keep_marker, b_ent_id, b_ent_id),
+                )
+                conn.execute(
+                    "INSERT INTO kg_edges (source_id, target_id, relation, weight, tenant_id) VALUES (?, ?, ?, 1.0, 'tenant-a')",
+                    (a_ent_id, a_ent_id, f"rel_{canary}"),
+                )
+                conn.execute(
+                    "INSERT INTO kg_edges (source_id, target_id, relation, weight, tenant_id) VALUES (?, ?, ?, 1.0, 'tenant-b')",
+                    (b_ent_id, b_ent_id, f"rel_{keep_marker}"),
+                )
+                conn.execute(
+                    "INSERT INTO memory_events (event_type, note_id, payload) VALUES ('saved', 'a-mem-1', ?)",
+                    (json.dumps({"content": canary}),),
+                )
+                conn.execute(
+                    "INSERT INTO memory_events (event_type, note_id, payload) VALUES ('saved', 'b-mem-1', ?)",
+                    (json.dumps({"content": keep_marker}),),
+                )
+                conn.commit()
+
+                # Positive pre-condition: canary present in every store before erase.
+                assert a_md.exists() and a_conflict.exists() and b_md.exists()
+                assert conn.execute("SELECT COUNT(*) FROM memories WHERE content LIKE ?", (f"%{canary}%",)).fetchone()[0] == 1
+                assert conn.execute("SELECT COUNT(*) FROM kg_facts WHERE object LIKE ?", (f"%{canary}%",)).fetchone()[0] == 1
+                assert conn.execute("SELECT COUNT(*) FROM kg_entities WHERE name LIKE ?", (f"%{canary}%",)).fetchone()[0] == 1
+                assert conn.execute("SELECT COUNT(*) FROM kg_edges WHERE relation LIKE ?", (f"%{canary}%",)).fetchone()[0] == 1
+                assert conn.execute("SELECT COUNT(*) FROM memory_events WHERE payload LIKE ?", (f"%{canary}%",)).fetchone()[0] >= 1
+                assert jconn.execute("SELECT COUNT(*) FROM write_journal WHERE content LIKE ?", (f"%{canary}%",)).fetchone()[0] == 1
+                assert jconn.execute("SELECT COUNT(*) FROM journal_failed WHERE content LIKE ?", (f"%{canary}%",)).fetchone()[0] == 1
+
+                result = gdpr_erase(
+                    conn,
+                    principal_id="dpo-1",
+                    data_subject_sub="alice@a.com",
+                    tenant_id="tenant-a",
+                    db_path=db_path,
+                    journal_path=journal_path,
+                    key_path=key_path,
+                )
+                assert result["status"] == "completed"
+                assert verify_certificate(result, key_path=key_path) is True
+                assert result["md_files_deleted"] >= 2
+
+                # Zero canary hits across every store post-erase.
+                assert not a_md.exists(), "Tenant A .md file must be deleted"
+                assert not a_conflict.exists(), "Tenant A .conflict-* file must be deleted"
+                assert conn.execute("SELECT COUNT(*) FROM memories WHERE content LIKE ?", (f"%{canary}%",)).fetchone()[0] == 0
+                assert conn.execute("SELECT COUNT(*) FROM kg_facts WHERE object LIKE ? OR subject LIKE ?", (f"%{canary}%", f"%{canary}%")).fetchone()[0] == 0
+                assert conn.execute("SELECT COUNT(*) FROM kg_entities WHERE name LIKE ?", (f"%{canary}%",)).fetchone()[0] == 0
+                assert conn.execute("SELECT COUNT(*) FROM kg_edges WHERE relation LIKE ?", (f"%{canary}%",)).fetchone()[0] == 0
+                assert conn.execute("SELECT COUNT(*) FROM memory_events WHERE payload LIKE ?", (f"%{canary}%",)).fetchone()[0] == 0
+                assert jconn.execute("SELECT COUNT(*) FROM write_journal WHERE content LIKE ?", (f"%{canary}%",)).fetchone()[0] == 0
+                assert jconn.execute("SELECT COUNT(*) FROM journal_failed WHERE content LIKE ?", (f"%{canary}%",)).fetchone()[0] == 0
+
+                # Tenant B survives intact across every store.
+                assert b_md.exists(), "Tenant B .md file must survive"
+                assert conn.execute("SELECT COUNT(*) FROM memories WHERE content LIKE ?", (f"%{keep_marker}%",)).fetchone()[0] == 1
+                assert conn.execute("SELECT COUNT(*) FROM kg_facts WHERE object LIKE ?", (f"%{keep_marker}%",)).fetchone()[0] == 1
+                assert conn.execute("SELECT COUNT(*) FROM kg_entities WHERE name LIKE ?", (f"%{keep_marker}%",)).fetchone()[0] == 1
+                assert conn.execute("SELECT COUNT(*) FROM kg_edges WHERE relation LIKE ?", (f"%{keep_marker}%",)).fetchone()[0] == 1
+                assert conn.execute("SELECT COUNT(*) FROM memory_events WHERE payload LIKE ?", (f"%{keep_marker}%",)).fetchone()[0] >= 1
+                assert jconn.execute("SELECT COUNT(*) FROM write_journal WHERE content LIKE ?", (f"%{keep_marker}%",)).fetchone()[0] == 1
+            finally:
+                conn.close()
+        finally:
+            jconn.close()

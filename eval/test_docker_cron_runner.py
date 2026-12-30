@@ -187,5 +187,72 @@ class TestMainOnce(unittest.TestCase):
         self.assertNotIn("disabled_script.py", called_names)
 
 
+class TestRealScheduleJson(unittest.TestCase):
+    def test_real_schedule_json_valid_and_modules_exist(self):
+        import shlex
+
+        repo_root = Path(__file__).resolve().parent.parent
+        schedule_path = repo_root / "docker" / "schedule.json"
+        self.assertTrue(schedule_path.is_file(), f"missing {schedule_path}")
+
+        entries = cron_runner.load_schedule(schedule_path)
+        self.assertGreater(len(entries), 0, "docker/schedule.json must not be empty")
+
+        seen_keys: set[str] = set()
+        for idx, entry in enumerate(entries):
+            self.assertIsInstance(entry, dict, f"entry {idx} must be a dict")
+            if "enabled" in entry:
+                self.assertIsInstance(entry["enabled"], bool, f"entry {idx} enabled must be bool")
+            if "env" in entry:
+                self.assertIsInstance(entry["env"], dict, f"entry {idx} env must be dict")
+            if "timeout_seconds" in entry:
+                ts = entry["timeout_seconds"]
+                self.assertFalse(isinstance(ts, bool))
+                self.assertIsInstance(ts, (int, float))
+                self.assertGreater(ts, 0)
+
+            key = cron_runner._entry_key(entry)
+            self.assertNotIn(key, seen_keys, f"duplicate schedule entry: {key}")
+            seen_keys.add(key)
+
+            if "cmd" in entry:
+                self.assertIn("schedule", entry, f"entry {idx} with cmd must define schedule")
+                fields = cron_runner._cron_fields(entry["schedule"])
+                self.assertEqual(len(fields), 5, f"entry {idx} bad cron expr: {entry['schedule']!r}")
+                for field, max_val in zip(fields, (59, 23, 31, 12, 6)):
+                    # Validate syntax does not raise.
+                    cron_runner._matches_field(field, 0, max_val)
+
+                parts = shlex.split(entry["cmd"])
+                self.assertGreaterEqual(len(parts), 2, f"entry {idx} incomplete cmd: {entry['cmd']!r}")
+                exe = parts[0]
+                self.assertTrue(
+                    exe in cron_runner.PYTHON_ALIASES or exe.endswith("/venv/bin/python"),
+                    f"entry {idx} unexpected python executable: {exe!r}",
+                )
+                if parts[1] == "-m":
+                    self.assertGreaterEqual(len(parts), 3, f"entry {idx} missing module after -m")
+                    mod = parts[2]
+                    self.assertTrue(
+                        cron_runner._resolve_module_exists(mod, repo_root),
+                        f"entry {idx} references missing module: {mod!r}",
+                    )
+                else:
+                    script = repo_root / parts[1]
+                    self.assertTrue(
+                        script.is_file(),
+                        f"entry {idx} references missing script: {script}",
+                    )
+            else:
+                self.assertIn("name", entry, f"legacy entry {idx} missing name")
+                self.assertIn("interval_minutes", entry, f"legacy entry {idx} missing interval_minutes")
+                self.assertGreater(entry["interval_minutes"], 0)
+                script = repo_root / "cron" / entry["name"]
+                self.assertTrue(
+                    script.is_file(),
+                    f"legacy entry {idx} references missing script: {script}",
+                )
+
+
 if __name__ == "__main__":
     unittest.main()

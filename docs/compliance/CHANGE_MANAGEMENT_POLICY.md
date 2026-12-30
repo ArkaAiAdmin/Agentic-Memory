@@ -24,7 +24,7 @@ This policy applies to all changes including:
 
 ### 3.1 Standard Changes
 Pre-approved changes that follow established procedures:
-- Feature flag toggles (via dashboard)
+- Feature flag toggles (via audited `PATCH /api/v1/config/flags` or the `/ui` System workspace)
 - Memory operations (save, delete, archive)
 - Backup creation/restore
 - Cache clearing
@@ -101,14 +101,14 @@ All code changes must be reviewed for:
 ## 7. Configuration Management
 
 ### 7.1 Feature Flags
-- Toggled via dashboard or `memory.toml`
-- Changes logged in audit trail
-- Restart required for some flags
+- Toggled via `PATCH /api/v1/config/flags` (RBAC `ops:admin`, atomic update with secret-key filtering and non-patchable security-flag protection) rather than ad-hoc direct edits to `memory.toml`
+- Every toggle writes an audited event to `memory_audit_log`
+- Restart required for non-hot-reload flags (`MEMORY_TOML_HOT_RELOAD` defaults to `false`)
 
 ### 7.2 Memory Configuration
 - `memory.toml` is the source of truth
 - Changes require system administrator approval
-- Policy hash verification detects drift
+- Policy hash verification (`cron/cron_policy_hash_status.py` and `GET /api/v1/compliance/policy-hash`) detects fleet drift and divergence across peers
 
 ## 8. Deployment Process
 
@@ -121,7 +121,8 @@ All code changes must be reviewed for:
 ### 8.2 Deployment
 - Merge to main branch
 - Worker restart (if needed)
-- Dashboard restart (if needed)
+- `APIServer` restart (if needed; serves the `/ui` SPA same-origin)
+- Rebuild `/ui` assets via `make build-dashboard` when frontend sources change
 - Cron jobs reloaded (if needed)
 
 ### 8.3 Post-Deployment

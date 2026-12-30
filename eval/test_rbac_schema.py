@@ -376,8 +376,8 @@ class TestRBACSchema:
         actions = {(r[0], r[1]) for r in row}
         assert ("read", "ops") in actions
 
-    def test_gdpr_erase_has_memory_admin(self, db_path: Path):
-        """compliance:gdpr-erase-admin should grant gdpr-erase:compliance action (migration 092)."""
+    def test_gdpr_erase_has_compliance_gdpr_erase(self, db_path: Path):
+        """compliance:gdpr-erase-admin grants ('compliance', 'gdpr-erase'), NOT memory:admin (migration 092)."""
         if not _has_builtins(db_path):
             pytest.skip("migration 046 not applied")
         with sqlite3.connect(str(db_path)) as conn:
@@ -387,4 +387,11 @@ class TestRBACSchema:
                 "WHERE r.name = 'compliance:gdpr-erase-admin'"
             ).fetchall()
         actions = {(r[0], r[1]) for r in row}
+        assert actions, "compliance:gdpr-erase-admin must have at least one policy"
         assert ("compliance", "gdpr-erase") in actions
+        assert ("admin", "memory") not in actions, (
+            f"compliance:gdpr-erase-admin must NOT grant ('admin', 'memory'), got {actions}"
+        )
+        assert ("memory", "admin") not in actions, (
+            f"compliance:gdpr-erase-admin must NOT grant ('memory', 'admin'), got {actions}"
+        )

@@ -119,5 +119,124 @@ class TestShouldComplainAboutScore(unittest.TestCase):
             )
 
 
+class TestInfraRateLimiter(unittest.TestCase):
+    """Real tests against infra/rate_limiter.py and per-key RateLimiter."""
+
+    def test_token_bucket_burst_rejection_and_refill(self):
+        from infra.rate_limiter import TokenBucket
+
+        now = [100.0]
+        with patch("infra.rate_limiter.time.monotonic", side_effect=lambda: now[0]):
+            bucket = TokenBucket(rate=2.0, burst=3)
+            self.assertTrue(bucket.allow())
+            self.assertTrue(bucket.allow())
+            self.assertTrue(bucket.allow())
+            self.assertFalse(bucket.allow())
+            self.assertAlmostEqual(bucket.wait_time(), 0.5, places=3)
+
+            now[0] += 0.5
+            self.assertTrue(bucket.allow())
+            self.assertFalse(bucket.allow())
+
+            # Prolonged idle must cap tokens at burst size.
+            now[0] += 60.0
+            self.assertEqual(bucket.wait_time(), 0.0)
+            self.assertEqual([bucket.allow() for _ in range(4)], [True, True, True, False])
+
+    def test_check_rate_limit_per_tool_isolation_and_retry_after(self):
+        from infra.rate_limiter import (
+            check_rate_limit,
+            configure_rate_limits,
+            get_retry_after,
+            reset_rate_limiter,
+        )
+
+        with patch.dict(
+            os.environ,
+            {
+                "MEMORY_RATE_LIMIT_MEMORY_MAINTENANCE": "60,2",
+                "MEMORY_RATE_LIMIT_MEMORY_SAVE": "60,2",
+            },
+            clear=False,
+        ):
+            configure_rate_limits()
+            try:
+                self.assertTrue(check_rate_limit("memory_maintenance"))
+                self.assertTrue(check_rate_limit("memory_maintenance"))
+                self.assertFalse(check_rate_limit("memory_maintenance"))
+                self.assertGreater(get_retry_after("memory_maintenance"), 0.0)
+
+                # Separate tool bucket must remain unaffected.
+                self.assertTrue(check_rate_limit("memory_save"))
+                self.assertEqual(get_retry_after("memory_save"), 0.0)
+
+                reset_rate_limiter("memory_maintenance")
+                self.assertTrue(check_rate_limit("memory_maintenance"))
+            finally:
+                configure_rate_limits()
+
+    def test_per_tenant_key_isolation_in_rate_limiter(self):
+        from infra.memory_common import RateLimiter
+
+        now = [500.0]
+        with patch("infra.memory_common.time.monotonic", side_effect=lambda: now[0]):
+            limiter = RateLimiter(max_calls=2, window_seconds=10.0)
+            self.assertTrue(limiter.check("tenant-a"))
+            self.assertTrue(limiter.check("tenant-a"))
+            self.assertFalse(limiter.check("tenant-a"))
+
+            # Tenant B must have an independent bucket.
+            self.assertTrue(limiter.check("tenant-b"))
+            self.assertTrue(limiter.check("tenant-b"))
+            self.assertFalse(limiter.check("tenant-b"))
+
+            limiter.reset("tenant-a")
+            self.assertTrue(limiter.check("tenant-a"))
+            self.assertFalse(limiter.check("tenant-b"))
+
+
+class TestApiSlidingWindowRateLimit(unittest.TestCase):
+    """Tests AuthCloudMixin._rate_limited (drives HTTP 429 RATE_LIMITED)."""
+
+    def _make_handler(self, *, limit: int, window: int = 60):
+        import threading
+        from types import SimpleNamespace
+        from infra.api_cloud_auth import AuthCloudMixin
+
+        class _Handler(AuthCloudMixin):
+            pass
+
+        h = _Handler()
+        h.server = SimpleNamespace(
+            rate_limit=limit,
+            rate_window=window,
+            _rate_buckets={},
+            _rate_lock=threading.Lock(),
+        )
+        h.client_address = ("127.0.0.1", 12345)
+        h.headers = {}
+        return h
+
+    def test_enforces_limit_prunes_window_and_isolates_tenants(self):
+        h = self._make_handler(limit=2, window=10)
+        with patch("infra.api_cloud_auth.time.time", return_value=1000.0):
+            self.assertFalse(h._rate_limited(key="tenant-a:alice"))
+            self.assertFalse(h._rate_limited(key="tenant-a:alice"))
+            self.assertTrue(h._rate_limited(key="tenant-a:alice"))
+            # Different tenant/principal is isolated.
+            self.assertFalse(h._rate_limited(key="tenant-b:bob"))
+
+        # Advance past window: expired timestamps are pruned and tenant-a recovers.
+        with patch("infra.api_cloud_auth.time.time", return_value=1011.0):
+            self.assertFalse(h._rate_limited(key="tenant-a:alice"))
+            self.assertEqual(len(h.server._rate_buckets["tenant-a:alice"]), 1)
+
+    def test_disabled_when_limit_non_positive(self):
+        h = self._make_handler(limit=0, window=60)
+        self.assertFalse(h._rate_limited(key="tenant-a:alice"))
+        self.assertFalse(h._rate_limited(key="tenant-a:alice"))
+        self.assertEqual(h.server._rate_buckets, {})
+
+
 if __name__ == "__main__":
     unittest.main()

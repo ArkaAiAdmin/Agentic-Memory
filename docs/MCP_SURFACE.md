@@ -664,35 +664,33 @@ Current: **v94** (95 migrations, 100% down-migration coverage)
 - FTS search joins via `tenant_memories` view for tenant isolation
 - `MemoryClient.list()` queries `tenant_memories` view
 
-### RBAC Authorization (Phase 1)
+### RBAC Authorization (Phase 1, Hardened in Migration 092)
 
-- `infra/rbac.py` — engine: `Principal`, `Role`, `check_permission(principal, resource, action)`. Evaluation order: ACL overrides → role-binding policies → default **deny**.
-- `infra/authorizer.py` — `mcp_authorize(principal_id, action, resource, db_path)`. Returns `True` when no principal is resolved (unauthenticated/backward-compat mode) or RBAC grants access; fails **closed** on exception.
-- Schema (migrations 045/046): `roles`, `role_bindings`, `policies` (resource/action matrix), `acl_overrides` (explicit grant/deny), `principal_roles_audit`. Default roles seeded: `memory:read` / `memory:write` / `memory:delete` / `memory:admin`, `ops:read` / `ops:admin`.
-- Enforcement points (defense-in-depth): `save_memory` (`_save_memory_core`), `memory_note(action="delete")` (`soft_delete_note`/`restore_note`/`hard_delete_note`/`purge_expired`), and the mutating MCP verbs (`mcp_memory`, `mcp_verbs`, `mcp_kg`, `mcp_dashboard`). `api_server` REST path enforces via middleware; `sdk` passes principal context.
-- Principal resolution (Phase 1, token-based): `resolve_principal` maps a bearer token to a `Principal` via the static `[api.principals]` table in `memory.toml` (`{token} = "kind:id"`), then falls back to the `principal_identities` table. The legacy `MEMORY_API_TOKEN` returns no principal (RBAC not enforced).
-- Denied calls return `ErrorCode.AUTHORIZATION_DENIED`.
+- `infra/rbac.py` — engine: `Principal`, `Role`, `check_permission(principal, resource, action)`. Evaluation order: ACL overrides (deny > allow) → role-binding policies → default **deny**.
+- `infra/authorizer.py` — `mcp_authorize(principal_id, action, resource, db_path)`. Network listeners default to **fail-closed** (`DEFAULT_NETWORK_AUTH_MODE = "closed"`, `insecure_loopback = False`), returning `401` when unauthenticated and `403` when unauthorized.
+- Schema (migrations `045`, `046`, `054`, `092`): `roles`, `role_bindings`, `policies` (with `effect` allow/deny and `'compliance'` action), `acl_overrides`, `principal_roles_audit`. Built-in roles include `memory:{read,write,delete,admin,export}`, `ops:{read,delete,admin}`, and `compliance:gdpr-erase-admin` (`role_gdpr_erase`, granting `('gdpr-erase', 'compliance')` — re-pointed from `memory:admin` by migration `092`).
+- Denied calls return `ErrorCode.AUTHORIZATION_DENIED` (HTTP `403`).
 
 ### SSO / OIDC / SAML (Phase 2)
 
-- `infra/authlib_sso.py` — `SsoSession`, `SsoIdentity`, OIDC callback parsing, SAML 2.0 assertion parsing, JWT validation via joserfc.
+- `infra/authlib_sso.py` — `SsoSession`, `SsoIdentity`, OIDC callback parsing (`sso_oidc_states` state/nonce replay protection), SAML 2.0 assertion parsing (`signing_cert_pem`, XXE via `defusedxml`, XSW checks), SSRF-safe JWKS/metadata fetching, and JWT validation via `joserfc`.
 - `mcp_auth.py` — `login_url`, `callback`, `whoami`, `rotate_key`, `sso_sync_metadata` verbs.
-- Schema (migrations 047/048): `idem_token_key` (addressable signing keys), `principal_identities` multi-tenant awareness.
-- Auth in `api_server.py`: three-phase `_require_auth` — JWT validation (joserfc), static bearer token fallback, loopback bypass.
+- Schema (migrations `047`, `048`, `092`): `idem_token_key` (`private_jwk` encrypted at rest with AES-256-GCM via `infra/crypto.py`), `sso_idp_cache`, `sso_oidc_states`.
+- Auth in `api_server.py`: JWT verification (or `HttpOnly` `am_token` cookie + `X-CSRF-Token` for `/ui`), static bearer token fallback, and fail-closed rejection (`401`) on invalid/unmapped tokens.
 
-### Pluggable Audit Sink (Phase 3)
+### Pluggable Audit Sink (Phase 3, Hardened in Migration 094)
 
-- `infra/audit_sink.py` — `AuditSink` protocol: `emit(event)`, `flush()`.
-- Reference implementations: `audit_sink_file.py` (JSONL), `audit_sink_http.py` (Splunk HEC / Elasticsearch / Datadog HTTP intake), `audit_sink_prom.py` (Prometheus metrics).
-- Dead-letter log for events that fail all sinks (SOC2 CC7.2).
+- `infra/audit_sink.py` — `AuditSink` protocol: `emit(event)`, `flush()`, expanded secret redaction (`sk-proj-`, `sk-ant-`, JWT, `AKIA`, `private_jwk`, cookies), circuit breaker, and `audit_sink_drops_total`.
+- Reference implementations: `audit_sink_file.py` (hash-chained JSONL), `audit_sink_http.py` (SSRF-safe SIEM HTTP intake, 4xx dead-lettering), `audit_sink_prom.py` (`PROM_AUDIT_SINK_TEXT` wired into `/metrics`).
+- Redacted dead-letter log: `audit_sink_dead_letter.jsonl` (replayable via `POST /api/v1/audit/dead-letter/replay`).
+- Append-only SHA-256 hash chain + SQLite triggers on `memory_audit_log` (migration `094`).
 
-### GDPR Right-to-Be-Forgotten (Phase 4)
+### GDPR Right-to-Be-Forgotten (Phase 4, Hardened in Migration 093)
 
-- `infra/gdpr.py` — `gdpr_erase(principal_id, data_subject_sub)` with full cascade across all tables.
-- Schema (migration 049): `gdpr_requests` tracking table.
-- MCP verb: `memory_gdpr_erase` via `memory_advanced(operation="gdpr_erase")`.
-- REST endpoint: `POST /api/v1/compliance/gdpr/erase`.
-- Returns deletion certificate as JSON.
+- `infra/gdpr.py` — `gdpr_erase(...)` multi-store cascade (scrubs `memory_events`, CRDT, `journal.db`, USearch, and `.md`+`.conflict-*`; **anonymizes** `memory_audit_log` in place to preserve the `094` hash chain).
+- Schema (migrations `049`, `092`, `093`): `gdpr_requests`, `gdpr_legal_holds` (Art. 18), `gdpr_erasure_tombstones` (CRDT anti-resurrection & restore replay).
+- REST endpoints: `POST /api/v1/compliance/gdpr/{erase,verify}`, `GET/POST /api/v1/compliance/gdpr/export`, `GET /api/v1/compliance/gdpr/requests`, `GET/POST/DELETE /api/v1/compliance/gdpr/holds[/<id>]`.
+- Returns an Ed25519-signed `DeletionCertificate` verifiable via `verify_certificate()`.
 
 ### KG + CRDT Tenant Isolation
 

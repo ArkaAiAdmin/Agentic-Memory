@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { apiDownload, apiRequest, formatTimestamp, isAbortError } from '../api/client';
+import { apiDownload, apiRequest, buildQueryString, formatTimestamp, isAbortError } from '../api/client';
 import type {
   AclRule,
   CompliancePosture,
@@ -51,6 +51,13 @@ export default function ComplianceWorkspace({ refreshToken }: { refreshToken: nu
   const [aclRules, setAclRules] = useState<AclRule[]>([]);
   const [revokeTarget, setRevokeTarget] = useState<RbacBinding | null>(null);
   const [revokeBusy, setRevokeBusy] = useState(false);
+  const [newRoleId, setNewRoleId] = useState('');
+  const [newRoleName, setNewRoleName] = useState('');
+  const [newRoleDesc, setNewRoleDesc] = useState('');
+  const [roleBusy, setRoleBusy] = useState(false);
+  const [grantPrincipal, setGrantPrincipal] = useState('');
+  const [grantRole, setGrantRole] = useState('');
+  const [grantBusy, setGrantBusy] = useState(false);
 
   // Drift & Policy Hash
   const [drift, setDrift] = useState<Record<string, unknown> | null>(null);
@@ -76,8 +83,14 @@ export default function ComplianceWorkspace({ refreshToken }: { refreshToken: nu
       setReleaseHoldTarget(null);
       setEraseTarget(null);
       setRevokeTarget(null);
+      setNewRoleId('');
+      setNewRoleName('');
+      setNewRoleDesc('');
+      setGrantPrincipal('');
+      setGrantRole('');
       setReceipt(null);
       setVerifyResult(null);
+      setNotice(null);
       setError(null);
     });
   }, []);
@@ -227,18 +240,81 @@ export default function ComplianceWorkspace({ refreshToken }: { refreshToken: nu
     }
   };
 
-  const handleRevokeConfirm = async () => {
-    if (!revokeTarget) return;
-    setRevokeBusy(true);
+  const handleCreateRole = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const id = newRoleId.trim();
+    if (!id) {
+      setError(new Error('Role ID is required.'));
+      return;
+    }
+    const name = newRoleName.trim() || id;
+    setRoleBusy(true);
+    setNotice(null);
+    setError(null);
+    try {
+      await apiRequest('/api/v1/rbac/roles', {
+        method: 'POST',
+        body: {
+          id,
+          name,
+          description: newRoleDesc.trim() || undefined,
+          tenant_id: identity?.tenant_id || undefined,
+        },
+      });
+      setNewRoleId('');
+      setNewRoleName('');
+      setNewRoleDesc('');
+      setNotice(`Created role ${id}.`);
+      setLocalRefresh((n) => n + 1);
+    } catch (err) {
+      setError(err);
+    } finally {
+      setRoleBusy(false);
+    }
+  };
+
+  const handleGrantBinding = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const principalId = grantPrincipal.trim();
+    const roleId = grantRole.trim();
+    if (!principalId || !roleId) {
+      setError(new Error('Select both a principal and a role to grant.'));
+      return;
+    }
+    setGrantBusy(true);
+    setNotice(null);
     setError(null);
     try {
       await apiRequest('/api/v1/rbac/bindings', {
-        method: 'DELETE',
+        method: 'POST',
         body: {
-          principal_id: revokeTarget.principal_id,
-          role_id: revokeTarget.role_id,
-          tenant_id: revokeTarget.tenant_id || identity?.tenant_id,
+          principal_id: principalId,
+          role_id: roleId,
         },
+      });
+      setGrantPrincipal('');
+      setGrantRole('');
+      setNotice(`Granted ${roleId} to ${principalId}.`);
+      setLocalRefresh((n) => n + 1);
+    } catch (err) {
+      setError(err);
+    } finally {
+      setGrantBusy(false);
+    }
+  };
+
+  const handleRevokeConfirm = async () => {
+    if (!revokeTarget) return;
+    setRevokeBusy(true);
+    setNotice(null);
+    setError(null);
+    try {
+      const qs = buildQueryString({
+        principal_id: revokeTarget.principal_id,
+        role_id: revokeTarget.role_id,
+      });
+      await apiRequest(`/api/v1/rbac/bindings${qs}`, {
+        method: 'DELETE',
       });
       setRevokeTarget(null);
       setNotice(`Revoked ${revokeTarget.role_id} from ${revokeTarget.principal_id}.`);
@@ -477,6 +553,32 @@ export default function ComplianceWorkspace({ refreshToken }: { refreshToken: nu
             </section>
             <section className="panel">
               <h2 className="panel-title">Roles ({roles.length})</h2>
+              <form className="inline-row" onSubmit={handleCreateRole} aria-label="Create role">
+                <input
+                  className="input mono"
+                  placeholder="role_id"
+                  aria-label="New role ID"
+                  value={newRoleId}
+                  onChange={(e) => setNewRoleId(e.target.value)}
+                />
+                <input
+                  className="input"
+                  placeholder="Role name (e.g. e2e:auditor)"
+                  aria-label="New role name"
+                  value={newRoleName}
+                  onChange={(e) => setNewRoleName(e.target.value)}
+                />
+                <input
+                  className="input"
+                  placeholder="Description (optional)"
+                  aria-label="New role description"
+                  value={newRoleDesc}
+                  onChange={(e) => setNewRoleDesc(e.target.value)}
+                />
+                <button type="submit" className="btn btn-primary btn-sm" disabled={roleBusy}>
+                  {roleBusy ? 'Creating…' : 'Create Role'}
+                </button>
+              </form>
               <div className="table-scroll">
                 <table className="data-table">
                   <thead><tr><th>Role</th><th>Description</th></tr></thead>
@@ -495,6 +597,43 @@ export default function ComplianceWorkspace({ refreshToken }: { refreshToken: nu
 
           <section className="panel">
             <h2 className="panel-title">Role Bindings ({bindings.length})</h2>
+            <form className="inline-row" onSubmit={handleGrantBinding} aria-label="Grant role binding">
+              <select
+                className="select"
+                aria-label="Grant principal"
+                value={grantPrincipal}
+                onChange={(e) => setGrantPrincipal(e.target.value)}
+              >
+                <option value="">Select principal…</option>
+                {principals
+                  .map((p) => p.principal_id || p.id || '')
+                  .filter((pid): pid is string => Boolean(pid.trim()))
+                  .map((pid) => (
+                    <option key={pid} value={pid}>
+                      {pid}
+                    </option>
+                  ))}
+              </select>
+              <select
+                className="select"
+                aria-label="Grant role"
+                value={grantRole}
+                onChange={(e) => setGrantRole(e.target.value)}
+              >
+                <option value="">Select role…</option>
+                {roles
+                  .map((r) => ({ rid: r.id || r.role_id || r.name || '', name: r.name || '' }))
+                  .filter((item) => Boolean(item.rid.trim()))
+                  .map(({ rid, name }) => (
+                    <option key={rid} value={rid}>
+                      {name && name !== rid ? `${name} (${rid})` : rid}
+                    </option>
+                  ))}
+              </select>
+              <button type="submit" className="btn btn-primary btn-sm" disabled={grantBusy}>
+                {grantBusy ? 'Granting…' : 'Grant Binding'}
+              </button>
+            </form>
             <div className="table-scroll">
               <table className="data-table">
                 <thead><tr><th>Principal</th><th>Role</th><th>Tenant</th><th>Granted</th><th>Action</th></tr></thead>

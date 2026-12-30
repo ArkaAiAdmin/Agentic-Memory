@@ -17,64 +17,76 @@ This guide describes how to collect, organize, and present compliance evidence f
 
 | Evidence | Source | How to Collect |
 |----------|--------|----------------|
-| Principal list | `principals` table | Dashboard → Compliance → RBAC → Principals |
-| Role bindings | `role_bindings` table | Dashboard → Compliance → RBAC → Current Bindings |
-| ACL overrides | `acl_overrides` table | Dashboard → Compliance → ACL Rules → Current Rules |
-| Access review records | `memory_audit_log` | Dashboard → Audit → Filter by authorization decisions |
+| Principal list | `principals` table | `/ui` → Compliance → Access Control |
+| Role bindings | `role_bindings` table | `/ui` → Compliance → Access Control |
+| ACL overrides | `acl_overrides` table | `/ui` → Compliance → Access Control |
+| Access review records | `memory_audit_log` | `/ui` → Audit & SIEM → Explorer (`tool = 'rbac_authorize'`) |
 
 **Export Command:**
 ```sql
 SELECT * FROM principals;
 SELECT * FROM role_bindings;
 SELECT * FROM acl_overrides;
-SELECT ts, tool, error FROM memory_audit_log WHERE error LIKE '%authorization%';
+SELECT ts, tool, principal_id, tenant_id, args, error
+FROM memory_audit_log
+WHERE tool = 'rbac_authorize' OR error LIKE '%AUTHORIZATION_DENIED%'
+ORDER BY ts DESC;
 ```
 
 ### 2.2 System Operations Evidence (CC7.2)
 
 | Evidence | Source | How to Collect |
 |----------|--------|----------------|
-| Audit log entries | `memory_audit_log` | Dashboard → Audit → Export CSV |
-| Dead letter log | `audit_sink_dead_letter.jsonl` | Dashboard → Compliance → SOC 2 → Dead Letter Log |
-| Failed operations | `task_queue` (status=failed) | Dashboard → Operations → Scheduled Jobs |
-| System health checks | Compliance dashboard | Dashboard → Compliance → Health Check |
+| Audit log entries | `memory_audit_log` | `/ui` → Audit & SIEM → Explorer (Export CSV/JSON) |
+| Audit chain verification | `audit_chain_checkpoints` / triggers (`094`) | `GET /api/v1/audit/verify-chain` or `/ui` → Audit & SIEM → Verify Chain |
+| Dead letter log | `audit_sink_dead_letter.jsonl` | `GET /api/v1/audit/dead-letter` or `/ui` → Audit & SIEM → SIEM |
+| Failed operations | `task_queue` (`status = 'failed'`) | `/ui` → Operations → Jobs & Queue |
+| System health & SLIs | `/readyz`, `/metrics`, observability summary | `GET /api/v1/observability/summary` |
 
 **Export Command:**
 ```sql
-SELECT ts, tool, latency_ms, error FROM memory_audit_log ORDER BY ts DESC;
-SELECT * FROM task_queue WHERE status='failed';
+SELECT ts, tool, principal_id, tenant_id, latency_ms, error
+FROM memory_audit_log
+ORDER BY ts DESC;
+SELECT * FROM task_queue WHERE status = 'failed';
 ```
 
 ### 2.3 Data Protection Evidence
 
 | Evidence | Source | How to Collect |
 |----------|--------|----------------|
-| GDPR erasure requests | `gdpr_requests` table | Dashboard → Compliance → GDPR → Erasure History |
-| Deletion certificates | `memory/backups/` directory | File system listing |
-| Backup verification | `cron_backup_validate` logs | Dashboard → Operations → Scheduled Jobs |
-| Data retention compliance | `memory_archive` table | Dashboard → Quality → Staleness Report |
+| GDPR erasure requests | `gdpr_requests` table | `GET /api/v1/compliance/gdpr/requests` or `/ui` → Compliance → GDPR Hub |
+| Legal holds (Art. 18) | `gdpr_legal_holds` table (`093`) | `GET /api/v1/compliance/gdpr/holds` |
+| Deletion certificates | Signed Ed25519 certs in `gdpr_requests` | `POST /api/v1/compliance/gdpr/verify` |
+| Signed evidence pack | Signed JSON envelope (`version`, `tenant_id`, `generated_at`, `manifest_sha256`, `key_id`, `signature_algorithm`, `signature`, `payload`) | `GET` / `POST /api/v1/compliance/evidence-pack` (signed JSON) |
+| Backup verification | `cron_backup_validate` logs & `.db.gz.enc` metadata | `/ui` → Operations → Backups & Restore |
+| Data retention compliance | `memory_archive` table | `/ui` → Memories → Quality |
 
 ### 2.4 Tenant Isolation Evidence
 
 | Evidence | Source | How to Collect |
 |----------|--------|----------------|
-| Tenant data distribution | `memories` table (tenant_id) | Dashboard → Compliance → Tenants → Data by Tenant |
-| Cross-tenant access attempts | `memory_audit_log` | SQL query for cross-tenant operations |
-| Isolation feature flags | `memory.toml` | Dashboard → Compliance → Tenants → Isolation Controls |
+| Tenant data distribution | `memories` table (`tenant_id`) | `SELECT tenant_id, COUNT(*) FROM memories GROUP BY tenant_id;` |
+| Denied access / cross-tenant attempts | `memory_audit_log` | Query `rbac_authorize` denials (`json_extract(args, '$.allowed') = 0`) |
+| Isolation posture | `/api/v1/compliance/posture` | `/ui` → Compliance → Posture & SOC 2 |
 
 **Export Command:**
 ```sql
 SELECT tenant_id, COUNT(*) FROM memories GROUP BY tenant_id;
-SELECT * FROM memory_audit_log WHERE tool LIKE '%cross%tenant%';
+SELECT ts, tool, principal_id, tenant_id, args, error
+FROM memory_audit_log
+WHERE tool = 'rbac_authorize' AND json_extract(args, '$.allowed') = 0
+ORDER BY ts DESC;
 ```
 
 ### 2.5 Configuration Evidence
 
 | Evidence | Source | How to Collect |
 |----------|--------|----------------|
-| Policy hash status | `cron_check_config_drift` | Dashboard → Compliance → Policy → Check Status |
-| Feature flags | `memory.toml` | Dashboard → Settings → Feature Flags |
-| Schema version | `schema_version` table | Dashboard → Dashboard → Health → Schema |
+| Policy hash status | `cron_policy_hash_status` | `GET /api/v1/compliance/policy-hash` or `/ui` → Compliance → Drift & Policy Hash |
+| Config drift | `cron_check_config_drift` | `GET /api/v1/compliance/drift` |
+| Feature flags | `memory.toml` (audited via `PATCH /api/v1/config/flags`) | `GET /api/v1/config` (`ops:admin`, global admin) or `/ui` → System |
+| Schema version | `schema_version` table (`94`) | `SELECT * FROM schema_version;` |
 
 **Export Command:**
 ```sql
@@ -83,18 +95,18 @@ SELECT * FROM schema_version;
 
 ## 3. Evidence Export Procedures
 
-### 3.1 Dashboard Exports
+### 3.1 One-Click Operator Console Exports
 
-The compliance dashboard provides one-click exports:
-- **Audit Log**: Dashboard → Audit → Export CSV/JSON
-- **Memories**: Dashboard → Settings → Export → JSON/CSV
-- **Knowledge Graph**: Dashboard → Settings → Export → JSON/GraphML
+The `/ui` operator console provides signed and redacted exports:
+- **SOC 2 Evidence Pack (signed JSON)**: `/ui` → Compliance → Evidence Pack (`POST /api/v1/compliance/evidence-pack`) returning a canonical Ed25519-signed JSON bundle (`version`, `tenant_id`, `generated_at`, `manifest_sha256`, `key_id`, `signature_algorithm`, `signature`, `payload`)
+- **Audit Log**: `/ui` → Audit & SIEM → Explorer → Export CSV/JSON (secrets redacted)
+- **DSAR Export (Art. 15/20)**: `/ui` → Compliance → GDPR Hub (`GET/POST /api/v1/compliance/gdpr/export`)
 
 ### 3.2 SQL Exports
 
-For detailed evidence, run SQL queries directly:
+From the repository root (or configured `MEMORY_DATA_DIR`):
 ```bash
-cd /Users/arka/.config/agentic-memory
+cd "${AGENTIC_MEMORY_HOME:-.}"
 sqlite3 memory/memory.db ".mode csv" ".headers on" \
   "SELECT * FROM memory_audit_log" > audit_log_export.csv
 
@@ -107,14 +119,19 @@ sqlite3 memory/memory.db ".mode csv" ".headers on" \
 
 ### 3.3 Log Exports
 
+Dead-letter path resolution (`resolve_dead_letter_path()` in `infra/audit_sink.py`) checks, in order:
+1. `MEMORY_AUDIT_DEAD_LETTER_PATH`
+2. `<MEMORY_DATA_DIR>/audit_sink_dead_letter.jsonl`
+3. `<GLOBAL_MEM_DIR>/audit_sink_dead_letter.jsonl`
+4. `<MEMORY_HOME>/data/audit_sink_dead_letter.jsonl`
+5. Default `<memory_dir>/audit_sink_dead_letter.jsonl`
+
 ```bash
-# Export dead letter log
-cp memory/audit_sink_dead_letter.jsonl evidence/dead_letter_export.jsonl
+# Export dead letter log (adjust path if env override is set)
+cp "${MEMORY_AUDIT_DEAD_LETTER_PATH:-memory/audit_sink_dead_letter.jsonl}" evidence/dead_letter_export.jsonl
 
-# Export recent worker logs
-tail -1000 memory/background_worker.launchd.log > evidence/worker_log_export.log
-
-# Export scheduler logs
+# Export recent worker and scheduler logs
+tail -1000 memory/worker.log > evidence/worker_log_export.log
 tail -1000 memory/scheduler.log > evidence/scheduler_log_export.log
 ```
 

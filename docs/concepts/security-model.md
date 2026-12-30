@@ -12,14 +12,14 @@ Agentic Memory stores **private human memories** — lessons, decisions, prefere
 
 ## Core Security Properties
 
-### 1. Local-First
+### 1. Local-First (with Optional Sync & LLM Features)
 
-All data stays on your machine:
+By default, data stays on your machine:
 
-- **No cloud sync** — No automatic uploads to any server
+- **No cloud sync by default** — Optional multi-agent HTTP sync (`infra/sync_server.py`, port `9877`) requires explicit configuration and Bearer token auth
 - **No telemetry** — No usage data sent anywhere
-- **No API keys required** — Core system uses only local computation
-- **No network by default** — MCP server binds to localhost only
+- **No API keys required** — Core system uses local computation; optional LLM extraction/summarization features are opt-in
+- **Loopback-only by default** — MCP server and REST API (`127.0.0.1:9876`, `DEFAULT_NETWORK_AUTH_MODE = "closed"`) bind to localhost only
 
 ```mermaid
 graph LR
@@ -89,7 +89,7 @@ Suspicious content is **demoted in search results** but not deleted — you can 
 | **Physical access** | If someone has your filesystem, they have your data |
 | **Malicious agents** | An agent with write access can save anything |
 | **Side-channel attacks** | Timing attacks on search are possible |
-| **Encrypted storage** | Not implemented (use OS-level encryption) |
+| **Main SQLite encryption** | Main `memory.db` is **unencrypted at the application layer** (rely on OS full-disk encryption: FileVault/LUKS + `0600` perms). Backups (`.db.gz.enc`) and `idem_token_key.private_jwk` **are** encrypted at rest with **AES-256-GCM** (`infra/crypto.py`). |
 
 ## MCP Server Security
 
@@ -122,19 +122,21 @@ server {
     auth_basic_user_file /etc/nginx/.htpasswd;
     
     location / {
-        proxy_pass http://127.0.0.1:8080;
+        proxy_pass http://127.0.0.1:9876;
     }
 }
 ```
+*(Default API/dashboard listen port is `9876` via `api.listen_port` / `MEMORY_API_LISTEN_PORT`; legacy docs and some examples also reference `9879`.)*
 
 ## Docker Security
 
-The Dockerfile runs as a **non-root user**:
+The Dockerfile runs as a **non-root system user** (`appuser`):
 
 ```dockerfile
-RUN adduser --disabled-password --gecos "" agentic
-USER agentic
-WORKDIR /app
+RUN groupadd --system appuser && \
+    useradd --system --gid appuser --home-dir /app --shell /usr/sbin/nologin appuser && \
+    ...
+USER appuser
 ```
 
 The volume mount persists data outside the container:
@@ -149,7 +151,7 @@ volumes:
 - **No LLM in the write path**: Entity extraction, fact extraction, and search ranking use deterministic regex and BM25 — no API calls. The only LLM-dependent feature is semantic embeddings, which run locally via `model2vec`.
 - **Injection detection demotes, does not delete**: Suspicious content is flagged and demoted in search results but preserved in the database. An operator can review and approve it via `memory_scan_injection`.
 - **Per-project isolation**: Each project has its own `memory.db`. Global memory (`is_global=True`) is opt-in. Cross-project access requires explicit configuration.
-- **Audit logging** (Accountable Operations): The `memory_audit_log` table records every MCP tool invocation with timestamp, arguments, error state, and latency. Audit logs are append-only.
+- **Audit logging (Accountable Operations):** `memory_audit_log` records every MCP tool invocation and RBAC decision with timestamp, arguments, error state, latency, and SHA-256 hash-chain columns (`seq_no`, `prev_hash`, `entry_hash`). Migration `094` enforces append-only immutability via SQLite `BEFORE DELETE` and `BEFORE UPDATE` triggers, and the legacy `metrics.py --reset` audit wipe path has been removed.
 - **Sync server security**: The MCP sync server binds to `127.0.0.1` by default. Remote access requires TLS, optional mTLS, HMAC signing token, and CORS configuration.
 - **Markdown rebuild guarantees**: If the database is compromised, the markdown files remain as the trusted source of truth. Run `rebuild_index.py` to recover.
 
