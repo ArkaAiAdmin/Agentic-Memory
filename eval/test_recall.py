@@ -57,6 +57,10 @@ from recall.recall import (
     MAX_IMPORTANT,
     MAX_RELEVANT,
     HIGH_IMPORTANCE_THRESHOLD,
+    RECAP_LINE_MAX_CHARS,
+    RECAP_TIER4_MAX_CHARS,
+    RECAP_TOTAL_MAX_CHARS,
+    PREVIEW_CONTENT_MAX_CHARS,
 )
 
 # ---------------------------------------------------------------------------
@@ -647,6 +651,182 @@ class TestSessionRecap:
         assert "Debugging auth bug" in output
         assert "Implemented new feature" in output
 
+    def test_tier1_and_tier2_bounded_with_ellipsis_and_total_budget(self, tmp_path):
+        """50 KB Tier-1/Tier-2 rows stay bounded with ellipsis and total cap."""
+        from unittest.mock import patch
+
+        db_path = _create_test_db(tmp_path)
+        conn = sqlite3.connect(str(db_path))
+        conn.execute("PRAGMA foreign_keys = ON;")
+
+        now = datetime.now(timezone.utc)
+        huge_t1 = "A" * 51_200
+        exact_t1 = "E" * RECAP_LINE_MAX_CHARS
+        _insert_memory(
+            conn,
+            id="pin-huge",
+            content=huge_t1,
+            source_file="decisions/huge.md",
+            created_at=now.isoformat(),
+            importance=5,
+            pinned=1,
+        )
+        _insert_memory(
+            conn,
+            id="pin-exact",
+            content=exact_t1,
+            source_file="decisions/exact.md",
+            created_at=(now - timedelta(seconds=1)).isoformat(),
+            importance=5,
+            pinned=1,
+        )
+        conn.commit()
+        # Non-vacuous precondition: stored row genuinely exceeds recap cap.
+        stored_len = conn.execute(
+            "SELECT LENGTH(content) FROM memories WHERE id = 'pin-huge'"
+        ).fetchone()[0]
+        assert stored_len == 51_200
+        assert stored_len > RECAP_LINE_MAX_CHARS
+        conn.close()
+
+        tier2_raw = [
+            (f"t2-{i}", "B" * 51_200, "lessons/big.md", "[]", now.isoformat(), 0.9, 0.9, 0.9, 3, False)
+            for i in range(20)
+        ]
+        tier2_snapshot = [row[1] for row in tier2_raw]
+        mock_results = {"raw_results": tier2_raw}
+
+        with patch("recall.recall.search_memories", return_value=mock_results):
+            output = session_recap(db_path, query="huge recap")
+
+        assert len(output) <= RECAP_TOTAL_MAX_CHARS
+        assert output.endswith("[truncated]")
+        assert f"- {'A' * (RECAP_LINE_MAX_CHARS - 1)}…" in output
+        assert f"- {exact_t1}" in output
+        assert f"- {exact_t1}…" not in output
+        # Never mutate caller/shared raw_results in place.
+        assert [row[1] for row in tier2_raw] == tier2_snapshot
+
+    def test_recap_handles_null_empty_and_multibyte_content(self, tmp_path):
+        """session_recap safely formats NULL, empty, and multi-byte UTF-8 rows."""
+        from unittest.mock import patch
+
+        db_path = _create_test_db(tmp_path)
+        conn = sqlite3.connect(str(db_path))
+        conn.execute("PRAGMA foreign_keys = ON;")
+
+        now = datetime.now(timezone.utc)
+        emoji_big = "🧠" * 500
+        cjk_big = "日本語" * 200
+        _insert_memory(
+            conn,
+            id="t1-emoji",
+            content=emoji_big,
+            created_at=now.isoformat(),
+            importance=5,
+            pinned=1,
+        )
+        _insert_memory(
+            conn,
+            id="t1-empty",
+            content="",
+            created_at=(now - timedelta(seconds=1)).isoformat(),
+            importance=5,
+            pinned=1,
+        )
+        # Insert a raw NULL content row (bypassing NOT NULL if schema allows).
+        has_null_row = False
+        try:
+            _insert_memory(
+                conn,
+                id="t1-null",
+                content=None,
+                created_at=(now - timedelta(seconds=2)).isoformat(),
+                importance=5,
+                pinned=1,
+            )
+            has_null_row = True
+        except sqlite3.IntegrityError:
+            pass
+        conn.commit()
+        conn.close()
+
+        dict_row = {"id": "t2-null", "content": None}
+        mock_results = {
+            "raw_results": [
+                dict_row,
+                ("t2-cjk", cjk_big),
+                ("t2-bytes", ("🚀" * 400).encode("utf-8")),
+            ]
+        }
+        with patch("recall.recall.search_memories", return_value=mock_results):
+            output = session_recap(db_path, query="multibyte")
+
+        # Valid UTF-8 round-trip with bounded lines.
+        assert output.encode("utf-8").decode("utf-8") == output
+        assert len(output) <= RECAP_TOTAL_MAX_CHARS
+        assert f"- {'🧠' * (RECAP_LINE_MAX_CHARS - 1)}…" in output
+        assert f"- {cjk_big[: RECAP_LINE_MAX_CHARS - 1]}…" in output
+        assert f"- {'🚀' * (RECAP_LINE_MAX_CHARS - 1)}…" in output
+        assert dict_row["content"] is None
+        if has_null_row:
+            assert "- None" not in output
+
+    def test_recap_uses_sql_substr_projection(self, tmp_path):
+        """session_recap pushes SUBSTR(content, 1, ?) into SQLite for Tier-1/Tier-4."""
+        from contextlib import contextmanager
+        from unittest.mock import patch
+
+        db_path = _create_test_db(tmp_path)
+        conn = sqlite3.connect(str(db_path))
+        conn.execute("PRAGMA foreign_keys = ON;")
+        now = datetime.now(timezone.utc)
+        _insert_memory(
+            conn,
+            id="t1-sub",
+            content="X" * 51_200,
+            created_at=now.isoformat(),
+            pinned=1,
+            importance=5,
+        )
+        _insert_memory(
+            conn,
+            id="t4-sub",
+            content="Y" * 51_200,
+            source_file="sessions/2026-12-30.md",
+            created_at=now.isoformat(),
+        )
+        conn.commit()
+        conn.close()
+
+        captured: list[tuple[str, tuple]] = []
+        real_conn = sqlite3.connect(str(db_path))
+
+        class _TracingConn:
+            def execute(self, sql, params=()):
+                captured.append((sql, tuple(params)))
+                return real_conn.execute(sql, params)
+
+        @contextmanager
+        def _fake_open_db(*_args, **_kwargs):
+            yield _TracingConn()
+
+        try:
+            with patch("infra.db.open_db", _fake_open_db):
+                output = session_recap(db_path)
+        finally:
+            real_conn.close()
+
+        mem_queries = [q for q in captured if "FROM memories" in q[0]]
+        assert len(mem_queries) == 2
+        assert "SUBSTR(content, 1, ?)" in mem_queries[0][0]
+        assert mem_queries[0][1][0] == RECAP_LINE_MAX_CHARS + 1
+        assert "SUBSTR(content, 1, ?)" in mem_queries[1][0]
+        assert mem_queries[1][1][0] == RECAP_TIER4_MAX_CHARS
+        assert f"- {'X' * (RECAP_LINE_MAX_CHARS - 1)}…" in output
+        assert f": {'Y' * RECAP_TIER4_MAX_CHARS}" in output
+        assert len(output) <= RECAP_TOTAL_MAX_CHARS
+
 
 # ---------------------------------------------------------------------------
 # Tests: internal helpers
@@ -801,6 +981,136 @@ class TestHelpers:
         assert result[0]["id"] == "rd-1"
         conn.close()
 
+    def test_preview_only_sql_substr_and_fail_closed(self, tmp_path):
+        """preview_only=True uses SQL SUBSTR; False and non-bool preserve full content."""
+        db_path = _create_test_db(tmp_path)
+        conn = sqlite3.connect(str(db_path))
+        conn.execute("PRAGMA foreign_keys = ON;")
+
+        now = datetime.now(timezone.utc)
+        huge_pin = "P" * 51_200
+        huge_hi = "H" * 51_200
+        huge_rd = "R" * 51_200
+        _insert_memory(
+            conn, id="pin-50k", content=huge_pin, pinned=1, importance=5
+        )
+        _insert_memory(
+            conn, id="hi-50k", content=huge_hi, pinned=0, importance=5
+        )
+        _insert_memory(
+            conn,
+            id="rd-50k",
+            content=huge_rd,
+            source_file="sessions/2026-12-30.md",
+            created_at=now.isoformat(),
+        )
+        conn.commit()
+        for row_id in ("pin-50k", "hi-50k", "rd-50k"):
+            length = conn.execute(
+                "SELECT LENGTH(content) FROM memories WHERE id = ?", (row_id,)
+            ).fetchone()[0]
+            assert length == 51_200
+            assert length > PREVIEW_CONTENT_MAX_CHARS
+
+        captured: list[tuple[str, tuple]] = []
+
+        class _TracingConn:
+            def execute(self, sql, params=()):
+                if "FROM memories" in sql:
+                    captured.append((sql, tuple(params)))
+                return conn.execute(sql, params)
+
+        tracing = _TracingConn()
+        try:
+            # Strict True -> SQL SUBSTR projection and bounded content.
+            pin_p = _fetch_pinned(tracing, 5, preview_only=True)
+            hi_p = _fetch_high_importance(tracing, 5, preview_only=True)
+            rd_p = _fetch_recent_digests(tracing, 7, 5, preview_only=True)
+            assert len(captured) == 3
+            for sql, params in captured:
+                assert "SUBSTR(content, 1, ?)" in sql
+                assert params[0] == PREVIEW_CONTENT_MAX_CHARS
+            assert pin_p[0]["content"] == huge_pin[:PREVIEW_CONTENT_MAX_CHARS]
+            assert next(i for i in hi_p if i["id"] == "hi-50k")["content"] == huge_hi[:PREVIEW_CONTENT_MAX_CHARS]
+            assert rd_p[0]["content"] == huge_rd[:PREVIEW_CONTENT_MAX_CHARS]
+
+            # Default / False -> no SUBSTR and full verbatim 51,200-char content.
+            captured.clear()
+            pin_f = _fetch_pinned(tracing, 5)
+            hi_f = _fetch_high_importance(tracing, 5, preview_only=False)
+            rd_f = _fetch_recent_digests(tracing, 7, 5, preview_only=False)
+            assert len(captured) == 3
+            for sql, _params in captured:
+                assert "SUBSTR(content" not in sql
+            assert pin_f[0]["content"] == huge_pin
+            assert next(i for i in hi_f if i["id"] == "hi-50k")["content"] == huge_hi
+            assert rd_f[0]["content"] == huge_rd
+
+            # Invalid non-bool values fail closed to False (full verbatim content).
+            for bad_flag in (1, 0, "true", "false", None, []):
+                captured.clear()
+                assert _fetch_pinned(tracing, 5, preview_only=bad_flag)[0]["content"] == huge_pin
+                assert next(
+                    i for i in _fetch_high_importance(tracing, 5, preview_only=bad_flag)
+                    if i["id"] == "hi-50k"
+                )["content"] == huge_hi
+                assert _fetch_recent_digests(tracing, 7, 5, preview_only=bad_flag)[0]["content"] == huge_rd
+                assert all("SUBSTR(content" not in sql for sql, _ in captured)
+        finally:
+            conn.close()
+
+        # recall_context wires preview_only strictly too.
+        rc_preview = recall_context(
+            db_path=str(db_path),
+            include_pinned=True,
+            include_recent_digests=True,
+            include_high_importance=True,
+            include_user_profile=False,
+            preview_only=True,
+        )
+        assert rc_preview["sections"]["pinned"][0]["content"] == huge_pin[:PREVIEW_CONTENT_MAX_CHARS]
+        assert rc_preview["sections"]["recent_activity"][0]["content"] == huge_rd[:PREVIEW_CONTENT_MAX_CHARS]
+
+        rc_full = recall_context(
+            db_path=str(db_path),
+            include_pinned=True,
+            include_recent_digests=False,
+            include_high_importance=False,
+            include_user_profile=False,
+            preview_only=False,
+        )
+        assert rc_full["sections"]["pinned"][0]["content"] == huge_pin
+
+        rc_bad_kwargs: dict[str, object] = {
+            "db_path": str(db_path),
+            "include_pinned": True,
+            "include_recent_digests": False,
+            "include_high_importance": False,
+            "include_user_profile": False,
+            "preview_only": "true",
+        }
+        rc_bad = recall_context(**rc_bad_kwargs)
+        assert rc_bad["sections"]["pinned"][0]["content"] == huge_pin
+
+    def test_preview_only_multibyte_and_empty(self, tmp_path):
+        """preview_only=True handles multi-byte UTF-8 and empty content cleanly."""
+        db_path = _create_test_db(tmp_path)
+        conn = sqlite3.connect(str(db_path))
+        conn.execute("PRAGMA foreign_keys = ON;")
+        emoji = "🚀" * 300
+        _insert_memory(conn, id="mb-1", content=emoji, pinned=1, importance=5)
+        _insert_memory(conn, id="mb-empty", content="", pinned=1, importance=4)
+        conn.commit()
+        try:
+            items = _fetch_pinned(conn, 5, preview_only=True)
+            by_id = {it["id"]: it["content"] for it in items}
+            assert by_id["mb-1"] == emoji[:PREVIEW_CONTENT_MAX_CHARS]
+            assert len(by_id["mb-1"]) == PREVIEW_CONTENT_MAX_CHARS
+            assert by_id["mb-1"].encode("utf-8").decode("utf-8") == by_id["mb-1"]
+            assert by_id["mb-empty"] == ""
+        finally:
+            conn.close()
+
 
 # ---------------------------------------------------------------------------
 # Tests: MCP tools (integration)
@@ -873,3 +1183,36 @@ class TestMCPTools:
 
         assert "Memory Recall Briefing" in result
         assert "Session start test" in result
+
+    def test_mcp_recall_paths_enable_preview_only(self, tmp_path, monkeypatch):
+        """memory_recall_context and memory_session_start pass preview_only=True."""
+        from unittest.mock import patch
+
+        db_path = _create_test_db(tmp_path)
+        monkeypatch.setenv("MEMORY_DB_PATH", str(db_path))
+        monkeypatch.setenv("MEMORY_DATA_DIR", str(tmp_path))
+
+        from mcp_surface.mcp_search import (
+            memory_recall_context,
+            memory_session_start,
+        )
+
+        calls: list[dict] = []
+
+        def _fake_recall_context(**kwargs):
+            calls.append(kwargs)
+            return {"formatted": "Memory Recall Briefing", "total_memories": 0}
+
+        with patch("recall.recall.recall_context", side_effect=_fake_recall_context):
+            memory_recall_context(query="test")
+        assert len(calls) == 1
+        assert calls[0].get("preview_only") is True
+
+        calls.clear()
+        with (
+            patch("infra.memory_common.is_session_active", return_value=False),
+            patch("recall.recall.recall_context", side_effect=_fake_recall_context),
+        ):
+            memory_session_start(query="test")
+        assert len(calls) == 1
+        assert calls[0].get("preview_only") is True
