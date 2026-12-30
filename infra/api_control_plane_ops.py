@@ -491,11 +491,12 @@ class ControlPlaneOpsMixin:
                 backup_info = {"count": backup_count, "last_backup_ts": last_backup_ts}
 
             siem_drops: dict[str, int] = {}
-            try:
-                from infra.audit_sink import get_sink_drop_metrics
-                siem_drops = get_sink_drop_metrics()
-            except Exception:
-                pass
+            if is_global:
+                try:
+                    from infra.audit_sink import get_sink_drop_metrics
+                    siem_drops = get_sink_drop_metrics()
+                except Exception:
+                    pass
 
             drift_summary: dict[str, Any] = {"available": False, "critical_count": 0, "total_flags": 0}
             try:
@@ -727,11 +728,11 @@ class ControlPlaneOpsMixin:
                     "FROM task_queue GROUP BY task_type"
                 ).fetchall():
                     tq_stats[str(tt)] = {"pending_count": int(pend or 0), "last_error": None, "attempts": 0, "last_status": None, "last_run": None}
-                sel_err = err_col if err_col else "NULL"
-                sel_att = att_col if att_col else "0"
-                sel_comp = comp_col if comp_col != "id" else "NULL"
+                sel_err = f"t.{err_col}" if err_col else "NULL"
+                sel_att = f"t.{att_col}" if att_col else "0"
+                sel_comp = f"t.{comp_col}" if comp_col != "id" else "NULL"
                 for tt, st, lerr, att, comp in conn.execute(
-                    f"SELECT t.task_type, t.status, t.{sel_err}, t.{sel_att}, t.{sel_comp} "
+                    f"SELECT t.task_type, t.status, {sel_err}, {sel_att}, {sel_comp} "
                     "FROM task_queue t "
                     "INNER JOIN (SELECT task_type, MAX(id) AS mx_id FROM task_queue GROUP BY task_type) m "
                     "ON t.task_type = m.task_type AND t.id = m.mx_id"
@@ -1197,7 +1198,12 @@ class ControlPlaneOpsMixin:
                     hb_cols = self._cp_table_columns(conn, "agent_heartbeats")
                     sel = [c for c in ("agent_id", "last_heartbeat", "session_id", "project_id") if c in hb_cols]
                     if "agent_id" in sel:
-                        for hrow in conn.execute(f"SELECT {', '.join(sel)} FROM agent_heartbeats").fetchall():
+                        hb_sql = f"SELECT {', '.join(sel)} FROM agent_heartbeats"
+                        hb_params: list[Any] = []
+                        if "tenant_id" in hb_cols and not (is_global and qs.get("tenant_id", [None])[0] is None):
+                            hb_sql += " WHERE tenant_id = ?"
+                            hb_params.append(tenant_id)
+                        for hrow in conn.execute(hb_sql, hb_params).fetchall():
                             hd = dict(zip(sel, hrow))
                             hb_map[str(hd["agent_id"])] = hd
                 for it in items:

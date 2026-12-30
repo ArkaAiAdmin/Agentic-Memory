@@ -589,6 +589,17 @@ class TestWave5UiSecurity(unittest.TestCase):
         self.assertIn("INVALID_PARAMS", res_act, str(res_act))
         res_mode = memory_dashboard(action="status", port=9876, mode="bogus")
         self.assertIn("INVALID_PARAMS", res_mode, str(res_mode))
+        # #23: normalized action hits start/stop branches instead of falling through to status.
+        from unittest.mock import patch
+
+        with patch("mcp_surface.mcp_dashboard.subprocess.Popen") as mock_popen:
+            mock_proc = mock_popen.return_value
+            mock_proc.pid = 4242
+            mock_proc.poll.return_value = None
+            res_start = json.loads(memory_dashboard(action=" START ", port=9876, mode="streamlit"))
+            self.assertEqual(res_start["status"], "started")
+            res_stop = json.loads(memory_dashboard(action=" STOP ", port=9876, mode="streamlit"))
+            self.assertIn(res_stop["status"], ("stopped", "killed"))
 
     # ── Vector 10: Prometheus metric/label parity for deploy/observability ──
     def test_vector10_observability_promql_parity(self) -> None:

@@ -136,6 +136,7 @@ class FileAuditSink:
         self._seq_no = 0
         self._prev_hash = ""
         self._tail_loaded_for_inode: tuple[int, int, int, int] | None = None
+        self._last_emit_failed: bool = False
 
     def _open_lock_fd(self) -> int:
         from infra.audit_sink import get_jsonl_lock_path
@@ -206,6 +207,7 @@ class FileAuditSink:
     def emit(self, event: dict) -> None:
         base_event = dict(event) if isinstance(event, dict) else {"value": str(event)}
         with self._lock:
+            self._last_emit_failed = False
             lock_fd: int | None = None
             try:
                 Path(self.path).parent.mkdir(parents=True, exist_ok=True)
@@ -258,6 +260,7 @@ class FileAuditSink:
                 self._prev_hash = entry_hash
                 self._tail_loaded_for_inode = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
             except Exception as exc:
+                self._last_emit_failed = True
                 logger.warning("file audit sink write failed: %s", exc)
                 try:
                     from infra.audit_sink import _inc_sink_drop

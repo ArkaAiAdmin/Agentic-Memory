@@ -384,6 +384,8 @@ def ssrf_safe_urlopen(
             resp_headers = resp.headers
 
             if status in (301, 302, 303, 307, 308):
+                if _hop >= max_redirects:
+                    raise SSRFBlocked(f"SSRF guard: exceeded maximum redirects ({max_redirects})")
                 location = resp_headers.get("Location")
                 if not location:
                     raise SSRFBlocked(f"SSRF guard: redirect response ({status}) missing Location header")

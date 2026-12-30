@@ -972,8 +972,13 @@ def gdpr_erase(
 
             # 6. FTS5 fallback purge BEFORE deleting memories (external-content FTS5
             #    reads tokens from the content table on DELETE when triggers are absent).
+            deferred_fts: set[str] = set()
             fts_counts = purge_fts5_if_no_trigger(
-                conn, memory_ids, rowids=memory_rowids, rebuild_derived=False
+                conn,
+                memory_ids,
+                rowids=memory_rowids,
+                rebuild_derived=False,
+                deferred_fts=deferred_fts,
             )
             if isinstance(fts_counts, dict):
                 rows_deleted.update({k: int(v) for k, v in fts_counts.items()})
@@ -986,7 +991,9 @@ def gdpr_erase(
             rows_deleted["memories"] = max(0, int(cur.rowcount or 0))
 
             # 7b. Rebuild any triggerless derived external-content FTS5 tables AFTER deletes.
-            rebuilt_fts = rebuild_triggerless_fts5_after_delete(conn, derived_counts)
+            rebuilt_fts = rebuild_triggerless_fts5_after_delete(
+                conn, derived_counts, force_tables=deferred_fts or None
+            )
             if isinstance(rebuilt_fts, dict):
                 rows_deleted.update({k: int(v) for k, v in rebuilt_fts.items()})
 
@@ -1022,7 +1029,7 @@ def gdpr_erase(
                 try:
                     if path.is_symlink() or not path.is_file():
                         continue
-                    staged_path = path.parent / f".gdpr-staged-{req_id}-{idx}-{path.name}"
+                    staged_path = path.parent / f".gdpr-staged-{sp_name}-{idx}-{path.name}"
                     os.replace(path, staged_path)
                     staged_files.append((path, staged_path))
                 except OSError as exc:
@@ -1438,8 +1445,11 @@ def replay_erasure_tombstones(
                             matched_ids.add(str(mid))
                             matched_subs.add(s_clean)
 
+                tombstone_ids = by_tenant_notes.get(t_id, set())
                 unique_ids = sorted(matched_ids)
                 if not unique_ids:
+                    if tombstone_ids:
+                        post_journal_targets.append((t_id, sorted(matched_subs), sorted(tombstone_ids)))
                     continue
 
                 ph = ",".join("?" * len(unique_ids))
@@ -1480,20 +1490,29 @@ def replay_erasure_tombstones(
                 )
                 # FTS5 fallback purge BEFORE deleting memories (external-content FTS5
                 # reads tokens from the content table on DELETE when triggers are absent).
-                purge_fts5_if_no_trigger(conn, unique_ids, rowids=rowids, rebuild_derived=False)
+                deferred_fts: set[str] = set()
+                purge_fts5_if_no_trigger(
+                    conn,
+                    unique_ids,
+                    rowids=rowids,
+                    rebuild_derived=False,
+                    deferred_fts=deferred_fts,
+                )
                 # Content table write #2 of 2 — Rule 1 ratchet <= 2.
                 cur = conn.execute(
                     f"DELETE FROM memories WHERE tenant_id = ? AND id IN ({ph})",
                     [t_id] + unique_ids,
                 )
                 deleted_memories += max(0, int(cur.rowcount or 0))
-                rebuild_triggerless_fts5_after_delete(conn, derived_counts)
+                rebuild_triggerless_fts5_after_delete(
+                    conn, derived_counts, force_tables=deferred_fts or None
+                )
                 if _table_exists(conn, "memory_events"):
                     conn.execute(
                         f"DELETE FROM memory_events WHERE note_id IN ({ph})",
                         unique_ids,
                     )
-                post_journal_targets.append((t_id, sorted(matched_subs), unique_ids))
+                post_journal_targets.append((t_id, sorted(matched_subs), sorted(set(unique_ids) | tombstone_ids)))
 
             if should_invalidate_usearch:
                 _invalidate_usearch_db_rows(conn)

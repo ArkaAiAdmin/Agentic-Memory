@@ -315,6 +315,7 @@ def cp_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
                 "db_path": db_path,
                 "mem_dir": mem_dir,
                 "toml_path": toml_path,
+                "server": srv,
             }
         finally:
             srv.shutdown()
@@ -811,3 +812,62 @@ def test_wave4_r2_remediation_regressions(cp_env, monkeypatch):
     with open_db(db_path, write=False) as conn:
         erased_row = conn.execute("SELECT id FROM memories WHERE id = 'lessons/erase-me'").fetchone()
         assert erased_row is None, "GDPR-erased memory must remain absent after backup restore"
+
+    # #21: tenant-scoped caller receives empty siem.drop_counters; global admin sees drop counts.
+    with patch("infra.audit_sink.get_sink_drop_metrics", return_value={"sink_emit_error": 7}):
+        st_t, sum_t, _ = req("GET", "/api/v1/observability/summary", token=tok_a)
+        st_g, sum_g, _ = req("GET", "/api/v1/observability/summary", token=tok_g)
+    assert st_t == 200 and sum_t["siem"]["drop_counters"] == {}
+    assert st_g == 200 and sum_g["siem"]["drop_counters"] == {"sink_emit_error": 7}
+
+    # #22: agent_heartbeats with tenant_id column must filter to caller's tenant.
+    with open_db(db_path, write=True) as conn:
+        hb_cols = {r[1] for r in conn.execute("PRAGMA table_info(agent_heartbeats)").fetchall()}
+        if "tenant_id" not in hb_cols:
+            conn.execute("ALTER TABLE agent_heartbeats ADD COLUMN tenant_id TEXT")
+        conn.execute(
+            "INSERT OR REPLACE INTO agent_registry_crdt (agent_id, display_name, namespace, last_seen, tenant_id, is_deleted) "
+            "VALUES ('shared-hb-agent', 'Shared', 'core', ?, 'alpha', 0)",
+            (time.time() - 500,),
+        )
+        conn.execute(
+            "INSERT OR REPLACE INTO agent_heartbeats (agent_id, last_heartbeat, session_id, project_id, tenant_id) "
+            "VALUES ('shared-hb-agent', ?, 'sess-beta', 'proj-beta', 'beta')",
+            (9999999999.0,),
+        )
+        conn.commit()
+    st_hb, agents_hb, _ = req("GET", "/api/v1/coordination/agents", token=tok_a)
+    assert st_hb == 200
+    target_ag = [a for a in agents_hb["items"] if a["agent_id"] == "shared-hb-agent"]
+    assert len(target_ag) == 1
+    assert target_ag[0].get("session_id") != "sess-beta"
+    assert target_ag[0].get("last_heartbeat") != 9999999999.0
+
+    # #19 & #20: stripped schemas execute cleanly with HTTP 200.
+    stripped_db = db_path.parent / "stripped_nit.db"
+    shutil.copy2(db_path, stripped_db)
+    with sqlite3.connect(str(stripped_db)) as sconn:
+        sconn.execute("PRAGMA foreign_keys=OFF")
+        sconn.execute("DROP TABLE IF EXISTS memories")
+        sconn.execute(
+            "CREATE TABLE memories (id TEXT PRIMARY KEY, content TEXT, created_at TEXT, updated_at TEXT, "
+            "importance INTEGER, tenant_id TEXT, deleted_at TEXT)"
+        )
+        sconn.execute(
+            "INSERT INTO memories VALUES ('m1', 'stripped note', '2026-01-01', '2026-01-01', 3, 'alpha', NULL)"
+        )
+        sconn.execute("DROP TABLE IF EXISTS task_queue")
+        sconn.execute(
+            "CREATE TABLE task_queue (id INTEGER PRIMARY KEY AUTOINCREMENT, task_type TEXT, status TEXT)"
+        )
+        sconn.execute("INSERT INTO task_queue (task_type, status) VALUES ('vacuum', 'pending')")
+        sconn.commit()
+    orig_db_path = cp_env["server"].db_path
+    cp_env["server"].db_path = stripped_db
+    try:
+        st_q1, _, _ = req("GET", "/api/v1/memories/quality?sort=-access_count", token=tok_g)
+        st_q2, _, _ = req("GET", "/api/v1/memories/quality?sort=-fitness_score", token=tok_g)
+        st_jobs, _, _ = req("GET", "/api/v1/operations/jobs", token=tok_g)
+        assert st_q1 == 200 and st_q2 == 200 and st_jobs == 200
+    finally:
+        cp_env["server"].db_path = orig_db_path

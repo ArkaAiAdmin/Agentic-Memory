@@ -646,10 +646,10 @@ def _archive_audit_rows(
     hot_cutoff: float,
     archive_dir: Path,
     signing_key_path: Path | str | None = None,
-) -> tuple[set[int], list[str], dict[str, str]]:
+) -> tuple[set[int], list[str], set[str]]:
     """Archive ``memory_audit_log`` rows older than *hot_cutoff* to signed ``.jsonl.gz``.
 
-    Returns ``(verified_archived_rowids, created_archive_paths, updated_index)``.
+    Returns ``(verified_archived_rowids, created_archive_paths, live_archive_names)``.
     """
     from infra.crypto import CryptoError, load_or_create_ed25519_signing_key, sign_ed25519
 
@@ -667,7 +667,7 @@ def _archive_audit_rows(
             (hot_cutoff,),
         ).fetchall()
         if not rows:
-            return set(), [], _load_archived_index(archive_dir)
+            return set(), [], set()
 
         trusted_pub_pem: bytes | None = None
         try:
@@ -682,6 +682,7 @@ def _archive_audit_rows(
         verified_rowids: set[int] = set()
         new_entries: list[tuple[int, str, dict[str, Any]]] = []
         created_archives: list[str] = []
+        live_archive_names: set[str] = set()
 
         for r in rows:
             rowid = int(r[0])
@@ -695,11 +696,12 @@ def _archive_audit_rows(
                     public_pem=trusted_pub_pem,
                 ):
                     verified_rowids.add(rowid)
+                    live_archive_names.add(existing_archive)
                     continue
             new_entries.append((rowid, fp, row_dict))
 
         if not new_entries:
-            return verified_rowids, created_archives, index
+            return verified_rowids, created_archives, live_archive_names
 
         jsonl_lines = [
             json.dumps(item[2], sort_keys=True, separators=(",", ":"), default=str)
@@ -742,12 +744,13 @@ def _archive_audit_rows(
         if not verify_audit_archive(gz_path, manifest_path=sig_path, public_pem=pub_pem):
             raise RuntimeError(f"Cold audit archive failed post-write verification: {gz_path}")
 
+        live_archive_names.add(archive_name)
         for rowid, fp, _ in new_entries:
             index[fp] = archive_name
             verified_rowids.add(rowid)
         _save_archived_index(archive_dir, index)
         created_archives.append(str(gz_path))
-        return verified_rowids, created_archives, index
+        return verified_rowids, created_archives, live_archive_names
     finally:
         try:
             fcntl.flock(lock_fd, fcntl.LOCK_UN)
@@ -1340,7 +1343,7 @@ def run_telemetry_retention(
                         if signing_key_path is not None
                         else (resolved_db_path.parent / ".gdpr_signing_key" if resolved_db_path is not None else None)
                     )
-                    verified_rowids, created_archives, arch_idx = _archive_audit_rows(
+                    verified_rowids, created_archives, live_archive_names = _archive_audit_rows(
                         conn,
                         hot_cutoff=hot_cutoff,
                         archive_dir=eff_archive_dir,
@@ -1350,7 +1353,7 @@ def run_telemetry_retention(
                     entry["archive_files"] = created_archives
                     report["audit_archives_created"].extend(created_archives)
                     protected_archive_names.update(Path(p).name for p in created_archives)
-                    protected_archive_names.update(arch_idx.values())
+                    protected_archive_names.update(live_archive_names)
                 else:
                     verified_rowids = set()
 

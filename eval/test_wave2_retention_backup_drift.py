@@ -1202,3 +1202,71 @@ class TestWave2R1BRemediations:
         ):
             assert cbv.main() == 1
         assert any("tables_exist" in str(a) for a in alerts)
+
+    def test_nit_11_and_13_live_archive_protection_and_m094_watermarks(self, tmp_path: Path) -> None:
+        from cron import cron_backup_validate as cbv
+        from infra import telemetry_retention as tr
+
+        # #13: schema-94 backup missing audit_chain_watermarks fails table validation.
+        assert "audit_chain_watermarks" in cbv._M094_TABLES
+        b_db = tmp_path / "m94_missing_wm.db"
+        _make_full_gdpr_db(b_db)
+        c_b = sqlite3.connect(str(b_db))
+        try:
+            c_b.execute("DROP TABLE audit_chain_watermarks")
+            c_b.commit()
+        finally:
+            c_b.close()
+        gz_path = tmp_path / "memory-20261230.db.gz"
+        with open(b_db, "rb") as fin, gzip.open(gz_path, "wb") as fout:
+            fout.write(fin.read())
+        v_res = cbv.validate_backup(gz_path)
+        assert v_res["valid"] is False
+        tbl_chk = next(c for c in v_res["checks"] if c["check"] == "tables_exist")
+        assert tbl_chk["pass"] is False
+        assert "audit_chain_watermarks" in tbl_chk["detail"]
+
+        # #11: expired archive for purged row expires even while a 120d live hot row stays protected.
+        db = tmp_path / "ret.db"
+        arch_dir = tmp_path / "archives"
+        key_path = tmp_path / ".gdpr_signing_key"
+        _make_full_gdpr_db(db)
+        base_ts = 1_800_000_000.0
+        old_ts = base_ts - 400 * 86400
+        live_ts = base_ts - 120 * 86400
+        conn = sqlite3.connect(str(db))
+        try:
+            conn.execute(
+                "INSERT INTO memory_audit_log (ts, tool, latency_ms, tenant_id) VALUES (?, 'old_ev', 1.0, 'default')",
+                (old_ts,),
+            )
+            conn.commit()
+            _, created_old, _ = tr._archive_audit_rows(
+                conn, hot_cutoff=base_ts - 90 * 86400, archive_dir=arch_dir, signing_key_path=key_path
+            )
+            assert len(created_old) == 1
+            old_arch = Path(created_old[0])
+            old_mtime = base_ts - 500 * 86400
+            os.utime(old_arch, (old_mtime, old_mtime))
+            os.utime(Path(f"{old_arch}.sig.json"), (old_mtime, old_mtime))
+            conn.execute("UPDATE audit_retention_control SET allow_delete = 1 WHERE id = 1")
+            conn.execute("DELETE FROM memory_audit_log WHERE tool = 'old_ev'")
+            conn.execute("UPDATE audit_retention_control SET allow_delete = 0 WHERE id = 1")
+            conn.execute(
+                "INSERT INTO memory_audit_log (ts, tool, latency_ms, tenant_id) VALUES (?, 'live_ev', 1.0, 'default')",
+                (live_ts,),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        tr.run_telemetry_retention(
+            db,
+            now_ts=base_ts,
+            archive_dir=arch_dir,
+            signing_key_path=key_path,
+            optimize=False,
+        )
+        assert not old_arch.exists(), "expired archive for already-purged row must expire"
+        remaining_gz = list(arch_dir.glob("*.jsonl.gz"))
+        assert len(remaining_gz) == 1, "archive backing live 120d row must stay protected"

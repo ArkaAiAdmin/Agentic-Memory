@@ -1445,6 +1445,7 @@ def purge_fts5_if_no_trigger(
     rowids: list[int] | None = None,
     *,
     rebuild_derived: bool = True,
+    deferred_fts: set[str] | None = None,
 ) -> dict[str, int]:
     """Remove stale FTS5 rows when corresponding AFTER DELETE triggers are absent.
 
@@ -1482,11 +1483,14 @@ def purge_fts5_if_no_trigger(
                 conn, "memories_fts", "memories", target_rowids
             )
             if needs_rebuild:
-                try:
-                    conn.execute("INSERT INTO memories_fts(memories_fts) VALUES('rebuild')")
-                    cnt = max(cnt, 1)
-                except sqlite3.OperationalError as exc:
-                    logger.warning("purge_fts5_if_no_trigger memories_fts rebuild: %r", exc)
+                if deferred_fts is not None:
+                    deferred_fts.add("memories_fts")
+                else:
+                    try:
+                        conn.execute("INSERT INTO memories_fts(memories_fts) VALUES('rebuild')")
+                        cnt = max(cnt, 1)
+                    except sqlite3.OperationalError as exc:
+                        logger.warning("purge_fts5_if_no_trigger memories_fts rebuild: %r", exc)
         else:
             for chunk in _iter_chunks(target_rowids, 900):
                 ph = ",".join("?" for _ in chunk)
@@ -1937,7 +1941,7 @@ def purge_subject_derived_rows(
     mem_id_set = set(mem_ids)
     if _table_exists(conn, "dead_letter_messages"):
         dl_has_tid = bool(tenant_id) and _has_column(conn, "dead_letter_messages", "tenant_id")
-        if sub:
+        if sub and dl_has_tid:
             _add(
                 "dead_letter_messages",
                 _delete_by_in(conn, "dead_letter_messages", "from_agent", [sub], tenant_id=tenant_id),

@@ -1168,6 +1168,115 @@ class TestWave0SecurityHardening(unittest.TestCase):
         if server_tok.exists():
             self.assertEqual(stat.S_IMODE(server_tok.stat().st_mode), 0o600)
 
+    def test_nit_sweep_wave0_regressions(self) -> None:
+        # #1: ssrf_safe_urlopen(..., max_redirects=0) blocks 302 without DNS probe for Location host.
+        import io
+        import tomllib
+        import http.client
+        from infra import ssrf
+        from mcp_surface import mcp_auth
+
+        dns_hosts: list[str] = []
+
+        def _fake_resolve(url: str, **_kw: object) -> list[str]:
+            from urllib.parse import urlparse
+
+            dns_hosts.append(urlparse(url).hostname or "")
+            return ["93.184.216.34"]
+
+        class _Fake302Resp:
+            status = 302
+            reason = "Found"
+            headers = http.client.HTTPMessage()
+
+            def __init__(self) -> None:
+                self.headers["Location"] = "https://redir-evil.example.net/hook"
+
+        class _FakeConn:
+            def __init__(self, *_a: object, **_kw: object) -> None:
+                pass
+
+            def request(self, *_a: object, **_kw: object) -> None:
+                pass
+
+            def getresponse(self) -> _Fake302Resp:
+                return _Fake302Resp()
+
+            def close(self) -> None:
+                pass
+
+        with (
+            patch.object(ssrf, "_ssrf_resolve_and_validate_url", side_effect=_fake_resolve),
+            patch.object(ssrf, "_PinnedHTTPSConnection", _FakeConn),
+        ):
+            with self.assertRaises(ssrf.SSRFBlocked):
+                ssrf.ssrf_safe_urlopen("https://origin.example.com/in", max_redirects=0)
+        self.assertEqual(dns_hosts, ["origin.example.com"])
+
+        # #2: memory_login_url prunes expired sso_oidc_states rows before insert.
+        conn = sqlite3.connect(str(self.db_path))
+        try:
+            conn.execute(
+                "INSERT INTO sso_oidc_states (state, nonce, provider, redirect_uri, expires_at, consumed_at) "
+                "VALUES ('expired-state', 'n-old', 'okta', 'https://cb.example', ?, NULL)",
+                (time.time() - 60.0,),
+            )
+            conn.commit()
+            self.assertEqual(
+                conn.execute("SELECT COUNT(*) FROM sso_oidc_states WHERE state='expired-state'").fetchone()[0],
+                1,
+            )
+        finally:
+            conn.close()
+
+        class _FakeSsoSession:
+            def __init__(self, _cfg: object) -> None:
+                self._nonce = "fresh-nonce"
+
+            def authorization_url(self, redirect: str, state: str = "") -> str:
+                return f"https://idp.example/auth?state={state}&redirect_uri={redirect}"
+
+        fake_cfg = type("Cfg", (), {"kind": "oidc", "entity_id": "https://cb.example", "tenant_id": "default"})()
+        with (
+            patch.object(mcp_auth, "_build_provider_config", return_value=fake_cfg),
+            patch.object(mcp_auth, "_authorize_auth_verb", return_value=None),
+            patch.object(mcp_auth, "_sso_attr", return_value=_FakeSsoSession),
+        ):
+            raw = mcp_auth.memory_login_url(provider="okta", db_path=str(self.db_path))
+        parsed = json.loads(raw)
+        self.assertIn("state", parsed)
+        conn = sqlite3.connect(str(self.db_path))
+        try:
+            self.assertEqual(
+                conn.execute("SELECT COUNT(*) FROM sso_oidc_states WHERE state='expired-state'").fetchone()[0],
+                0,
+            )
+            self.assertEqual(
+                conn.execute("SELECT COUNT(*) FROM sso_oidc_states WHERE state=?", (parsed["state"],)).fetchone()[0],
+                1,
+            )
+        finally:
+            conn.close()
+
+        # #3: fallback _toml_dump nests sub-tables and nested [[...]] cleanly and round-trips via tomllib.
+        payload = {
+            "a": {
+                "b": [
+                    {
+                        "name": "one",
+                        "nested": {"k": "v"},
+                        "items": [{"x": 1}, {"x": 2}],
+                    }
+                ]
+            }
+        }
+        buf = io.StringIO()
+        with patch("mcp_surface.mcp_auth.importlib.import_module", side_effect=ImportError("none")):
+            mcp_auth._toml_dump(payload, buf)
+        dumped = buf.getvalue()
+        self.assertNotIn("\n[a.b]\n", dumped)
+        self.assertEqual(tomllib.loads(dumped), payload)
+
 
 if __name__ == "__main__":
     unittest.main()

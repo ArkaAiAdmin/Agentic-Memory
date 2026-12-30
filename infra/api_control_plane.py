@@ -835,8 +835,8 @@ class ControlPlaneMixin(ControlPlaneOpsMixin):
                 "created_at": "created_at",
                 "updated_at": "updated_at",
                 "importance": "importance",
-                "fitness_score": fit_expr,
-                "access_count": acc_expr,
+                "fitness_score": "fitness_score",
+                "access_count": "access_count",
             }
             if qs.get("sort") and qs["sort"][0].strip():
                 for s_item in sort_list:

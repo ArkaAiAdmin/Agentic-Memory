@@ -227,7 +227,7 @@ def _read_audit_chain_watermark(conn: Any, tenant_id: str) -> tuple[int, str] | 
     except (TypeError, ValueError):
         return None
     tail_hash = str(row[1])
-    if seq_val < 1 or not tail_hash:
+    if seq_val < 1 or not _is_valid_sha256_hex(tail_hash):
         return None
     return seq_val, tail_hash
 
@@ -1030,7 +1030,7 @@ def verify_audit_chain(
         else:
             expected_seq = 1
             expected_prev = ""
-        seen_chained = False
+        seen_chained = watermark is not None
         legacy_unchained = 0
         checked_t = 0
         t_valid = True

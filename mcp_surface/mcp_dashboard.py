@@ -120,7 +120,7 @@ def memory_dashboard(action: str = "status", port: int = 8501, mode: str = "stre
             }
         )
 
-    if action == "start":
+    if norm_action == "start":
         if _DASHBOARD_PROCESS is not None and _DASHBOARD_PROCESS.poll() is None:
             return json.dumps(
                 {
@@ -178,7 +178,7 @@ def memory_dashboard(action: str = "status", port: int = 8501, mode: str = "stre
         except Exception as e:
             return _err(ErrorCode.DB_ERROR, f"dashboard start failed: {e}")
 
-    elif action == "stop":
+    elif norm_action == "stop":
         if _DASHBOARD_PROCESS is None or _DASHBOARD_PROCESS.poll() is not None:
             _DASHBOARD_PROCESS = None
             return json.dumps({"ok": True, "status": "not_running", "stats": stats})

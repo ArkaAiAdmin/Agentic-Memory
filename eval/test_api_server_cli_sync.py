@@ -332,6 +332,61 @@ class TestStartServerFromConfig(unittest.TestCase):
         self.assertIsInstance(result, FakeServer)
         self.assertEqual(started, [4567])
 
+    def test_api_server_main_retries_empty_token_file_on_file_exists_error(self):
+        import cli as cli_mod
+
+        tmpdir = Path(tempfile.mkdtemp(prefix="api_tok_race_"))
+        try:
+            db_path = tmpdir / "memory.db"
+            db_path.write_bytes(b"")
+            tok_path = db_path.resolve().parent / ".api_token"
+            reads = iter(["", "race-winner-token-123"])
+            captured: dict[str, str] = {}
+
+            class _Stop(BaseException):
+                pass
+
+            def _fake_api_server(**kwargs):
+                captured["token"] = kwargs.get("token", "")
+                raise _Stop()
+
+            orig_read_text = Path.read_text
+
+            def _fake_read_text(self_path, *args, **kwargs):
+                if self_path == tok_path:
+                    return next(reads)
+                return orig_read_text(self_path, *args, **kwargs)
+
+            fake_cfg = type(
+                "Cfg",
+                (),
+                {
+                    "db_path": str(db_path),
+                    "api_listen_host": "127.0.0.1",
+                    "api_listen_port": 0,
+                    "api_token": "",
+                    "api_insecure_loopback": False,
+                },
+            )()
+
+            with (
+                patch.object(sys, "argv", ["cli.py", "api", "--db", str(db_path)]),
+                patch.dict("os.environ", {"MEMORY_API_TOKEN": "", "MEMORY_AUTH_MODE": "closed"}, clear=False),
+                patch("infra.api_token.resolve_api_token_from_env", return_value=""),
+                patch("config.get_config", return_value=fake_cfg),
+                patch("os.open", side_effect=FileExistsError("exists")),
+                patch.object(Path, "read_text", _fake_read_text),
+                patch("time.sleep"),
+                patch("infra.sync_server.start_server_from_config"),
+                patch("infra.api_server.APIServer", side_effect=_fake_api_server),
+            ):
+                with self.assertRaises(_Stop):
+                    cli_mod.api_server_main()
+
+            self.assertEqual(captured.get("token"), "race-winner-token-123")
+        finally:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()

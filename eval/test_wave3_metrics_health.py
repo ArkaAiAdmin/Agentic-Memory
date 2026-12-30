@@ -843,10 +843,10 @@ class TestR2RemediationsLive:
         _create_healthy_db(db)
         metrics._runtime.reset()
         get_registry().reset()
-        for i in range(250):
-            metrics.record_event(f"tool_{i}", latency_ms=1.0)
         metrics.record_event("events", latency_ms=2.0)
         metrics.record_event("errors", latency_ms=3.0, error=True)
+        for i in range(250):
+            metrics.record_event(f"tool_{i}", latency_ms=1.0)
 
         stats = metrics.get_stats(db_path=db)
         prom = metrics.format_prometheus(stats, db_path=db)
@@ -859,10 +859,8 @@ class TestR2RemediationsLive:
         assert agg["errors"] == 1.0
         # Per-event "events" / "errors" must not collide with aggregate 252 / 1
         ev_vals = {lbl["event"]: v for _, lbl, v in fams["memory_runtime_events_total"]["samples"]}
-        if "events" in ev_vals:
-            assert ev_vals["events"] == 1.0
-        if "errors" in ev_vals:
-            assert ev_vals["errors"] == 1.0
+        assert ev_vals["events"] == 1.0
+        assert ev_vals["errors"] == 1.0
 
     def test_p1_3_ami_heartbeat_does_not_mask_dead_worker(self, tmp_path: Path):
         db = tmp_path / "memory.db"

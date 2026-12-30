@@ -1314,13 +1314,20 @@ def api_server_main() -> None:
                 api_token = candidate
                 print(f"API token auto-generated and persisted at {token_path} (mode 0600)")
             except FileExistsError:
+                import time as _time
+
                 logger.info("API token file already exists at %s; reading existing token", token_path)
-                try:
-                    existing = token_path.read_text(encoding="utf-8").strip()
-                    if existing:
-                        api_token = existing
-                except OSError as exc:
-                    logger.warning(f"Failed to read existing API token at {token_path}: {exc}")
+                for attempt in range(5):
+                    try:
+                        existing = token_path.read_text(encoding="utf-8").strip()
+                        if existing:
+                            api_token = existing
+                            break
+                    except OSError as exc:
+                        logger.warning(f"Failed to read existing API token at {token_path}: {exc}")
+                        break
+                    if attempt < 4:
+                        _time.sleep(0.05)
             except OSError as exc:
                 logger.warning(f"Failed to persist API token to {token_path}: {exc}")
                 api_token = candidate

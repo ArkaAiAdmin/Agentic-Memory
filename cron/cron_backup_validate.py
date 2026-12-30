@@ -112,6 +112,7 @@ EXPECTED_TABLES = frozenset([
 
 _M094_TABLES = frozenset([
     "audit_chain_checkpoints",
+    "audit_chain_watermarks",
     "audit_retention_control",
 ])
 

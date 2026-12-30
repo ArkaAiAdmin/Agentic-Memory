@@ -307,8 +307,13 @@ def resolve_dead_letter_path() -> Path:
     return _DEFAULT_DEAD_LETTER_PATH
 
 
+_IN_DLQ_REPLAY = threading.local()
+
+
 def record_dead_letter(event: dict, error: str, sink_name: str) -> None:
     """Append one REDACTED failed dispatch entry to the dead-letter JSONL."""
+    if getattr(_IN_DLQ_REPLAY, "active", False):
+        return
     safe_event = redact_event(event) if isinstance(event, dict) else {"raw": redact_audit_value(event)}
     safe_error = str(redact_audit_value(str(error))) if error is not None else ""
     entry = {
@@ -360,16 +365,21 @@ def _dispatch_replay_entry(event: dict[str, Any], sink_name: str | None) -> bool
         logger.warning("dead-letter replay: target sink %s not configured", sink_name)
         return False
     all_ok = True
-    for sink in matching:
-        try:
-            sink.emit(safe_event)
-            if getattr(sink, "_last_emit_failed", False):
+    prev_active = getattr(_IN_DLQ_REPLAY, "active", False)
+    _IN_DLQ_REPLAY.active = True
+    try:
+        for sink in matching:
+            try:
+                sink.emit(safe_event)
+                if getattr(sink, "_last_emit_failed", False):
+                    all_ok = False
+                    continue
+                sink.flush()
+            except Exception as exc:
+                logger.warning("dead-letter replay to %s failed: %s", sink_name, redact_audit_value(str(exc)))
                 all_ok = False
-                continue
-            sink.flush()
-        except Exception as exc:
-            logger.warning("dead-letter replay to %s failed: %s", sink_name, redact_audit_value(str(exc)))
-            all_ok = False
+    finally:
+        _IN_DLQ_REPLAY.active = prev_active
     return all_ok
 
 

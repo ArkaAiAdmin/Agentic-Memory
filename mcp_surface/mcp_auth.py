@@ -103,7 +103,12 @@ def _toml_dump(data: Dict[str, Any], fh) -> None:
             return "[" + ", ".join(_scalar(item) for item in v) + "]"
         raise ValueError(f"unsupported TOML value type: {type(v).__name__}")
 
-    def _emit_table(d: Dict[str, Any], prefix: tuple[str, ...]) -> None:
+    def _emit_table(
+        d: Dict[str, Any],
+        prefix: tuple[str, ...],
+        *,
+        emit_header: bool = True,
+    ) -> None:
         scalars: list[tuple[str, Any]] = []
         tables: list[tuple[str, Dict[str, Any]]] = []
         arrays_of_tables: list[tuple[str, list[Dict[str, Any]]]] = []
@@ -117,7 +122,7 @@ def _toml_dump(data: Dict[str, Any], fh) -> None:
                 arrays_of_tables.append((key, value))
             else:
                 scalars.append((key, value))
-        if prefix and scalars:
+        if emit_header and prefix and scalars:
             fh.write(f"[{'.'.join(prefix)}]\n")
         for key, value in scalars:
             if isinstance(value, dict):
@@ -129,7 +134,7 @@ def _toml_dump(data: Dict[str, Any], fh) -> None:
         for key, items in arrays_of_tables:
             for item in items:
                 fh.write(f"[[{'.'.join(prefix + (key,))}]]\n")
-                _emit_table(item, ())
+                _emit_table(item, prefix + (key,), emit_header=False)
 
     _emit_table(data, ())
 
@@ -321,8 +326,10 @@ def memory_login_url(provider: str, redirect_uri: str = "", db_path: str = "") -
             nonce = getattr(session, "_nonce", None) or ""
             if not nonce:
                 return _err(ErrorCode.AUTHORIZATION_DENIED, "OIDC session failed to generate nonce")
-            expires_at = time.time() + 600.0
+            now = time.time()
+            expires_at = now + 600.0
             with open_db(Path(resolved_db), write=True) as conn:
+                conn.execute("DELETE FROM sso_oidc_states WHERE expires_at <= ?", (now,))
                 conn.execute(
                     "INSERT INTO sso_oidc_states (state, nonce, provider, redirect_uri, expires_at, consumed_at) "
                     "VALUES (?, ?, ?, ?, ?, NULL)",

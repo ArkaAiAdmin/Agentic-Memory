@@ -2084,7 +2084,13 @@ class _SyncHandler(BaseHTTPRequestHandler):
                             break
 
                     kg_ids = collect_affected_kg_ids(conn, local_ids, self.server_tenant_id)
-                    purge_fts5_if_no_trigger(conn, local_ids, rebuild_derived=False)
+                    deferred_fts: set[str] = set()
+                    purge_fts5_if_no_trigger(
+                        conn,
+                        local_ids,
+                        rebuild_derived=False,
+                        deferred_fts=deferred_fts,
+                    )
                     derived_counts = purge_subject_derived_rows(
                         conn,
                         local_ids,
@@ -2093,7 +2099,9 @@ class _SyncHandler(BaseHTTPRequestHandler):
                         kg_ids=kg_ids,
                     )
                     delete_memories_by_ids(conn, local_ids, self.server_tenant_id)
-                    rebuild_triggerless_fts5_after_delete(conn, derived_counts)
+                    rebuild_triggerless_fts5_after_delete(
+                        conn, derived_counts, force_tables=deferred_fts or None
+                    )
                     has_ev = conn.execute(
                         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_events'"
                     ).fetchone()
@@ -2136,20 +2144,22 @@ class _SyncHandler(BaseHTTPRequestHandler):
                 _invalidate_usearch_files_and_cache(Path(str(self.db_path)).resolve())
             except Exception as exc:
                 logger.warning("sync_server: tombstone usearch invalidation failed: %s", exc)
+        if local_ids or note_ids:
             try:
                 from infra.write_journal import purge_journal_for_subject
 
                 jpath = Path(str(self.db_path)).resolve().parent / "journal.db"
                 if jpath.exists():
+                    target_ids = sorted(note_ids | set(local_ids))
                     subs_list = sorted(s for s in matched_subs if s)
                     if subs_list:
                         for s_val in subs_list:
                             purge_journal_for_subject(
-                                jpath, self.server_tenant_id, s_val, memory_ids=local_ids
+                                jpath, self.server_tenant_id, s_val, memory_ids=target_ids
                             )
                     else:
                         purge_journal_for_subject(
-                            jpath, self.server_tenant_id, "", memory_ids=local_ids
+                            jpath, self.server_tenant_id, "", memory_ids=target_ids
                         )
             except Exception as exc:
                 logger.warning("sync_server: tombstone journal purge failed: %s", exc)

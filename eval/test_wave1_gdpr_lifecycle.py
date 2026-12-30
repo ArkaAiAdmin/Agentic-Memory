@@ -1115,3 +1115,212 @@ class TestR2RegressionGuards:
             jconn.close()
         finally:
             conn.close()
+
+    def test_nit_sweep_wave1_regressions(self, tmp_path: Path) -> None:
+        from infra import gdpr
+        from infra.write_journal import _get_journal_conn, init_journal_db
+        from save.cleanup import purge_subject_derived_rows
+
+        # #6: long request_id with slashes still removes .md file cleanly.
+        db6 = tmp_path / "nit6.db"
+        md6 = tmp_path / "lessons" / "slash.md"
+        md6.parent.mkdir(parents=True)
+        md6.write_text("slash canary", encoding="utf-8")
+        c6 = _bootstrap_db(db6)
+        try:
+            _grant_gdpr_role(c6, "actor", "tenant-a")
+            c6.execute(
+                "INSERT INTO memories (id, content, source_file, tenant_id, data_subject_sub) "
+                "VALUES ('lessons/slash', 'slash body', 'lessons/slash.md', 'tenant-a', 'alice')"
+            )
+            c6.commit()
+            long_req = "req/with/slashes-" + "x" * 230
+            cert = gdpr.gdpr_erase(
+                c6,
+                principal_id="actor",
+                data_subject_sub="alice",
+                tenant_id="tenant-a",
+                request_id=long_req,
+                db_path=db6,
+            )
+            assert cert["status"] == "completed"
+            assert cert["md_files_deleted"] >= 1
+            assert not md6.exists()
+        finally:
+            c6.close()
+
+        # #7: triggerless memories_fts with forced needs_rebuild defers rebuild until post-delete.
+        db7 = tmp_path / "nit7.db"
+        c7 = _bootstrap_db(db7)
+        try:
+            _grant_gdpr_role(c7, "actor", "tenant-a")
+            c7.execute(
+                "CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts "
+                "USING fts5(content, content='memories', content_rowid='rowid')"
+            )
+            c7.execute(
+                "INSERT INTO memories (id, content, source_file, tenant_id, data_subject_sub) "
+                "VALUES ('lessons/fts-del', 'UNIQERASETOKEN777', 'lessons/fts-del.md', 'tenant-a', 'bob')"
+            )
+            c7.execute(
+                "INSERT INTO memories (id, content, source_file, tenant_id, data_subject_sub) "
+                "VALUES ('lessons/fts-keep', 'KEEPTOKEN777', 'lessons/fts-keep.md', 'tenant-a', 'carol')"
+            )
+            for tr_name, in c7.execute(
+                "SELECT name FROM sqlite_master WHERE type='trigger' AND tbl_name='memories' "
+                "AND sql LIKE '%DELETE%' AND sql LIKE '%memories_fts%'"
+            ).fetchall():
+                c7.execute(f"DROP TRIGGER IF EXISTS {tr_name}")
+            c7.execute("INSERT INTO memories_fts(memories_fts) VALUES('rebuild')")
+            c7.commit()
+            assert (
+                c7.execute(
+                    "SELECT COUNT(*) FROM memories_fts WHERE memories_fts MATCH 'UNIQERASETOKEN777'"
+                ).fetchone()[0]
+                == 1
+            )
+            with patch(
+                "save.cleanup._delete_external_fts_pre_delete",
+                return_value=(0, True),
+            ):
+                gdpr.gdpr_erase(
+                    c7,
+                    principal_id="actor",
+                    data_subject_sub="bob",
+                    tenant_id="tenant-a",
+                    db_path=db7,
+                )
+            assert (
+                c7.execute(
+                    "SELECT COUNT(*) FROM memories_fts WHERE memories_fts MATCH 'UNIQERASETOKEN777'"
+                ).fetchone()[0]
+                == 0
+            )
+            assert (
+                c7.execute(
+                    "SELECT COUNT(*) FROM memories_fts WHERE memories_fts MATCH 'KEEPTOKEN777'"
+                ).fetchone()[0]
+                == 1
+            )
+        finally:
+            c7.close()
+
+        # #8: dead_letter_messages without tenant_id must not delete tenant-b's matching sub.
+        c8 = sqlite3.connect(":memory:")
+        try:
+            c8.execute(
+                "CREATE TABLE dead_letter_messages (id INTEGER PRIMARY KEY, from_agent TEXT, to_agent TEXT, payload TEXT)"
+            )
+            c8.execute(
+                "INSERT INTO dead_letter_messages (from_agent, to_agent, payload) VALUES (?, ?, ?)",
+                ("alice", "bot", json.dumps({"tenant_id": "tenant-a", "data_subject_sub": "alice", "note": "a"})),
+            )
+            c8.execute(
+                "INSERT INTO dead_letter_messages (from_agent, to_agent, payload) VALUES (?, ?, ?)",
+                ("alice", "bot", json.dumps({"tenant_id": "tenant-b", "data_subject_sub": "alice", "note": "b"})),
+            )
+            c8.commit()
+            purge_subject_derived_rows(c8, [], "tenant-a", data_subject_sub="alice")
+            rows = c8.execute("SELECT payload FROM dead_letter_messages").fetchall()
+            assert len(rows) == 1
+            assert json.loads(rows[0][0])["tenant_id"] == "tenant-b"
+        finally:
+            c8.close()
+
+        # #9: replay_erasure_tombstones and sync _handle_gdpr_tombstones purge journal-only note_id.
+        db9 = tmp_path / "nit9.db"
+        j9 = tmp_path / "journal.db"
+        init_journal_db(j9)
+        jc = _get_journal_conn(j9)
+        jc.execute(
+            "INSERT INTO write_journal (note_id, agent_id, category, title_slug, content, tenant_id, data_subject_sub) "
+            "VALUES ('lessons/j-only-replay', 'ag', 'lessons', 'j', 'c', 'tenant-a', 'alice')"
+        )
+        jc.execute(
+            "INSERT INTO write_journal (note_id, agent_id, category, title_slug, content, tenant_id, data_subject_sub) "
+            "VALUES ('lessons/j-only-sync', 'ag', 'lessons', 'j2', 'c', 'tenant-a', 'alice')"
+        )
+        jc.commit()
+        jc.close()
+
+        c9 = _bootstrap_db(db9)
+        try:
+            gdpr.replay_erasure_tombstones(
+                c9,
+                [{"tenant_id": "tenant-a", "note_id": "lessons/j-only-replay", "data_subject_hash": "h"}],
+                tenant_id="tenant-a",
+                db_path=db9,
+                journal_path=j9,
+            )
+            jc = _get_journal_conn(j9)
+            remaining = [r[0] for r in jc.execute("SELECT note_id FROM write_journal").fetchall()]
+            jc.close()
+            assert remaining == ["lessons/j-only-sync"]
+        finally:
+            c9.close()
+
+        from infra.sync_server import _SyncHandler
+
+        handler = object.__new__(_SyncHandler)
+        handler.db_path = db9
+        handler.server_tenant_id = "tenant-a"
+        handler._authorize_push_request = lambda: {
+            "agent_id": "peer-a",
+            "tombstones": [
+                {
+                    "id": "t-sync-1",
+                    "tenant_id": "tenant-a",
+                    "note_id": "lessons/j-only-sync",
+                    "data_subject_hash": "h",
+                    "request_id": "r1",
+                    "erased_at": "2026-01-01T00:00:00Z",
+                }
+            ],
+        }
+        captured: list[dict] = []
+        handler._json_response = lambda body, status=200: captured.append(body)
+        handler._error = lambda msg, status=500: captured.append({"error": msg, "status": status})
+        handler._handle_gdpr_tombstones()
+        assert captured and "error" not in captured[0], captured
+        jc = _get_journal_conn(j9)
+        assert jc.execute("SELECT COUNT(*) FROM write_journal").fetchone()[0] == 0
+        jc.close()
+
+        # #9 mixed batch: in-DB memory + journal-only note_id without matching sub both purge from journal.
+        c9 = _bootstrap_db(db9)
+        try:
+            c9.execute(
+                "INSERT INTO memories (id, content, source_file, tenant_id, data_subject_sub) "
+                "VALUES ('lessons/mixed-in-db', 'mixed body', 'lessons/mixed-in-db.md', 'tenant-a', 'bob')"
+            )
+            c9.commit()
+            jc = _get_journal_conn(j9)
+            jc.execute(
+                "INSERT INTO write_journal (note_id, agent_id, category, title_slug, content, tenant_id, data_subject_sub) "
+                "VALUES ('lessons/mixed-in-db', 'ag', 'lessons', 'm1', 'c', 'tenant-a', 'bob')"
+            )
+            jc.execute(
+                "INSERT INTO write_journal (note_id, agent_id, category, title_slug, content, tenant_id, data_subject_sub) "
+                "VALUES ('lessons/mixed-j-only', 'ag', 'lessons', 'm2', 'c', 'tenant-a', NULL)"
+            )
+            jc.commit()
+            jc.close()
+            gdpr.replay_erasure_tombstones(
+                c9,
+                [
+                    {"tenant_id": "tenant-a", "note_id": "lessons/mixed-in-db", "data_subject_hash": "h"},
+                    {"tenant_id": "tenant-a", "note_id": "lessons/mixed-j-only", "data_subject_hash": "h"},
+                ],
+                tenant_id="tenant-a",
+                db_path=db9,
+                journal_path=j9,
+            )
+            assert (
+                c9.execute("SELECT COUNT(*) FROM memories WHERE id = 'lessons/mixed-in-db'").fetchone()[0]
+                == 0
+            )
+            jc = _get_journal_conn(j9)
+            assert jc.execute("SELECT COUNT(*) FROM write_journal").fetchone()[0] == 0
+            jc.close()
+        finally:
+            c9.close()

@@ -1107,3 +1107,29 @@ class TestWave2RemediationLaneA:
             assert row_a == (6, h5_a)
             assert row_b == (3, h2_b)
             assert audit.verify_audit_chain(conn)["valid"] is True
+
+    def test_nit_12_watermark_hash_validation_and_post_watermark_null_row(self, temp_env):
+        db = temp_env["db"]
+        valid_hash = "a" * 64
+        with _open_rw(db) as conn:
+            conn.execute(
+                "INSERT INTO audit_chain_watermarks (tenant_id, pruned_up_to_seq_no, pruned_tail_hash, updated_at) "
+                "VALUES ('bad-t', 5, 'not-a-sha256', datetime('now'))"
+            )
+            conn.commit()
+            assert audit._read_audit_chain_watermark(conn, "bad-t") is None
+
+            conn.execute(
+                "INSERT INTO audit_chain_watermarks (tenant_id, pruned_up_to_seq_no, pruned_tail_hash, updated_at) "
+                "VALUES ('good-t', 5, ?, datetime('now'))",
+                (valid_hash,),
+            )
+            conn.execute(
+                "INSERT INTO memory_audit_log (ts, tool, latency_ms, tenant_id, seq_no, prev_hash, entry_hash, args_sha256) "
+                "VALUES (100.0, 'injected_null', 1.0, 'good-t', NULL, NULL, NULL, NULL)"
+            )
+            conn.commit()
+            assert audit._read_audit_chain_watermark(conn, "good-t") == (5, valid_hash)
+            res = audit.verify_audit_chain(conn, tenant_id="good-t")
+            assert res["valid"] is False
+            assert any("unchained gap" in e["reason"] for e in res["errors"])

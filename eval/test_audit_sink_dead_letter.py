@@ -218,3 +218,53 @@ def _read_dead_letters(path: Path) -> list[dict]:
         return []
     lines = path.read_text().splitlines()
     return [json.loads(line) for line in lines if line.strip()]
+
+
+class TestReplayDeadLetterNits:
+    """#10: failed HTTP DLQ replay does not append duplicates; #15: FileAuditSink tracks failure."""
+
+    def test_failed_http_replay_does_not_duplicate_dlq_line(self, tmp_path: Path):
+        import infra.audit_sink as mod
+
+        dlq_path = tmp_path / "audit_sink_dead_letter.jsonl"
+        sink = _http_sink()
+        resp_500 = MagicMock(status=500)
+        resp_500.__enter__.return_value = resp_500
+        resp_500.__exit__.return_value = None
+        old_sinks = mod._SINKS
+        old_path = record_dead_letter.__globals__["_DEAD_LETTER_PATH"]
+        record_dead_letter.__globals__["_DEAD_LETTER_PATH"] = dlq_path
+        mod._SINKS = [sink]
+        try:
+            with patch("infra.ssrf.ssrf_safe_urlopen", return_value=resp_500):
+                sink.emit(EVENT)
+            assert len(_read_dead_letters(dlq_path)) == 1
+            with patch("infra.ssrf.ssrf_safe_urlopen", return_value=resp_500):
+                res = mod.replay_audit_dead_letter(max_events=10, sink_filter="HttpAuditSink")
+            assert res["replayed"] == 0
+            assert len(_read_dead_letters(dlq_path)) == 1
+        finally:
+            record_dead_letter.__globals__["_DEAD_LETTER_PATH"] = old_path
+            mod._SINKS = old_sinks
+
+    def test_file_sink_sets_last_emit_failed_and_preserves_dlq(self, tmp_path: Path):
+        import infra.audit_sink as mod
+        from infra.audit_sink_file import FileAuditSink
+
+        dlq_path = tmp_path / "audit_sink_dead_letter.jsonl"
+        sink = FileAuditSink(path=str(tmp_path / "sink.jsonl"))
+        old_sinks = mod._SINKS
+        old_path = record_dead_letter.__globals__["_DEAD_LETTER_PATH"]
+        record_dead_letter.__globals__["_DEAD_LETTER_PATH"] = dlq_path
+        mod._SINKS = [sink]
+        try:
+            record_dead_letter(EVENT, "disk full", "FileAuditSink")
+            assert len(_read_dead_letters(dlq_path)) == 1
+            with patch.object(sink, "_open_lock_fd", side_effect=OSError("disk full")):
+                res = mod.replay_audit_dead_letter(max_events=10, sink_filter="FileAuditSink")
+            assert sink._last_emit_failed is True
+            assert res["replayed"] == 0
+            assert len(_read_dead_letters(dlq_path)) == 1
+        finally:
+            record_dead_letter.__globals__["_DEAD_LETTER_PATH"] = old_path
+            mod._SINKS = old_sinks
