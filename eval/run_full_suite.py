@@ -1252,6 +1252,9 @@ def _run_merge_cli(argv: list[str]) -> int:
             print("ERROR: --merge-results does not accept '=' syntax", file=sys.stderr)
             return 2
         if in_inputs:
+            if arg.startswith("-"):
+                print(f"ERROR: unknown flag: {arg}", file=sys.stderr)
+                return 2
             inputs.append(Path(arg))
             idx += 1
             continue

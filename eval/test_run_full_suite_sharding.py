@@ -587,6 +587,50 @@ def test_merge_negative_tamper_cases(tmp_path: Path):
     assert real_target.read_text(encoding="utf-8") == "keep\n"
 
 
+def test_merge_cli_rejects_unknown_flag_in_inputs(tmp_path: Path):
+    """Unknown flags after --merge-results must fail closed, even if a matching file exists."""
+    runner = _setup_sandbox(tmp_path)
+    s1 = tmp_path / "s1.txt"
+    bogus_file = tmp_path / "--unknown-flag"
+    out = tmp_path / "out.txt"
+    s1.write_text(_make_shard_text(k=1, n=2, discovered=2, files=["eval/test_a.py"]), encoding="utf-8")
+    bogus_file.write_text(
+        _make_shard_text(k=2, n=2, discovered=2, files=["eval/test_b.py"]), encoding="utf-8"
+    )
+
+    proc = _run_sandbox(
+        runner,
+        tmp_path,
+        "--merge-results",
+        str(s1),
+        "--unknown-flag",
+        "--output",
+        str(out),
+        "--expected-shards",
+        "2",
+    )
+    assert proc.returncode == 2
+    assert "unknown flag: --unknown-flag" in proc.stderr
+    assert "merge failed:" not in proc.stderr
+    assert not out.exists()
+
+    proc_short = _run_sandbox(
+        runner,
+        tmp_path,
+        "--merge-results",
+        str(s1),
+        "-x",
+        "--output",
+        str(out),
+        "--expected-shards",
+        "2",
+    )
+    assert proc_short.returncode == 2
+    assert "unknown flag: -x" in proc_short.stderr
+    assert "merge failed:" not in proc_short.stderr
+    assert not out.exists()
+
+
 @pytest.mark.parametrize(
     "case",
     ["zero_passed", "badge_ineligible_312"],
