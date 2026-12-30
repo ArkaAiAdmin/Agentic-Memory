@@ -24,6 +24,12 @@ from mcp_surface.mcp_common import (
     with_audit,
 )
 from mcp_surface.mcp_instance import mcp
+from search.phases.postprocess import (
+    DEFAULT_MAX_TOTAL_OUTPUT_CHARS,
+    _cap_formatted_output,
+    _normalize_full_content,
+    _normalize_max_content_chars,
+)
 from search_pipeline import search_memories as _search_memories_impl
 from search_pipeline import _bb2_resolve, _bb2_record_turn
 
@@ -96,6 +102,8 @@ def memory_search(
     epistemic_source: str | None = None,
     fact_type: str | None = None,
     memory_source: str | None = None,
+    full_content: bool = False,
+    max_content_chars: int | None = None,
 ) -> str:
     """Perform FTS5 (full-text) and semantic hybrid search across local and global memories.
 
@@ -119,10 +127,18 @@ def memory_search(
     - epistemic_source: Optional filter — only return facts from this source (agent, auto_save, hook, import, cron).
     - fact_type: Optional filter — only return facts of this type (observation, agent_inference, external_stated, hypothesis, derived).
     - memory_source: Filter memories by source type ("agent", "auto_save", "import"). Only returns memories whose source file category matches the given type.
+    - full_content: If True, return full verbatim memory bodies without truncation. Default is False (fail-closed).
+    - max_content_chars: Optional per-hit content cap in characters (clamped to [64, 50000], default 1200) when full_content is False.
 
     RETURNS:
     A human-readable formatted string listing the ranked memories, their content, category, tags, and related facts.
     """
+    try:
+        effective_full_content = _normalize_full_content(full_content)
+        effective_max_content_chars = _normalize_max_content_chars(max_content_chars)
+    except ValueError as exc:
+        return _err(ErrorCode.INVALID_PARAMS, str(exc))
+
     resolution_note = ""
     expanded_query = query
     try:
@@ -173,6 +189,8 @@ def memory_search(
                 epistemic_source=epistemic_source,
                 fact_type=fact_type,
                 memory_source=memory_source,
+                full_content=effective_full_content,
+                max_content_chars=effective_max_content_chars,
             )
         except Exception as exc:
             logger.warning("Local search failed for query %r: %s", expanded_query, exc)
@@ -202,6 +220,8 @@ def memory_search(
                 epistemic_source=epistemic_source,
                 fact_type=fact_type,
                 memory_source=memory_source,
+                full_content=effective_full_content,
+                max_content_chars=effective_max_content_chars,
             )
         except Exception as exc:
             logger.warning("Global search failed for query %r: %s", expanded_query, exc)
@@ -226,7 +246,10 @@ def memory_search(
                 local_results.get("results", []) + global_results.get("results", []),
                 query,
             )
-            return (resolution_note + out) if resolution_note else out
+            final_out = (resolution_note + out) if resolution_note else out
+            if not effective_full_content:
+                final_out = _cap_formatted_output(final_out, DEFAULT_MAX_TOTAL_OUTPUT_CHARS)
+            return final_out
         try:
             _bb2_record_turn(query, local_results.get("raw_results", []))
         except Exception as exc:
@@ -243,11 +266,14 @@ def memory_search(
             local_results.get("results", []),
             query,
         )
-        return (
+        final_out = (
             (resolution_note + str(local_results["output"]))
             if resolution_note
             else str(local_results["output"])
         )
+        if not effective_full_content:
+            final_out = _cap_formatted_output(final_out, DEFAULT_MAX_TOTAL_OUTPUT_CHARS)
+        return final_out
     _record_spaced_repetition(
         local_db if local_db.exists() else global_db,
         [],
