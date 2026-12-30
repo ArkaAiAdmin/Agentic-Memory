@@ -138,9 +138,9 @@ jobs:
           if [ "$run_tests" != "true" ]; then
             matrix_include='[]'
           elif [ "$run_macos" = "true" ]; then
-            matrix_include='[{"os":"ubuntu-latest","python-version":"3.11"},{"os":"ubuntu-latest","python-version":"3.12"},{"os":"ubuntu-latest","python-version":"3.13"},{"os":"macos-latest","python-version":"3.12"}]'
+            matrix_include='[{"os":"ubuntu-latest","python-version":"3.11","shard":1,"shard-total":2},{"os":"ubuntu-latest","python-version":"3.11","shard":2,"shard-total":2},{"os":"ubuntu-latest","python-version":"3.12","shard":1,"shard-total":2},{"os":"ubuntu-latest","python-version":"3.12","shard":2,"shard-total":2},{"os":"ubuntu-latest","python-version":"3.13","shard":1,"shard-total":2},{"os":"ubuntu-latest","python-version":"3.13","shard":2,"shard-total":2},{"os":"macos-latest","python-version":"3.12","shard":1,"shard-total":1}]'
           else
-            matrix_include='[{"os":"ubuntu-latest","python-version":"3.11"},{"os":"ubuntu-latest","python-version":"3.12"},{"os":"ubuntu-latest","python-version":"3.13"}]'
+            matrix_include='[{"os":"ubuntu-latest","python-version":"3.11","shard":1,"shard-total":2},{"os":"ubuntu-latest","python-version":"3.11","shard":2,"shard-total":2},{"os":"ubuntu-latest","python-version":"3.12","shard":1,"shard-total":2},{"os":"ubuntu-latest","python-version":"3.12","shard":2,"shard-total":2},{"os":"ubuntu-latest","python-version":"3.13","shard":1,"shard-total":2},{"os":"ubuntu-latest","python-version":"3.13","shard":2,"shard-total":2}]'
           fi
 
           {
@@ -223,7 +223,7 @@ jobs:
         run: python scripts/build_wheel.py --check
 
   test:
-    name: Tests (${{ matrix.os }} · Python ${{ matrix.python-version }})
+    name: ${{ matrix.shard-total > 1 && format('Tests ({0} · Python {1} · Shard {2}/{3})', matrix.os, matrix.python-version, matrix.shard, matrix.shard-total) || format('Tests ({0} · Python {1})', matrix.os, matrix.python-version) }}
     needs: changes
     if: needs.changes.outputs.run_tests == 'true' && (github.event_name != 'pull_request' || github.event.action != 'labeled' || github.event.label.name == 'ci:macos')
     timeout-minutes: 25
@@ -287,21 +287,30 @@ jobs:
         run: uv pip install --system --python "$(command -v python)" -e ".[dev,auth]"
 
       - name: Prune uv cache (main push only)
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.uv_cache.outputs.cache-hit != 'true' && !(matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12')
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && matrix.shard == 1 && steps.uv_cache.outputs.cache-hit != 'true' && !(matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12')
         env:
           UV_CACHE_DIR: ${{ runner.temp }}/uv-cache
         run: uv cache prune --ci
 
       - name: Save uv cache (main push only)
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.uv_cache.outputs.cache-hit != 'true' && !(matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12')
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && matrix.shard == 1 && steps.uv_cache.outputs.cache-hit != 'true' && !(matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12')
         uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
         with:
           path: ${{ runner.temp }}/uv-cache
           key: uv-${{ runner.os }}-${{ runner.arch }}-py${{ matrix.python-version }}-${{ hashFiles('pyproject.toml', 'requirements.txt') }}
 
       - name: Run eval/ and tests/ suites
+        shell: sh
+        env:
+          MATRIX_SHARD: ${{ matrix.shard }}
+          MATRIX_SHARD_TOTAL: ${{ matrix.shard-total }}
         run: |
-          python eval/run_full_suite.py --fast
+          set -eu
+          if [ "$MATRIX_SHARD_TOTAL" -gt 1 ]; then
+            python eval/run_full_suite.py --fast --matrix-shard "${MATRIX_SHARD}/${MATRIX_SHARD_TOTAL}"
+          else
+            python eval/run_full_suite.py --fast
+          fi
 
       - name: Validate LPT shard timings output
         id: validate_lpt
@@ -345,16 +354,187 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
       - name: Save LPT shard timings cache (main push only)
-        if: always() && !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.validate_lpt.outputs.valid == 'true'
+        if: always() && !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' && matrix.shard-total == 1 && steps.validate_lpt.outputs.valid == 'true'
         uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
         with:
           path: eval/results/full_suite_results.txt
           key: lpt-timings-${{ runner.os }}-py${{ matrix.python-version }}-${{ github.run_id }}-${{ github.run_attempt }}
 
-      - name: Upload full_suite_results.txt
-        if: always() && steps.validate_lpt.outputs.rewritten == 'true'
+      - name: Upload full_suite_results.txt (unsharded)
+        if: always() && matrix.shard-total == 1 && steps.validate_lpt.outputs.rewritten == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: full-suite-results-${{ matrix.os }}-py${{ matrix.python-version }}
           path: eval/results/full_suite_results.txt
           if-no-files-found: warn
+          overwrite: true
+
+      - name: Upload full_suite_results.txt (shard)
+        if: always() && matrix.shard-total > 1 && steps.validate_lpt.outputs.rewritten == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: full-suite-results-${{ matrix.os }}-py${{ matrix.python-version }}-shard-${{ matrix.shard }}
+          path: eval/results/full_suite_results.txt
+          if-no-files-found: warn
+          overwrite: true
+
+  merge-lpt-timings:
+    name: Merge Sharded LPT Timings & Badge Artifact
+    needs: [changes, test]
+    if: always() && !cancelled() && needs.changes.outputs.run_tests == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Download shard results artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: full-suite-results-ubuntu-latest-py*-shard-*
+          path: shard-artifacts
+          merge-multiple: false
+
+      - name: Merge shard results per Python version
+        id: merge
+        shell: sh
+        env:
+          EXPECTED_SHARDS: "2"
+          EXPECTED_VERSIONS: "3.11 3.12 3.13"
+          TEST_RESULT: ${{ needs.test.result }}
+        run: |
+          set -eu
+          mkdir -p merged
+          valid_311=false
+          valid_312=false
+          valid_313=false
+          badge_eligible_312=false
+          merge_failed=false
+
+          expected_discovered="$(python eval/run_full_suite.py --discover-count)"
+          case "$expected_discovered" in
+            ''|*[!0-9]*)
+              echo "::error::Invalid discovered test count: ${expected_discovered}"
+              exit 1
+              ;;
+          esac
+          if [ "$expected_discovered" -lt 1 ]; then
+            echo "::error::Discovered test count must be >= 1, got ${expected_discovered}"
+            exit 1
+          fi
+
+          for ver in $EXPECTED_VERSIONS; do
+            out_dir="merged/py${ver}"
+            out_file="${out_dir}/full_suite_results.txt"
+            summary_file="${out_dir}/summary.json"
+            mkdir -p "$out_dir"
+
+            s1="shard-artifacts/full-suite-results-ubuntu-latest-py${ver}-shard-1/full_suite_results.txt"
+            s2="shard-artifacts/full-suite-results-ubuntu-latest-py${ver}-shard-2/full_suite_results.txt"
+            if [ ! -f "$s1" ] || [ -L "$s1" ] || [ ! -f "$s2" ] || [ -L "$s2" ]; then
+              echo "::warning::Missing or symlinked shard artifact for Python ${ver}"
+              merge_failed=true
+              continue
+            fi
+
+            if python eval/run_full_suite.py --merge-results "$s1" "$s2" --output "$out_file" --expected-shards "$EXPECTED_SHARDS" --expected-discovered "$expected_discovered" --summary-json "$summary_file"; then
+              if python -c 'import json, sys; d=json.load(open(sys.argv[1], encoding="utf-8")); sys.exit(0 if isinstance(d.get("passed"), int) and not isinstance(d.get("passed"), bool) and d["passed"] > 0 else 1)' "$summary_file"; then
+                case "$ver" in
+                  3.11) valid_311=true ;;
+                  3.12) valid_312=true ;;
+                  3.13) valid_313=true ;;
+                esac
+              else
+                echo "::warning::Merged results for Python ${ver} reported zero passed tests"
+                merge_failed=true
+              fi
+              if [ "$ver" = "3.12" ] && [ "$TEST_RESULT" = "success" ]; then
+                if python -c 'import json, sys; d=json.load(open(sys.argv[1], encoding="utf-8")); sys.exit(0 if d.get("badge_eligible") is True else 1)' "$summary_file"; then
+                  badge_eligible_312=true
+                else
+                  echo "::warning::Merged Python 3.12 results are not badge-eligible despite test success"
+                  merge_failed=true
+                fi
+              fi
+            else
+              echo "::warning::Shard merge failed for Python ${ver}"
+              merge_failed=true
+            fi
+          done
+
+          {
+            printf 'valid_311=%s\n' "$valid_311"
+            printf 'valid_312=%s\n' "$valid_312"
+            printf 'valid_313=%s\n' "$valid_313"
+            printf 'badge_eligible_312=%s\n' "$badge_eligible_312"
+          } >> "$GITHUB_OUTPUT"
+
+          if [ "$TEST_RESULT" = "success" ]; then
+            if [ "$merge_failed" = "true" ] || [ "$valid_311" != "true" ] || [ "$valid_312" != "true" ] || [ "$valid_313" != "true" ] || [ "$badge_eligible_312" != "true" ]; then
+              echo "::error::One or more Python versions failed shard merge or badge eligibility despite test success"
+              exit 1
+            fi
+          fi
+
+      - name: Stage Python 3.11 merged LPT timings
+        if: steps.merge.outputs.valid_311 == 'true'
+        shell: sh
+        run: |
+          set -eu
+          mkdir -p eval/results
+          rm -f eval/results/full_suite_results.txt
+          cp merged/py3.11/full_suite_results.txt eval/results/full_suite_results.txt
+
+      - name: Save LPT shard timings cache (Linux Python 3.11)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.merge.outputs.valid_311 == 'true'
+        uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: eval/results/full_suite_results.txt
+          key: lpt-timings-Linux-py3.11-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Stage Python 3.12 merged LPT timings
+        if: steps.merge.outputs.valid_312 == 'true'
+        shell: sh
+        run: |
+          set -eu
+          mkdir -p eval/results
+          rm -f eval/results/full_suite_results.txt
+          cp merged/py3.12/full_suite_results.txt eval/results/full_suite_results.txt
+
+      - name: Save LPT shard timings cache (Linux Python 3.12)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.merge.outputs.valid_312 == 'true'
+        uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: eval/results/full_suite_results.txt
+          key: lpt-timings-Linux-py3.12-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Stage Python 3.13 merged LPT timings
+        if: steps.merge.outputs.valid_313 == 'true'
+        shell: sh
+        run: |
+          set -eu
+          mkdir -p eval/results
+          rm -f eval/results/full_suite_results.txt
+          cp merged/py3.13/full_suite_results.txt eval/results/full_suite_results.txt
+
+      - name: Save LPT shard timings cache (Linux Python 3.13)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.merge.outputs.valid_313 == 'true'
+        uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: eval/results/full_suite_results.txt
+          key: lpt-timings-Linux-py3.13-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Upload unified full-suite-results-ubuntu-latest-py3.12
+        if: needs.test.result == 'success' && steps.merge.outputs.badge_eligible_312 == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: full-suite-results-ubuntu-latest-py3.12
+          path: merged/py3.12/full_suite_results.txt
+          if-no-files-found: error

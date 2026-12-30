@@ -18,11 +18,15 @@ from __future__ import annotations
 import ast
 from collections import deque
 import contextlib
+from dataclasses import dataclass
+import json
+import math
 import os
 import re
 import shutil
 import signal
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -105,6 +109,46 @@ _ISOLATE_PATTERN = re.compile(
     r"pytest\.mark\.isolate_native|os\.kill\(\s*os\.getpid\(\)|signal\.SIGSEGV|signal\.SIGABRT"
 )
 _TIMING_LINE_RE = re.compile(r"^\s*([0-9]+\.[0-9]+)s\s*\|\s*(\S+)\s*\|")
+_MATRIX_SHARD_RE = re.compile(r"^([0-9]+)/([0-9]+)$")
+_MATRIX_SPLIT_ID = "commit-intrinsic-v1"
+_TOTAL_LINE_RE = re.compile(
+    r"^Total:\s*([0-9]+)\s*passed,\s*([0-9]+)\s*failed,\s*([0-9]+)\s*skipped,\s*([0-9]+)\s*xfailed"
+    r"(?:\s*\(Suite wall:\s*([0-9]+(?:\.[0-9]+)?)s,\s*aggregate:\s*([0-9]+(?:\.[0-9]+)?)s,\s*"
+    r"shards:\s*([0-9]+),\s*isolated:\s*([0-9]+)\))?$"
+)
+_PASSED_FILES_RE = re.compile(r"^Passed files:\s*([0-9]+)$")
+_FAILED_FILES_RE = re.compile(r"^Failed/segfault files:\s*([0-9]+)$")
+_SHARD_META_RE = re.compile(
+    r"^Matrix shard:\s*([0-9]+)/([0-9]+)\s*"
+    r"\(discovered:\s*([0-9]+),\s*split:\s*([A-Za-z0-9._-]+),\s*shard_files:\s*([0-9]+)"
+    r"(?:,\s*errors:\s*([0-9]+),\s*xpassed:\s*([0-9]+))?\)$"
+)
+_MERGED_ROW_RE = re.compile(
+    r"^\s*([0-9]+\.[0-9]{2})s\s*\|\s*([^|\s]+)\s*\|\s*([0-9]+)p\s+([0-9]+)f\s*\|\s*(.+?)\s*$"
+)
+_STATUS_ENTRY_RE = re.compile(r"^\s*(PASSED|FAILED):\s*(\S+)\s*$")
+
+
+@dataclass(frozen=True)
+class _ParsedShard:
+    shard_index: int
+    shard_total: int
+    discovered: int
+    split_id: str
+    shard_files: int
+    passed: int
+    failed: int
+    skipped: int
+    xfailed: int
+    errors: int
+    xpassed: int
+    wall_s: float
+    aggregate_s: float
+    isolated: int
+    passed_names: list[str]
+    failed_names: list[str]
+    timing_rows: list[tuple[float, str, str, int, int]]
+    failure_body: str
 
 _SHARD_TIMEOUT_S = 150
 _ISOLATED_TIMEOUT_S = 180
@@ -681,8 +725,9 @@ def _needs_isolation(test_file: Path) -> bool:
     except OSError:
         return False
     # Never isolate the contract test itself merely because it writes a temp
-    # script string containing signal.SIGSEGV.
-    if test_file.name == "test_run_full_suite_contract.py":
+    # script string containing signal.SIGSEGV; isolate both runner contract
+    # suites explicitly so nested pytest subprocesses get the 60s timeout.
+    if test_file.name in {"test_run_full_suite_contract.py", "test_run_full_suite_sharding.py"}:
         return True
     return bool(_ISOLATE_PATTERN.search(text))
 
@@ -696,20 +741,549 @@ def _load_prior_timings(results_path: Path) -> dict[str, float]:
         for line in results_path.read_text(encoding="utf-8", errors="ignore").splitlines():
             m = _TIMING_LINE_RE.match(line)
             if m:
-                weights[m.group(2)] = float(m.group(1))
-    except OSError:
+                val = float(m.group(1))
+                if math.isfinite(val) and val > 0.0:
+                    weights[m.group(2)] = val
+    except (OSError, ValueError):
         return {}
     return weights
 
 
-def _file_weight(path: Path, prior_timings: dict[str, float]) -> float:
-    label = _label_for(path)
-    if label in prior_timings:
-        return max(prior_timings[label], 0.05)
+def _intrinsic_file_weight(path: Path) -> float:
+    """Commit-intrinsic deterministic weight (file size) for outer matrix splits."""
     try:
-        return max(path.stat().st_size / 10_000.0, 0.25)
+        raw = path.stat().st_size / 10_000.0
     except OSError:
         return 1.0
+    if not math.isfinite(raw) or raw <= 0.0:
+        return 0.25
+    return max(raw, 0.25)
+
+
+def _file_weight(path: Path, prior_timings: dict[str, float]) -> float:
+    label = _label_for(path)
+    raw = prior_timings.get(label)
+    if (
+        raw is not None
+        and not isinstance(raw, bool)
+        and isinstance(raw, (int, float))
+        and math.isfinite(raw)
+        and raw > 0.0
+    ):
+        return max(float(raw), 0.05)
+    return _intrinsic_file_weight(path)
+
+
+def _parse_matrix_shard_value(raw: object) -> tuple[int, int]:
+    """Strictly parse a ``<k>/<n>`` matrix shard spec (rejects bool, whitespace, invalid bounds)."""
+    if isinstance(raw, bool) or not isinstance(raw, str):
+        raise ValueError(f"invalid --matrix-shard value: {raw!r}")
+    m = _MATRIX_SHARD_RE.fullmatch(raw)
+    if not m:
+        raise ValueError(f"malformed --matrix-shard value (expected <k>/<n>): {raw!r}")
+    shard_index = int(m.group(1))
+    shard_total = int(m.group(2))
+    if shard_total < 1 or shard_index < 1 or shard_index > shard_total:
+        raise ValueError(
+            f"out-of-range --matrix-shard value {raw!r}: require 1 <= k <= n and n >= 1"
+        )
+    return shard_index, shard_total
+
+
+def _parse_matrix_shard_args(argv: list[str]) -> tuple[int, int] | None:
+    """Parse at most one ``--matrix-shard <k>/<n>`` flag from argv."""
+    parsed: tuple[int, int] | None = None
+    idx = 0
+    while idx < len(argv):
+        arg = argv[idx]
+        if arg == "--matrix-shard":
+            if parsed is not None:
+                raise ValueError("duplicate --matrix-shard flag")
+            if idx + 1 >= len(argv):
+                raise ValueError("--matrix-shard requires a <k>/<n> argument")
+            parsed = _parse_matrix_shard_value(argv[idx + 1])
+            idx += 2
+            continue
+        if arg.startswith("--matrix-shard="):
+            if parsed is not None:
+                raise ValueError("duplicate --matrix-shard flag")
+            parsed = _parse_matrix_shard_value(arg.split("=", 1)[1])
+        idx += 1
+    return parsed
+
+
+def _partition_matrix_shards(files: list[Path], num_shards: int) -> list[list[Path]]:
+    """Deterministically partition *files* into exactly *num_shards* disjoint buckets.
+
+    Uses commit-intrinsic weights (file size + ``_label_for``) so independent
+    matrix VMs always agree on the outer split regardless of LPT cache state.
+    Preserves empty tail buckets when ``num_shards > len(files)``.
+    """
+    if isinstance(num_shards, bool) or not isinstance(num_shards, int) or num_shards < 1:
+        raise ValueError(f"invalid num_shards: {num_shards!r}")
+    by_label: dict[str, Path] = {}
+    for f in sorted(files, key=_label_for):
+        lbl = _label_for(f)
+        if lbl in by_label:
+            raise ValueError(f"duplicate test file label: {lbl}")
+        by_label[lbl] = f
+    ordered = [by_label[lbl] for lbl in sorted(by_label)]
+    buckets: list[list[Path]] = [[] for _ in range(num_shards)]
+    if not ordered:
+        return buckets
+    loads = [0.0] * num_shards
+    weighted = sorted(
+        ((_intrinsic_file_weight(f), _label_for(f), f) for f in ordered),
+        key=lambda item: (-item[0], item[1]),
+    )
+    for weight, _, path in weighted:
+        idx = min(range(num_shards), key=lambda i: (loads[i], i))
+        buckets[idx].append(path)
+        loads[idx] += weight
+    return [sorted(b, key=_label_for) for b in buckets]
+
+
+def _read_regular_file_utf8(path: Path) -> str:
+    """Read a regular non-symlink UTF-8 file fail-closed using O_NOFOLLOW + fstat."""
+    if path.is_symlink():
+        raise ValueError(f"refusing symlink input: {path}")
+    st = os.lstat(path)
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"input is not a regular file: {path}")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(str(path), flags)
+    chunks: list[bytes] = []
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError(f"input is not a regular file: {path}")
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+    finally:
+        os.close(fd)
+    text = b"".join(chunks).decode("utf-8")
+    if not text.strip():
+        raise ValueError(f"input file is empty: {path}")
+    return text
+
+
+def _write_text_atomic(path: Path, payload: str, *, label: str = "output") -> None:
+    """Atomically write UTF-8 text, refusing symlink targets."""
+    if path.is_symlink():
+        raise ValueError(f"refusing to overwrite symlink {label}: {path}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".merge_tmp_", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(payload)
+        os.replace(tmp_name, str(path))
+    except Exception:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_name)
+        raise
+
+
+def _parse_shard_results_text(text: str, source_label: str) -> _ParsedShard:
+    """Strictly parse and validate one sharded ``full_suite_results.txt`` payload."""
+    if "WORKER ERROR: suite deadline exceeded" in text:
+        raise ValueError(f"{source_label}: suite deadline exceeded (incomplete shard)")
+
+    lines = text.splitlines()
+    if not lines:
+        raise ValueError(f"{source_label}: empty results file")
+
+    total_m = _TOTAL_LINE_RE.match(lines[0])
+    if not total_m:
+        raise ValueError(f"{source_label}: missing or malformed Total header")
+    passed = int(total_m.group(1))
+    failed = int(total_m.group(2))
+    skipped = int(total_m.group(3))
+    xfailed = int(total_m.group(4))
+    wall_s = float(total_m.group(5) or 0.0)
+    agg_s = float(total_m.group(6) or 0.0)
+    isolated = int(total_m.group(8) or 0)
+
+    passed_files: int | None = None
+    failed_files: int | None = None
+    shard_meta: tuple[int, int, int, str, int, int, int] | None = None
+    timings_idx: int | None = None
+    failure_idx: int | None = None
+
+    for i, line in enumerate(lines):
+        if passed_files is None and (m := _PASSED_FILES_RE.match(line)):
+            passed_files = int(m.group(1))
+        elif failed_files is None and (m := _FAILED_FILES_RE.match(line)):
+            failed_files = int(m.group(1))
+        elif shard_meta is None and (m := _SHARD_META_RE.match(line)):
+            k = int(m.group(1))
+            n = int(m.group(2))
+            discovered = int(m.group(3))
+            split_id = m.group(4)
+            shard_files = int(m.group(5))
+            errors = int(m.group(6) or 0)
+            xpassed = int(m.group(7) or 0)
+            shard_meta = (k, n, discovered, split_id, shard_files, errors, xpassed)
+        elif timings_idx is None and line.startswith("All File Timings"):
+            timings_idx = i
+        elif timings_idx is not None and failure_idx is None and line.startswith("Failure details:"):
+            failure_idx = i
+
+    if passed_files is None or failed_files is None:
+        raise ValueError(f"{source_label}: missing Passed/Failed files counts")
+    if shard_meta is None:
+        raise ValueError(f"{source_label}: missing Matrix shard metadata header")
+    if timings_idx is None or failure_idx is None or failure_idx <= timings_idx:
+        raise ValueError(f"{source_label}: missing All File Timings or Failure details section")
+
+    k, n, discovered, split_id, shard_files, errors, xpassed = shard_meta
+    if n < 1 or k < 1 or k > n:
+        raise ValueError(f"{source_label}: invalid shard index {k}/{n}")
+    if discovered < 1:
+        raise ValueError(f"{source_label}: invalid discovered count {discovered}")
+    if passed_files + failed_files != shard_files:
+        raise ValueError(
+            f"{source_label}: file count mismatch ({passed_files} + {failed_files} != {shard_files})"
+        )
+
+    passed_names: list[str] = []
+    failed_names: list[str] = []
+    seen_status: set[str] = set()
+    for line in lines[1:timings_idx]:
+        sm = _STATUS_ENTRY_RE.match(line)
+        if not sm:
+            continue
+        kind, name = sm.group(1), sm.group(2)
+        if name in seen_status:
+            raise ValueError(f"{source_label}: duplicate status entry for {name}")
+        seen_status.add(name)
+        if kind == "PASSED":
+            passed_names.append(name)
+        else:
+            failed_names.append(name)
+    if len(passed_names) != passed_files or len(failed_names) != failed_files:
+        raise ValueError(
+            f"{source_label}: status listing count mismatch "
+            f"(got {len(passed_names)}p/{len(failed_names)}f, expected {passed_files}p/{failed_files}f)"
+        )
+
+    timing_rows: list[tuple[float, str, str, int, int]] = []
+    seen_timing: set[str] = set()
+    for line in lines[timings_idx + 1 : failure_idx]:
+        if not line.strip():
+            continue
+        tm = _MERGED_ROW_RE.match(line)
+        if not tm:
+            raise ValueError(f"{source_label}: malformed timing row: {line!r}")
+        dur = float(tm.group(1))
+        name = tm.group(2)
+        p_cnt = int(tm.group(3))
+        f_cnt = int(tm.group(4))
+        st_text = tm.group(5)
+        if not math.isfinite(dur) or dur < 0.0:
+            raise ValueError(f"{source_label}: invalid duration {dur!r} for {name}")
+        if name in seen_timing:
+            raise ValueError(f"{source_label}: duplicate timing row for {name}")
+        seen_timing.add(name)
+        timing_rows.append((dur, name, st_text, p_cnt, f_cnt))
+
+    if len(timing_rows) != shard_files:
+        raise ValueError(
+            f"{source_label}: timing row count {len(timing_rows)} != shard_files {shard_files}"
+        )
+    if seen_timing != seen_status:
+        raise ValueError(f"{source_label}: timing rows do not match PASSED/FAILED status entries")
+
+    row_passed = sum(r[3] for r in timing_rows)
+    row_failed = sum(r[4] for r in timing_rows)
+    if row_passed != passed or row_failed != failed:
+        raise ValueError(
+            f"{source_label}: header/row count mismatch "
+            f"(rows {row_passed}p/{row_failed}f != header {passed}p/{failed}f)"
+        )
+
+    if shard_files == 0:
+        if k <= discovered:
+            raise ValueError(
+                f"{source_label}: empty shard {k}/{n} unexpected for discovered={discovered}"
+            )
+        if passed != 0 or failed != 0 or skipped != 0 or xfailed != 0 or errors != 0 or xpassed != 0:
+            raise ValueError(f"{source_label}: empty shard carries non-zero test counts")
+
+    failure_body = "\n".join(lines[failure_idx + 1 :]).strip()
+    return _ParsedShard(
+        shard_index=k,
+        shard_total=n,
+        discovered=discovered,
+        split_id=split_id,
+        shard_files=shard_files,
+        passed=passed,
+        failed=failed,
+        skipped=skipped,
+        xfailed=xfailed,
+        errors=errors,
+        xpassed=xpassed,
+        wall_s=wall_s,
+        aggregate_s=agg_s,
+        isolated=isolated,
+        passed_names=passed_names,
+        failed_names=failed_names,
+        timing_rows=timing_rows,
+        failure_body=failure_body,
+    )
+
+
+def merge_suite_results(
+    result_paths: list[Path],
+    output_path: Path,
+    *,
+    expected_shards: int | None = None,
+    expected_discovered: int | None = None,
+    require_all_ok: bool = False,
+) -> dict[str, object]:
+    """Validate, merge, and atomically write sharded ``full_suite_results.txt`` files."""
+    if not result_paths:
+        raise ValueError("merge_suite_results requires at least one shard result file")
+    if expected_shards is not None and (
+        isinstance(expected_shards, bool) or not isinstance(expected_shards, int) or expected_shards < 1
+    ):
+        raise ValueError(f"invalid expected_shards: {expected_shards!r}")
+    if expected_discovered is not None and (
+        isinstance(expected_discovered, bool)
+        or not isinstance(expected_discovered, int)
+        or expected_discovered < 1
+    ):
+        raise ValueError(f"invalid expected_discovered: {expected_discovered!r}")
+    if output_path.is_symlink():
+        raise ValueError(f"refusing to overwrite symlink output: {output_path}")
+
+    parsed_shards = [
+        _parse_shard_results_text(_read_regular_file_utf8(path), str(path))
+        for path in result_paths
+    ]
+
+    shard_total = parsed_shards[0].shard_total
+    discovered = parsed_shards[0].discovered
+    split_id = parsed_shards[0].split_id
+
+    if expected_shards is not None and shard_total != expected_shards:
+        raise ValueError(f"shard_total mismatch: got {shard_total}, expected {expected_shards}")
+    if expected_discovered is not None and discovered != expected_discovered:
+        raise ValueError(f"discovered mismatch: got {discovered}, expected {expected_discovered}")
+
+    seen_indices: set[int] = set()
+    all_passed_names: list[str] = []
+    all_failed_names: list[str] = []
+    all_timing_rows: list[tuple[float, str, str, int, int]] = []
+    seen_files: set[str] = set()
+    failure_bodies: list[str] = []
+
+    tot_passed = 0
+    tot_failed = 0
+    tot_skipped = 0
+    tot_xfailed = 0
+    tot_errors = 0
+    tot_xpassed = 0
+    tot_isolated = 0
+    max_wall = 0.0
+    sum_agg = 0.0
+
+    for sh in parsed_shards:
+        if sh.shard_total != shard_total:
+            raise ValueError(f"inconsistent shard_total across shards: {sh.shard_total} != {shard_total}")
+        if sh.discovered != discovered:
+            raise ValueError(f"inconsistent discovered count across shards: {sh.discovered} != {discovered}")
+        if sh.split_id != split_id:
+            raise ValueError(f"inconsistent split_id across shards: {sh.split_id!r} != {split_id!r}")
+        if sh.shard_index in seen_indices:
+            raise ValueError(f"duplicate shard index {sh.shard_index}/{shard_total}")
+        seen_indices.add(sh.shard_index)
+
+        tot_passed += sh.passed
+        tot_failed += sh.failed
+        tot_skipped += sh.skipped
+        tot_xfailed += sh.xfailed
+        tot_errors += sh.errors
+        tot_xpassed += sh.xpassed
+        tot_isolated += sh.isolated
+        max_wall = max(max_wall, sh.wall_s)
+        sum_agg += sh.aggregate_s
+
+        for name in (*sh.passed_names, *sh.failed_names):
+            if name in seen_files:
+                raise ValueError(f"duplicate test file across shards: {name}")
+            seen_files.add(name)
+        all_passed_names.extend(sh.passed_names)
+        all_failed_names.extend(sh.failed_names)
+        all_timing_rows.extend(sh.timing_rows)
+        if sh.failure_body:
+            failure_bodies.append(sh.failure_body)
+
+    expected_indices = set(range(1, shard_total + 1))
+    if seen_indices != expected_indices:
+        missing = sorted(expected_indices - seen_indices)
+        raise ValueError(f"missing shard(s) for {shard_total}-way split: {missing}")
+
+    if len(seen_files) != discovered:
+        raise ValueError(
+            f"merged file count {len(seen_files)} != expected discovered count {discovered}"
+        )
+
+    badge_eligible = (
+        tot_passed > 0
+        and tot_failed == 0
+        and len(all_failed_names) == 0
+        and tot_errors == 0
+        and tot_xpassed == 0
+    )
+    if require_all_ok and not badge_eligible:
+        raise ValueError(
+            f"merged results not green: passed={tot_passed}, failed={tot_failed}, "
+            f"failed_files={len(all_failed_names)}, errors={tot_errors}, xpassed={tot_xpassed}"
+        )
+
+    sorted_timings = sorted(all_timing_rows, key=lambda x: (-x[0], x[1]))
+    sorted_failed = sorted(all_failed_names)
+    sorted_passed = sorted(all_passed_names)
+    buf: list[str] = [
+        f"Total: {tot_passed} passed, {tot_failed} failed, "
+        f"{tot_skipped} skipped, {tot_xfailed} xfailed "
+        f"(Suite wall: {max_wall:.1f}s, aggregate: {sum_agg:.1f}s, "
+        f"shards: {shard_total}, isolated: {tot_isolated})",
+        f"Passed files: {len(sorted_passed)}",
+        f"Failed/segfault files: {len(sorted_failed)}",
+        f"Merged shards: {shard_total}/{shard_total} (discovered: {discovered}, split: {split_id})",
+        "",
+    ]
+    for name in sorted_failed:
+        buf.append(f"  FAILED: {name}")
+    buf.append("")
+    for name in sorted_passed:
+        buf.append(f"  PASSED: {name}")
+    buf.append("")
+    buf.append("")
+    buf.append("All File Timings (Slowest First):")
+    for dur, name, st_text, p_cnt, f_cnt in sorted_timings:
+        buf.append(f"  {dur:6.2f}s | {name:<50} | {p_cnt}p {f_cnt}f | {st_text}")
+    buf.append("")
+    buf.append("")
+    buf.append("Failure details:")
+    if failure_bodies:
+        buf.append("")
+        buf.append("\n\n".join(failure_bodies))
+    payload = "\n".join(buf) + "\n"
+
+    _write_text_atomic(output_path, payload, label="output")
+
+    return {
+        "passed": tot_passed,
+        "failed": tot_failed,
+        "skipped": tot_skipped,
+        "xfailed": tot_xfailed,
+        "errors": tot_errors,
+        "xpassed": tot_xpassed,
+        "passed_files": len(sorted_passed),
+        "failed_files": len(sorted_failed),
+        "discovered": discovered,
+        "shards": shard_total,
+        "split_id": split_id,
+        "wall_s": max_wall,
+        "aggregate_s": sum_agg,
+        "badge_eligible": badge_eligible,
+    }
+
+
+def _run_merge_cli(argv: list[str]) -> int:
+    """Handle ``--merge-results`` CLI invocation fail-closed."""
+    inputs: list[Path] = []
+    output_path: Path | None = None
+    expected_shards: int | None = None
+    expected_discovered: int | None = None
+    require_all_ok = False
+    summary_json: Path | None = None
+
+    idx = 0
+    in_inputs = False
+    while idx < len(argv):
+        arg = argv[idx]
+        if arg == "--merge-results":
+            in_inputs = True
+            idx += 1
+            continue
+        if arg == "--output":
+            in_inputs = False
+            if idx + 1 >= len(argv):
+                print("ERROR: --output requires a path", file=sys.stderr)
+                return 2
+            output_path = Path(argv[idx + 1])
+            idx += 2
+            continue
+        if arg == "--expected-shards":
+            in_inputs = False
+            if idx + 1 >= len(argv) or not argv[idx + 1].isascii() or not argv[idx + 1].isdigit():
+                print("ERROR: --expected-shards requires a positive integer", file=sys.stderr)
+                return 2
+            expected_shards = int(argv[idx + 1])
+            idx += 2
+            continue
+        if arg == "--expected-discovered":
+            in_inputs = False
+            if idx + 1 >= len(argv) or not argv[idx + 1].isascii() or not argv[idx + 1].isdigit():
+                print("ERROR: --expected-discovered requires a positive integer", file=sys.stderr)
+                return 2
+            expected_discovered = int(argv[idx + 1])
+            idx += 2
+            continue
+        if arg == "--require-all-ok":
+            in_inputs = False
+            require_all_ok = True
+            idx += 1
+            continue
+        if arg == "--summary-json":
+            in_inputs = False
+            if idx + 1 >= len(argv):
+                print("ERROR: --summary-json requires a path", file=sys.stderr)
+                return 2
+            summary_json = Path(argv[idx + 1])
+            idx += 2
+            continue
+        if arg.startswith("--merge-results="):
+            print("ERROR: --merge-results does not accept '=' syntax", file=sys.stderr)
+            return 2
+        if in_inputs:
+            inputs.append(Path(arg))
+            idx += 1
+            continue
+        print(f"ERROR: unexpected argument: {arg}", file=sys.stderr)
+        return 2
+
+    if output_path is None:
+        print("ERROR: --merge-results requires --output <path>", file=sys.stderr)
+        return 2
+    try:
+        summary = merge_suite_results(
+            inputs,
+            output_path,
+            expected_shards=expected_shards,
+            expected_discovered=expected_discovered,
+            require_all_ok=require_all_ok,
+        )
+    except Exception as exc:
+        print(f"ERROR: merge failed: {exc}", file=sys.stderr)
+        return 2
+    if summary_json is not None:
+        try:
+            _write_text_atomic(
+                summary_json,
+                json.dumps(summary, sort_keys=True) + "\n",
+                label="summary-json",
+            )
+        except Exception as exc:
+            print(f"ERROR: failed to write --summary-json: {exc}", file=sys.stderr)
+            return 2
+    print(json.dumps(summary, sort_keys=True))
+    return 0
 
 
 def _pack_shards(
@@ -1183,13 +1757,7 @@ def _run_pytest_batch(
     }
 
 
-def main() -> int:
-    _shutting_down.clear()
-    wall_start = time.time()
-    results_file = HERE / "results" / "full_suite_results.txt"
-    results_file.parent.mkdir(parents=True, exist_ok=True)
-    prior_timings = _load_prior_timings(results_file)
-
+def _discover_test_files() -> list[Path]:
     # Top-level glob intentionally matches pytest --collect-only (6,469 tests):
     # the only nested test_*.py outside cache/submodule eval subtrees is
     # eval/longmemeval_s/test_harness.py, a standalone benchmark script (0 tests).
@@ -1199,8 +1767,75 @@ def main() -> int:
     ]
     if tests_dir.is_dir():
         test_files.extend(sorted(tests_dir.glob("test_*.py")))
+    return sorted(test_files, key=_label_for)
+
+
+def main() -> int:
+    if any(a == "--discover-count" or a.startswith("--discover-count=") for a in sys.argv[1:]):
+        if sys.argv[1:] != ["--discover-count"]:
+            print("ERROR: --discover-count accepts no additional arguments", file=sys.stderr)
+            return 2
+        print(len(_discover_test_files()))
+        return 0
+
+    if any(a == "--merge-results" or a.startswith("--merge-results=") for a in sys.argv[1:]):
+        return _run_merge_cli(sys.argv[1:])
+
+    try:
+        matrix_shard = _parse_matrix_shard_args(sys.argv[1:])
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    _shutting_down.clear()
+    wall_start = time.time()
+    results_file = HERE / "results" / "full_suite_results.txt"
+    results_file.parent.mkdir(parents=True, exist_ok=True)
+    prior_timings = _load_prior_timings(results_file)
+
+    test_files = _discover_test_files()
+    total_discovered = len(test_files)
 
     affected_mode, base_ref = _parse_affected_args(sys.argv[1:])
+    if affected_mode and matrix_shard is not None:
+        print("ERROR: --matrix-shard cannot be combined with --affected", file=sys.stderr)
+        return 2
+
+    if matrix_shard is not None:
+        shard_index, shard_total = matrix_shard
+        if total_discovered == 0:
+            print("ERROR: no test files discovered for --matrix-shard", file=sys.stderr)
+            return 2
+        buckets = _partition_matrix_shards(test_files, shard_total)
+        test_files = buckets[shard_index - 1]
+        print(
+            f"[matrix-shard] {shard_index}/{shard_total}: selected {len(test_files)}/{total_discovered} file(s) "
+            f"(split={_MATRIX_SPLIT_ID})",
+            flush=True,
+        )
+        if not test_files:
+            wall_elapsed = time.time() - wall_start
+            with open(results_file, "w", encoding="utf-8") as r:
+                r.write(
+                    f"Total: 0 passed, 0 failed, 0 skipped, 0 xfailed "
+                    f"(Suite wall: {wall_elapsed:.1f}s, aggregate: 0.0s, shards: 0, isolated: 0)\n"
+                )
+                r.write("Passed files: 0\n")
+                r.write("Failed/segfault files: 0\n")
+                r.write(
+                    f"Matrix shard: {shard_index}/{shard_total} "
+                    f"(discovered: {total_discovered}, split: {_MATRIX_SPLIT_ID}, "
+                    f"shard_files: 0, errors: 0, xpassed: 0)\n\n"
+                )
+                r.write("\n\nAll File Timings (Slowest First):\n")
+                r.write("\n\nFailure details:\n")
+            print(
+                f"[matrix-shard] {shard_index}/{shard_total}: empty tail shard "
+                f"(discovered={total_discovered}); exiting 0",
+                flush=True,
+            )
+            return 0
+
     if affected_mode:
         test_files, failed_closed, reason = select_affected_tests(
             test_files,
@@ -1478,7 +2113,15 @@ def main() -> int:
             f"shards: {num_shards}, isolated: {len(isolated_files)})\n"
         )
         r.write(f"Passed files: {len(passed_names)}\n")
-        r.write(f"Failed/segfault files: {len(failed_names)}\n\n")
+        r.write(f"Failed/segfault files: {len(failed_names)}\n")
+        if matrix_shard is not None:
+            r.write(
+                f"Matrix shard: {matrix_shard[0]}/{matrix_shard[1]} "
+                f"(discovered: {total_discovered}, split: {_MATRIX_SPLIT_ID}, "
+                f"shard_files: {len(passed_names) + len(failed_names)}, "
+                f"errors: {summary['errors']}, xpassed: {summary['xpassed']})\n"
+            )
+        r.write("\n")
         for name in failed_names:
             r.write(f"  FAILED: {name}\n")
         r.write("\n")
