@@ -716,95 +716,252 @@ def memory_temporal_query(
         return _err(ErrorCode.DB_ERROR, f"temporal_query failed: {e}")
 
 
-@mcp.tool()
-@with_audit("memory_compliance_check")
-def memory_compliance_check(session_id: str = "") -> str:
-    """Check whether AGENTS.md workflow rules were followed in this session.
-
-    Reads the session marker file and auto-save logs to determine if
-    key steps were performed. This is a non-blocking audit — it reports
-    compliance but does not enforce anything.
-
-    Checks:
-      - Was a session-start save performed? (Rule #1)
-      - Were there tool calls without a session-end save? (Rule #7)
-      - Does the health_status.json exist and pass? (Rules #5, #9-11)
-
-    Args:
-        session_id: optional session identifier to scope the check.
-
-    Returns:
-        JSON with compliance_score (0-1), checks list, and skipped items.
-    """
+def _run_compliance_check(
+    session_id: str = "",
+    *,
+    db_path: str | Path | None = None,
+    tenant_id: str | None = None,
+) -> str:
+    """Internal implementation for compliance posture checks with DB/tenant scoping."""
     try:
+        import os
+        import stat
+        from pathlib import Path
+        from infra.audit import (
+            get_audit_drop_metrics,
+            verify_audit_chain,
+            verify_audit_checkpoint,
+        )
 
-        mem_dir = GLOBAL_MEM_DIR
+        if tenant_id is not None and (not isinstance(tenant_id, str) or not tenant_id.strip()):
+            return _err(ErrorCode.INVALID_PARAMS, "invalid tenant_id")
+        scope_tenant = tenant_id.strip() if tenant_id is not None else None
+
+        if db_path is not None:
+            db_file = Path(db_path)
+            mem_dir = db_file.parent
+        else:
+            mem_dir = GLOBAL_MEM_DIR
+            db_file = mem_dir / "memory.db"
         marker_file = mem_dir / ".last_session_save.json"
         health_file = mem_dir / ".health_status.json"
+        kek_file = mem_dir / ".master_key"
+        signing_key_file = mem_dir / ".gdpr_signing_key"
 
-        checks = []
-        skipped = []
+        checks: list[dict] = []
+        findings: list[str] = []
         score = 1.0
 
-        # Rule #7: session-end save
+        # 1. Audit DB presence, chain integrity, immutability triggers, and checkpoint readiness
+        if not db_file.exists():
+            checks.append(
+                {
+                    "control": "CC7.2",
+                    "name": "audit_database",
+                    "status": "fail",
+                    "detail": "memory database missing",
+                }
+            )
+            findings.append("Audit database missing (fail-closed)")
+            score -= 0.35
+        else:
+            ro_uri = f"file:{db_file}?mode=ro"
+            try:
+                with sqlite3.connect(ro_uri, uri=True) as conn:
+                    chain_res = verify_audit_chain(conn, tenant_id=scope_tenant)
+                    chain_ok = bool(chain_res.get("valid", False))
+                    checks.append(
+                        {
+                            "control": "CC7.2",
+                            "name": "audit_chain_integrity",
+                            "status": "ok" if chain_ok else "fail",
+                            "detail": (
+                                f"checked={chain_res.get('checked', 0)}"
+                                if chain_ok
+                                else str(chain_res.get("reason") or "chain verification failed")
+                            ),
+                        }
+                    )
+                    if not chain_ok:
+                        findings.append("Audit hash chain failed verification")
+                        score -= 0.25
+
+                    triggers = {
+                        str(r[0])
+                        for r in conn.execute(
+                            "SELECT name FROM sqlite_master WHERE type='trigger' AND tbl_name='memory_audit_log'"
+                        ).fetchall()
+                    }
+                    has_no_del = "trg_memory_audit_log_no_delete" in triggers
+                    has_no_upd = "trg_memory_audit_log_no_update" in triggers
+                    ctrl_row = None
+                    try:
+                        ctrl_row = conn.execute(
+                            "SELECT allow_delete FROM audit_retention_control WHERE id = 1"
+                        ).fetchone()
+                    except sqlite3.Error:
+                        ctrl_row = None
+                    gate_closed = ctrl_row is not None and int(ctrl_row[0]) == 0
+                    trig_ok = has_no_del and has_no_upd and gate_closed
+                    checks.append(
+                        {
+                            "control": "CC7.2",
+                            "name": "audit_immutability_triggers",
+                            "status": "ok" if trig_ok else "fail",
+                            "detail": (
+                                f"no_delete={has_no_del}, no_update={has_no_upd}, gate_closed={gate_closed}"
+                            ),
+                        }
+                    )
+                    if not trig_ok:
+                        findings.append("Audit immutability triggers or control gate misconfigured")
+                        score -= 0.15
+
+                    chk_id_arg: str | None = None
+                    if scope_tenant is not None:
+                        try:
+                            chk_row = conn.execute(
+                                "SELECT id FROM audit_chain_checkpoints "
+                                "WHERE tenant_id = ? "
+                                "ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                                (scope_tenant,),
+                            ).fetchone()
+                            chk_id_arg = str(chk_row[0]) if chk_row is not None else "__none__"
+                        except sqlite3.Error:
+                            chk_id_arg = "__none__"
+                    if chk_id_arg == "__none__":
+                        chk_res = {"valid": False, "reason": "no verified checkpoint for tenant"}
+                    else:
+                        chk_res = verify_audit_checkpoint(
+                            conn,
+                            checkpoint_id=chk_id_arg,
+                            key_path=signing_key_file,
+                        )
+                    chk_ok = bool(chk_res.get("valid", False))
+                    checks.append(
+                        {
+                            "control": "CC7.2",
+                            "name": "evidence_checkpoint_ready",
+                            "status": "ok" if chk_ok else "warn",
+                            "detail": (
+                                f"checkpoint={chk_res.get('checkpoint_id')}, seq={chk_res.get('up_to_seq_no')}"
+                                if chk_ok
+                                else str(chk_res.get("reason") or "no verified checkpoint")
+                            ),
+                        }
+                    )
+                    if not chk_ok:
+                        score -= 0.05
+            except sqlite3.Error:
+                checks.append(
+                    {
+                        "control": "CC7.2",
+                        "name": "audit_database",
+                        "status": "fail",
+                        "detail": "unable to inspect audit database",
+                    }
+                )
+                findings.append("Unable to inspect audit database")
+                score -= 0.35
+
+        # 2. Auth / strict token posture (booleans only, never print secret values)
+        raw_auth_mode = (os.environ.get("MEMORY_AUTH_MODE") or "closed").strip().lower()
+        auth_mode = raw_auth_mode if raw_auth_mode in ("closed", "open", "strict") else "unknown"
+        api_token_set = bool(os.environ.get("MEMORY_API_TOKEN", "").strip())
+        if auth_mode in ("closed", "strict"):
+            auth_status = "ok" if api_token_set else "warn"
+        else:
+            auth_status = "fail"
+        checks.append(
+            {
+                "control": "CC6.1",
+                "name": "auth_posture",
+                "status": auth_status,
+                "detail": f"mode={auth_mode}, token_configured={api_token_set}",
+            }
+        )
+        if auth_mode in ("open", "unknown") or not api_token_set:
+            findings.append("Auth mode is open/unknown or API token is not configured")
+            score -= 0.15 if auth_mode in ("open", "unknown") else 0.1
+
+        # 3. Encryption & signing key posture
+        kek_env = bool(os.environ.get("MEMORY_MASTER_KEY", "").strip())
+        kek_file_ok = False
+        if kek_file.exists():
+            try:
+                kek_file_ok = (stat.S_IMODE(kek_file.stat().st_mode) & 0o077) == 0
+            except OSError:
+                kek_file_ok = False
+        enc_ok = kek_env or kek_file_ok
+        sig_env = bool(os.environ.get("MEMORY_GDPR_SIGNING_KEY", "").strip())
+        sig_file_ok = False
+        if signing_key_file.exists():
+            try:
+                sig_file_ok = (stat.S_IMODE(signing_key_file.stat().st_mode) & 0o077) == 0
+            except OSError:
+                sig_file_ok = False
+        sig_ok = sig_env or sig_file_ok
+        checks.append(
+            {
+                "control": "CC6.7",
+                "name": "encryption_and_signing",
+                "status": "ok" if (enc_ok and sig_ok) else "fail",
+                "detail": f"kek_ready={enc_ok}, signing_key_ready={sig_ok}",
+            }
+        )
+        if not (enc_ok and sig_ok):
+            findings.append("Encryption KEK or Ed25519 signing key missing or insecure permissions")
+            score -= 0.15
+
+        # 4. Drop metrics
+        drops = get_audit_drop_metrics()
+        total_drops = int(drops.get("total_drops", 0))
+        checks.append(
+            {
+                "control": "CC7.2",
+                "name": "audit_drop_metrics",
+                "status": "ok" if total_drops == 0 else "warn",
+                "detail": f"total_drops={total_drops}",
+            }
+        )
+        if total_drops > 0:
+            score -= 0.05
+
+        # 5. Session marker & health status (fail-closed: missing files deduct score)
         if marker_file.exists():
             try:
-                marker = json.loads(marker_file.read_text())
+                marker = json.loads(marker_file.read_text(encoding="utf-8"))
                 saved_at = marker.get("saved_at", 0)
                 tool_count = marker.get("tool_count", 0)
                 if saved_at > 0:
                     checks.append(
-                        {
-                            "rule": "#7",
-                            "name": "session_end_save",
-                            "status": "ok",
-                            "detail": f"saved_at={saved_at}, tools={tool_count}",
-                        }
+                        {"rule": "#7", "name": "session_end_save", "status": "ok", "detail": f"saved_at={saved_at}, tools={tool_count}"}
                     )
                 elif tool_count > 0:
                     checks.append(
-                        {
-                            "rule": "#7",
-                            "name": "session_end_save",
-                            "status": "skipped",
-                            "detail": f"{tool_count} tool calls without session-end save",
-                        }
+                        {"rule": "#7", "name": "session_end_save", "status": "skipped", "detail": f"{tool_count} tool calls without session-end save"}
                     )
-                    skipped.append("Rule #7: session-end memory_save not performed")
-                    score -= 0.2
+                    findings.append("Rule #7: session-end memory_save not performed")
+                    score -= 0.1
                 else:
                     checks.append(
-                        {
-                            "rule": "#7",
-                            "name": "session_end_save",
-                            "status": "no_activity",
-                            "detail": "no tool calls recorded",
-                        }
+                        {"rule": "#7", "name": "session_end_save", "status": "no_activity", "detail": "no tool calls recorded"}
                     )
-            except (json.JSONDecodeError, OSError) as e:
+            except (json.JSONDecodeError, OSError):
                 checks.append(
-                    {
-                        "rule": "#7",
-                        "name": "session_end_save",
-                        "status": "error",
-                        "detail": str(e),
-                    }
+                    {"rule": "#7", "name": "session_end_save", "status": "error", "detail": "unreadable session marker"}
                 )
+                score -= 0.05
         else:
             checks.append(
-                {
-                    "rule": "#7",
-                    "name": "session_end_save",
-                    "status": "no_marker",
-                    "detail": "marker file not found",
-                }
+                {"rule": "#7", "name": "session_end_save", "status": "missing", "detail": "session marker not found"}
             )
+            score -= 0.05
 
-        # Rules #5, #9-11: health_status.json
         if health_file.exists():
             try:
-                health = json.loads(health_file.read_text())
-                overall = health.get("overall_healthy", True)
+                health = json.loads(health_file.read_text(encoding="utf-8"))
+                overall = bool(health.get("overall_healthy", False))
                 alerts = health.get("alerts", [])
                 ts = health.get("timestamp", "unknown")
                 checks.append(
@@ -813,49 +970,51 @@ def memory_compliance_check(session_id: str = "") -> str:
                         "name": "system_health",
                         "status": "ok" if overall else "unhealthy",
                         "detail": f"timestamp={ts}, alerts={len(alerts)}, healthy={overall}",
-                        "alerts": alerts[:5],
                     }
                 )
                 if not overall:
-                    score -= 0.15
-                    skipped.append(
-                        f"System health check found {len(alerts)} alerts — see .health_status.json"
-                    )
-            except (json.JSONDecodeError, OSError) as e:
+                    score -= 0.1
+                    findings.append(f"System health check reported {len(alerts)} alert(s)")
+            except (json.JSONDecodeError, OSError):
                 checks.append(
-                    {
-                        "rule": "#5,#9-11",
-                        "name": "system_health",
-                        "status": "error",
-                        "detail": str(e),
-                    }
+                    {"rule": "#5,#9-11", "name": "system_health", "status": "error", "detail": "unreadable health status"}
                 )
+                score -= 0.05
         else:
             checks.append(
-                {
-                    "rule": "#5,#9-11",
-                    "name": "system_health",
-                    "status": "no_file",
-                    "detail": ".health_status.json not found — cron_health_check may not have run yet",
-                }
+                {"rule": "#5,#9-11", "name": "system_health", "status": "missing", "detail": "health status file not found"}
             )
+            score -= 0.05
 
         score = max(0.0, min(1.0, score))
+        has_failures = any(c.get("status") == "fail" for c in checks)
 
         return json.dumps(
             {
-                "ok": True,
+                "ok": not has_failures,
                 "compliance_score": round(score, 2),
                 "checks": checks,
-                "skipped": skipped,
+                "skipped": findings,
+                "findings": findings,
                 "recommendation": (
-                    "Run memory_save(category='sessions') before ending session"
-                    if any(c.get("status") == "skipped" for c in checks)
-                    else "All checked rules are satisfied."
+                    findings[0] if findings else "All checked compliance controls are satisfied."
                 ),
             },
             indent=2,
         )
-    except Exception as e:
+    except Exception:
         logger.exception("memory_compliance_check failed")
-        return _err(ErrorCode.DB_ERROR, f"compliance_check failed: {e}")
+        return _err(ErrorCode.DB_ERROR, "compliance_check failed")
+
+
+@mcp.tool()
+@with_audit("memory_compliance_check")
+def memory_compliance_check(session_id: str = "") -> str:
+    """Run live SOC 2 & AGENTS.md compliance posture checks.
+
+    Fail-closed: missing databases, missing immutability triggers, broken
+    audit hash chains, missing auth/encryption keys, or unhealthy status
+    files deduct from ``compliance_score`` and flag ``ok: false``.
+    Never leaks secret values or internal filesystem paths (Rule 18).
+    """
+    return _run_compliance_check(session_id=session_id)

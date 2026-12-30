@@ -127,6 +127,7 @@ TABLES_BY_MIGRATION: dict[int, list[str]] = {
     90: [],  # Wave-7 non-partial FK indexes
     92: ["memory_archive", "sso_oidc_states"],  # auth/RBAC hardening + formalized archive/SSO cache/OIDC state
     93: ["gdpr_legal_holds", "gdpr_erasure_tombstones"],  # GDPR lifecycle, holds, tombstones, redacted outbox trigger
+    94: ["audit_chain_checkpoints", "audit_retention_control"],  # Audit hash chain, checkpoints, immutability triggers
 }
 
 # Column checks: for migrations that add specific columns, verify a
@@ -140,6 +141,7 @@ COLUMN_CHECKS: dict[int, tuple[str, str]] = {
     82: ("belief_assertions", "superseded_by"),
     84: ("kg_entities", "centrality"),
     93: ("gdpr_requests", "request_type"),
+    94: ("memory_audit_log", "entry_hash"),
 }
 
 
@@ -281,9 +283,9 @@ class TestMigrationsForward:
     """Verify full forward migration state (migrated once per module)."""
 
     def test_run_all_migrations_forward(self, migrated_conn):
-        """All migrations 000-093 apply cleanly on a fresh DB."""
+        """All migrations 000-094 apply cleanly on a fresh DB."""
         version = _get_schema_version(migrated_conn)
-        assert SCHEMA_VERSION == 93
+        assert SCHEMA_VERSION == 94
         assert version == SCHEMA_VERSION, (
             f"Expected schema_version={SCHEMA_VERSION} after full forward, got {version}"
         )
@@ -1668,3 +1670,35 @@ class TestWave3MigrationHardening:
         assert events.index("enforce") > 0
         assert events.index("applied") > 0
         assert events[-1] == "lock_exit"
+
+    def test_migration_094_unique_index_watermark_and_down_index(self, tmp_path: Path):
+        """Migration 094 enforces unique (tenant_id, seq_no), creates watermarks, and restores idx_audit_tenant_ts on down."""
+        from infra.migration_runner import migrate_down, run_migrations
+
+        db_path = tmp_path / "m94_idx.db"
+        conn = sqlite3.connect(str(db_path))
+        try:
+            run_migrations(conn)
+
+            idx_rows = conn.execute("PRAGMA index_list(memory_audit_log)").fetchall()
+            idx_map = {str(r[1]): int(r[2]) for r in idx_rows}
+            assert idx_map.get("idx_memory_audit_log_tenant_seq") == 1
+
+            wm_tbl = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='audit_chain_watermarks'"
+            ).fetchone()
+            assert wm_tbl is not None
+
+            migrate_down(conn, target_version=93)
+            wm_after_down = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='audit_chain_watermarks'"
+            ).fetchone()
+            assert wm_after_down is None
+            idx_93 = {str(r[1]) for r in conn.execute("PRAGMA index_list(memory_audit_log)").fetchall()}
+            assert "idx_audit_tenant_ts" in idx_93
+
+            run_migrations(conn)
+            idx_94 = {str(r[1]) for r in conn.execute("PRAGMA index_list(memory_audit_log)").fetchall()}
+            assert "idx_audit_tenant_ts" in idx_94
+        finally:
+            conn.close()

@@ -349,22 +349,16 @@ def _auto_save_record_success() -> None:
 def _record_circuit_skip(entry: dict) -> None:
     """Record a skipped entry due to circuit breaker being open."""
     try:
-        from infra.db import open_db
-        from infra.pii import redact_payload
+        from infra.audit import enqueue_audit, flush_audit
 
-        with open_db(_get_db_path(), timeout=5.0) as conn:
-            conn.execute(
-                "INSERT INTO memory_audit_log ("
-                "  ts, tool, args, results_count, latency_ms"
-                ") VALUES (?, ?, ?, ?, ?)",
-                (
-                    time.time(),
-                    "auto_save_circuit_skip",
-                    json.dumps(redact_payload(entry), default=str),
-                    0,
-                    0.0,
-                ),
-            )
+        enqueue_audit(
+            db_path=str(_get_db_path()),
+            tool="auto_save_circuit_skip",
+            args=entry,
+            results_count=0,
+            latency_ms=0.0,
+        )
+        flush_audit(timeout=2.0)
     except Exception as e:
         logger.warning("_record_circuit_skip failed: %s", e)
 
@@ -372,22 +366,16 @@ def _record_circuit_skip(entry: dict) -> None:
 def _persist_circuit_state(event: str, *, details: dict) -> None:
     """Append a circuit-breaker event to memory_audit_log."""
     try:
-        from infra.db import open_db
-        from infra.pii import redact_payload
+        from infra.audit import enqueue_audit, flush_audit
 
-        with open_db(_get_db_path(), timeout=5.0) as conn:
-            conn.execute(
-                "INSERT INTO memory_audit_log ("
-                "  ts, tool, args, results_count, latency_ms"
-                ") VALUES (?, ?, ?, ?, ?)",
-                (
-                    time.time(),
-                    f"auto_save_circuit_{event}",
-                    json.dumps(redact_payload(details), default=str),
-                    1,
-                    0.0,
-                ),
-            )
+        enqueue_audit(
+            db_path=str(_get_db_path()),
+            tool=f"auto_save_circuit_{event}",
+            args=details,
+            results_count=1,
+            latency_ms=0.0,
+        )
+        flush_audit(timeout=2.0)
     except Exception as exc:
         logger.debug(
             "auto_save: circuit-state persistence failed (non-fatal): %s",

@@ -30,6 +30,8 @@ from collections import deque
 import atexit
 import fcntl
 import gzip
+import hashlib
+import hmac
 import json
 import os
 import queue
@@ -38,7 +40,9 @@ import stat
 import tempfile
 import threading
 import time
+import uuid
 from contextlib import contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator, Optional
 
@@ -46,6 +50,10 @@ __all__ = [
     "enqueue_audit",
     "flush_audit",
     "audit",
+    "verify_audit_chain",
+    "create_audit_checkpoint",
+    "verify_audit_checkpoint",
+    "get_audit_drop_metrics",
     "compress_rotated_audit_sinks",
     "is_audit_thread_alive",
     "audit_queue_size",
@@ -94,6 +102,202 @@ _redact_args = redact_audit_value
 
 
 _AGENT_PRINCIPAL_CACHE: dict[tuple[str | None, str | None], tuple[str | None, str | None]] = {}
+_DROP_LOCK = threading.Lock()
+_DROP_COUNTERS: dict[str, int] = {
+    "audit_queue_full": 0,
+    "audit_backlog_overflow": 0,
+    "audit_flush_dropped": 0,
+}
+_KEY_ID_CACHE: dict[str, str] = {}
+_CHAIN_COLS = ("seq_no", "prev_hash", "entry_hash", "key_id", "args_sha256")
+_CHAIN_KEY_DEFAULT = "sha256-v1"
+
+
+def _inc_drop_counter(name: str, count: int = 1) -> None:
+    if count <= 0:
+        return
+    with _DROP_LOCK:
+        _DROP_COUNTERS[name] = _DROP_COUNTERS.get(name, 0) + count
+
+
+def get_audit_drop_metrics() -> dict[str, Any]:
+    """Return explicit audit DB + sink drop counters."""
+    with _DROP_LOCK:
+        db_drops = dict(_DROP_COUNTERS)
+    sink_drops: dict[str, int] = {}
+    try:
+        from infra.audit_sink import get_sink_drop_metrics
+
+        sink_drops = get_sink_drop_metrics()
+    except Exception:
+        sink_drops = {}
+    return {
+        "db_drops": db_drops,
+        "sink_drops": sink_drops,
+        "total_drops": sum(db_drops.values()) + sum(sink_drops.values()),
+    }
+
+
+def _canonical_json(value: Any) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str)
+
+
+def _compute_args_sha256(args_json: str | None) -> str:
+    return hashlib.sha256((args_json or "").encode("utf-8")).hexdigest()
+
+
+def _action_status_for_error(error: Any) -> str:
+    return "error" if error is not None else "ok"
+
+
+def _compute_entry_hash(
+    seq_no: int,
+    tenant_id: str,
+    ts: float,
+    tool: str,
+    action_status: str,
+    args_sha256: str,
+    prev_hash: str,
+) -> str:
+    payload = _canonical_json(
+        [seq_no, tenant_id, float(ts), tool, action_status, args_sha256, prev_hash]
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _checkpoint_payload_bytes(
+    checkpoint_id: str,
+    tenant_id: str,
+    up_to_seq_no: int,
+    root_hash: str,
+    created_at: str,
+    signature_algorithm: str = "Ed25519",
+) -> bytes:
+    payload = {
+        "checkpoint_id": checkpoint_id,
+        "tenant_id": tenant_id,
+        "up_to_seq_no": int(up_to_seq_no),
+        "root_hash": root_hash,
+        "created_at": created_at,
+        "signature_algorithm": signature_algorithm,
+    }
+    return _canonical_json(payload).encode("utf-8")
+
+
+def _cached_audit_key_id(db_path: str | Path) -> str:
+    db_key = str(Path(db_path).parent)
+    cached = _KEY_ID_CACHE.get(db_key)
+    if cached is not None:
+        return cached
+    key_id = _CHAIN_KEY_DEFAULT
+    key_path = Path(db_path).parent / ".gdpr_signing_key"
+    has_env_key = bool(os.environ.get("MEMORY_GDPR_SIGNING_KEY", "").strip())
+    if has_env_key or key_path.exists():
+        try:
+            from infra.crypto import load_or_create_ed25519_signing_key
+
+            _, _, resolved_kid = load_or_create_ed25519_signing_key(
+                key_path=key_path, create=False
+            )
+            if resolved_kid:
+                key_id = resolved_kid
+        except Exception:
+            key_id = _CHAIN_KEY_DEFAULT
+    if key_id != _CHAIN_KEY_DEFAULT:
+        _KEY_ID_CACHE[db_key] = key_id
+    return key_id
+
+
+def _read_audit_chain_watermark(conn: Any, tenant_id: str) -> tuple[int, str] | None:
+    """Return ``(pruned_up_to_seq_no, pruned_tail_hash)`` for *tenant_id*, if present."""
+    if not _db_has_table(conn, "audit_chain_watermarks"):
+        return None
+    try:
+        row = conn.execute(
+            "SELECT pruned_up_to_seq_no, pruned_tail_hash "
+            "FROM audit_chain_watermarks WHERE tenant_id = ?",
+            (tenant_id,),
+        ).fetchone()
+    except Exception:
+        return None
+    if row is None or row[0] is None or row[1] is None:
+        return None
+    try:
+        seq_val = int(row[0])
+    except (TypeError, ValueError):
+        return None
+    tail_hash = str(row[1])
+    if seq_val < 1 or not tail_hash:
+        return None
+    return seq_val, tail_hash
+
+
+def _is_valid_sha256_hex(value: Any) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) == 64
+        and all(ch in "0123456789abcdefABCDEF" for ch in value)
+    )
+
+
+def _db_has_chain_columns(conn: Any) -> bool:
+    try:
+        cols = {
+            row[1]
+            for row in conn.execute("PRAGMA table_info(memory_audit_log)").fetchall()
+        }
+    except Exception:
+        return False
+    return all(c in cols for c in _CHAIN_COLS)
+
+
+def _db_has_table(conn: Any, table_name: str) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name = ?",
+        (table_name,),
+    ).fetchone()
+    return row is not None
+
+
+def _resolve_signing_key_path(conn: Any, key_path: Path | str | None = None) -> Path | None:
+    if key_path is not None:
+        return Path(key_path)
+    try:
+        for row in conn.execute("PRAGMA database_list").fetchall():
+            if len(row) >= 3 and row[1] == "main" and row[2]:
+                return Path(str(row[2])).parent / ".gdpr_signing_key"
+    except Exception:
+        return None
+    return None
+
+
+def _resolve_non_null_tenant_id(
+    explicit_tenant_id: str | None,
+    principal_id: str | None,
+    db_path: str | None,
+) -> tuple[str | None, str]:
+    """Resolve ``(principal_id, non_null_tenant_id)`` deterministically."""
+    resolved_principal = principal_id
+    ctx_principal, ctx_tenant = _resolve_audit_principal_and_tenant(db_path=db_path)
+    if resolved_principal is None:
+        resolved_principal = ctx_principal
+
+    if isinstance(explicit_tenant_id, str) and explicit_tenant_id.strip():
+        return resolved_principal, explicit_tenant_id.strip()
+
+    if isinstance(ctx_tenant, str) and ctx_tenant.strip():
+        return resolved_principal, ctx_tenant.strip()
+
+    if isinstance(resolved_principal, str) and resolved_principal.strip() and resolved_principal.strip() != "default":
+        try:
+            from infra.authorizer import resolve_tenant_for_principal
+
+            looked_up = resolve_tenant_for_principal(resolved_principal.strip(), db_path=db_path)
+            if isinstance(looked_up, str) and looked_up.strip():
+                return resolved_principal, looked_up.strip()
+        except Exception:
+            pass
+    return resolved_principal, "default"
 
 
 def _resolve_audit_principal_and_tenant(db_path: str | None = None) -> tuple[str | None, str | None]:
@@ -103,6 +307,7 @@ def _resolve_audit_principal_and_tenant(db_path: str | None = None) -> tuple[str
     unauthenticated or direct-Python callers).
     """
     principal_id: str | None = None
+    ctx_tenant: str | None = None
     needs_db_tenant = False
     try:
         from agent_context import get_agent
@@ -110,19 +315,21 @@ def _resolve_audit_principal_and_tenant(db_path: str | None = None) -> tuple[str
         ctx = get_agent()
         explicit_principal = getattr(ctx, "principal_id", None)
         principal_id = explicit_principal or getattr(ctx, "agent_id", None)
+        raw_ctx_tenant = getattr(ctx, "tenant_id", None)
+        if isinstance(raw_ctx_tenant, str) and raw_ctx_tenant.strip():
+            ctx_tenant = raw_ctx_tenant.strip()
         # Only resolve tenant from the DB for a real principal/agent
-        # identity. The fallback ``agent_id="default"`` (no auth context,
-        # e.g. a pre-push hook or direct-Python caller) maps to the default
-        # tenant unconditionally — a DB round trip here would open the main
-        # DB through the write queue (15s session timeout) on every cold
-        # process for zero information.
-        needs_db_tenant = bool(principal_id) and (
+        # identity when the active AgentContext did not supply tenant_id.
+        needs_db_tenant = bool(principal_id) and ctx_tenant is None and (
             explicit_principal is not None or principal_id != "default"
         )
     except (ImportError, Exception):
         pass
 
-    cache_key = (principal_id, db_path)
+    if ctx_tenant is not None:
+        return (principal_id, ctx_tenant)
+
+    cache_key = (principal_id, ctx_tenant, db_path)
     cached = _AGENT_PRINCIPAL_CACHE.get(cache_key)
     if cached is not None:
         return cached
@@ -165,6 +372,10 @@ def reset_audit_state_for_tests() -> None:
     with _RETRY_LOCK:
         _RETRY_DEQUE.clear()
     _AGENT_PRINCIPAL_CACHE.clear()
+    _KEY_ID_CACHE.clear()
+    with _DROP_LOCK:
+        for k in list(_DROP_COUNTERS):
+            _DROP_COUNTERS[k] = 0
     with _PENDING_COND:
         global _PENDING, _AUDIT_GENERATION
         _AUDIT_GENERATION += 1
@@ -231,17 +442,21 @@ def _audit_writer_loop() -> None:
             logger.exception("audit writer loop caught exception, will retry: %s", e)
             if current_rows and not marked:
                 _mark_rows_processed(len(current_rows), generation=gen)
-    # Final drain on shutdown
-    final: list[Any] = []
-    current_final: list[Any] = []
-    gen = None
-    marked = False
-    try:
-        final = _drain_due_retries(max_rows=AUDIT_BATCH_MAX_ROWS, force=True)
-        remaining_cap = AUDIT_BATCH_MAX_ROWS - len(final)
-        if remaining_cap > 0:
-            final.extend(_drain_queue(max_rows=remaining_cap, timeout=0.0))
-        if final:
+    # Final drain on shutdown — drain full queue & retries without 1k cap
+    # (bounded only by a safety wall-clock deadline so exit never hangs).
+    drain_deadline = time.monotonic() + 5.0
+    while time.monotonic() < drain_deadline:
+        final: list[Any] = []
+        current_final: list[Any] = []
+        gen = None
+        marked = False
+        try:
+            final = _drain_due_retries(max_rows=AUDIT_BATCH_MAX_ROWS, force=True)
+            remaining_cap = AUDIT_BATCH_MAX_ROWS - len(final)
+            if remaining_cap > 0:
+                final.extend(_drain_queue(max_rows=remaining_cap, timeout=0.0))
+            if not final:
+                break
             with _PENDING_COND:
                 gen = _AUDIT_GENERATION
             current_final = [
@@ -251,10 +466,11 @@ def _audit_writer_loop() -> None:
                 written = _flush_audit_rows(current_final, generation=gen)
                 marked = True
                 _mark_rows_processed(written, generation=gen)
-    except Exception as e:
-        logger.exception("audit final-drain on shutdown failed: %s", e)
-        if current_final and not marked:
-            _mark_rows_processed(len(current_final), generation=gen)
+        except Exception as e:
+            logger.exception("audit final-drain on shutdown failed: %s", e)
+            if current_final and not marked:
+                _mark_rows_processed(len(current_final), generation=gen)
+            break
 
 
 def _mark_rows_processed(n: int, generation: int | None = None) -> None:
@@ -317,6 +533,7 @@ def _requeue_audit_rows(rows: list, generation: int | None = None) -> None:
             overflow = max(0, len(active_rows) - space)
             if overflow:
                 dropped = overflow
+                _inc_drop_counter("audit_backlog_overflow", dropped)
                 logger.error("audit backlog overflow: dropping %d oldest rows", dropped)
                 active_rows = active_rows[overflow:]
             now = time.monotonic()
@@ -385,28 +602,119 @@ def _flush_audit_rows(rows: list, generation: int | None = None) -> int:
             continue
         try:
             with open_db(Path(db_path), timeout=5.0) as conn:
-                with conn:
-                    conn.executemany(
-                        "INSERT INTO memory_audit_log "
-                        "(ts, tool, args, results_count, top1_id, "
-                        "latency_ms, error, request_id, principal_id, tenant_id) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                        [
-                            (
-                                r["ts"],
-                                r["tool"],
-                                r["args"],
-                                r["results_count"],
-                                r["top1_id"],
-                                r["latency_ms"],
-                                r["error"],
-                                r["request_id"],
-                                r["principal_id"],
-                                r.get("tenant_id"),
-                            )
+                has_chain = _db_has_chain_columns(conn)
+                key_id = _cached_audit_key_id(db_path) if has_chain else None
+                in_explicit_tx = False
+                try:
+                    if has_chain and not getattr(conn, "in_transaction", False):
+                        conn.execute("BEGIN IMMEDIATE")
+                        in_explicit_tx = True
+                    if has_chain:
+                        tails: dict[str, tuple[int, str]] = {}
+                        tenants = {
+                            (r.get("tenant_id") or "default").strip() or "default"
                             for r in batch
-                        ],
-                    )
+                        }
+                        for t_id in tenants:
+                            tail = conn.execute(
+                                "SELECT seq_no, entry_hash FROM memory_audit_log "
+                                "WHERE tenant_id = ? AND seq_no IS NOT NULL "
+                                "ORDER BY seq_no DESC LIMIT 1",
+                                (t_id,),
+                            ).fetchone()
+                            hot_seq = int(tail[0]) if tail is not None and tail[0] is not None else 0
+                            hot_hash = str(tail[1]) if tail is not None and tail[1] is not None else ""
+                            watermark = _read_audit_chain_watermark(conn, t_id)
+                            if watermark is not None and watermark[0] > hot_seq:
+                                tails[t_id] = watermark
+                            elif hot_seq > 0 and hot_hash:
+                                tails[t_id] = (hot_seq, hot_hash)
+                            else:
+                                tails[t_id] = (0, "")
+
+                        chained_params = []
+                        for r in batch:
+                            t_id = (r.get("tenant_id") or "default").strip() or "default"
+                            ts_val = float(r["ts"])
+                            tool_val = str(r["tool"])
+                            args_val = r["args"]
+                            args_sha = _compute_args_sha256(args_val)
+                            action_status = _action_status_for_error(r["error"])
+                            last_seq, prev_hash = tails[t_id]
+                            seq_no = last_seq + 1
+                            entry_hash = _compute_entry_hash(
+                                seq_no,
+                                t_id,
+                                ts_val,
+                                tool_val,
+                                action_status,
+                                args_sha,
+                                prev_hash,
+                            )
+                            tails[t_id] = (seq_no, entry_hash)
+                            r["tenant_id"] = t_id
+                            r["seq_no"] = seq_no
+                            r["prev_hash"] = prev_hash
+                            r["entry_hash"] = entry_hash
+                            r["key_id"] = key_id
+                            r["args_sha256"] = args_sha
+                            chained_params.append(
+                                (
+                                    ts_val,
+                                    tool_val,
+                                    args_val,
+                                    r["results_count"],
+                                    r["top1_id"],
+                                    r["latency_ms"],
+                                    r["error"],
+                                    r["request_id"],
+                                    r["principal_id"],
+                                    t_id,
+                                    seq_no,
+                                    prev_hash,
+                                    entry_hash,
+                                    key_id,
+                                    args_sha,
+                                )
+                            )
+                        conn.executemany(
+                            "INSERT INTO memory_audit_log "
+                            "(ts, tool, args, results_count, top1_id, "
+                            "latency_ms, error, request_id, principal_id, tenant_id, "
+                            "seq_no, prev_hash, entry_hash, key_id, args_sha256) "
+                            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                            chained_params,
+                        )
+                    else:
+                        conn.executemany(
+                            "INSERT INTO memory_audit_log "
+                            "(ts, tool, args, results_count, top1_id, "
+                            "latency_ms, error, request_id, principal_id, tenant_id) "
+                            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                            [
+                                (
+                                    r["ts"],
+                                    r["tool"],
+                                    r["args"],
+                                    r["results_count"],
+                                    r["top1_id"],
+                                    r["latency_ms"],
+                                    r["error"],
+                                    r["request_id"],
+                                    r["principal_id"],
+                                    (r.get("tenant_id") or "default").strip() or "default",
+                                )
+                                for r in batch
+                            ],
+                        )
+                    conn.commit()
+                except Exception:
+                    if in_explicit_tx or getattr(conn, "in_transaction", False):
+                        try:
+                            conn.rollback()
+                        except Exception:
+                            pass
+                    raise
             written += len(batch)
             succeeded_rows.extend(batch)
         except Exception as e:
@@ -417,13 +725,16 @@ def _flush_audit_rows(rows: list, generation: int | None = None) -> int:
             )
             if is_permanent:
                 logger.debug("audit flush discarded for %s (%d rows): %s", db_path, len(batch), e)
+                _inc_drop_counter("audit_flush_dropped", len(batch))
                 written += len(batch)
             else:
                 retryable = []
+                dropped_rows = []
                 for r in batch:
                     attempts = r.get("_retry_count", 0) + 1
                     if attempts > _AUDIT_MAX_RETRIES:
                         written += 1
+                        dropped_rows.append(r)
                     else:
                         r["_retry_count"] = attempts
                         retryable.append(r)
@@ -435,10 +746,19 @@ def _flush_audit_rows(rows: list, generation: int | None = None) -> int:
                         e,
                     )
                     failed.extend(retryable)
-                if len(retryable) < len(batch):
+                if dropped_rows:
+                    dropped_n = len(dropped_rows)
+                    _inc_drop_counter("audit_flush_dropped", dropped_n)
+                    try:
+                        from infra.audit_sink import record_dead_letter, redact_event
+
+                        for r in dropped_rows:
+                            record_dead_letter(redact_event(r), str(e), "audit-db-flush")
+                    except Exception:
+                        pass
                     logger.warning(
                         "audit flush dropped %d rows for %s after %d retries: %s",
-                        len(batch) - len(retryable),
+                        dropped_n,
                         db_path,
                         _AUDIT_MAX_RETRIES,
                         e,
@@ -511,13 +831,12 @@ def _try_increment_cloud_usage(mcp_calls: int, source_db: str | None = None) -> 
 def _shutdown_audit_thread() -> None:
     """Set the shutdown flag and wait for the thread to drain + exit.
 
-    Bounded timeout (2s) so a hung thread can't block interpreter
-    shutdown forever. Any rows still in the queue at that point are
-    lost — the alternative is hanging the process, which is worse.
+    Bounded timeout (5s) so a hung thread can't block interpreter
+    shutdown forever while allowing full queue drains on normal exits.
     """
     _AUDIT_SHUTDOWN.set()
     if _AUDIT_THREAD is not None:
-        _AUDIT_THREAD.join(timeout=2.0)
+        _AUDIT_THREAD.join(timeout=5.0)
 
 
 def enqueue_audit(
@@ -531,53 +850,41 @@ def enqueue_audit(
     error: Optional[str] = None,
     request_id: Optional[str] = None,
     principal_id: Optional[str] = None,
+    tenant_id: Optional[str] = None,
 ) -> None:
-    """Fire-and-forget audit row. Never blocks, never raises.
-
-    Args:
-        db_path: Absolute path to the SQLite DB the call was made
-            against. Used to route the row to the correct
-            ``memory_audit_log`` table.
-        tool: MCP tool name (e.g. ``"memory_search"``).
-        args: Argument payload — anything JSON-serializable. Fall
-            back to ``repr()`` on serialization failure.
-        results_count: Number of results returned, or -1 for tools
-            that don't produce a count. None = unknown.
-        top1_id: ID of the top-ranked result (search tools only).
-        latency_ms: Wall-clock latency of the tool call.
-        error: Error message string if the call failed. None on
-            success.
-        request_id: Optional correlation id for distributed tracing.
-        principal_id: Identity of the caller.  When ``None``, the
-            current agent context is consulted automatically, so
-            callers that drive tools via the agent loop do not
-            need to pass this explicitly.
-
-    Note:
-        Safe to call from any thread. If the queue is full the row is
-        silently dropped (DEBUG log) — losing one audit row is
-        acceptable, blocking the tool call is not.
-    """
+    """Fire-and-forget audit row. Never blocks, never raises."""
     _ensure_audit_thread()
-    # OWASP A09-001: redact secrets from args before serializing them into
-    # the audit log so plaintext credentials never hit memory_audit_log.
+    # OWASP A09-001: redact secrets and PII before serializing them into
+    # the audit log or dispatching to external sinks/dead-letter storage.
     from infra.pii import redact_payload
 
-    redacted_args = redact_payload(_redact_args(args))
-    try:
-        args_json = json.dumps(redacted_args, default=str) if redacted_args is not None else None
-    except (TypeError, ValueError):
-        args_json = repr(redacted_args)
-    safe_error = redact_payload(error) if error is not None else None
-    # Resolve caller identity: explicit kwarg wins, otherwise fall back to
-    # the current agent context (same logic as _resolve_principal_for_audit
-    # in infra.infrastructure so the with_audit decorator and direct calls
-    # stay consistent).
-    tenant_id = None
-    if principal_id is None:
-        principal_id, tenant_id = _resolve_audit_principal_and_tenant(db_path=db_path)
+    parsed_args = args
+    if isinstance(args, str) and args.lstrip().startswith(("{", "[")):
+        try:
+            parsed_args = json.loads(args)
+        except (TypeError, ValueError):
+            parsed_args = args
+    redacted_args = redact_payload(_redact_args(parsed_args))
+    if isinstance(args, str) and not isinstance(redacted_args, str):
+        sink_args = redacted_args
+        try:
+            args_json = json.dumps(redacted_args, default=str)
+        except (TypeError, ValueError):
+            args_json = repr(redacted_args)
+    else:
+        sink_args = redacted_args
+        try:
+            args_json = json.dumps(redacted_args, default=str) if redacted_args is not None else None
+        except (TypeError, ValueError):
+            args_json = repr(redacted_args)
+    safe_error = redact_payload(_redact_args(error)) if error is not None else None
+
+    principal_id, resolved_tenant_id = _resolve_non_null_tenant_id(
+        tenant_id, principal_id, db_path
+    )
+    ts_val = float(time.time())
     row = {
-        "ts": time.time(),
+        "ts": ts_val,
         "tool": tool,
         "args": args_json,
         "results_count": results_count,
@@ -586,8 +893,20 @@ def enqueue_audit(
         "error": safe_error,
         "request_id": request_id,
         "principal_id": principal_id,
-        "tenant_id": tenant_id,
+        "tenant_id": resolved_tenant_id,
         "db_path": db_path,
+    }
+    sink_event = {
+        "ts": ts_val,
+        "tool": tool,
+        "args": sink_args,
+        "results_count": results_count,
+        "top1_id": top1_id,
+        "latency_ms": float(latency_ms),
+        "error": safe_error,
+        "request_id": request_id,
+        "principal_id": principal_id,
+        "tenant_id": resolved_tenant_id,
     }
     global _PENDING
     with _PENDING_COND:
@@ -601,21 +920,420 @@ def enqueue_audit(
             if gen == _AUDIT_GENERATION:
                 _PENDING = max(0, _PENDING - 1)
             _PENDING_COND.notify_all()
-        logger.debug(
-            "audit queue full (%d entries), dropping row for %s",
+        _inc_drop_counter("audit_queue_full", 1)
+        try:
+            from infra.audit_sink import record_dead_letter, redact_event
+
+            record_dead_letter(redact_event(sink_event), "audit queue full", "audit-db-queue")
+        except Exception:
+            pass
+        logger.warning(
+            "audit queue full (%d entries), dead-lettered row for %s",
             _AUDIT_QUEUE.qsize(),
             tool,
         )
     # Phase 3: fan the event out to configured sinks (file / prom / http).
-    # Fire-and-forget + bounded queue — never blocks the tool call and never
-    # raises into the caller. The local memory_audit_log write above remains
-    # the source of truth.
     try:
         from infra.audit_sink import dispatch_to_sinks
 
-        dispatch_to_sinks(row)
+        dispatch_to_sinks(sink_event)
     except Exception as exc:  # pragma: no cover - defensive
         logger.debug("audit sink dispatch skipped: %s", exc)
+
+
+def verify_audit_chain(
+    conn: Any,
+    tenant_id: str | None = None,
+) -> dict[str, Any]:
+    """Verify per-tenant SHA-256 hash chain integrity on ``memory_audit_log``."""
+    if not _db_has_table(conn, "memory_audit_log"):
+        return {
+            "valid": False,
+            "checked": 0,
+            "tenants": {},
+            "first_broken_seq_no": None,
+            "first_broken_tenant": None,
+            "reason": "memory_audit_log table missing",
+            "errors": [{"reason": "memory_audit_log table missing"}],
+        }
+    if not _db_has_chain_columns(conn):
+        return {
+            "valid": False,
+            "checked": 0,
+            "tenants": {},
+            "first_broken_seq_no": None,
+            "first_broken_tenant": None,
+            "reason": "memory_audit_log missing hash-chain columns (migration 094 not applied)",
+            "errors": [{"reason": "missing hash-chain columns"}],
+        }
+
+    scope_tenant: str | None = None
+    if tenant_id is not None:
+        if not isinstance(tenant_id, str) or not tenant_id.strip():
+            return {
+                "valid": False,
+                "checked": 0,
+                "tenants": {},
+                "first_broken_seq_no": None,
+                "first_broken_tenant": None,
+                "reason": "invalid tenant_id",
+                "errors": [{"reason": "invalid tenant_id"}],
+            }
+        scope_tenant = tenant_id.strip()
+
+    if scope_tenant is not None:
+        tenants = [scope_tenant]
+    else:
+        rows_t = conn.execute(
+            "SELECT DISTINCT COALESCE(NULLIF(trim(tenant_id), ''), '__missing__') "
+            "FROM memory_audit_log ORDER BY 1"
+        ).fetchall()
+        tenant_set = {str(r[0]) for r in rows_t}
+        if _db_has_table(conn, "audit_chain_watermarks"):
+            for r in conn.execute(
+                "SELECT DISTINCT tenant_id FROM audit_chain_watermarks"
+            ).fetchall():
+                if r[0] is not None and str(r[0]).strip():
+                    tenant_set.add(str(r[0]).strip())
+        tenants = sorted(tenant_set)
+
+    total_checked = 0
+    errors: list[dict[str, Any]] = []
+    tenant_summaries: dict[str, dict[str, Any]] = {}
+    first_broken_seq: int | None = None
+    first_broken_tenant: str | None = None
+
+    for t_id in tenants:
+        if t_id == "__missing__":
+            null_cnt = conn.execute(
+                "SELECT COUNT(*) FROM memory_audit_log WHERE tenant_id IS NULL OR trim(tenant_id) = ''"
+            ).fetchone()[0]
+            if null_cnt:
+                err = {"tenant_id": t_id, "seq_no": None, "reason": f"{null_cnt} rows have NULL/blank tenant_id"}
+                errors.append(err)
+                tenant_summaries[t_id] = {"valid": False, "checked": int(null_cnt), "reason": err["reason"]}
+                if first_broken_tenant is None:
+                    first_broken_tenant = t_id
+                    first_broken_seq = None
+            continue
+
+        rows = conn.execute(
+            "SELECT id, seq_no, ts, tool, error, tenant_id, prev_hash, entry_hash, args_sha256 "
+            "FROM memory_audit_log WHERE trim(tenant_id) = ? ORDER BY id ASC",
+            (t_id,),
+        ).fetchall()
+
+        watermark = _read_audit_chain_watermark(conn, t_id)
+        if watermark is not None:
+            expected_seq = watermark[0] + 1
+            expected_prev = watermark[1]
+        else:
+            expected_seq = 1
+            expected_prev = ""
+        seen_chained = False
+        legacy_unchained = 0
+        checked_t = 0
+        t_valid = True
+        t_first_broken: int | None = None
+        t_reason: str | None = None
+
+        for row in rows:
+            row_id, seq_no, ts_val, tool_val, error_val, row_tenant, prev_hash, entry_hash, args_sha = row
+            if str(row_tenant) != t_id:
+                t_valid = False
+                t_reason = f"tenant_id whitespace mismatch at id={row_id}"
+                t_first_broken = int(seq_no) if seq_no is not None else expected_seq
+                errors.append({"tenant_id": t_id, "id": row_id, "seq_no": t_first_broken, "reason": t_reason})
+                break
+            if seq_no is None and prev_hash is None and entry_hash is None:
+                if not seen_chained:
+                    legacy_unchained += 1
+                    continue
+                t_valid = False
+                t_reason = f"unchained gap row id={row_id} after chain started"
+                t_first_broken = expected_seq
+                errors.append({"tenant_id": t_id, "id": row_id, "seq_no": expected_seq, "reason": t_reason})
+                break
+
+            seen_chained = True
+            checked_t += 1
+            total_checked += 1
+
+            if seq_no is None or prev_hash is None or entry_hash is None or args_sha is None:
+                t_valid = False
+                t_reason = f"incomplete chain fields at id={row_id}"
+                t_first_broken = int(seq_no) if seq_no is not None else expected_seq
+                errors.append({"tenant_id": t_id, "id": row_id, "seq_no": t_first_broken, "reason": t_reason})
+                break
+
+            seq_int = int(seq_no)
+            if seq_int != expected_seq:
+                t_valid = False
+                t_reason = f"expected seq_no={expected_seq}, got {seq_int}"
+                t_first_broken = expected_seq if expected_seq < seq_int else seq_int
+                errors.append({"tenant_id": t_id, "id": row_id, "seq_no": t_first_broken, "reason": t_reason})
+                break
+
+            if not hmac.compare_digest(str(prev_hash), expected_prev):
+                t_valid = False
+                t_reason = f"prev_hash mismatch at seq_no={seq_int}"
+                t_first_broken = seq_int
+                errors.append({"tenant_id": t_id, "id": row_id, "seq_no": seq_int, "reason": t_reason})
+                break
+
+            action_status = _action_status_for_error(error_val)
+            recomputed = _compute_entry_hash(
+                seq_int,
+                str(row_tenant),
+                float(ts_val),
+                str(tool_val),
+                action_status,
+                str(args_sha),
+                str(prev_hash),
+            )
+            if not hmac.compare_digest(str(entry_hash), recomputed):
+                t_valid = False
+                t_reason = f"entry_hash mismatch at seq_no={seq_int}"
+                t_first_broken = seq_int
+                errors.append({"tenant_id": t_id, "id": row_id, "seq_no": seq_int, "reason": t_reason})
+                break
+
+            expected_seq += 1
+            expected_prev = str(entry_hash)
+
+        summary: dict[str, Any] = {
+            "valid": t_valid,
+            "checked": checked_t,
+            "legacy_unchained_count": legacy_unchained,
+            "head_seq_no": (expected_seq - 1) if expected_seq > 1 else 0,
+            "head_hash": expected_prev,
+            "first_broken_seq_no": t_first_broken,
+            "reason": t_reason,
+        }
+        if watermark is not None:
+            summary["watermark"] = {
+                "pruned_up_to_seq_no": watermark[0],
+                "pruned_tail_hash": watermark[1],
+            }
+        tenant_summaries[t_id] = summary
+        if not t_valid and first_broken_tenant is None:
+            first_broken_tenant = t_id
+            first_broken_seq = t_first_broken
+
+    valid = len(errors) == 0
+    return {
+        "valid": valid,
+        "checked": total_checked,
+        "tenants": tenant_summaries,
+        "first_broken_seq_no": first_broken_seq,
+        "first_broken_tenant": first_broken_tenant,
+        "reason": errors[0]["reason"] if errors else None,
+        "errors": errors,
+    }
+
+
+def create_audit_checkpoint(
+    conn: Any,
+    tenant_id: str = "default",
+    *,
+    key_path: Path | str | None = None,
+) -> dict[str, Any]:
+    """Create and persist an Ed25519-signed checkpoint of the tenant audit chain."""
+    if not isinstance(tenant_id, str) or not tenant_id.strip():
+        raise ValueError("tenant_id must be a non-empty string")
+    t_id = tenant_id.strip()
+    if not _db_has_table(conn, "audit_chain_checkpoints"):
+        raise RuntimeError("audit_chain_checkpoints table missing (migration 094 not applied)")
+
+    chain_res = verify_audit_chain(conn, tenant_id=t_id)
+    if not chain_res.get("valid"):
+        raise ValueError(f"Cannot checkpoint invalid audit chain: {chain_res.get('reason')}")
+    t_info = chain_res.get("tenants", {}).get(t_id, {})
+    up_to_seq_no = int(t_info.get("head_seq_no", 0))
+    root_hash = str(t_info.get("head_hash", ""))
+    if up_to_seq_no <= 0 or not root_hash:
+        raise ValueError(f"No chained audit rows exist for tenant {t_id!r}")
+
+    resolved_key_path = _resolve_signing_key_path(conn, key_path)
+    from infra.crypto import load_or_create_ed25519_signing_key, sign_ed25519
+
+    priv_pem, _pub_pem, key_id = load_or_create_ed25519_signing_key(
+        key_path=resolved_key_path, create=True
+    )
+    checkpoint_id = f"chk_{uuid.uuid4().hex[:16]}"
+    created_at = datetime.now(timezone.utc).isoformat()
+    payload_bytes = _checkpoint_payload_bytes(
+        checkpoint_id, t_id, up_to_seq_no, root_hash, created_at, "Ed25519"
+    )
+    signature = sign_ed25519(payload_bytes, priv_pem)
+
+    conn.execute(
+        "INSERT INTO audit_chain_checkpoints "
+        "(id, tenant_id, up_to_seq_no, root_hash, key_id, signature, signature_algorithm, created_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        (checkpoint_id, t_id, up_to_seq_no, root_hash, key_id, signature, "Ed25519", created_at),
+    )
+    conn.commit()
+    return {
+        "id": checkpoint_id,
+        "tenant_id": t_id,
+        "up_to_seq_no": up_to_seq_no,
+        "root_hash": root_hash,
+        "key_id": key_id,
+        "signature": signature,
+        "signature_algorithm": "Ed25519",
+        "created_at": created_at,
+    }
+
+
+def verify_audit_checkpoint(
+    conn: Any,
+    checkpoint_id: str | None = None,
+    *,
+    public_pem: bytes | None = None,
+    key_path: Path | str | None = None,
+) -> dict[str, Any]:
+    """Verify a stored Ed25519-signed audit chain checkpoint. Fails closed."""
+    if not _db_has_table(conn, "audit_chain_checkpoints"):
+        return {"valid": False, "reason": "audit_chain_checkpoints table missing"}
+
+    if checkpoint_id is not None:
+        if not isinstance(checkpoint_id, str) or not checkpoint_id.strip():
+            return {"valid": False, "reason": "invalid checkpoint_id"}
+        row = conn.execute(
+            "SELECT id, tenant_id, up_to_seq_no, root_hash, key_id, signature, signature_algorithm, created_at "
+            "FROM audit_chain_checkpoints WHERE id = ?",
+            (checkpoint_id.strip(),),
+        ).fetchone()
+    else:
+        row = conn.execute(
+            "SELECT id, tenant_id, up_to_seq_no, root_hash, key_id, signature, signature_algorithm, created_at "
+            "FROM audit_chain_checkpoints ORDER BY created_at DESC, rowid DESC LIMIT 1"
+        ).fetchone()
+
+    if row is None:
+        return {"valid": False, "reason": "checkpoint not found"}
+
+    chk_id, t_id, up_to_seq, root_hash, key_id, signature, sig_alg, created_at = row
+    if str(sig_alg) != "Ed25519":
+        return {"valid": False, "checkpoint_id": chk_id, "reason": f"unsupported algorithm {sig_alg}"}
+
+    from infra.crypto import (
+        CryptoError,
+        ed25519_key_id,
+        load_or_create_ed25519_signing_key,
+        verify_ed25519,
+    )
+
+    pub_bytes: bytes
+    if public_pem is not None:
+        pub_bytes = bytes(public_pem)
+    else:
+        resolved_key_path = _resolve_signing_key_path(conn, key_path)
+        try:
+            _priv, pub_bytes, _kid = load_or_create_ed25519_signing_key(
+                key_path=resolved_key_path, create=False
+            )
+        except CryptoError:
+            return {"valid": False, "checkpoint_id": chk_id, "reason": "signing key unavailable"}
+
+    try:
+        actual_key_id = ed25519_key_id(pub_bytes)
+    except CryptoError:
+        return {"valid": False, "checkpoint_id": chk_id, "reason": "invalid public key"}
+
+    if not hmac.compare_digest(actual_key_id, str(key_id)):
+        return {
+            "valid": False,
+            "checkpoint_id": chk_id,
+            "tenant_id": t_id,
+            "up_to_seq_no": int(up_to_seq),
+            "root_hash": str(root_hash),
+            "key_id": str(key_id),
+            "reason": "key_id mismatch (untrusted key)",
+        }
+
+    payload_bytes = _checkpoint_payload_bytes(
+        str(chk_id), str(t_id), int(up_to_seq), str(root_hash), str(created_at), str(sig_alg)
+    )
+    if not verify_ed25519(payload_bytes, str(signature), pub_bytes):
+        return {
+            "valid": False,
+            "checkpoint_id": chk_id,
+            "tenant_id": t_id,
+            "up_to_seq_no": int(up_to_seq),
+            "root_hash": str(root_hash),
+            "key_id": str(key_id),
+            "reason": "invalid Ed25519 signature",
+        }
+
+    if not _is_valid_sha256_hex(str(root_hash)):
+        return {
+            "valid": False,
+            "checkpoint_id": chk_id,
+            "tenant_id": t_id,
+            "up_to_seq_no": int(up_to_seq),
+            "root_hash": str(root_hash),
+            "key_id": str(key_id),
+            "reason": "invalid checkpoint root_hash format",
+        }
+
+    # Confirm the referenced DB row still exists with the exact root_hash, or
+    # falls within an authorized purge watermark after cold archival.
+    archived_under_watermark = False
+    if _db_has_table(conn, "memory_audit_log") and _db_has_chain_columns(conn):
+        db_row = conn.execute(
+            "SELECT entry_hash FROM memory_audit_log WHERE tenant_id = ? AND seq_no = ?",
+            (t_id, int(up_to_seq)),
+        ).fetchone()
+        if db_row is not None:
+            if db_row[0] is None or not hmac.compare_digest(str(db_row[0]), str(root_hash)):
+                return {
+                    "valid": False,
+                    "checkpoint_id": chk_id,
+                    "tenant_id": t_id,
+                    "up_to_seq_no": int(up_to_seq),
+                    "root_hash": str(root_hash),
+                    "key_id": str(key_id),
+                    "reason": "checkpoint root_hash does not match audit log row",
+                }
+        else:
+            watermark = _read_audit_chain_watermark(conn, str(t_id))
+            if watermark is not None and int(up_to_seq) <= watermark[0]:
+                if int(up_to_seq) == watermark[0] and not hmac.compare_digest(watermark[1], str(root_hash)):
+                    return {
+                        "valid": False,
+                        "checkpoint_id": chk_id,
+                        "tenant_id": t_id,
+                        "up_to_seq_no": int(up_to_seq),
+                        "root_hash": str(root_hash),
+                        "key_id": str(key_id),
+                        "reason": "checkpoint root_hash does not match purge watermark",
+                    }
+                archived_under_watermark = True
+            else:
+                return {
+                    "valid": False,
+                    "checkpoint_id": chk_id,
+                    "tenant_id": t_id,
+                    "up_to_seq_no": int(up_to_seq),
+                    "root_hash": str(root_hash),
+                    "key_id": str(key_id),
+                    "reason": "checkpoint root_hash does not match audit log row",
+                }
+
+    out: dict[str, Any] = {
+        "valid": True,
+        "checkpoint_id": chk_id,
+        "tenant_id": t_id,
+        "up_to_seq_no": int(up_to_seq),
+        "root_hash": str(root_hash),
+        "key_id": str(key_id),
+        "reason": None,
+    }
+    if archived_under_watermark:
+        out["archived_under_watermark"] = True
+    return out
 
 
 def flush_audit(timeout: float = 5.0) -> bool:

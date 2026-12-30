@@ -293,12 +293,12 @@ def main():
             print(f"  {name}: avg={h['avg_ms']}ms p50={h['p50_ms']}ms p95={h['p95_ms']}ms p99={h['p99_ms']}ms")
     elif "--reset" in sys.argv:
         _runtime.reset()
-        from infra.infrastructure import resolve_active_memory_dir
-        db_path = resolve_active_memory_dir() / "memory.db"
-        with open_db(db_path, timeout=10.0) as conn:
-            conn.execute("DELETE FROM memory_audit_log")
-            conn.commit()
-            print("Audit log and runtime counters cleared.")
+        print(
+            "ERROR: Refusing to delete memory_audit_log rows (append-only SOC 2 audit log). "
+            "In-process runtime counters were reset only.",
+            file=sys.stderr,
+        )
+        sys.exit(2)
     else:
         stats = get_stats()
         print(format_text(stats))

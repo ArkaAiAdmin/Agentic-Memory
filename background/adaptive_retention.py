@@ -44,11 +44,11 @@ _MAX_HALF_LIFE_DAYS = 730  # 2 years
 _ACCESS_BOOST_FACTOR = 0.75  # each access event extends half-life by this factor
 _MAX_BOOST_MULTIPLIER = 4.0  # max multiplier on base half-life
 
-# Module-level cache for audit_log → note_id hit counts.
+# Module-level cache for memory_audit_log → note_id hit counts.
 # Keyed by db_path so multiple DBs are tracked independently.
-# Bypasses the O(N×M) re-scan of audit_log when compute_adaptive_halflife
+# Bypasses the O(N×M) re-scan of memory_audit_log when compute_adaptive_halflife
 # is called once per note (e.g. inside a per-note loop).
-# Callers that mutate the audit_log (e.g. crons) should call
+# Callers that mutate memory_audit_log (e.g. crons) should call
 # invalidate_audit_hits_cache() to drop the stale entry.
 _AUDIT_HITS_CACHE_MAX = 32
 _audit_hits_cache_by_db: OrderedDict[str, dict[str, int]] = OrderedDict()
@@ -64,35 +64,44 @@ def _cache_put_audit_hits(db_key: str, hits: dict[str, int]) -> None:
 
 
 def _build_audit_hits_index(conn: AnyConnection) -> dict[str, int]:
-    """Scan audit_log once and return a {note_id: hit_count} map.
+    """Scan memory_audit_log once and return a {note_id: hit_count} map.
 
     Catches sqlite3.OperationalError (table doesn't exist) and returns {}.
     """
     try:
         rows = conn.execute(
-            "SELECT result_preview FROM audit_log WHERE tool_name = 'memory_search'"
+            "SELECT top1_id FROM memory_audit_log "
+            "WHERE tool = 'memory_search' AND top1_id IS NOT NULL"
         ).fetchall()
     except sqlite3.OperationalError:
         return {}
     hits: dict[str, int] = {}
     for row in rows:
-        try:
-            preview = json.loads(row[0])
-        except (json.JSONDecodeError, TypeError):
+        raw = row[0]
+        if not raw or not isinstance(raw, str):
             continue
-        if isinstance(preview, dict):
-            for k in preview:
-                if isinstance(k, str):
-                    hits[k] = hits.get(k, 0) + 1
-        elif isinstance(preview, str) and len(preview) < 200:
-            hits[preview] = hits.get(preview, 0) + 1
+        raw = raw.strip()
+        if not raw:
+            continue
+        if raw.startswith("{"):
+            try:
+                preview = json.loads(raw)
+            except (json.JSONDecodeError, TypeError):
+                continue
+            if isinstance(preview, dict):
+                for k in preview:
+                    if isinstance(k, str):
+                        hits[k] = hits.get(k, 0) + 1
+                continue
+        if len(raw) < 200:
+            hits[raw] = hits.get(raw, 0) + 1
     return hits
 
 
 def invalidate_audit_hits_cache(db_path: str | None = None) -> None:
     """Drop the audit_hits cache. If db_path is given, drop only that entry.
 
-    Call this after writing to audit_log to ensure the next
+    Call this after writing to memory_audit_log to ensure the next
     compute_adaptive_halflife call sees fresh data.
     """
     with _audit_hits_cache_lock:
@@ -222,7 +231,7 @@ def compute_adaptive_halflife(
             if audit_hits is not None:
                 total_access += audit_hits
             else:
-                # Use module-level cache to avoid O(N×M) audit_log re-scan when
+                # Use module-level cache to avoid O(N×M) memory_audit_log re-scan when
                 # called once per note. Cache is per-db_path and invalidated on
                 # writes via invalidate_audit_hits_cache().
                 cache_key = actual_db

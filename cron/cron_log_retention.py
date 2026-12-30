@@ -16,13 +16,21 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import fcntl
+import fnmatch
+import gzip
+import hashlib
 import json
 import logging
+import math
 import os
+import re
 import shutil
 import sqlite3
 import sys
+import tempfile
 import time
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -45,10 +53,433 @@ MEMORY_DIR = resolve_active_memory_dir()
 ARCHIVE_DIR = MEMORY_DIR / "log-archive"
 MAX_LOG_BYTES = 1_000_000
 MAX_GENERATIONS = 2
+COMPLIANCE_JSONL_PATTERNS: tuple[str, ...] = (
+    "audit*.jsonl",
+    "*dead_letter*.jsonl",
+    "config_drift*.jsonl",
+)
+
+
+def _is_compliance_jsonl(path: Path) -> bool:
+    name = path.name.lower()
+    return any(fnmatch.fnmatch(name, pat) for pat in COMPLIANCE_JSONL_PATTERNS)
+
+
+def _is_dead_letter_jsonl(path: Path) -> bool:
+    return fnmatch.fnmatch(path.name.lower(), "*dead_letter*.jsonl")
+
+
+def _atomic_write_0600(target: Path, data: bytes) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        os.fchmod(fd, 0o600)
+        view = memoryview(data)
+        written = 0
+        while written < len(view):
+            n = os.write(fd, view[written:])
+            if n <= 0:
+                raise OSError("short write during atomic_write_0600")
+            written += n
+        os.fsync(fd)
+        os.close(fd)
+        fd = -1
+        os.replace(str(tmp_path), str(target))
+        try:
+            os.chmod(str(target), 0o600)
+        except OSError:
+            pass
+    except Exception:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _parse_jsonl_ts(record: dict[str, Any]) -> float | None:
+    for key in ("ts", "timestamp", "dead_lettered_at", "failed_at", "created_at"):
+        val = record.get(key)
+        if val is None or isinstance(val, bool):
+            continue
+        if isinstance(val, (int, float)) and math.isfinite(float(val)):
+            return float(val)
+        if isinstance(val, str):
+            s = val.strip()
+            if not s:
+                continue
+            try:
+                f = float(s)
+                if math.isfinite(f):
+                    return f
+            except ValueError:
+                pass
+            try:
+                dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                return dt.timestamp()
+            except ValueError:
+                continue
+    return None
+
+
+_CHAIN_FIELDS = frozenset(
+    ("prev_hash", "entry_hash", "file_prev_hash", "file_entry_hash", "seq_no", "file_seq_no")
+)
+_CHAINED_JSONL_NAMES = frozenset(("audit_sink.jsonl", "config_drift_audit.jsonl"))
+_ROTATED_SEGMENT_RE = re.compile(r"\.(?:[1-9]|10)(?:\.gz)?$")
+
+
+def _canonical_jsonl_lock_path(path: Path) -> Path:
+    return Path(f"{path}.lock")
+
+
+def _write_signed_compliance_archive(
+    comp_archive_dir: Path,
+    stem: str,
+    raw_jsonl_bytes: bytes,
+    *,
+    ts_values: list[float],
+    row_count: int,
+    signing_key_path: Path | str | None = None,
+    fallback_key_dir: Path | None = None,
+) -> tuple[Path, Path]:
+    """Write a 0600 gzip archive + Ed25519 `.sig.json` manifest with unique suffix."""
+    from infra.crypto import load_or_create_ed25519_signing_key, sign_ed25519
+
+    gz_bytes = gzip.compress(raw_jsonl_bytes)
+    gz_sha = hashlib.sha256(gz_bytes).hexdigest()
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    nonce = uuid.uuid4().hex[:6]
+    archive_name = f"{stem}-{stamp}-{gz_sha[:12]}-{nonce}.jsonl.gz"
+    gz_path = comp_archive_dir / archive_name
+    sig_path = comp_archive_dir / f"{archive_name}.sig.json"
+
+    eff_key_path = signing_key_path
+    if eff_key_path is None and fallback_key_dir is not None:
+        eff_key_path = fallback_key_dir / ".gdpr_signing_key"
+    priv_pem, pub_pem, key_id = load_or_create_ed25519_signing_key(
+        key_path=eff_key_path,
+        create=True,
+    )
+    manifest: dict[str, Any] = {
+        "archive_file": archive_name,
+        "created_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "key_id": key_id,
+        "max_ts": max(ts_values) if ts_values else None,
+        "min_ts": min(ts_values) if ts_values else None,
+        "row_count": int(row_count),
+        "sha256": gz_sha,
+        "signature_algorithm": "Ed25519",
+    }
+    payload = json.dumps(
+        {k: v for k, v in manifest.items() if k not in ("signature", "public_pem")},
+        sort_keys=True,
+        separators=(",", ":"),
+        default=str,
+    ).encode("utf-8")
+    manifest["signature"] = sign_ed25519(payload, priv_pem)
+    manifest["public_pem"] = pub_pem.decode("ascii")
+
+    _atomic_write_0600(gz_path, gz_bytes)
+    _atomic_write_0600(sig_path, json.dumps(manifest, sort_keys=True, indent=2).encode("utf-8"))
+    return gz_path, sig_path
+
+
+def _inspect_jsonl_segment(raw_text: str) -> tuple[bool, list[float], int, int]:
+    """Return ``(is_chained, dated_ts_values, undated_count, total_nonempty_lines)``."""
+    is_chained = False
+    ts_values: list[float] = []
+    undated = 0
+    total = 0
+    for raw_line in raw_text.splitlines():
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        total += 1
+        try:
+            rec = json.loads(stripped)
+        except json.JSONDecodeError:
+            undated += 1
+            continue
+        if not isinstance(rec, dict):
+            undated += 1
+            continue
+        if not is_chained and any(k in rec for k in _CHAIN_FIELDS):
+            is_chained = True
+        ts_val = _parse_jsonl_ts(rec)
+        if ts_val is None:
+            undated += 1
+        else:
+            ts_values.append(ts_val)
+    return is_chained, ts_values, undated, total
+
+
+def _prune_expired_compliance_archives(
+    comp_archive_dir: Path,
+    *,
+    audit_purge_cutoff: float,
+    dry_run: bool,
+) -> list[str]:
+    pruned: list[str] = []
+    if not comp_archive_dir.exists() or comp_archive_dir.is_symlink():
+        return pruned
+    for gz_path in sorted(comp_archive_dir.glob("*.jsonl.gz")):
+        if gz_path.is_symlink() or not gz_path.is_file():
+            continue
+        sig_path = gz_path.with_name(f"{gz_path.name}.sig.json")
+        ref_max_ts: float | None = None
+        if sig_path.exists() and not sig_path.is_symlink():
+            try:
+                manifest = json.loads(sig_path.read_text(encoding="utf-8"))
+                raw_max = manifest.get("max_ts") if isinstance(manifest, dict) else None
+                if (
+                    isinstance(raw_max, (int, float))
+                    and not isinstance(raw_max, bool)
+                    and math.isfinite(float(raw_max))
+                ):
+                    ref_max_ts = float(raw_max)
+            except Exception:
+                ref_max_ts = None
+        if ref_max_ts is None:
+            try:
+                ref_max_ts = float(gz_path.stat().st_mtime)
+            except OSError:
+                continue
+        if ref_max_ts < audit_purge_cutoff:
+            pruned.append(str(gz_path))
+            if not dry_run:
+                gz_path.unlink(missing_ok=True)
+                if sig_path.exists() and not sig_path.is_symlink():
+                    sig_path.unlink(missing_ok=True)
+    return pruned
+
+
+def archive_compliance_jsonl_logs(
+    target_dir: Path,
+    *,
+    hot_days: int = 90,
+    audit_retention_days: int = 365,
+    dead_letter_days: int = 90,
+    now_ts: float | None = None,
+    dry_run: bool = False,
+    signing_key_path: Path | str | None = None,
+    include_dead_letter: bool = True,
+) -> dict[str, Any]:
+    """Age-based, flock-protected archival for compliance/audit/drift/dead-letter JSONL files.
+
+    Never performs destructive 1MB×2 copy+truncate rotation and never slices aged
+    lines off the head of active hash-chained ``audit_sink.jsonl`` or
+    ``config_drift_audit.jsonl`` files (preserving genesis-anchored chains).
+    - ``*dead_letter*.jsonl``: prune entries older than *dead_letter_days* (90d).
+    - hash-chained compliance JSONLs: keep active chains intact while any entry is
+      hot or undated; only seal and archive intact all-cold active/rotated segments
+      as signed ``.jsonl.gz`` + ``.sig.json`` (0600, atomic).
+    - cold archives in ``log-archive/compliance/`` strictly older than
+      *audit_retention_days* are pruned.
+    """
+    _validate_positive_int("hot_days", hot_days)
+    _validate_positive_int("audit_retention_days", audit_retention_days)
+    _validate_positive_int("dead_letter_days", dead_letter_days)
+    if audit_retention_days < hot_days:
+        raise ValueError(
+            f"audit_retention_days ({audit_retention_days}) must be >= hot_days ({hot_days})"
+        )
+    ref_ts = time.time() if now_ts is None else float(now_ts)
+    if isinstance(now_ts, bool) or not math.isfinite(ref_ts):
+        raise ValueError(f"now_ts must be finite, got {now_ts!r}")
+
+    hot_cutoff = ref_ts - (hot_days * 86400.0)
+    audit_purge_cutoff = ref_ts - (audit_retention_days * 86400.0)
+    dl_cutoff = ref_ts - (dead_letter_days * 86400.0)
+
+    report: dict[str, Any] = {
+        "archived_lines": 0,
+        "pruned_lines": 0,
+        "archives": [],
+        "pruned_archives": [],
+        "files": [],
+    }
+    if not target_dir.exists() or target_dir.is_symlink():
+        return report
+
+    comp_archive_dir = target_dir / "log-archive" / "compliance"
+    for path in sorted(target_dir.glob("*.jsonl")):
+        if not _is_compliance_jsonl(path) or path.is_symlink() or not path.is_file():
+            continue
+        is_dl = _is_dead_letter_jsonl(path)
+        if is_dl and not include_dead_letter:
+            continue
+        lock_path = _canonical_jsonl_lock_path(path)
+        lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            raw_text = path.read_text(encoding="utf-8", errors="replace")
+
+            if is_dl:
+                keep_lines: list[str] = []
+                pruned_count = 0
+                for raw_line in raw_text.splitlines():
+                    stripped = raw_line.strip()
+                    if not stripped:
+                        continue
+                    try:
+                        rec = json.loads(stripped)
+                    except json.JSONDecodeError:
+                        keep_lines.append(raw_line)
+                        continue
+                    if not isinstance(rec, dict):
+                        keep_lines.append(raw_line)
+                        continue
+                    ts_val = _parse_jsonl_ts(rec)
+                    if ts_val is None or ts_val >= dl_cutoff:
+                        keep_lines.append(raw_line)
+                    else:
+                        pruned_count += 1
+                if not dry_run and pruned_count > 0:
+                    new_content = ("\n".join(keep_lines) + "\n") if keep_lines else ""
+                    _atomic_write_0600(path, new_content.encode("utf-8"))
+                report["pruned_lines"] += pruned_count
+                report["files"].append(path.name)
+                continue
+
+            is_chained_file, ts_values, undated_count, total_lines = _inspect_jsonl_segment(raw_text)
+            is_chained = is_chained_file or (path.name.lower() in _CHAINED_JSONL_NAMES)
+
+            if is_chained:
+                # NEVER slice lines off the head of a hash-chained active file.
+                # Only seal & archive the ENTIRE intact segment when every line is dated
+                # and strictly older than hot_cutoff.
+                if total_lines > 0 and undated_count == 0 and ts_values and max(ts_values) < hot_cutoff:
+                    if max(ts_values) < audit_purge_cutoff:
+                        if not dry_run:
+                            _atomic_write_0600(path, b"")
+                        report["pruned_lines"] += total_lines
+                    else:
+                        if not dry_run:
+                            gz_path, _sig_path = _write_signed_compliance_archive(
+                                comp_archive_dir,
+                                path.stem,
+                                raw_text.encode("utf-8"),
+                                ts_values=ts_values,
+                                row_count=total_lines,
+                                signing_key_path=signing_key_path,
+                                fallback_key_dir=target_dir,
+                            )
+                            _atomic_write_0600(path, b"")
+                            report["archives"].append(str(gz_path))
+                        report["archived_lines"] += total_lines
+
+                # Also archive/prune rotated sealed segments (<path>.1 .. .10 / .gz) intact.
+                for seg in sorted(target_dir.glob(f"{path.name}.*")):
+                    if seg.is_symlink() or not seg.is_file() or not _ROTATED_SEGMENT_RE.search(seg.name):
+                        continue
+                    try:
+                        seg_bytes = gzip.decompress(seg.read_bytes()) if seg.name.endswith(".gz") else seg.read_bytes()
+                        seg_text = seg_bytes.decode("utf-8", errors="replace")
+                    except Exception:
+                        continue
+                    _seg_chain, seg_ts, seg_undated, seg_total = _inspect_jsonl_segment(seg_text)
+                    if seg_total == 0 or seg_undated > 0 or not seg_ts:
+                        continue
+                    if max(seg_ts) < audit_purge_cutoff:
+                        if not dry_run:
+                            seg.unlink(missing_ok=True)
+                        report["pruned_lines"] += seg_total
+                    elif max(seg_ts) < hot_cutoff:
+                        if not dry_run:
+                            gz_path, _sig_path = _write_signed_compliance_archive(
+                                comp_archive_dir,
+                                seg.name.removesuffix(".gz"),
+                                seg_text.encode("utf-8"),
+                                ts_values=seg_ts,
+                                row_count=seg_total,
+                                signing_key_path=signing_key_path,
+                                fallback_key_dir=target_dir,
+                            )
+                            seg.unlink(missing_ok=True)
+                            report["archives"].append(str(gz_path))
+                        report["archived_lines"] += seg_total
+                report["files"].append(path.name)
+                continue
+
+            # Non-chained compliance JSONL: archive cold lines with signed unique archive.
+            keep_lines = []
+            cold_lines: list[str] = []
+            cold_ts: list[float] = []
+            pruned_count = 0
+            for raw_line in raw_text.splitlines():
+                stripped = raw_line.strip()
+                if not stripped:
+                    continue
+                try:
+                    rec = json.loads(stripped)
+                except json.JSONDecodeError:
+                    keep_lines.append(raw_line)
+                    continue
+                if not isinstance(rec, dict):
+                    keep_lines.append(raw_line)
+                    continue
+                ts_val = _parse_jsonl_ts(rec)
+                if ts_val is None:
+                    keep_lines.append(raw_line)
+                    continue
+                if ts_val < audit_purge_cutoff:
+                    pruned_count += 1
+                elif ts_val < hot_cutoff:
+                    cold_lines.append(raw_line)
+                    cold_ts.append(ts_val)
+                else:
+                    keep_lines.append(raw_line)
+
+            if not dry_run and (cold_lines or pruned_count > 0):
+                if cold_lines:
+                    gz_path, _sig_path = _write_signed_compliance_archive(
+                        comp_archive_dir,
+                        path.stem,
+                        ("\n".join(cold_lines) + "\n").encode("utf-8"),
+                        ts_values=cold_ts,
+                        row_count=len(cold_lines),
+                        signing_key_path=signing_key_path,
+                        fallback_key_dir=target_dir,
+                    )
+                    report["archives"].append(str(gz_path))
+                new_content = ("\n".join(keep_lines) + "\n") if keep_lines else ""
+                _atomic_write_0600(path, new_content.encode("utf-8"))
+
+            report["archived_lines"] += len(cold_lines)
+            report["pruned_lines"] += pruned_count
+            report["files"].append(path.name)
+        finally:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                os.close(lock_fd)
+            except OSError:
+                pass
+
+    report["pruned_archives"] = _prune_expired_compliance_archives(
+        comp_archive_dir,
+        audit_purge_cutoff=audit_purge_cutoff,
+        dry_run=dry_run,
+    )
+    return report
 
 
 def rotate_log(log_path: Path) -> bool:
-    """Archive and truncate a log file if it exceeds MAX_LOG_BYTES."""
+    """Archive and truncate a non-compliance log file if it exceeds MAX_LOG_BYTES."""
+    if _is_compliance_jsonl(log_path):
+        logger.debug("Skipping 1MB truncate rotation for compliance JSONL: %s", log_path.name)
+        return False
     if not log_path.exists() or log_path.stat().st_size < MAX_LOG_BYTES:
         return False
 
@@ -457,6 +888,8 @@ def main(argv: list[str] | None = None) -> int:
                 log_patterns.append(p)
 
         for log_path in sorted(log_patterns):
+            if _is_compliance_jsonl(log_path):
+                continue
             if args.dry_run:
                 if log_path.exists() and log_path.stat().st_size >= MAX_LOG_BYTES:
                     rotated += 1
@@ -466,6 +899,16 @@ def main(argv: list[str] | None = None) -> int:
                 rotated += 1
                 size_mb = log_path.stat().st_size / 1_000_000
                 print(f"  Rotated: {log_path.name} (now {size_mb:.1f} MB)")
+
+        ret_cfg = _get_retention_config()
+        archive_compliance_jsonl_logs(
+            MEMORY_DIR,
+            hot_days=int(getattr(ret_cfg, "audit_hot_days", 90) or 90),
+            audit_retention_days=int(getattr(ret_cfg, "audit_retention_days", 365) or 365),
+            dead_letter_days=int(getattr(ret_cfg, "dead_letter_days", 90) or 90),
+            dry_run=args.dry_run,
+            include_dead_letter=(db_path.parent.resolve() != MEMORY_DIR.resolve()),
+        )
 
         # Prune old .drift_cron_*.json files older than 14 days in cron/
         cron_dir = root_dir / "cron"

@@ -96,17 +96,33 @@ def main() -> int:
     prev = load_last_drift_snapshot()
     new_drift = diff_reports(prev, current)
 
+    _severity_order = {
+        DriftSeverity.NEUTRAL: 0,
+        DriftSeverity.OPERATIONAL: 1,
+        DriftSeverity.COMPLIANCE: 2,
+        DriftSeverity.STABILITY: 3,
+        DriftSeverity.INTEGRITY: 4,
+    }
+    floor_name = str(args.severity_floor or "stability").strip().lower()
+    try:
+        floor_enum = DriftSeverity(floor_name)
+    except ValueError as exc:
+        valid = ", ".join(s.value for s in _severity_order)
+        raise ValueError(f"Invalid severity_floor {floor_name!r}; expected one of: {valid}") from exc
+    floor_rank = _severity_order[floor_enum]
+    allowed_tags = tuple(
+        f"[{sev.value}]" for sev, rank in _severity_order.items() if rank >= floor_rank
+    )
+
     eligible_alerts = [
         d for d in new_drift
-        if any(sev in d for sev in (
-            f"[{DriftSeverity.INTEGRITY.value}]",
-            f"[{DriftSeverity.STABILITY.value}]",
-        ))
+        if any(tag in d.lower() for tag in allowed_tags)
     ]
 
     summary: dict = {
         "schema_version": 1,
         "run_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "severity_floor": floor_enum.value,
         "total_flags": current.total_flags,
         "drift_count_by_severity": current.drift_count_by_severity,
         "delta_count": len(eligible_alerts),
@@ -129,6 +145,18 @@ def main() -> int:
                     p.unlink()
             except (ValueError, OSError) as e:
                 logger.debug("drift cron: failed to prune %s: %s", p, e)
+
+    if eligible_alerts and not args.dry_run:
+        try:
+            from infra.alert import alert
+
+            alert(
+                "warning",
+                f"Config drift detected ({len(eligible_alerts)} finding(s), floor={floor_enum.value})",
+                "\n".join(eligible_alerts[:20]),
+            )
+        except Exception as e:
+            logger.warning("drift cron: alert dispatch failed: %s", e)
 
     if args.alert_stdout or eligible_alerts:
         for line in eligible_alerts:

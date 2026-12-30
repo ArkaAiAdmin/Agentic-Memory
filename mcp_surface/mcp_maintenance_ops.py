@@ -349,6 +349,26 @@ def _get_handlers() -> dict:
                 certificate=certificate,
                 public_pem=public_pem,
             ),
+            MaintenanceOp.AUDIT_CHAIN_VERIFY: lambda *, principal_id="", tenant_id="", **_: _op_audit_chain_verify(
+                principal_id=principal_id,
+                tenant_id=tenant_id,
+            ),
+            MaintenanceOp.AUDIT_CHAIN_CHECKPOINT: lambda *, principal_id="", tenant_id="", **_: _op_audit_chain_checkpoint(
+                principal_id=principal_id,
+                tenant_id=tenant_id,
+            ),
+            MaintenanceOp.AUDIT_DEAD_LETTER_REPLAY: lambda *, principal_id="", tenant_id="", max_events=100, sink_filter=None, dry_run=False, **_: _op_audit_dead_letter_replay(
+                principal_id=principal_id,
+                tenant_id=tenant_id,
+                max_events=max_events,
+                sink_filter=sink_filter,
+                dry_run=dry_run,
+            ),
+            MaintenanceOp.COMPLIANCE_EVIDENCE_PACK: lambda *, principal_id="", tenant_id="", create_checkpoint=False, **_: _op_compliance_evidence_pack(
+                principal_id=principal_id,
+                tenant_id=tenant_id,
+                create_checkpoint=create_checkpoint,
+            ),
             MaintenanceOp.PURGE_AUTO_SAVES: lambda *, dry_run=False, **_: t[
                 "memory_purge_auto_saves"
             ](dry_run=dry_run),
@@ -1861,6 +1881,161 @@ def _op_gdpr_verify_certificate(
     except Exception as exc:
         logger.warning("Unhandled exception in GDPR cert verify: %s", type(exc).__name__)
         return _err(classify_exception(exc), "Certificate verification failed")
+
+
+def _authorize_compliance_mcp(
+    caller_principal_id: str,
+    caller_tenant_id: str,
+    *,
+    action: str,
+    resource: str,
+) -> tuple[str, str, Path] | str:
+    """Resolve authenticated principal/tenant and enforce RBAC for compliance ops."""
+    from agent_context import get_agent
+    from infra.authorizer import mcp_authorize
+
+    ctx = get_agent()
+    ctx_principal = getattr(ctx, "principal_id", None) if ctx is not None else None
+    ctx_tenant = getattr(ctx, "tenant_id", None) if ctx is not None else None
+    if not isinstance(ctx_principal, str) or not ctx_principal.strip():
+        return _err(ErrorCode.AUTHORIZATION_DENIED, "Authenticated principal_id is required")
+    if not isinstance(ctx_tenant, str) or not ctx_tenant.strip():
+        return _err(ErrorCode.AUTHORIZATION_DENIED, "Authenticated tenant_id is required")
+    resolved_principal = ctx_principal.strip()
+    resolved_tenant = ctx_tenant.strip()
+    if caller_principal_id not in (None, "") and (
+        not isinstance(caller_principal_id, str) or caller_principal_id.strip() != resolved_principal
+    ):
+        return _err(ErrorCode.AUTHORIZATION_DENIED, "Caller cannot override authenticated principal_id")
+    if caller_tenant_id not in (None, "") and (
+        not isinstance(caller_tenant_id, str) or caller_tenant_id.strip() != resolved_tenant
+    ):
+        return _err(ErrorCode.AUTHORIZATION_DENIED, "Caller cannot override authenticated tenant_id")
+    db_path = _resolve_gdpr_db_path()
+    if not db_path or not db_path.exists():
+        return _err(ErrorCode.DB_ERROR, "Memory database not found")
+    if not mcp_authorize(
+        principal_id=resolved_principal,
+        action=action,
+        resource=resource,
+        db_path=str(db_path),
+        tenant_id=resolved_tenant,
+    ):
+        return _err(ErrorCode.AUTHORIZATION_DENIED, f"Not authorized for {resource}:{action} in this tenant.")
+    return resolved_principal, resolved_tenant, db_path
+
+
+def _op_audit_chain_verify(principal_id: str = "", tenant_id: str = "") -> str:
+    """Verify per-tenant audit log hash chain integrity."""
+    try:
+        auth = _authorize_compliance_mcp(principal_id, tenant_id, action="read", resource="ops")
+        if isinstance(auth, str):
+            return auth
+        _p, resolved_tenant, db_path = auth
+        from infra.audit import verify_audit_chain
+        from infra.db import open_db
+
+        with open_db(db_path) as conn:
+            res = verify_audit_chain(conn, tenant_id=resolved_tenant)
+        return json.dumps(res, default=str)
+    except Exception:
+        logger.warning("Unhandled exception in audit_chain_verify")
+        return _err(ErrorCode.DB_ERROR, "Audit chain verification failed")
+
+
+def _op_audit_chain_checkpoint(principal_id: str = "", tenant_id: str = "") -> str:
+    """Create an Ed25519-signed checkpoint of the tenant audit hash chain."""
+    try:
+        auth = _authorize_compliance_mcp(principal_id, tenant_id, action="admin", resource="ops")
+        if isinstance(auth, str):
+            return auth
+        _p, resolved_tenant, db_path = auth
+        from infra.audit import create_audit_checkpoint
+        from infra.db import open_db
+
+        key_path = db_path.parent / ".gdpr_signing_key"
+        with open_db(db_path) as conn:
+            chk = create_audit_checkpoint(conn, tenant_id=resolved_tenant, key_path=key_path)
+        return json.dumps(chk, default=str)
+    except ValueError:
+        return _err(ErrorCode.INVALID_PARAMS, "Audit chain checkpoint precondition failed")
+    except Exception:
+        logger.warning("Unhandled exception in audit_chain_checkpoint")
+        return _err(ErrorCode.DB_ERROR, "Audit chain checkpoint failed")
+
+
+def _op_audit_dead_letter_replay(
+    principal_id: str = "",
+    tenant_id: str = "",
+    max_events: int = 100,
+    sink_filter: str | None = None,
+    dry_run: bool = False,
+) -> str:
+    """Replay redacted entries from the audit sink dead-letter JSONL."""
+    if isinstance(max_events, bool) or not isinstance(max_events, int) or max_events < 1:
+        return _err(ErrorCode.INVALID_PARAMS, "max_events must be a positive integer")
+    if not isinstance(dry_run, bool):
+        return _err(ErrorCode.INVALID_PARAMS, "dry_run must be a boolean")
+    if sink_filter is not None and not isinstance(sink_filter, str):
+        return _err(ErrorCode.INVALID_PARAMS, "sink_filter must be a string")
+    try:
+        auth = _authorize_compliance_mcp(principal_id, tenant_id, action="admin", resource="ops")
+        if isinstance(auth, str):
+            return auth
+        resolved_principal, resolved_tenant, db_path = auth
+        from infra.audit_sink import replay_audit_dead_letter
+        from infra.authorizer import _is_cross_tenant_admin
+        from infra.db import open_db
+
+        is_global_admin = False
+        with open_db(db_path, write=False) as conn:
+            is_global_admin = _is_cross_tenant_admin(conn, resolved_principal)
+
+        res = replay_audit_dead_letter(
+            max_events=min(max_events, 10_000),
+            sink_filter=sink_filter,
+            tenant_id=None if is_global_admin else resolved_tenant,
+            dry_run=dry_run,
+        )
+        return json.dumps(res, default=str)
+    except ValueError:
+        return _err(ErrorCode.INVALID_PARAMS, "Dead-letter replay request rejected")
+    except Exception:
+        logger.warning("Unhandled exception in audit_dead_letter_replay")
+        return _err(ErrorCode.DB_ERROR, "Dead-letter replay failed")
+
+
+def _op_compliance_evidence_pack(
+    principal_id: str = "",
+    tenant_id: str = "",
+    create_checkpoint: bool = False,
+) -> str:
+    """Build and Ed25519-sign a SOC 2 evidence pack for the authenticated tenant."""
+    if not isinstance(create_checkpoint, bool):
+        return _err(ErrorCode.INVALID_PARAMS, "create_checkpoint must be a boolean")
+    try:
+        action, resource = ("admin", "ops") if create_checkpoint else ("read", "ops")
+        auth = _authorize_compliance_mcp(principal_id, tenant_id, action=action, resource=resource)
+        if isinstance(auth, str):
+            return auth
+        _p, resolved_tenant, db_path = auth
+        from infra.db import open_db
+        from infra.evidence_pack import build_evidence_pack
+
+        key_path = db_path.parent / ".gdpr_signing_key"
+        with open_db(db_path) as conn:
+            pack = build_evidence_pack(
+                conn,
+                tenant_id=resolved_tenant,
+                key_path=key_path,
+                create_checkpoint=create_checkpoint,
+            )
+        return json.dumps(pack, default=str)
+    except ValueError:
+        return _err(ErrorCode.INVALID_PARAMS, "Evidence pack request rejected")
+    except Exception:
+        logger.warning("Unhandled exception in compliance_evidence_pack")
+        return _err(ErrorCode.DB_ERROR, "Evidence pack generation failed")
 
 
 MAINTENANCE_HANDLERS = _MaintenanceHandlersProxy()

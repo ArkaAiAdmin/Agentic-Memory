@@ -16,6 +16,26 @@ HEARTBEAT_INTERVAL = 60  # seconds
 HEARTBEAT_TIMEOUT = 300  # seconds (5 minutes)
 TASK_ABANDON_TIMEOUT = 600  # seconds (10 minutes)
 LOCK_AUTO_RELEASE_TIMEOUT = 300  # seconds (5 minutes)
+DEFAULT_DEAD_LETTER_DAYS = 90
+
+
+def _validate_positive_days(name: str, value: object) -> int:
+    """Reject Python bool, non-int, and non-positive retention day arguments."""
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(f"{name} must be a positive integer, got {value!r}")
+    return value
+
+
+def _default_dead_letter_days() -> int:
+    try:
+        from infra.config import get_config
+
+        cfg_val = getattr(getattr(get_config(), "retention", None), "dead_letter_days", None)
+        if isinstance(cfg_val, int) and not isinstance(cfg_val, bool) and cfg_val > 0:
+            return cfg_val
+    except Exception:
+        pass
+    return DEFAULT_DEAD_LETTER_DAYS
 
 
 def ensure_durability_tables(conn: sqlite3.Connection):
@@ -153,7 +173,8 @@ def abandon_stale_tasks(conn: sqlite3.Connection) -> int:
 
 def cleanup_old_messages(conn: sqlite3.Connection, max_age_days: int = 30) -> int:
     """Remove old delivered messages."""
-    cutoff = time.time() - (max_age_days * 86400)
+    days = _validate_positive_days("max_age_days", max_age_days)
+    cutoff = time.time() - (days * 86400)
     cursor = conn.execute(
         "DELETE FROM agent_messages WHERE status='delivered' AND delivered_at < ?",
         (cutoff,),
@@ -164,7 +185,8 @@ def cleanup_old_messages(conn: sqlite3.Connection, max_age_days: int = 30) -> in
 
 def cleanup_old_audit_entries(conn: sqlite3.Connection, max_age_days: int = 90) -> int:
     """Remove old audit log entries."""
-    cutoff = time.time() - (max_age_days * 86400)
+    days = _validate_positive_days("max_age_days", max_age_days)
+    cutoff = time.time() - (days * 86400)
     cursor = conn.execute(
         "DELETE FROM coordination_audit WHERE timestamp < ?",
         (cutoff,),
@@ -173,15 +195,24 @@ def cleanup_old_audit_entries(conn: sqlite3.Connection, max_age_days: int = 90) 
     return cursor.rowcount
 
 
-def run_durability_maintenance(conn: sqlite3.Connection) -> dict:
+def run_durability_maintenance(
+    conn: sqlite3.Connection,
+    *,
+    dead_letter_days: int | None = None,
+) -> dict:
     """Run all durability maintenance tasks. Returns summary."""
+    eff_dead_letter_days = (
+        _default_dead_letter_days()
+        if dead_letter_days is None
+        else _validate_positive_days("dead_letter_days", dead_letter_days)
+    )
     ensure_durability_tables(conn)
 
     # Dead-letter expired pending messages
     try:
         from coordination.messaging import process_dead_letters, cleanup_dead_letters
         dead_lettered = process_dead_letters(conn, max_age_days=7)
-        dead_letters_cleaned = cleanup_dead_letters(conn, max_age_days=90)
+        dead_letters_cleaned = cleanup_dead_letters(conn, max_age_days=eff_dead_letter_days)
     except Exception as e:
         logger.warning("dead-letter processing failed: %s", e)
         dead_lettered = -1

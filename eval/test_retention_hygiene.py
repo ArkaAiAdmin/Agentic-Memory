@@ -100,6 +100,12 @@ class TestRetentionConfigAndAlignment:
             "memory_audit_log_days": 90,
             "audit_log_min_days": 90,
             "memory_revision_log_days": 90,
+            "audit_hot_days": 90,
+            "audit_retention_days": 365,
+            "audit_archive_days": 365,
+            "dead_letter_days": 90,
+            "audit_max_bytes": 50_331_648,
+            "backup_retention_days": 30,
         }
         assert toml_data["search"]["ctr_data_window_days"] == 30
         assert toml_data["user_profile"]["window_days"] == 30
@@ -115,10 +121,22 @@ class TestRetentionConfigAndAlignment:
         assert cfg.retention.journal_applied_days == 7
         assert cfg.retention.memory_audit_log_days == 90
         assert cfg.retention.audit_log_min_days == 90
+        assert cfg.retention.audit_hot_days == 90
+        assert cfg.retention.audit_retention_days == 365
+        assert cfg.retention.audit_archive_days == 365
+        assert cfg.retention.dead_letter_days == 90
+        assert cfg.retention.audit_max_bytes == 50_331_648
+        assert cfg.retention.backup_retention_days == 30
 
         built = cfg_mod._build_config_from_toml(toml_data)
         assert built.retention.cron_runs_days == 14
         assert built.retention.memory_revision_log_days == 90
+        assert built.retention.audit_hot_days == 90
+        assert built.retention.audit_retention_days == 365
+        assert built.retention.audit_archive_days == 365
+        assert built.retention.dead_letter_days == 90
+        assert built.retention.audit_max_bytes == 50_331_648
+        assert built.retention.backup_retention_days == 30
         assert built.search.ctr_data_window_days == 30
         assert built.user_profile.ctr_data_window_days == 30
         assert built.user_profile.window_days == 30
@@ -192,7 +210,7 @@ class TestTTLPrecedenceAndComplianceFloor:
             == 10
         )
 
-        # End-to-end DB protection check (with standard 90d floor config).
+        # End-to-end DB protection check (DP-4(A): 90d hot / 365d signed cold archive).
         monkeypatch.setattr(tr, "_get_retention_config", lambda: low_ret)
         db_path = tmp_path / "audit.db"
         now_ts = 1_760_000_000.0
@@ -202,7 +220,8 @@ class TestTTLPrecedenceAndComplianceFloor:
             "INSERT INTO memory_audit_log (ts, tool, args, results_count, latency_ms) "
             "VALUES (?, 'memory_search', '{}', 1, 5.0)",
             [
-                (now_ts - 120 * 86400,),  # >90d -> deleted
+                (now_ts - 400 * 86400,),  # >365d -> archived & deleted
+                (now_ts - 120 * 86400,),  # 90..365d -> archived, kept in DB
                 (now_ts - 45 * 86400,),   # <90d -> kept unless overridden
                 (now_ts - 2 * 86400,),    # fresh -> kept
             ],
@@ -213,7 +232,9 @@ class TestTTLPrecedenceAndComplianceFloor:
         rep_default = tr.run_telemetry_retention(
             db_path, ttls={"memory_audit_log": 10}, now_ts=now_ts, optimize=False
         )
-        assert rep_default["tables"]["memory_audit_log"]["ttl_days"] == 90
+        assert rep_default["tables"]["memory_audit_log"]["ttl_days"] == 365
+        assert rep_default["tables"]["memory_audit_log"]["hot_days"] == 90
+        assert rep_default["tables"]["memory_audit_log"]["archived"] == 2
         assert rep_default["tables"]["memory_audit_log"]["deleted"] == 1
 
         rep_override = tr.run_telemetry_retention(
@@ -224,7 +245,7 @@ class TestTTLPrecedenceAndComplianceFloor:
             optimize=False,
         )
         assert rep_override["tables"]["memory_audit_log"]["ttl_days"] == 10
-        assert rep_override["tables"]["memory_audit_log"]["deleted"] == 1
+        assert rep_override["tables"]["memory_audit_log"]["deleted"] == 2
 
 
 class TestAnswerRerankCacheRetention:
@@ -369,7 +390,8 @@ class TestCronLogRetentionAndJournalMaintenance:
         assert "clamped to compliance floor 90d" in out_dry.err
         json_start = out_dry.out.index("{")
         payload = json.loads(out_dry.out[json_start:])
-        assert payload["tables"]["memory_audit_log"]["ttl_days"] == 90
+        assert payload["tables"]["memory_audit_log"]["ttl_days"] == 365
+        assert payload["tables"]["memory_audit_log"]["hot_days"] == 90
         assert payload["journal"]["eligible"] == 2
         assert payload["journal"]["purged"] == 0
 

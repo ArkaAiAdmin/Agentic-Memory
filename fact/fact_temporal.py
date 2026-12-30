@@ -928,23 +928,104 @@ def audit_fact_temporal_event(
     if new_fact_id is not None:
         payload["new_fact_id"] = new_fact_id
     try:
-        from infra.pii import redact_payload
+        from infra.audit import enqueue_audit
 
-        conn.execute(
-            "INSERT INTO memory_audit_log "
-            "(ts, tool, args, results_count, top1_id, latency_ms, error, request_id) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                time.time(),
-                "kg_fact_temporal",
-                json.dumps(redact_payload(payload), default=str),
-                1,
-                None,
-                0.0,
-                None,
-                None,
-            ),
-        )
+        db_path: str | None = None
+        try:
+            for row in conn.execute("PRAGMA database_list").fetchall():
+                if len(row) >= 3 and row[1] == "main" and row[2]:
+                    db_path = str(row[2])
+                    break
+        except Exception:
+            db_path = None
+
+        if db_path:
+            enqueue_audit(
+                db_path=db_path,
+                tool="kg_fact_temporal",
+                args=payload,
+                results_count=1,
+                top1_id=None,
+                latency_ms=0.0,
+                error=None,
+                request_id=None,
+            )
+        else:
+            from infra.audit import (
+                _CHAIN_KEY_DEFAULT,
+                _action_status_for_error,
+                _compute_args_sha256,
+                _compute_entry_hash,
+                _db_has_chain_columns,
+                _read_audit_chain_watermark,
+            )
+            from infra.pii import redact_payload
+
+            cols = {
+                r[1] for r in conn.execute("PRAGMA table_info(memory_audit_log)").fetchall()
+            }
+            ts_val = float(time.time())
+            redacted_args = json.dumps(redact_payload(payload), default=str)
+            if _db_has_chain_columns(conn):
+                t_id = "default"
+                tail = conn.execute(
+                    "SELECT seq_no, entry_hash FROM memory_audit_log "
+                    "WHERE tenant_id = ? AND seq_no IS NOT NULL "
+                    "ORDER BY seq_no DESC LIMIT 1",
+                    (t_id,),
+                ).fetchone()
+                last_seq = int(tail[0]) if tail is not None and tail[0] is not None else 0
+                prev_hash = str(tail[1]) if tail is not None and tail[1] is not None else ""
+                watermark = _read_audit_chain_watermark(conn, t_id)
+                if watermark is not None and watermark[0] > last_seq:
+                    last_seq, prev_hash = watermark
+                seq_no = last_seq + 1
+                args_sha = _compute_args_sha256(redacted_args)
+                entry_hash = _compute_entry_hash(
+                    seq_no,
+                    t_id,
+                    ts_val,
+                    "kg_fact_temporal",
+                    _action_status_for_error(None),
+                    args_sha,
+                    prev_hash,
+                )
+                conn.execute(
+                    "INSERT INTO memory_audit_log "
+                    "(ts, tool, args, results_count, top1_id, latency_ms, error, request_id, tenant_id, "
+                    "seq_no, prev_hash, entry_hash, key_id, args_sha256) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        ts_val,
+                        "kg_fact_temporal",
+                        redacted_args,
+                        1,
+                        None,
+                        0.0,
+                        None,
+                        None,
+                        t_id,
+                        seq_no,
+                        prev_hash,
+                        entry_hash,
+                        _CHAIN_KEY_DEFAULT,
+                        args_sha,
+                    ),
+                )
+            elif "tenant_id" in cols:
+                conn.execute(
+                    "INSERT INTO memory_audit_log "
+                    "(ts, tool, args, results_count, top1_id, latency_ms, error, request_id, tenant_id) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (ts_val, "kg_fact_temporal", redacted_args, 1, None, 0.0, None, None, "default"),
+                )
+            else:
+                conn.execute(
+                    "INSERT INTO memory_audit_log "
+                    "(ts, tool, args, results_count, top1_id, latency_ms, error, request_id) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (ts_val, "kg_fact_temporal", redacted_args, 1, None, 0.0, None, None),
+                )
     except Exception as e:
         logger.warning("audit_fact_temporal_event: failed to write audit log: %s", e)
 

@@ -509,7 +509,7 @@ class TestResourceExhaustion(unittest.TestCase):
             )
         self.conn.commit()
 
-        count = cleanup_old_audit_entries(self.conn, max_age_days=0)
+        count = cleanup_old_audit_entries(self.conn, max_age_days=1)
         self.assertEqual(count, 100)
 
 

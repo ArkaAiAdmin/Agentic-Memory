@@ -1943,8 +1943,16 @@ class MemoriesMixin:
                 return
 
             try:
-                hours = max(1, min(int(query_params.get("hours", ["24"])[0]), 720))
-                limit = max(1, min(int(query_params.get("limit", ["200"])[0]), 1000))
+                raw_hours = query_params.get("hours", ["24"])[0]
+                raw_limit = query_params.get("limit", ["200"])[0]
+                if isinstance(raw_hours, bool) or isinstance(raw_limit, bool):
+                    raise ValueError("bool not allowed")
+                if not isinstance(raw_hours, int) and str(raw_hours).strip().lower() in ("true", "false"):
+                    raise ValueError("bool string not allowed")
+                if not isinstance(raw_limit, int) and str(raw_limit).strip().lower() in ("true", "false"):
+                    raise ValueError("bool string not allowed")
+                hours = max(1, min(int(raw_hours), 720))
+                limit = max(1, min(int(raw_limit), 1000))
             except (ValueError, TypeError, IndexError):
                 self._error("Invalid hours or limit parameter", 400)
                 return
@@ -1966,20 +1974,44 @@ class MemoriesMixin:
                     where.append("error IS NOT NULL")
                 where_sql = " AND ".join(where)
 
-                rows = conn.execute(
-                    f"SELECT ts, tool, latency_ms, results_count, error, args "
-                    f"FROM memory_audit_log WHERE {where_sql} "
-                    f"ORDER BY ts DESC LIMIT ?",
-                    (*params, limit),
-                ).fetchall()
-
-                logs = [
-                    {
-                        "ts": r[0], "tool": r[1], "latency_ms": r[2],
-                        "results_count": r[3], "error": r[4], "args": r[5],
-                    }
-                    for r in rows
-                ]
+                existing_cols = {
+                    r[1] for r in conn.execute("PRAGMA table_info(memory_audit_log)").fetchall()
+                }
+                has_chain = all(
+                    c in existing_cols
+                    for c in ("seq_no", "prev_hash", "entry_hash", "key_id", "args_sha256")
+                )
+                if has_chain:
+                    rows = conn.execute(
+                        f"SELECT ts, tool, latency_ms, results_count, error, args, "
+                        f"seq_no, prev_hash, entry_hash, key_id, args_sha256 "
+                        f"FROM memory_audit_log WHERE {where_sql} "
+                        f"ORDER BY ts DESC LIMIT ?",
+                        (*params, limit),
+                    ).fetchall()
+                    logs = [
+                        {
+                            "ts": r[0], "tool": r[1], "latency_ms": r[2],
+                            "results_count": r[3], "error": r[4], "args": r[5],
+                            "seq_no": r[6], "prev_hash": r[7], "entry_hash": r[8],
+                            "key_id": r[9], "args_sha256": r[10],
+                        }
+                        for r in rows
+                    ]
+                else:
+                    rows = conn.execute(
+                        f"SELECT ts, tool, latency_ms, results_count, error, args "
+                        f"FROM memory_audit_log WHERE {where_sql} "
+                        f"ORDER BY ts DESC LIMIT ?",
+                        (*params, limit),
+                    ).fetchall()
+                    logs = [
+                        {
+                            "ts": r[0], "tool": r[1], "latency_ms": r[2],
+                            "results_count": r[3], "error": r[4], "args": r[5],
+                        }
+                        for r in rows
+                    ]
                 self._write_json({"logs": logs, "count": len(logs)})
             finally:
                 safe_close_db(conn)

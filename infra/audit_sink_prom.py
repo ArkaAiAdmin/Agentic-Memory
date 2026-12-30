@@ -1,13 +1,9 @@
 """Prometheus-style audit sink, reusing the metrics_server.py shape.
 
-Maintains in-process counters of forwarded audit events keyed by
-``(tool, status)`` and renders them in Prometheus exposition format so a
-scraper can ingest them alongside the rest of the metrics emitted by
-``infra/metrics_server.py``. The latest ``render()`` output is also kept in
-a module-level registry (``PROM_AUDIT_SINK``) that an external exporter can
-read without re-instrumenting.
-
-This sink is always available (no config required).
+Wave 2 hardening:
+  - Escapes Prometheus label values (``\\``, ``\\"``, ``\\n``).
+  - Bounds label cardinality (``MAX_TOOL_LABELS``) by folding overflow into
+    ``tool="__other__"``.
 """
 
 from __future__ import annotations
@@ -15,30 +11,49 @@ from __future__ import annotations
 import logging
 import threading
 
-
 logger = logging.getLogger(__name__)
 
-# Module-level registry of the most recently rendered Prometheus text. An
-# external exporter (e.g. metrics_server) can read this without importing the
-# sink class. Mirrors the "single source of truth" shape used in
-# infra/metrics_server.py.
 PROM_AUDIT_SINK_TEXT: str = ""
+MAX_TOOL_LABELS = 100
+_OTHER_TOOL_LABEL = "__other__"
+
+
+def _escape_prom_label(value: str) -> str:
+    """Escape a Prometheus text-exposition label value."""
+    return (
+        str(value)
+        .replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("\n", "\\n")
+        .replace("\r", "")
+    )
 
 
 class PrometheusAuditSink:
     """Accumulate per-tool / per-status counters in Prometheus format."""
 
-    def __init__(self) -> None:
+    def __init__(self, max_tool_labels: int = MAX_TOOL_LABELS) -> None:
+        if isinstance(max_tool_labels, bool) or not isinstance(max_tool_labels, int):
+            raise ValueError("max_tool_labels must be an integer")
         self._counters: dict[tuple[str, str], int] = {}
+        self._known_tools: set[str] = set()
+        self._max_tool_labels = max(1, max_tool_labels)
         self._lock = threading.Lock()
 
     def emit(self, event: dict) -> None:
-        tool = str(event.get("tool", "unknown"))
+        raw_tool = str(event.get("tool", "unknown"))[:128]
         status = "error" if event.get("error") else "ok"
         with self._lock:
+            if raw_tool not in self._known_tools:
+                if len(self._known_tools) >= self._max_tool_labels:
+                    tool = _OTHER_TOOL_LABEL
+                else:
+                    self._known_tools.add(raw_tool)
+                    tool = raw_tool
+            else:
+                tool = raw_tool
             key = (tool, status)
             self._counters[key] = self._counters.get(key, 0) + 1
-        # Keep the shared registry fresh for external scrapers.
         global PROM_AUDIT_SINK_TEXT
         PROM_AUDIT_SINK_TEXT = self.render()
 
@@ -49,8 +64,10 @@ class PrometheusAuditSink:
         ]
         with self._lock:
             for (tool, status), count in sorted(self._counters.items()):
+                esc_tool = _escape_prom_label(tool)
+                esc_status = _escape_prom_label(status)
                 lines.append(
-                    f'memory_audit_sink_events_total{{tool="{tool}",status="{status}"}} {count}'
+                    f'memory_audit_sink_events_total{{tool="{esc_tool}",status="{esc_status}"}} {count}'
                 )
         return "\n".join(lines) + "\n"
 

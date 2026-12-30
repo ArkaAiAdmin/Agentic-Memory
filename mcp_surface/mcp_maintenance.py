@@ -1052,6 +1052,11 @@ class MaintenanceOp(str, Enum):
     GDPR_HOLD_RELEASE = "gdpr_hold_release"
     GDPR_HOLD_LIST = "gdpr_hold_list"
     GDPR_VERIFY_CERTIFICATE = "gdpr_verify_certificate"
+    # Wave 2 SOC 2 audit integrity & evidence ops — via memory_maintenance.
+    AUDIT_CHAIN_VERIFY = "audit_chain_verify"
+    AUDIT_CHAIN_CHECKPOINT = "audit_chain_checkpoint"
+    AUDIT_DEAD_LETTER_REPLAY = "audit_dead_letter_replay"
+    COMPLIANCE_EVIDENCE_PACK = "compliance_evidence_pack"
     RESTORE = "restore"
     SUPERSEDE = "supersede"
     SDK_DEMO = "sdk_demo"
@@ -1083,6 +1088,10 @@ OP_CATEGORY: dict[MaintenanceOp, str] = {
     MaintenanceOp.GDPR_HOLD_RELEASE: "stable",
     MaintenanceOp.GDPR_HOLD_LIST: "stable",
     MaintenanceOp.GDPR_VERIFY_CERTIFICATE: "stable",
+    MaintenanceOp.AUDIT_CHAIN_VERIFY: "stable",
+    MaintenanceOp.AUDIT_CHAIN_CHECKPOINT: "stable",
+    MaintenanceOp.AUDIT_DEAD_LETTER_REPLAY: "stable",
+    MaintenanceOp.COMPLIANCE_EVIDENCE_PACK: "stable",
 }
 
 OP_GROUP: dict[MaintenanceOp, str] = {
@@ -1101,6 +1110,10 @@ OP_GROUP: dict[MaintenanceOp, str] = {
     MaintenanceOp.GDPR_HOLD_RELEASE: "gdpr",
     MaintenanceOp.GDPR_HOLD_LIST: "gdpr",
     MaintenanceOp.GDPR_VERIFY_CERTIFICATE: "gdpr",
+    MaintenanceOp.AUDIT_CHAIN_VERIFY: "compliance",
+    MaintenanceOp.AUDIT_CHAIN_CHECKPOINT: "compliance",
+    MaintenanceOp.AUDIT_DEAD_LETTER_REPLAY: "compliance",
+    MaintenanceOp.COMPLIANCE_EVIDENCE_PACK: "compliance",
 }
 
 

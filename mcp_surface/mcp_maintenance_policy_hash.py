@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import socket
 import time
@@ -23,6 +24,28 @@ from infra.policy_hash_diff import dict_diff
 logger = logging.getLogger(__name__)
 
 
+def _resolve_agent_id(policy: object) -> str:
+    agent_id = (
+        str(getattr(policy, "agent_id", "") or "").strip()
+        or os.environ.get("MEMORY_AGENT_ID", "").strip()
+    )
+    return agent_id or "system"
+
+
+def _peer_key(peer: dict) -> str:
+    return str(peer.get("name") or peer.get("agent_id") or "?")
+
+
+def _lookup_cached_peer(peer: dict, cache_map: dict) -> dict | None:
+    key = _peer_key(peer)
+    if key in cache_map:
+        return cache_map[key]
+    agent_id = peer.get("agent_id")
+    if agent_id and agent_id in cache_map:
+        return cache_map[agent_id]
+    return None
+
+
 def policy_hash_status(
     *,
     peer_timeout_s: float = 5.0,
@@ -33,6 +56,23 @@ def policy_hash_status(
     since_ts: float | None = None,
 ) -> str:
     try:
+        if isinstance(max_concurrent, bool) or not isinstance(max_concurrent, int) or max_concurrent < 1:
+            raise ValueError(f"max_concurrent must be a positive integer, got {max_concurrent!r}")
+        if (
+            isinstance(peer_timeout_s, bool)
+            or not isinstance(peer_timeout_s, (int, float))
+            or not math.isfinite(float(peer_timeout_s))
+            or peer_timeout_s <= 0
+        ):
+            raise ValueError(f"peer_timeout_s must be a finite positive number, got {peer_timeout_s!r}")
+        if (
+            isinstance(cache_ttl_s, bool)
+            or not isinstance(cache_ttl_s, (int, float))
+            or not math.isfinite(float(cache_ttl_s))
+            or cache_ttl_s < 0
+        ):
+            raise ValueError(f"cache_ttl_s must be a finite non-negative number, got {cache_ttl_s!r}")
+
         local_policy = resolve_policy()
         local_hash = local_policy.policy_hash()
 
@@ -50,10 +90,12 @@ def policy_hash_status(
             peers_to_query = peers
             cached_for_peers = {}
         else:
-            fresh, stale = filter_stale_entries(cache, cache_ttl_s)
+            fresh, _stale = filter_stale_entries(cache, cache_ttl_s)
+            # Cold-cache fix: query every peer NOT present in fresh cache entries
+            # (previously only queried peers in `stale`, which is empty on cold cache).
             peers_to_query = [
                 p for p in peers
-                if p.get("name") in stale or p.get("agent_id") in stale
+                if _lookup_cached_peer(p, fresh) is None
             ]
             cached_for_peers = fresh
 
@@ -71,9 +113,10 @@ def policy_hash_status(
 
         merged = {}
         for p in peers:
-            name = p.get("name", p.get("agent_id", "?"))
+            name = _peer_key(p)
             if name in fresh_results:
                 status, latency, body = fresh_results[name]
+                body = body if isinstance(body, dict) else {}
                 entry = {
                     "status": status,
                     "fetched_at": now,
@@ -87,8 +130,10 @@ def policy_hash_status(
                         else body
                     ),
                 }
-            elif name in cached_for_peers:
-                entry = dict(cached_for_peers[name], fetched_via="cache")
+                if not include_full_policy and isinstance(body.get("full_policy"), dict):
+                    entry["_peer_full_policy"] = body["full_policy"]
+            elif (cached_entry := _lookup_cached_peer(p, cached_for_peers)) is not None:
+                entry = dict(cached_entry, fetched_via="cache")
             else:
                 entry = {
                     "status": "pending",
@@ -97,48 +142,71 @@ def policy_hash_status(
                 }
             merged[name] = entry
 
-        persist_peer_cache(merged)
+        # Persist cache without private scratch key.
+        persist_peer_cache({
+            name: {k: v for k, v in entry.items() if k != "_peer_full_policy"}
+            for name, entry in merged.items()
+        })
 
         aligned, divergent, unreachable, pending = [], [], [], []
+        auth_failed, bad_response = [], []
+        local_dict = local_policy.to_dict()
         for name, entry in merged.items():
+            st = str(entry.get("status", "")).strip().lower()
             peer_hash = entry.get("policy_hash", "")
-            if entry.get("status") == "unreachable":
+            if st == "unreachable":
                 unreachable.append(name)
-            elif entry.get("status") == "pending":
+            elif st == "auth_failed":
+                auth_failed.append(name)
+            elif st == "bad_response":
+                bad_response.append(name)
+            elif st == "pending":
                 pending.append(name)
             elif peer_hash and peer_hash == local_hash:
                 aligned.append(name)
             elif peer_hash:
-                local_dict = local_policy.to_dict()
-                peer_dict = {
-                    k: entry.get(k)
-                    for k in entry
-                    if k not in ("fetched_at", "fetched_via", "latency_s", "status")
-                }
-                delta_keys = dict_diff(local_dict, peer_dict) if peer_dict else ["policy_hash"]
+                peer_full = entry.get("full_policy") or entry.get("_peer_full_policy")
+                if isinstance(peer_full, dict):
+                    delta_keys = dict_diff(local_dict, peer_full) or ["policy_hash"]
+                else:
+                    comparable_peer = {k: entry[k] for k in local_dict if k in entry}
+                    comparable_local = {k: local_dict[k] for k in comparable_peer}
+                    delta_keys = (
+                        dict_diff(comparable_local, comparable_peer)
+                        if comparable_peer
+                        else ["policy_hash"]
+                    ) or ["policy_hash"]
                 divergent.append({
                     "name": name,
                     "peer_policy_hash": peer_hash,
                     "local_policy_hash": local_hash,
                     "delta_keys": delta_keys[:20],
                 })
+            else:
+                bad_response.append(name)
 
+        public_peers = [
+            {k: v for k, v in entry.items() if k != "_peer_full_policy"}
+            for entry in merged.values()
+        ]
         out = {
             "schema_version": 1,
             "generated_at": now,
             "local": {
                 "host": socket.gethostname(),
-                "agent_id": getattr(local_policy, "agent_id", "") or "",
+                "agent_id": _resolve_agent_id(local_policy),
                 "policy_hash": local_hash,
                 "scope": local_policy.scope,
             },
-            "peers": list(merged.values()),
+            "peers": public_peers,
             "summary": {
                 "total_peers": len(merged),
                 "aligned": len(aligned),
                 "divergent": len(divergent),
                 "unreachable": len(unreachable),
                 "pending": len(pending),
+                "auth_failed": len(auth_failed),
+                "bad_response": len(bad_response),
             },
             "divergent_peers": divergent,
             "cache_ttl_s": cache_ttl_s,
@@ -158,7 +226,7 @@ def memory_admin_policy_hash(*, include_full: bool = False) -> str:
     body = {
         "policy_hash": p.policy_hash(),
         "scope": p.scope,
-        "agent_id": "",
+        "agent_id": _resolve_agent_id(p),
         "schema_version": 1,
     }
     if include_full:

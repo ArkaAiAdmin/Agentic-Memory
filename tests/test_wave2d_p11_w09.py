@@ -158,6 +158,7 @@ def _seed_telemetry(conn: sqlite3.Connection, *, old_count: int = 120, fresh_cou
     now = time.time()
     old_epoch_45d = now - 45 * 86400
     old_epoch_120d = now - 120 * 86400
+    old_epoch_400d = now - 400 * 86400
     fresh_epoch = now - 2 * 86400
 
     # Ensure backing memory for user_access_log FK
@@ -203,7 +204,7 @@ def _seed_telemetry(conn: sqlite3.Connection, *, old_count: int = 120, fresh_cou
         conn.execute(
             "INSERT INTO memory_audit_log(ts, tool, args, results_count, latency_ms, error) "
             "VALUES (?, ?, ?, ?, ?, ?)",
-            (old_epoch_120d, "memory_search", "a" * 256, 5, 18.0 + (i % 15), "err" if i % 10 == 0 else None),
+            (old_epoch_400d, "memory_search", "a" * 256, 5, 18.0 + (i % 15), "err" if i % 10 == 0 else None),
         )
         conn.execute(
             "INSERT INTO memory_revision_log(memory_id, revision_type, old_content, new_content, rationale, created_at) "

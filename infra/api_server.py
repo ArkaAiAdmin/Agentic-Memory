@@ -150,7 +150,7 @@ def _is_loopback(host: str) -> bool:
     return False
 
 
-from infra.api_gdpr import GdprMixin
+from infra.api_compliance import ComplianceMixin
 from infra.api_memories import (
     MemoriesMixin as MemoriesMixin,
     _MAX_CURSOR_OFFSET as _MAX_CURSOR_OFFSET,
@@ -168,7 +168,7 @@ from infra.api_memories import (
 )
 
 class APIRequestHandler(
-    WebSocketHandlerMixin, AuthCloudMixin, KGBeliefsMixin, GdprMixin, MemoriesMixin, BaseHTTPRequestHandler
+    WebSocketHandlerMixin, AuthCloudMixin, KGBeliefsMixin, ComplianceMixin, MemoriesMixin, BaseHTTPRequestHandler
 ):
     """Handles REST HTTP routes and upgrades to WebSockets."""
 
@@ -372,8 +372,8 @@ class APIRequestHandler(
                 self._error("Rate limit exceeded", 429)
                 return
             self._handle_audit_logs(parse_qs(parsed.query))
-        elif path.startswith("/api/v1/compliance/gdpr/"):
-            self._dispatch_gdpr_request("GET", path, parsed.query)
+        elif path.startswith("/api/v1/compliance/"):
+            self._dispatch_compliance_request("GET", path, parsed.query)
         else:
             self._error("Not found", 404)
 
@@ -440,8 +440,8 @@ class APIRequestHandler(
             self._handle_compact()
         elif path == "/api/v1/maintenance/integrity":
             self._handle_integrity()
-        elif path.startswith("/api/v1/compliance/gdpr/"):
-            self._dispatch_gdpr_request("POST", path, parsed.query)
+        elif path.startswith("/api/v1/compliance/"):
+            self._dispatch_compliance_request("POST", path, parsed.query)
         elif path == "/api/v1/rbac/init":
             self._handle_rbac_init()
         elif path == "/api/v1/rbac/principals":
@@ -602,8 +602,8 @@ class APIRequestHandler(
             self._handle_acl_delete_rule()
         elif path.startswith("/api/v1/coordination/locks"):
             self._handle_release_lock(parse_qs(parsed.query))
-        elif path.startswith("/api/v1/compliance/gdpr/"):
-            self._dispatch_gdpr_request("DELETE", path, parsed.query)
+        elif path.startswith("/api/v1/compliance/"):
+            self._dispatch_compliance_request("DELETE", path, parsed.query)
         else:
             self._error("Not found", 404)
 

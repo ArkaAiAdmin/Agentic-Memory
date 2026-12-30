@@ -191,7 +191,7 @@ All admin operations go through the `memory_maintenance` grouped tool, dispatche
 | `memory_check_integrity` | Run a health check on the memory DB. |
 | `memory_circuit_breaker_status` | Return the most recent auto-save circuit-breaker events. |
 | `memory_compact` | Run tier migration + consolidation + rebuild + session archival. |
-| `memory_compliance_check` | Check whether AGENTS.md workflow rules were followed in this session. |
+| `memory_compliance_check` | Run live SOC 2 & AGENTS.md compliance posture checks. |
 | `memory_consolidate` | System 2 consolidation: dedup via SHA256 + n-gram Jaccard, detect contradictions, write compaction-proposal.md. |
 | `memory_crdt_status` | Return peer sync status: last sync time, error count, and pending |
 | `memory_crdt_sync` | Bulk-sync notes from a remote agent using CRDT conflict resolution. |

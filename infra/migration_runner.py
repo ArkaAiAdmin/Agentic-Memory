@@ -298,7 +298,10 @@ def _migration_lock(conn: "AnyConnection | None" = None):
 # 2026-12-31: bumped to 93 — GDPR lifecycle columns on gdpr_requests,
 # gdpr_legal_holds, gdpr_erasure_tombstones, and redacted
 # after_delete_memories_events trigger (Wave 1 P0-06/P3-01).
-SCHEMA_VERSION = 93
+# 2026-12-31: bumped to 94 — per-tenant audit integrity hash chain,
+# audit_chain_checkpoints, audit_retention_control, and append-only triggers
+# on memory_audit_log (Wave 2 DP-4(A)).
+SCHEMA_VERSION = 94
 
 # Schema is locked at the version above. Set to False when a new
 # migration is intentionally added, then back to True once the

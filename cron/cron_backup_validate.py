@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import gzip
 import os
+import re
 import shutil
 import sqlite3
 import sys
@@ -70,6 +71,9 @@ EXPECTED_TABLES = frozenset([
     "memories_fts_idx",
     "memory_embeddings",
     "memory_audit_log",
+    "gdpr_erasure_tombstones",
+    "gdpr_legal_holds",
+    "principals",
     "memory_vec_idx",
     "memory_vec_keys",
     "memory_chunks",
@@ -106,15 +110,45 @@ EXPECTED_TABLES = frozenset([
     "search_phase_stats",
 ])
 
+_M094_TABLES = frozenset([
+    "audit_chain_checkpoints",
+    "audit_retention_control",
+])
+
+
+_PRIMARY_ENC_RE = re.compile(r"^memory-(?!latest\.)[^.]+\.db\.gz\.enc$")
+_PRIMARY_GZ_RE = re.compile(r"^memory-(?!latest\.)[^.]+\.db\.gz$")
+
 
 def find_latest_backup(backup_dir: Path) -> Path | None:
-    """Return the most recent .db.gz file in backup_dir, or None."""
-    gz_files = sorted(backup_dir.glob("memory-*.db.gz"), key=os.path.getmtime, reverse=True)
-    return gz_files[0] if gz_files else None
+    """Return the most recent primary encrypted .db.gz.enc (or legacy .db.gz) file, or None.
+
+    Excludes ``memory-latest.*`` symlinks and companion ``.journal.db.gz.enc`` snapshots.
+    """
+    enc_files = [
+        p for p in backup_dir.glob("memory-*.db.gz.enc")
+        if p.is_file() and not p.is_symlink() and _PRIMARY_ENC_RE.match(p.name)
+    ]
+    if enc_files:
+        enc_files.sort(key=os.path.getmtime, reverse=True)
+        return enc_files[0]
+    gz_files = [
+        p for p in backup_dir.glob("memory-*.db.gz")
+        if p.is_file() and not p.is_symlink() and _PRIMARY_GZ_RE.match(p.name)
+    ]
+    if gz_files:
+        gz_files.sort(key=os.path.getmtime, reverse=True)
+        return gz_files[0]
+    return None
 
 
-def validate_backup(backup_path: Path, dry_run: bool = False) -> dict:
-    """Validate a single .db.gz backup file.
+def validate_backup(
+    backup_path: Path,
+    dry_run: bool = False,
+    *,
+    kek: bytes | None = None,
+) -> dict:
+    """Validate a single .db.gz.enc (AES-256-GCM+AAD+.sha256) or legacy .db.gz backup file.
 
     Returns a dict with 'valid' (bool), 'checks' (list of per-check results),
     and 'error' (str) if something failed early.
@@ -125,23 +159,45 @@ def validate_backup(backup_path: Path, dry_run: bool = False) -> dict:
     if not backup_path.exists():
         return {**result, "error": f"backup file not found: {backup_path}"}
 
-    # --- Check 1: valid gzip (decompress succeeds) --------------------------
-    try:
-        with gzip.open(backup_path, "rb") as fh:
-            _ = fh.read(4)
-        checks.append({"check": "gzip_decompress", "pass": True, "detail": "decompressed OK"})
-    except Exception as exc:
-        logger.warning("validate_backup failed: %s", exc)
-        checks.append({"check": "gzip_decompress", "pass": False, "detail": str(exc)})
-        return {**result, "error": f"gzip decompress failed: {exc}"}
-
-    # --- Check 2: decompress + PRAGMA integrity_check -----------------------
+    is_encrypted = backup_path.name.endswith(".enc")
     tmp_fd, tmp_path = tempfile.mkstemp(suffix=".db", prefix="backup_validate_")
     os.close(tmp_fd)
     try:
-        shutil.copy(backup_path, tmp_path + ".gz")
-        with gzip.open(tmp_path + ".gz", "rb") as gz_in, open(tmp_path, "wb") as f_out:
-            shutil.copyfileobj(gz_in, f_out)
+        if is_encrypted:
+            from cron.cron_backup import decrypt_backup_archive
+
+            try:
+                plain_bytes, meta = decrypt_backup_archive(
+                    backup_path,
+                    kek=kek,
+                    verify_checksum=True,
+                )
+                checks.append({"check": "checksum_sha256", "pass": True, "detail": "sidecar verified"})
+                checks.append({
+                    "check": "decrypt_aes256_gcm",
+                    "pass": True,
+                    "detail": f"schema_version={meta.get('schema_version')}",
+                })
+                checks.append({"check": "gzip_decompress", "pass": True, "detail": "decompressed OK"})
+            except Exception as exc:
+                logger.warning("validate_backup failed: %s", exc)
+                checks.append({"check": "decrypt_and_verify", "pass": False, "detail": str(exc)})
+                return {**result, "error": f"encrypted backup verification failed: {exc}"}
+            Path(tmp_path).write_bytes(plain_bytes)
+        else:
+            # --- Check 1: valid gzip (decompress succeeds) ------------------
+            try:
+                with gzip.open(backup_path, "rb") as fh:
+                    _ = fh.read(4)
+                checks.append({"check": "gzip_decompress", "pass": True, "detail": "decompressed OK"})
+            except Exception as exc:
+                logger.warning("validate_backup failed: %s", exc)
+                checks.append({"check": "gzip_decompress", "pass": False, "detail": str(exc)})
+                return {**result, "error": f"gzip decompress failed: {exc}"}
+
+            shutil.copy(backup_path, tmp_path + ".gz")
+            with gzip.open(tmp_path + ".gz", "rb") as gz_in, open(tmp_path, "wb") as f_out:
+                shutil.copyfileobj(gz_in, f_out)
 
         conn = sqlite3.connect(tmp_path, timeout=10.0)
         conn.execute("PRAGMA foreign_keys=ON")
@@ -158,20 +214,40 @@ def validate_backup(backup_path: Path, dry_run: bool = False) -> dict:
         finally:
             safe_close_db(conn)
 
-        # --- Check 3: expected tables exist ---------------------------------
+        # --- Check 3: expected tables exist (incl. RBAC/GDPR/audit) ----------
         conn = sqlite3.connect(tmp_path, timeout=10.0)
         conn.execute("PRAGMA foreign_keys=ON")
         try:
             existing = {row[0] for row in conn.execute(
                 "SELECT name FROM sqlite_master WHERE type='table'"
             )}
-            missing = sorted(EXPECTED_TABLES - existing)
+            sv_for_tables: int | None = None
+            if "schema_version" in existing:
+                try:
+                    sv_row = conn.execute("SELECT MAX(version) FROM schema_version").fetchone()
+                    if sv_row and isinstance(sv_row[0], int) and not isinstance(sv_row[0], bool):
+                        sv_for_tables = sv_row[0]
+                except sqlite3.Error:
+                    sv_for_tables = None
+            required_tables = EXPECTED_TABLES | (_M094_TABLES if sv_for_tables is not None and sv_for_tables >= 94 else frozenset())
+            missing = sorted(required_tables - existing)
             tables_ok = len(missing) == 0
             checks.append({
                 "check": "tables_exist",
                 "pass": tables_ok,
                 "detail": f"missing={missing}" if missing else "all present",
             })
+            # Check optional/legacy alias tables if present
+            for opt_tbl in ("tenants", "legal_holds"):
+                if opt_tbl in existing:
+                    try:
+                        conn.execute(f"SELECT COUNT(*) FROM {opt_tbl}").fetchone()
+                    except sqlite3.Error as exc:
+                        checks.append({
+                            "check": f"table_readable_{opt_tbl}",
+                            "pass": False,
+                            "detail": str(exc),
+                        })
         finally:
             safe_close_db(conn)
 
@@ -257,7 +333,7 @@ def find_and_validate_latest(dry_run: bool = False) -> dict:
     latest = find_latest_backup(backup_dir)
     if latest is None:
         rpo = check_rpo(None)
-        return {"error": f"no .db.gz backups found in {backup_dir}", **rpo}
+        return {"error": f"no .db.gz.enc or .db.gz backups found in {backup_dir}", **rpo}
 
     logger.info("Validating latest backup: %s", latest)
     result = validate_backup(latest, dry_run=dry_run)
@@ -350,6 +426,13 @@ def main() -> int:
 
     if res.get("error"):
         print(f"FAIL: {res['error']}")
+        from infra.alert import alert
+
+        alert(
+            "error",
+            "Backup validation error",
+            f"path={res.get('backup_path', 'none')}, error={res['error']}",
+        )
         return 2
 
     for check in res.get("checks", []):
@@ -383,10 +466,19 @@ def main() -> int:
     print(f"FAIL: backup validation failed — {res['backup_path']}")
     from infra.alert import alert
 
+    failing_checks = [
+        str(c.get("check", "unknown"))
+        for c in res.get("checks", [])
+        if isinstance(c, dict) and not c.get("pass")
+    ]
+    detail = (
+        f"path={res['backup_path']}, "
+        f"failed_checks={','.join(failing_checks) if failing_checks else res.get('error', 'unknown')}"
+    )
     alert(
         "error",
         "Backup validation failed",
-        f"path={res['backup_path']}, error={res.get('error', 'unknown')}",
+        detail,
     )
     return 1
 

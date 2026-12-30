@@ -610,12 +610,42 @@ class RetentionConfig:
     memory_audit_log_days: int = 90
     audit_log_min_days: int = 90
     memory_revision_log_days: int = 90
+    audit_hot_days: int = 90
+    audit_retention_days: int = 365
+    audit_archive_days: int = 365
+    dead_letter_days: int = 90
+    audit_max_bytes: int = 50_331_648
+    backup_retention_days: int = 30
 
     def __post_init__(self) -> None:
-        val = self.kg_extraction_stats_days
-        if isinstance(val, bool) or not isinstance(val, int) or val <= 0:
+        # Validate kg_extraction_stats_days plus all Wave 2 retention/compliance fields
+        # (legacy fields like journal_applied_days are clamped by callers for backward compat).
+        for name in (
+            "kg_extraction_stats_days",
+            "audit_log_min_days",
+            "audit_hot_days",
+            "audit_retention_days",
+            "audit_archive_days",
+            "dead_letter_days",
+            "audit_max_bytes",
+            "backup_retention_days",
+        ):
+            val = getattr(self, name)
+            if isinstance(val, bool) or not isinstance(val, int) or val <= 0:
+                raise ValueError(
+                    f"{name} must be a positive integer, got {val!r}"
+                )
+        if self.audit_retention_days < self.audit_log_min_days:
             raise ValueError(
-                f"kg_extraction_stats_days must be a positive integer, got {val!r}"
+                f"audit_retention_days ({self.audit_retention_days}) must be >= audit_log_min_days ({self.audit_log_min_days})"
+            )
+        if self.audit_retention_days < self.audit_hot_days:
+            raise ValueError(
+                f"audit_retention_days ({self.audit_retention_days}) must be >= audit_hot_days ({self.audit_hot_days})"
+            )
+        if self.audit_archive_days < self.audit_hot_days:
+            raise ValueError(
+                f"audit_archive_days ({self.audit_archive_days}) must be >= audit_hot_days ({self.audit_hot_days})"
             )
 
 
@@ -1185,6 +1215,12 @@ _CONFIG_FIELD_SPECS: tuple[tuple[str, str, str, str, type | None, Any], ...] = (
     ("retention", "memory_audit_log_days", "MEMORY_TTL_MEMORY_AUDIT_LOG_DAYS", "retention.memory_audit_log_days", int, 90),
     ("retention", "audit_log_min_days", "MEMORY_RETENTION_AUDIT_LOG_MIN_DAYS", "retention.audit_log_min_days", int, 90),
     ("retention", "memory_revision_log_days", "MEMORY_TTL_MEMORY_REVISION_LOG_DAYS", "retention.memory_revision_log_days", int, 90),
+    ("retention", "audit_hot_days", "MEMORY_RETENTION_AUDIT_HOT_DAYS", "retention.audit_hot_days", int, 90),
+    ("retention", "audit_retention_days", "MEMORY_RETENTION_AUDIT_RETENTION_DAYS", "retention.audit_retention_days", int, 365),
+    ("retention", "audit_archive_days", "MEMORY_RETENTION_AUDIT_ARCHIVE_DAYS", "retention.audit_archive_days", int, 365),
+    ("retention", "dead_letter_days", "MEMORY_RETENTION_DEAD_LETTER_DAYS", "retention.dead_letter_days", int, 90),
+    ("retention", "audit_max_bytes", "MEMORY_RETENTION_AUDIT_MAX_BYTES", "retention.audit_max_bytes", int, 50_331_648),
+    ("retention", "backup_retention_days", "MEMORY_RETENTION_BACKUP_RETENTION_DAYS", "retention.backup_retention_days", int, 30),
 )
 
 _SECTION_CLASSES: dict[str, type] = {

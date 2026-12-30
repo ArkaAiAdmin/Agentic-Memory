@@ -85,11 +85,22 @@ def main() -> int:
         result = json.loads(raw)
     except (ValueError, TypeError) as e:
         logger.error("cron_policy_hash_status: failed to parse result: %s", e)
+        try:
+            from infra.alert import alert
+            alert("error", "Fleet policy hash check failed to parse output", str(e))
+        except Exception:
+            pass
         return 1
 
     # The handler returns an error envelope on hard failure; surface it.
     if isinstance(result, dict) and result.get("error"):
-        logger.error("cron_policy_hash_status: %s", result.get("error"))
+        err_msg = str(result.get("error"))
+        logger.error("cron_policy_hash_status: %s", err_msg)
+        try:
+            from infra.alert import alert
+            alert("error", "Fleet policy hash check error", err_msg)
+        except Exception:
+            pass
         return 1
 
     summary = result.get("summary", {})
@@ -97,22 +108,30 @@ def main() -> int:
     divergent = int(summary.get("divergent", 0))
     unreachable = int(summary.get("unreachable", 0))
     pending = int(summary.get("pending", 0))
+    auth_failed = int(summary.get("auth_failed", 0))
+    bad_response = int(summary.get("bad_response", 0))
 
     status_line = (
         f"FLEET-POLICY-STATUS: aligned={aligned} divergent={divergent} "
-        f"unreachable={unreachable} pending={pending}"
+        f"unreachable={unreachable} pending={pending} "
+        f"auth_failed={auth_failed} bad_response={bad_response}"
     )
 
-    # Always persist the full JSON to the fleet log so on-call tooling can
-    # read it later, independent of the cron stdout redirect.
+    # Always append to the fleet log so historical posture entries are preserved.
     log_file = _log_path()
     if log_file is not None:
         try:
-            with open(log_file, "w", encoding="utf-8") as fh:
-                fh.write(json.dumps(result, indent=2, default=str))
+            log_file.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(str(log_file), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError:
+                pass
+            with os.fdopen(fd, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps(result, default=str))
                 fh.write("\n")
         except OSError as e:
-            logger.warning("cron_policy_hash_status: failed to write log: %s", e)
+            logger.warning("cron_policy_hash_status: failed to append log: %s", e)
 
     # stdout (captured by the cron log via >> redirect)
     print(status_line, file=sys.stdout)
@@ -121,6 +140,20 @@ def main() -> int:
             f"FLEET-DRIFT-ALERT: {divergent} peer(s) diverge from local posture",
             file=sys.stdout,
         )
+    if divergent > 0 or auth_failed > 0 or bad_response > 0:
+        try:
+            from infra.alert import alert
+
+            alert(
+                "warning" if (auth_failed == 0 and bad_response == 0) else "error",
+                "Fleet policy hash alert",
+                (
+                    f"divergent={divergent} auth_failed={auth_failed} "
+                    f"bad_response={bad_response} unreachable={unreachable}"
+                ),
+            )
+        except Exception as e:
+            logger.warning("cron_policy_hash_status: failed to emit alert: %s", e)
 
     return 0
 
