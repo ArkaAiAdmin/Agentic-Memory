@@ -28,6 +28,108 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+DEFAULT_MAX_CONTENT_CHARS = 1200
+MIN_MAX_CONTENT_CHARS = 64
+MAX_MAX_CONTENT_CHARS = 50_000
+DEFAULT_MAX_TOTAL_OUTPUT_CHARS = 8000
+
+_TRUNC_MARKER_FULL = (
+    "[... truncated {n} chars; fetch full note via memory_note or pass full_content=True]"
+)
+_TRUNC_MARKER_COMPACT = "[... truncated {n} chars]"
+_OMITTED_MARKER_FULL = (
+    "[... truncated {n} more result(s); fetch full note via memory_note or pass full_content=True]"
+)
+_OMITTED_MARKER_COMPACT = "[... truncated {n} more result(s)]"
+
+
+def _normalize_full_content(full_content: object) -> bool:
+    """Validate full_content strictly as bool (fail-closed on non-bool)."""
+    if not isinstance(full_content, bool):
+        raise ValueError(
+            f"full_content must be a bool, got {type(full_content).__name__}"
+        )
+    return full_content
+
+
+def _normalize_max_content_chars(max_content_chars: object) -> int:
+    """Validate and clamp max_content_chars to [MIN_MAX_CONTENT_CHARS, MAX_MAX_CONTENT_CHARS]."""
+    if max_content_chars is None:
+        return DEFAULT_MAX_CONTENT_CHARS
+    if isinstance(max_content_chars, bool) or not isinstance(max_content_chars, int):
+        raise ValueError(
+            f"max_content_chars must be an int (not bool), got {type(max_content_chars).__name__}"
+        )
+    return max(MIN_MAX_CONTENT_CHARS, min(MAX_MAX_CONTENT_CHARS, max_content_chars))
+
+
+def _normalize_max_total_chars(max_total_chars: object) -> int:
+    """Validate and clamp max_total_chars to a safe positive bound."""
+    if max_total_chars is None:
+        return DEFAULT_MAX_TOTAL_OUTPUT_CHARS
+    if isinstance(max_total_chars, bool) or not isinstance(max_total_chars, int):
+        raise ValueError(
+            f"max_total_chars must be an int (not bool), got {type(max_total_chars).__name__}"
+        )
+    return max(MIN_MAX_CONTENT_CHARS, min(MAX_MAX_CONTENT_CHARS * 10, max_total_chars))
+
+
+def _coerce_content_text(content: object, *, strip_nul: bool) -> str:
+    """Coerce row content to a stripped str without raising on bytes/None/surrogates."""
+    if content is None:
+        return ""
+    if isinstance(content, (bytes, bytearray)):
+        text = content.decode("utf-8", errors="replace")
+    elif isinstance(content, str):
+        text = content
+    else:
+        text = str(content)
+    if strip_nul:
+        text = text.replace("\x00", "")
+    return text.strip()
+
+
+def _truncate_with_marker(text: str, budget: int) -> str:
+    """Truncate *text* to fit within *budget* chars with an exact remaining-count marker."""
+    if len(text) <= budget:
+        return text
+    if budget <= 0:
+        return ""
+    sep = "\n    "
+    for template in (_TRUNC_MARKER_FULL, _TRUNC_MARKER_COMPACT):
+        marker = template.format(n=len(text))
+        prefix_budget = budget - len(sep) - len(marker)
+        if prefix_budget < 0:
+            if len(marker) <= budget:
+                return marker
+            continue
+        for _ in range(4):
+            n_rem = len(text) - prefix_budget
+            marker = template.format(n=n_rem)
+            new_prefix_budget = budget - len(sep) - len(marker)
+            if new_prefix_budget == prefix_budget:
+                break
+            prefix_budget = max(0, new_prefix_budget)
+        while prefix_budget >= 0:
+            n_rem = len(text) - prefix_budget
+            marker = template.format(n=n_rem)
+            result = (
+                f"{text[:prefix_budget]}{sep}{marker}" if prefix_budget > 0 else marker
+            )
+            if len(result) <= budget:
+                return result
+            prefix_budget -= 1
+    fallback = _TRUNC_MARKER_COMPACT.format(n=len(text))
+    return fallback[:budget]
+
+
+def _cap_formatted_output(text: str, max_total_chars: int | None = None) -> str:
+    """Enforce total response cap on an already-joined formatted output string."""
+    total_cap = _normalize_max_total_chars(max_total_chars)
+    if len(text) <= total_cap:
+        return text
+    return _truncate_with_marker(text, total_cap)
+
 
 def _format_search_results(
     results_to_display: list,
@@ -35,6 +137,10 @@ def _format_search_results(
     rerank: bool,
     result_items: list,
     backlinks_map: dict,
+    *,
+    full_content: bool = False,
+    max_content_chars: int | None = None,
+    max_total_chars: int | None = None,
 ) -> list[str]:
     """Build human-readable output lines from ranked results.
 
@@ -43,12 +149,28 @@ def _format_search_results(
     regeneration passes, so it survives the safety demoting, quality gates,
     user profiling, strong-match boost, and save-hint floater passes which
     each call ``_format_search_results`` without T10 context.
+
+    CW-R1-K1: when ``full_content`` is False (the default), each hit's content
+    is capped to ``max_content_chars`` (clamped to [64, 50000], default 1200) and
+    the joined output is capped to ``max_total_chars`` (default 8000) with an
+    exact remaining-char truncation marker. Inputs are never mutated.
     """
-    output = [
+    use_full = _normalize_full_content(full_content)
+    per_hit_cap = _normalize_max_content_chars(max_content_chars)
+    total_cap = _normalize_max_total_chars(max_total_chars)
+
+    header = (
         f"Search results for: '{query}' (Re-ranked)"
         if rerank
         else f"Search results for: '{query}'"
-    ]
+    )
+    if not use_full:
+        header = header.replace("\x00", "")
+        if len(header) > total_cap:
+            header = _truncate_with_marker(header, total_cap)
+    output = [header]
+    total_len = len(header)
+
     for i, r in enumerate(results_to_display, 1):
         (
             note_id,
@@ -86,12 +208,56 @@ def _format_search_results(
                     else metadata_json
                 )
                 if meta and meta.get("auto_summary"):
-                    summary_line = f"\n    Summary: {meta['auto_summary'][:300]}"
+                    auto_sum = str(meta["auto_summary"])
+                    if not use_full:
+                        auto_sum = auto_sum.replace("\x00", "")
+                    summary_line = f"\n    Summary: {auto_sum[:300]}"
             except (json.JSONDecodeError, TypeError, AttributeError):
                 pass
-        output.append(
-            f"[{i}] {note_id} {score_info}\n    Source: memory/{source_file}\n    Tags: {tags_str}\n    Backlinks: {backlinks_str}\n    Created: {created}{summary_line}\n    Content:\n    {content.strip()}"
+        entry_header = (
+            f"[{i}] {note_id} {score_info}\n"
+            f"    Source: memory/{source_file}\n"
+            f"    Tags: {tags_str}\n"
+            f"    Backlinks: {backlinks_str}\n"
+            f"    Created: {created}{summary_line}\n"
+            f"    Content:\n    "
         )
+        clean_content = _coerce_content_text(content, strip_nul=not use_full)
+        if use_full:
+            output.append(f"{entry_header}{clean_content}")
+            continue
+
+        entry_header = entry_header.replace("\x00", "")
+        joiner_len = 2  # "\n\n" used by _build_search_result_envelope
+        remaining_total = total_cap - total_len - joiner_len
+        if remaining_total <= 0:
+            break
+
+        avail_for_content = remaining_total - len(entry_header)
+        if avail_for_content < 0 or (
+            i > 1 and avail_for_content < 32 and len(clean_content) > avail_for_content
+        ):
+            omitted = len(results_to_display) - i + 1
+            for omitted_tmpl in (_OMITTED_MARKER_FULL, _OMITTED_MARKER_COMPACT):
+                omitted_msg = omitted_tmpl.format(n=omitted)
+                if len(omitted_msg) <= remaining_total:
+                    output.append(omitted_msg)
+                    total_len += joiner_len + len(omitted_msg)
+                    break
+            break
+
+        if i == 1 and avail_for_content < 32 and len(clean_content) > avail_for_content:
+            # Extremely tight total budget: still keep total output <= total_cap.
+            entry = _truncate_with_marker(f"{entry_header}{clean_content}", remaining_total)
+            output.append(entry)
+            total_len += joiner_len + len(entry)
+            break
+
+        content_budget = min(per_hit_cap, avail_for_content)
+        display_content = _truncate_with_marker(clean_content, content_budget)
+        entry = f"{entry_header}{display_content}"
+        output.append(entry)
+        total_len += joiner_len + len(entry)
     return output
 
 
@@ -105,6 +271,9 @@ def _maybe_reformat_output(state: PipelineState) -> None:
         state.rerank,
         state.result_items,
         state.backlinks_map,
+        full_content=getattr(state, "full_content", False),
+        max_content_chars=getattr(state, "max_content_chars", DEFAULT_MAX_CONTENT_CHARS),
+        max_total_chars=getattr(state, "max_total_chars", DEFAULT_MAX_TOTAL_OUTPUT_CHARS),
     )
 
 
@@ -463,7 +632,13 @@ def apply_save_hint_floater(state: PipelineState) -> None:
     try:
         state.output = _format_search_results(
             state.results_to_display,
-            state.query, state.rerank, state.result_items, state.backlinks_map,
+            state.query,
+            state.rerank,
+            state.result_items,
+            state.backlinks_map,
+            full_content=getattr(state, "full_content", False),
+            max_content_chars=getattr(state, "max_content_chars", DEFAULT_MAX_CONTENT_CHARS),
+            max_total_chars=getattr(state, "max_total_chars", DEFAULT_MAX_TOTAL_OUTPUT_CHARS),
         )
     except Exception as _oe:
         logger.warning("_format_search_results (fallback) failed: %s", _oe)

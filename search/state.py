@@ -64,3 +64,6 @@ class PipelineState:
     ctr_weights: dict | None = None
     _defer_format: bool = False
     _output_dirty: bool = False
+    full_content: bool = False
+    max_content_chars: int = 1200
+    max_total_chars: int = 8000

@@ -33,6 +33,9 @@ def _build_result_items(
     _format_output: bool = True,
     _enrich: bool = True,
     tenant_id: Optional[str] = None,
+    full_content: bool = False,
+    max_content_chars: Optional[int] = None,
+    max_total_chars: Optional[int] = None,
 ) -> tuple[list, list[str], dict]:
     """Phase 10 of search_memories: build the public result list and output.
 
@@ -182,6 +185,9 @@ def _build_result_items(
         rerank,
         result_items,
         backlinks_map,
+        full_content=full_content,
+        max_content_chars=max_content_chars,
+        max_total_chars=max_total_chars,
     ) if _format_output else []
     # RANK-FIRST LOCK (PR1.1): attach enrichment as order-invariant
     # envelope fields. This is the ONLY post-CE enrichment site; it never

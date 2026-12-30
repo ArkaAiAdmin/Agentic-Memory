@@ -672,7 +672,16 @@ def _cache_store_result(cache_key: str, result: dict, db_path: Path | str | None
         for item in (result.get("results") or result.get("result_items") or [])
         if item.get("id")
     ]
-    cache_put(cache_key, result, max_size=SEARCH_CACHE_MAX)
+    if isinstance(result, dict):
+        result_to_store = dict(result)
+        if isinstance(result_to_store.get("results"), list):
+            result_to_store["results"] = [
+                dict(_it) if isinstance(_it, dict) else _it
+                for _it in result_to_store["results"]
+            ]
+    else:
+        result_to_store = result
+    cache_put(cache_key, result_to_store, max_size=SEARCH_CACHE_MAX)
     if note_ids:
         try:
             register_cache_note_ids(cache_key, note_ids)
@@ -763,6 +772,8 @@ def search_memories(
     shared_with_me: bool = False,
     mode: str = "hybrid",
     project: str = "",
+    full_content: bool = False,
+    max_content_chars: int | None = None,
 ) -> dict:
     """Main entry point: 14-phase hybrid search returning ranked memories.
 
@@ -897,6 +908,16 @@ def search_memories(
     _heuristic_solvers_flag = int(
         os.environ.get("MEMORY_HEURISTIC_SOLVERS", "0").strip().lower() in ("1", "true", "yes")
     )
+    from search.phases.postprocess import (
+        DEFAULT_MAX_TOTAL_OUTPUT_CHARS,
+        _cap_formatted_output,
+        _normalize_full_content,
+        _normalize_max_content_chars,
+    )
+
+    _effective_full_content = _normalize_full_content(full_content)
+    _effective_max_content_chars = _normalize_max_content_chars(max_content_chars)
+
     _cache_enabled = _is_search_cache_enabled()
     _cache_suffix = (
         f":mode={mode}"
@@ -914,6 +935,7 @@ def search_memories(
         + f":hs={_heuristic_solvers_flag}"
         + f":tid={effective_tenant}"
         + f":ns={_ns}:aid={_agent_id}"
+        + f":fc={int(_effective_full_content)}:mcc={_effective_max_content_chars}"
     )
     _raw_cache_key = (
         make_cache_key(
@@ -955,6 +977,11 @@ def search_memories(
                 elif not SEARCH_CACHE_TTL_ENABLED or _now_pre - _ts_pre <= SEARCH_CACHE_TTL:
                     cache_touch(_lookup_key)
                     _pre_hit = dict(_cached_pre)
+                    if isinstance(_pre_hit.get("results"), list):
+                        _pre_hit["results"] = [
+                            dict(_it) if isinstance(_it, dict) else _it
+                            for _it in _pre_hit["results"]
+                        ]
                     _pre_hit["query_id"] = uuid.uuid4().hex
                 else:
                     _search_cache.pop(_lookup_key, None)
@@ -1133,6 +1160,11 @@ def search_memories(
                     elif not SEARCH_CACHE_TTL_ENABLED or now - ts <= SEARCH_CACHE_TTL:
                         cache_touch(cache_key)
                         cached_result = dict(cached_result)
+                        if isinstance(cached_result.get("results"), list):
+                            cached_result["results"] = [
+                                dict(_it) if isinstance(_it, dict) else _it
+                                for _it in cached_result["results"]
+                            ]
                         cached_result["query_id"] = uuid.uuid4().hex
                         return cached_result
                     else:
@@ -1935,6 +1967,9 @@ def search_memories(
             as_of=as_of,
             _format_output=not _will_postprocess,
             tenant_id=effective_tenant,
+            full_content=_effective_full_content,
+            max_content_chars=_effective_max_content_chars,
+            max_total_chars=DEFAULT_MAX_TOTAL_OUTPUT_CHARS,
         )
 
         # Phase 13: Postprocessing passes — applied in a FIXED, explicit order.
@@ -1977,6 +2012,9 @@ def search_memories(
                 session_boost_ids=session_boost_ids,
                 ctr_weights=_search_ctr_weights,
                 _defer_format=True,
+                full_content=_effective_full_content,
+                max_content_chars=_effective_max_content_chars,
+                max_total_chars=DEFAULT_MAX_TOTAL_OUTPUT_CHARS,
             )
 
             # 13.1 Safety demoting — strip untrusted content before scoring/gates.
@@ -2007,6 +2045,9 @@ def search_memories(
                     rerank,
                     result_items,
                     backlinks_map,
+                    full_content=_effective_full_content,
+                    max_content_chars=_effective_max_content_chars,
+                    max_total_chars=DEFAULT_MAX_TOTAL_OUTPUT_CHARS,
                 )
             else:
                 output = _state.output
@@ -2035,6 +2076,9 @@ def search_memories(
                 rerank,
                 result_items,
                 backlinks_map,
+                full_content=_effective_full_content,
+                max_content_chars=_effective_max_content_chars,
+                max_total_chars=DEFAULT_MAX_TOTAL_OUTPUT_CHARS,
             )
         _record_last_accessed(
             db, result_items, db_path=db_path, tenant_id=effective_tenant
@@ -2179,6 +2223,10 @@ def search_memories(
             max_synthesis_sentences=max_synthesis_sentences,
             related_facts=related_facts if include_facts else None,
         )
+        if not _effective_full_content and isinstance(result.get("output"), str):
+            result["output"] = _cap_formatted_output(
+                result["output"], DEFAULT_MAX_TOTAL_OUTPUT_CHARS
+            )
         # Add budget status to envelope
         result["compute_budget"] = _search_budget.to_dict()
         # Stamp inode for cache validation (prevents stale hits on temp DBs)
