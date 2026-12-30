@@ -322,7 +322,9 @@ def flush_telemetry_buffer(db_path: str | Path | None = None) -> int:
             return 0
     if db_path:
         try:
-            target_filter: str | None = str(Path(db_path).resolve())
+            # strict=True avoids Python 3.11/3.12's double os.stat() inside Path.resolve(strict=False)
+            # while still raising FileNotFoundError (caught as OSError) for deleted DBs.
+            target_filter: str | None = str(Path(db_path).resolve(strict=True))
         except OSError:
             target_filter = cached_resolved or os.path.abspath(str(db_path))
     else:

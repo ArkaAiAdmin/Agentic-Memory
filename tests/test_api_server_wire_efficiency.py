@@ -28,6 +28,24 @@ from infra.api_server import APIServer
 from infra.memory_common import connection_pool
 
 
+class _BufferedWSSocket:
+    """Preserves WebSocket frame bytes coalesced with the HTTP 101 handshake read."""
+
+    def __init__(self, sock: socket.socket, prebuf: bytes = b"") -> None:
+        self._sock = sock
+        self._prebuf = bytearray(prebuf)
+
+    def recv(self, n: int) -> bytes:
+        if self._prebuf:
+            out = bytes(self._prebuf[:n])
+            del self._prebuf[:n]
+            return out
+        return self._sock.recv(n)
+
+    def __getattr__(self, name: str):
+        return getattr(self._sock, name)
+
+
 def _ws_handshake(
     host: str,
     port: int,
@@ -35,7 +53,7 @@ def _ws_handshake(
     *,
     path: str = "/ws",
     extensions: str | None = None,
-) -> tuple[socket.socket, dict[str, str]]:
+) -> tuple[_BufferedWSSocket, dict[str, str]]:
     """Open a raw RFC 6455 WebSocket connection and return (sock, response_headers)."""
     sock = socket.create_connection((host, port), timeout=5.0)
     ws_key = base64.b64encode(os.urandom(16)).decode("ascii")
@@ -59,7 +77,7 @@ def _ws_handshake(
         if not chunk:
             break
         buf += chunk
-    header_raw, _rest = buf.split(b"\r\n\r\n", 1)
+    header_raw, rest = buf.split(b"\r\n\r\n", 1)
     header_lines = header_raw.decode("utf-8", errors="replace").split("\r\n")
     if "101" not in header_lines[0]:
         sock.close()
@@ -69,7 +87,7 @@ def _ws_handshake(
         if ":" in line:
             k, v = line.split(":", 1)
             hdrs[k.strip().lower()] = v.strip()
-    return sock, hdrs
+    return _BufferedWSSocket(sock, rest), hdrs
 
 
 def _ws_send_frame(sock: socket.socket, payload: bytes, *, opcode: int = 0x1, rsv1: bool = False) -> None:

@@ -238,7 +238,7 @@ def compute_retention_rate(
             assert np is not None
             is_fallback = bool(np.array_equal(model.W, np.array([_W_ACCESS, _W_SURPRISE, _W_IMPORTANCE, _W_FITNESS, -_W_RECENCY])))
         else:
-            is_fallback = (model.W == [_W_ACCESS, _W_SURPRISE, _W_IMPORTANCE, _W_FITNESS, -_W_RECENCY])
+            is_fallback = list(model.W) == [_W_ACCESS, _W_SURPRISE, _W_IMPORTANCE, _W_FITNESS, -_W_RECENCY]
         if W_sum != 0.0 and not is_fallback:
             return learned * 0.85 + formula * 0.15
         return formula

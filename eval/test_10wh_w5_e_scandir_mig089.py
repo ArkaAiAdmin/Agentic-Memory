@@ -271,7 +271,9 @@ class TestMigration089:
                     "idx_kg_entities_mentions_pos",
                     "SELECT id, name, entity_type FROM kg_entities WHERE mentions > 0",
                     (),
-                    "USING COVERING INDEX idx_kg_entities_mentions_pos",
+                    # Newer SQLite marks partial+rowid indexes COVERING; older
+                    # Ubuntu/macOS SQLite emits USING INDEX while covering via rowid.
+                    ("USING COVERING INDEX idx_kg_entities_mentions_pos", "USING INDEX idx_kg_entities_mentions_pos"),
                     False,
                 ),
                 (

@@ -8,11 +8,11 @@
 
 ## Methodology Upgrade (SSOT Harness)
 
-The unified harness ([eval/run_benchmarks.py](../../eval/run_benchmarks.py) + `eval/bench/`) now enforces:
+The unified harness (`eval/run_benchmarks.py` + `eval/bench/`) now enforces:
 
 1. **Strict Track Separation**
    - **Retrieval:** `recall_all@k`, `recall_any@k`, `ndcg@k`, `mrr`, and `precision@k` computed purely from ranked retrieved IDs with **zero solver prepends** and **zero `question_type` oracle branches**.
-   - **QA:** Evaluated separately with a pinned, configured judge ([eval/eval_judge.py](../../eval/eval_judge.py)). `StubJudge` is no longer the default; missing or unparseable judge responses fail closed (`unjudged=True`, score `0.0`).
+   - **QA:** Evaluated separately with a pinned, configured judge (`eval/eval_judge.py`). `StubJudge` is no longer the default; missing or unparseable judge responses fail closed (`unjudged=True`, score `0.0`).
    - **Abstention:** All `_abs` questions (including all 30 LongMemEval-S `_abs` questions) are evaluated via `score_abstention(...)`, requiring an explicit abstention statement and zero hallucinated non-compliance assertions. Auto-pass logic has been removed.
 2. **Zero Ingestion Collisions**
    - LongMemEval-S sessions are namespaced by `(tenant_id, question_id, session_id)` and checked with exact `COUNT(*) == expected_unique_rows`. Duplicate keys raise `ValueError`.
@@ -25,7 +25,7 @@ The unified harness ([eval/run_benchmarks.py](../../eval/run_benchmarks.py) + `e
 5. **No Synthetic Answer Leakage**
    - Missing LongMemEval-V2 trajectory files fail closed with `FileNotFoundError` instead of fabricating trajectories containing ground-truth answers.
 6. **Live Regression Gate**
-   - [eval/regression_gate.py](../../eval/regression_gate.py) rejects replay mode from cached JSON and runs live retrieval comparisons against a versioned baseline receipt.
+   - `eval/regression_gate.py` disables replay mode and runs live retrieval comparisons against a versioned baseline receipt.
 
 ---
 

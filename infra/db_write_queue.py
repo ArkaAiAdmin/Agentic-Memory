@@ -140,6 +140,7 @@ def _is_rollback_to_savepoint(sql: str) -> bool:
 
 _NON_TXN_START_KEYWORDS = frozenset({"PRAGMA", "COMMIT", "END", "ROLLBACK", "RELEASE"})
 _TXN_END_KEYWORDS = frozenset({"COMMIT", "END", "ROLLBACK"})
+_SCHEMA_DDL_KEYWORDS = frozenset({"CREATE", "ALTER", "DROP", "VACUUM", "ATTACH", "DETACH", "REINDEX"})
 
 
 class _DummyCursor:
@@ -306,6 +307,7 @@ class ProxyConnection:
         resp_queue: queue.Queue,
         session_id: Optional[int] = None,
         initial_schema_version: Optional[int] = None,
+        _txn_schema_version_cell: Optional[list[Optional[int]]] = None,
     ) -> None:
         self._cmd_queue = cmd_queue
         self._resp_queue = resp_queue
@@ -314,6 +316,7 @@ class ProxyConnection:
         self._closed = False
         self._in_txn = False
         self._initial_schema_version = initial_schema_version
+        self._txn_schema_version_cell = _txn_schema_version_cell
 
     def cursor(self) -> ProxyCursorObject:
         return ProxyCursorObject(self)
@@ -543,6 +546,7 @@ class SQLiteWriteQueue:
         self._path_conns: OrderedDict[Path, sqlite3.Connection] = OrderedDict()
         self._path_conn_inodes: dict[Path, int] = {}
         self._session_cmd_queues: dict[int, queue.Queue] = {}
+        self._session_sv_cells: dict[int, list[Optional[int]]] = {}
 
     def _get_or_create_session_conn(self, session_id: int, db_path: Path) -> sqlite3.Connection:
         with self._sessions_lock:
@@ -653,6 +657,9 @@ class SQLiteWriteQueue:
     def _close_session(self, session_id: int, action: str = "rollback") -> None:
         with self._sessions_lock:
             self._dead_sessions.add(session_id)
+            sv_cell = self._session_sv_cells.pop(session_id, None)
+            if sv_cell is not None:
+                sv_cell[0] = None
             session = self._sessions.pop(session_id, None)
             if session is not None:
                 try:
@@ -693,8 +700,10 @@ class SQLiteWriteQueue:
         cmd_queue: queue.Queue = queue.Queue()
         resp_queue: queue.Queue = queue.Queue()
         future: concurrent.futures.Future = concurrent.futures.Future()
+        sv_cell: list[Optional[int]] = [None]
         with self._sessions_lock:
             session_id = next(self._session_counter)
+            self._session_sv_cells[session_id] = sv_cell
         with self._pending_lock:
             self._pending_futures.add(future)
         caller_tid = threading.get_ident()
@@ -707,6 +716,10 @@ class SQLiteWriteQueue:
         )
         try:
             init_res = future.result(timeout=session_timeout)
+        except Exception:
+            with self._sessions_lock:
+                self._session_sv_cells.pop(session_id, None)
+            raise
         finally:
             with self._pending_lock:
                 self._pending_futures.discard(future)
@@ -716,6 +729,7 @@ class SQLiteWriteQueue:
             resp_queue,
             session_id=session_id,
             initial_schema_version=init_schema_ver,
+            _txn_schema_version_cell=sv_cell,
         )
 
     def enqueue_write(
@@ -812,6 +826,21 @@ class SQLiteWriteQueue:
                             except Exception:
                                 pass
                     self._session_cmd_queues[session_id] = cmd_queue
+                    with self._sessions_lock:
+                        txn_sv_cell = self._session_sv_cells.get(session_id)
+
+                    def _refresh_txn_sv() -> None:
+                        if txn_sv_cell is None:
+                            return
+                        if not conn.in_transaction:
+                            txn_sv_cell[0] = None
+                            return
+                        try:
+                            _row = conn.execute("PRAGMA schema_version").fetchone()
+                            txn_sv_cell[0] = int(_row[0]) if _row is not None else None
+                        except Exception:
+                            txn_sv_cell[0] = None
+
                     try:
                         if not future.done():
                             future.set_result(_sv_val)
@@ -931,6 +960,7 @@ class SQLiteWriteQueue:
                                                 sql, params = act_payload
                                                 lead_kw = _leading_sql_keyword(sql)
                                                 is_pragma = lead_kw == "PRAGMA"
+                                                started_txn_here = False
                                                 if is_pragma:
                                                     # Do NOT open BEGIN IMMEDIATE for PRAGMA
                                                     # statements (SQLite ignores PRAGMA
@@ -947,8 +977,11 @@ class SQLiteWriteQueue:
                                                         _acquire_txn_flock(cmd_caller_tid)
                                                         if lead_kw != "BEGIN":
                                                             _begin_immediate_with_retry(conn)
+                                                        started_txn_here = True
                                                     cursor = conn.execute(sql, params)
                                                     res_rows = cursor.fetchall()
+                                                if started_txn_here or lead_kw in _SCHEMA_DDL_KEYWORDS or is_pragma or _is_rollback_to_savepoint(sql):
+                                                    _refresh_txn_sv()
                                                 pending_resp = (
                                                     "success",
                                                     (
@@ -965,6 +998,7 @@ class SQLiteWriteQueue:
                                                 try:
                                                     for sql, params in act_payload:
                                                         lead_kw = _leading_sql_keyword(sql)
+                                                        started_txn_here = False
                                                         if lead_kw == "PRAGMA":
                                                             if txn_flock_held:
                                                                 cursor = conn.execute(sql, params)
@@ -979,6 +1013,7 @@ class SQLiteWriteQueue:
                                                                 for _retry in range(5):
                                                                     try:
                                                                         cursor = conn.execute(sql, params)
+                                                                        started_txn_here = True
                                                                         break
                                                                     except sqlite3.OperationalError as _oe:
                                                                         if "locked" in str(_oe).lower() and _retry < 4:
@@ -992,6 +1027,7 @@ class SQLiteWriteQueue:
                                                             if not conn.in_transaction and lead_kw not in _NON_TXN_START_KEYWORDS:
                                                                 _acquire_txn_flock(cmd_caller_tid)
                                                                 _begin_immediate_with_retry(conn)
+                                                                started_txn_here = True
                                                             cursor = conn.execute(sql, params)
                                                             res_rows = cursor.fetchall() if cursor.description else []
                                                         if (
@@ -1001,6 +1037,8 @@ class SQLiteWriteQueue:
                                                         ):
                                                             _release_txn_flock()
                                                             started_in_txn = False
+                                                        if started_txn_here or lead_kw in _SCHEMA_DDL_KEYWORDS or lead_kw == "PRAGMA" or _is_rollback_to_savepoint(sql):
+                                                            _refresh_txn_sv()
                                                         batch_results.append(
                                                             (
                                                                 cursor.lastrowid,
@@ -1015,6 +1053,8 @@ class SQLiteWriteQueue:
                                                             conn.rollback()
                                                         except Exception:
                                                             pass
+                                                    if txn_sv_cell is not None:
+                                                        txn_sv_cell[0] = None
                                                     raise
                                                 pending_resp = (
                                                     "success",
@@ -1024,10 +1064,14 @@ class SQLiteWriteQueue:
                                             elif action == "executemany":
                                                 sql, params_seq = act_payload
                                                 lead_kw = _leading_sql_keyword(sql)
+                                                started_txn_here = False
                                                 if not conn.in_transaction and lead_kw != "BEGIN":
                                                     _acquire_txn_flock(cmd_caller_tid)
                                                     _begin_immediate_with_retry(conn)
+                                                    started_txn_here = True
                                                 cursor = conn.executemany(sql, params_seq)
+                                                if started_txn_here or lead_kw in _SCHEMA_DDL_KEYWORDS:
+                                                    _refresh_txn_sv()
                                                 pending_resp = (
                                                     "success",
                                                     (
@@ -1042,6 +1086,7 @@ class SQLiteWriteQueue:
                                                 sql_script = act_payload
                                                 _acquire_txn_flock(cmd_caller_tid)
                                                 conn.executescript(sql_script)
+                                                _refresh_txn_sv()
                                                 pending_resp = (
                                                     "success",
                                                     (None, None, [], None),
@@ -1050,6 +1095,8 @@ class SQLiteWriteQueue:
                                         finally:
                                             set_ig(prev_include_global)
                                             if not conn.in_transaction:
+                                                if txn_sv_cell is not None:
+                                                    txn_sv_cell[0] = None
                                                 _release_txn_flock()
                                         if pending_resp is not None:
                                             resp_queue.put(pending_resp)
@@ -1068,6 +1115,8 @@ class SQLiteWriteQueue:
                                                 conn.commit()
                                         finally:
                                             if not conn.in_transaction:
+                                                if txn_sv_cell is not None:
+                                                    txn_sv_cell[0] = None
                                                 _release_txn_flock()
                                         resp_queue.put(("success", None, bool(conn.in_transaction)))
                                     elif action == "rollback":
@@ -1076,6 +1125,8 @@ class SQLiteWriteQueue:
                                                 conn.rollback()
                                         finally:
                                             if not conn.in_transaction:
+                                                if txn_sv_cell is not None:
+                                                    txn_sv_cell[0] = None
                                                 _release_txn_flock()
                                         resp_queue.put(("success", None, bool(conn.in_transaction)))
                                     elif action == "close":

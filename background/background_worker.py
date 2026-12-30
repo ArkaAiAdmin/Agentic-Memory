@@ -45,9 +45,11 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 _BG_DIR = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, _BG_DIR)
 _REPO_ROOT = os.path.dirname(_BG_DIR)
-sys.path.insert(0, _REPO_ROOT)
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+if __name__ == "__main__" and _BG_DIR not in sys.path:
+    sys.path.insert(0, _BG_DIR)
 from background.background_queue import init_task_queue, dequeue_task, complete_task, fail_task
 from infra.infrastructure import resolve_active_memory_dir
 from memory_integrity import repair_kg_orphans, repair_vec_orphans

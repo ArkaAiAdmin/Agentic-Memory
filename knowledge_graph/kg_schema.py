@@ -69,7 +69,11 @@ def _resolve_db_key(conn: AnyConnection) -> DbKey | None:
 
 
 def _read_sqlite_schema_version(conn: AnyConnection) -> int | None:
-    """Read SQLite's page-1 schema cookie (cheap header read, no table scan)."""
+    """Read SQLite's page-1 schema cookie (reusing txn-scoped worker snapshot when active)."""
+    if bool(getattr(conn, "in_transaction", False)):
+        sv_cell = getattr(conn, "_txn_schema_version_cell", None)
+        if isinstance(sv_cell, list) and len(sv_cell) == 1 and type(sv_cell[0]) is int:
+            return sv_cell[0]
     try:
         row = conn.execute("PRAGMA schema_version").fetchone()
     except Exception:
