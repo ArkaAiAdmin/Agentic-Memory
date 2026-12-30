@@ -14,10 +14,12 @@ import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
-from infra.ssrf import _ssrf_validate_url
+from infra.ssrf import SSRFBlocked, ssrf_safe_urlopen
 
 
 logger = logging.getLogger(__name__)
+
+_MAX_POLICY_HASH_BYTES = 1024 * 1024
 
 
 def _peer_policy_url(peer_url: str) -> str:
@@ -33,20 +35,27 @@ def fetch_peer_policy_hash(
     allowed_hosts: frozenset[str] | set[str] | None = None,
 ) -> tuple[str, float, dict]:
     url = _peer_policy_url(peer_url)
-    _ssrf_validate_url(url, allowed_hosts=frozenset(allowed_hosts) if allowed_hosts else None, allow_local=allow_local)
     t0 = time.monotonic()
     try:
         req = urllib.request.Request(url, method="GET")
         if sync_token:
             req.add_header("Authorization", f"Bearer {sync_token}")
-        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-            payload = json.loads(resp.read().decode("utf-8"))
+        with ssrf_safe_urlopen(
+            req,
+            timeout=timeout_s,
+            allowed_hosts=frozenset(allowed_hosts) if allowed_hosts else None,
+            allow_local=allow_local,
+            max_bytes=_MAX_POLICY_HASH_BYTES,
+        ) as resp:
+            payload = json.loads(resp.read(_MAX_POLICY_HASH_BYTES).decode("utf-8"))
         return "ok", time.monotonic() - t0, payload
+    except SSRFBlocked:
+        raise
     except urllib.error.HTTPError as e:
         if e.code == 401:
             return "auth_failed", time.monotonic() - t0, {}
         return "bad_response", time.monotonic() - t0, {"code": e.code}
-    except (urllib.error.URLError, socket.timeout, TimeoutError):
+    except (urllib.error.URLError, socket.timeout, TimeoutError, OSError):
         return "unreachable", time.monotonic() - t0, {}
 
 

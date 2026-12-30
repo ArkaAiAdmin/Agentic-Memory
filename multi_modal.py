@@ -29,7 +29,7 @@ from pathlib import Path
 from typing import Optional
 from urllib.parse import urlparse
 
-from infra.ssrf import _SSRFRedirectHandler, _ssrf_validate_url
+from infra.ssrf import _SSRFRedirectHandler, _ssrf_validate_url, ssrf_safe_urlopen
 
 logger = logging.getLogger(__name__)
 
@@ -199,7 +199,13 @@ def ingest_url(
         import html2text
 
         req = urllib.request.Request(url, headers={"User-Agent": "AgenticMemory/1.0"})
-        with _opener.open(req, timeout=30) as resp:
+        with ssrf_safe_urlopen(
+            req,
+            timeout=30,
+            allowed_hosts=ALLOWED_HOSTS or None,
+            allow_local=False,
+            max_bytes=5 * 1024 * 1024,
+        ) as resp:
             html = resp.read().decode("utf-8", errors="replace")
 
         doc = readability.Document(html)
@@ -239,7 +245,13 @@ def ingest_url(
             req = urllib.request.Request(
                 url, headers={"User-Agent": "AgenticMemory/1.0"}
             )
-            with _opener.open(req, timeout=30) as resp:
+            with ssrf_safe_urlopen(
+                req,
+                timeout=30,
+                allowed_hosts=ALLOWED_HOSTS or None,
+                allow_local=False,
+                max_bytes=5 * 1024 * 1024,
+            ) as resp:
                 html = resp.read().decode("utf-8", errors="replace")
             extractor = _TextExtractor()
             extractor.feed(html)

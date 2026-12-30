@@ -22,16 +22,27 @@ import urllib.parse
 import urllib.request
 from typing import Any
 
+from infra.ssrf import SSRFBlocked, ssrf_safe_urlopen
 from infra_cloud.store import CloudStateStore
 
 logger = logging.getLogger(__name__)
+
+_DEFAULT_MAX_RESPONSE_BYTES = 10 * 1024 * 1024
 
 
 class GatewayRouter:
     """Routes /v1/<deployment_id>/... to the deployment's own REST API."""
 
-    def __init__(self, store: CloudStateStore):
+    def __init__(
+        self,
+        store: CloudStateStore,
+        *,
+        allow_local: bool = False,
+        max_response_bytes: int = _DEFAULT_MAX_RESPONSE_BYTES,
+    ):
         self.store = store
+        self._allow_local = allow_local
+        self._max_response_bytes = max(1, int(max_response_bytes))
 
     def route(
         self,
@@ -64,8 +75,6 @@ class GatewayRouter:
                 },
             )
 
-        self.store.increment_usage(deployment_id, rest_calls=1)
-
         api_base = dep.get("api_base")
         if not api_base:
             return _json(502, {"error": "deployment has no api_base configured",
@@ -79,17 +88,31 @@ class GatewayRouter:
                 continue
             req.add_header(k, v)
         try:
-            resp = urllib.request.urlopen(req, timeout=30)
-            return {
-                "status": resp.status,
-                "headers": dict(resp.headers),
-                "body": resp.read(),
-            }
+            with ssrf_safe_urlopen(
+                req,
+                timeout=30.0,
+                allow_local=self._allow_local,
+                max_bytes=self._max_response_bytes,
+            ) as resp:
+                resp_body = resp.read(self._max_response_bytes)
+                if resp.status < 500:
+                    self.store.increment_usage(deployment_id, rest_calls=1)
+                return {
+                    "status": resp.status,
+                    "headers": dict(resp.headers),
+                    "body": resp_body,
+                }
+        except SSRFBlocked as e:
+            logger.warning("gateway SSRF blocked for %s: %s", deployment_id, e)
+            return _json(400, {"error": "outbound URL blocked by SSRF policy", "code": "ssrf_blocked"})
         except urllib.error.HTTPError as e:
+            err_body = e.read(self._max_response_bytes)
+            if e.code < 500:
+                self.store.increment_usage(deployment_id, rest_calls=1)
             return {
                 "status": e.code,
                 "headers": dict(e.headers),
-                "body": e.read(),
+                "body": err_body,
             }
         except Exception as e:  # network / DNS / timeout
             logger.warning("gateway proxy error for %s: %s", deployment_id, e)

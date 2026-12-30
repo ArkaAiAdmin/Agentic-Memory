@@ -44,11 +44,17 @@ def _http_sink(**overrides):
 class TestHttpSinkDeadLetter:
     """HttpAuditSink writes a dead-letter entry when all retries are exhausted."""
 
+    @staticmethod
+    def _resp(status: int) -> MagicMock:
+        m = MagicMock(status=status)
+        m.__enter__.return_value = m
+        m.__exit__.return_value = None
+        return m
+
     def test_dead_letter_on_sustained_5xx(self, tmp_path: Path):
         sink = _http_sink()
-        mock_resp = MagicMock(status_code=500)
-        with patch.object(
-            sink._session, "post", return_value=mock_resp
+        with patch(
+            "infra.ssrf.ssrf_safe_urlopen", return_value=self._resp(500)
         ), patch(
             "infra.audit_sink._DEAD_LETTER_PATH",
             tmp_path / "audit_sink_dead_letter.jsonl",
@@ -62,9 +68,8 @@ class TestHttpSinkDeadLetter:
 
     def test_no_dead_letter_on_success(self, tmp_path: Path):
         sink = _http_sink()
-        mock_resp = MagicMock(status_code=200)
-        with patch.object(
-            sink._session, "post", return_value=mock_resp
+        with patch(
+            "infra.ssrf.ssrf_safe_urlopen", return_value=self._resp(200)
         ), patch(
             "infra.audit_sink._DEAD_LETTER_PATH",
             tmp_path / "audit_sink_dead_letter.jsonl",
@@ -75,8 +80,8 @@ class TestHttpSinkDeadLetter:
 
     def test_dead_letter_on_network_error(self, tmp_path: Path):
         sink = _http_sink()
-        with patch.object(
-            sink._session, "post", side_effect=OSError("connection lost")
+        with patch(
+            "infra.ssrf.ssrf_safe_urlopen", side_effect=OSError("connection lost")
         ), patch(
             "infra.audit_sink._DEAD_LETTER_PATH",
             tmp_path / "audit_sink_dead_letter.jsonl",

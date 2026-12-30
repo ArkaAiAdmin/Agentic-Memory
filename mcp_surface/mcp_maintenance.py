@@ -1227,23 +1227,63 @@ def memory_maintenance(
     # Unwrap nested kwargs dict or JSON string produced by Pydantic schema generation.
     # When the MCP client sends **kwargs, Pydantic may wrap them in a
     # literal "kwargs" key: {"kwargs": "..."} or {"kwargs": {...}}.
-    # Flatten so handler(**kwargs) works correctly.
-    if "kwargs" in kwargs:
+    # Flatten so handler(**kwargs) works correctly — and reject disallowed override keys.
+    _disallowed_override_keys = frozenset({"tenant_id", "db_path", "safety_wiring", "principal_id"})
+    _unwrap_depth = 0
+    while "kwargs" in kwargs:
+        _unwrap_depth += 1
+        if _unwrap_depth > 16:
+            return json.dumps({
+                "error": "override_forbidden: nested kwargs depth limit exceeded",
+                "code": "override_forbidden",
+            })
         nested = kwargs.pop("kwargs")
+        nested_dict: dict | None = None
         if isinstance(nested, dict):
-            kwargs.update(nested)
+            nested_dict = nested
         elif isinstance(nested, str) and nested.strip():
             try:
                 parsed = json.loads(nested)
                 if isinstance(parsed, dict):
-                    kwargs.update(parsed)
+                    nested_dict = parsed
             except Exception:
-                pass
+                return json.dumps({
+                    "error": "override_forbidden: malformed nested kwargs",
+                    "code": "override_forbidden",
+                })
+        if nested_dict is not None:
+            bad_keys = sorted(_disallowed_override_keys & set(nested_dict.keys()))
+            if bad_keys:
+                return json.dumps({
+                    "error": f"override_forbidden: disallowed override key(s): {', '.join(bad_keys)}",
+                    "code": "override_forbidden",
+                })
+            kwargs.update(nested_dict)
+
+    op = operation.lower().replace("-", "_")
+    # Reject disallowed override keys supplied directly on ops that do not declare them.
+    _db_path_ops = frozenset({"reconcile_audit", "login_url", "callback", "whoami", "rotate_key"})
+    _identity_ops = frozenset({"gdpr_erase", "set_acl_override", "remove_acl_override", "heartbeat"})
+    if "safety_wiring" in kwargs:
+        return json.dumps({
+            "error": "override_forbidden: disallowed override key(s): safety_wiring",
+            "code": "override_forbidden",
+        })
+    if "db_path" in kwargs and op not in _db_path_ops:
+        return json.dumps({
+            "error": "override_forbidden: disallowed override key(s): db_path",
+            "code": "override_forbidden",
+        })
+    if ("tenant_id" in kwargs or "principal_id" in kwargs) and op not in _identity_ops:
+        bad_id = sorted({"tenant_id", "principal_id"} & set(kwargs.keys()))
+        return json.dumps({
+            "error": f"override_forbidden: disallowed override key(s): {', '.join(bad_id)}",
+            "code": "override_forbidden",
+        })
 
     unknown = {
         k: f"<{type(v).__name__}>" for k, v in kwargs.items() if not k.startswith("_")
     }
-    op = operation.lower().replace("-", "_")
     if op in ("help", "list_ops", "operations", "ops"):
         default_cat = "all" if os.environ.get("MEMORY_ENABLE_INCUBATING") == "1" else "stable"
         cat = kwargs.get("category", default_cat).lower().strip()

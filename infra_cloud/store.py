@@ -18,11 +18,18 @@ import sqlite3
 import time
 from pathlib import Path
 from typing import Optional
+from urllib.parse import quote
 
 logger = logging.getLogger(__name__)
 
 _MIGRATIONS_DIR = Path(__file__).resolve().parent / "migrations"
-_CLOUD_SCHEMA_VERSION = 4
+_CLOUD_SCHEMA_VERSION = 5
+
+
+def _sqlite_ro_uri(db_path: str | Path) -> str:
+    """Build a URL-encoded SQLite read-only URI."""
+    resolved = str(Path(db_path).resolve())
+    return f"file:{quote(resolved, safe='/')}?mode=ro"
 
 
 def _discover_migrations() -> list[tuple[int, Path]]:
@@ -180,14 +187,19 @@ class CloudStateStore:
         stripe_sub_id: str | None = None,
         status: str = "active",
         current_period_end: float | None = None,
+        tenant_id: str | None = None,
     ) -> Optional[dict]:
+        resolved_tenant = tenant_id
+        if resolved_tenant is None:
+            dep = self.get_deployment(deployment_id)
+            resolved_tenant = dep["tenant_id"] if dep else None
         with self._connect() as conn:
             conn.execute(
                 "INSERT INTO subscriptions "
-                "(subscription_id, deployment_id, plan_id, stripe_sub_id, status, current_period_end, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                "(subscription_id, deployment_id, plan_id, stripe_sub_id, status, current_period_end, created_at, tenant_id) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 (subscription_id, deployment_id, plan_id, stripe_sub_id, status,
-                 current_period_end, time.time()),
+                 current_period_end, time.time(), resolved_tenant),
             )
         return self.get_subscription(subscription_id)
 
@@ -216,15 +228,38 @@ class CloudStateStore:
         subscription_id: str | None = None,
         currency: str = "usd",
         status: str = "open",
+        tenant_id: str | None = None,
     ) -> Optional[dict]:
+        resolved_tenant = tenant_id
+        if resolved_tenant is None and subscription_id:
+            sub = self.get_subscription(subscription_id)
+            if sub:
+                resolved_tenant = sub.get("tenant_id")
         with self._connect() as conn:
             conn.execute(
                 "INSERT INTO invoices "
-                "(invoice_id, customer_id, subscription_id, amount_cents, currency, status, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (invoice_id, customer_id, subscription_id, amount_cents, currency, status, time.time()),
+                "(invoice_id, customer_id, subscription_id, amount_cents, currency, status, created_at, tenant_id) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (invoice_id, customer_id, subscription_id, amount_cents, currency, status, time.time(), resolved_tenant),
             )
         return self.get_invoice(invoice_id)
+
+    def record_stripe_webhook_event(
+        self,
+        event_id: str,
+        event_type: str,
+        deployment_id: str | None = None,
+    ) -> bool:
+        """Atomically record a Stripe webhook event ID; return False on replay."""
+        with self._connect() as conn:
+            cur = conn.execute(
+                "INSERT OR IGNORE INTO stripe_webhook_events "
+                "(event_id, event_type, deployment_id, processed_at) "
+                "VALUES (?, ?, ?, ?)",
+                (event_id, event_type, deployment_id, time.time()),
+            )
+            conn.commit()
+            return cur.rowcount > 0
 
     def get_invoice(self, invoice_id: str) -> Optional[dict]:
         with self._connect() as conn:
@@ -333,7 +368,7 @@ class CloudStateStore:
                 if Path(db_path).exists():
                     import sqlite3 as _sqlite3
                     try:
-                        with _sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5) as dep_conn:
+                        with _sqlite3.connect(_sqlite_ro_uri(db_path), uri=True, timeout=5) as dep_conn:
                             has_table = dep_conn.execute(
                                 "SELECT name FROM sqlite_master WHERE type='table' AND name='role_bindings'"
                             ).fetchone()
@@ -343,8 +378,12 @@ class CloudStateStore:
                                 ).fetchone()[0]
                                 if seat_count > max_seats:
                                     return True
-                    except Exception:
-                        pass  # seat check is best-effort
+                    except Exception as exc:
+                        logger.error(
+                            "seat check failed for deployment %s (%s) — failing closed: %s",
+                            deployment_id, db_path, exc,
+                        )
+                        return True
 
             return False
 
@@ -374,7 +413,7 @@ class CloudStateStore:
             return 0
         import sqlite3 as _sqlite3
         try:
-            with _sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5) as conn:
+            with _sqlite3.connect(_sqlite_ro_uri(db_path), uri=True, timeout=5) as conn:
                 has_table = conn.execute(
                     "SELECT name FROM sqlite_master WHERE type='table' AND name='role_bindings'"
                 ).fetchone()
@@ -384,56 +423,145 @@ class CloudStateStore:
                     "SELECT COUNT(DISTINCT principal_id) FROM role_bindings"
                 ).fetchone()
                 return int(row[0]) if row and row[0] is not None else 0
-        except Exception:
-            return 0
+        except Exception as exc:
+            logger.warning("get_seat_count failed for deployment %s: %s", deployment_id, exc)
+            raise
 
     def sync_usage_from_audit_log(self, audit_db_path: str | Path) -> dict:
-        """Read memory_audit_log and sync MCP call counts to usage_records.
+        """Read memory_audit_log and sync MCP call counts per tenant + watermark.
 
-        Reads the audit log (which tracks every MCP tool call with timestamps),
-        groups by day, and increments ``mcp_calls`` in usage_records for each
-        deployment that has an active subscription.
-
-        Returns a summary of what was synced.
+        Uses ``sync_watermarks`` so repeated runs are idempotent and only
+        counts rows strictly newer than the last synced timestamp per tenant.
+        Each tenant's counts are applied only to active deployments owned by
+        that tenant.
         """
         import sqlite3 as _sqlite3
-        audit_db = _sqlite3.connect(f"file:{audit_db_path}?mode=ro", uri=True, timeout=10)
+
+        source_key = str(Path(audit_db_path).resolve())
+        audit_db = _sqlite3.connect(_sqlite_ro_uri(audit_db_path), uri=True, timeout=10)
         try:
-            # Get calls per day (audit log stores ts as unix timestamp)
-            rows = audit_db.execute(
-                "SELECT DATE(ts, 'unixepoch') as day, COUNT(*) as cnt "
-                "FROM memory_audit_log "
-                "WHERE ts >= strftime('%s', 'now', '-2 days') "
-                "GROUP BY day"
-            ).fetchall()
+            cols = {
+                r[1].lower()
+                for r in audit_db.execute("PRAGMA table_info(memory_audit_log)").fetchall()
+            }
+            if not cols:
+                return {"synced_days": 0, "total_calls": 0}
+            has_tenant_col = "tenant_id" in cols
+            has_id_col = "id" in cols
         except _sqlite3.OperationalError:
-            # audit_log table doesn't exist yet — nothing to sync
+            audit_db.close()
             return {"synced_days": 0, "total_calls": 0}
+
+        try:
+            with self._connect() as conn:
+                active_deps = conn.execute(
+                    "SELECT d.deployment_id, d.tenant_id, d.db_path "
+                    "FROM subscriptions s "
+                    "JOIN deployments d ON d.deployment_id = s.deployment_id "
+                    "WHERE s.status = 'active'"
+                ).fetchall()
+                deps_by_tenant: dict[str, list[str]] = {}
+                for dep_id, t_id, dep_db_path in active_deps:
+                    if not dep_db_path:
+                        continue
+                    if str(Path(dep_db_path).resolve()) != source_key:
+                        continue
+                    norm_t = str(t_id or "default")
+                    deps_by_tenant.setdefault(norm_t, []).append(dep_id)
+
+                if not deps_by_tenant:
+                    return {"synced_days": 0, "total_calls": 0}
+
+                total_synced = 0
+                synced_days: set[str] = set()
+                for tenant_id, dep_ids in deps_by_tenant.items():
+                    wm_row = conn.execute(
+                        "SELECT last_ts, last_event_id FROM sync_watermarks "
+                        "WHERE source = ? AND tenant_id = ?",
+                        (source_key, tenant_id),
+                    ).fetchone()
+                    last_ts = float(wm_row[0]) if wm_row else 0.0
+                    last_event_id = int(wm_row[1]) if wm_row else 0
+
+                    if has_tenant_col:
+                        if has_id_col:
+                            rows = audit_db.execute(
+                                "SELECT DATE(ts, 'unixepoch') AS day, COUNT(*) AS cnt, "
+                                "MAX(ts) AS max_ts, MAX(id) AS max_id "
+                                "FROM memory_audit_log "
+                                "WHERE COALESCE(tenant_id, 'default') = ? "
+                                "  AND (ts > ? OR (ts = ? AND id > ?)) "
+                                "GROUP BY day",
+                                (tenant_id, last_ts, last_ts, last_event_id),
+                            ).fetchall()
+                        else:
+                            rows = audit_db.execute(
+                                "SELECT DATE(ts, 'unixepoch') AS day, COUNT(*) AS cnt, "
+                                "MAX(ts) AS max_ts, 0 AS max_id "
+                                "FROM memory_audit_log "
+                                "WHERE COALESCE(tenant_id, 'default') = ? "
+                                "  AND ts > ? "
+                                "GROUP BY day",
+                                (tenant_id, last_ts),
+                            ).fetchall()
+                    else:
+                        if tenant_id != "default":
+                            continue
+                        if has_id_col:
+                            rows = audit_db.execute(
+                                "SELECT DATE(ts, 'unixepoch') AS day, COUNT(*) AS cnt, "
+                                "MAX(ts) AS max_ts, MAX(id) AS max_id "
+                                "FROM memory_audit_log "
+                                "WHERE (ts > ? OR (ts = ? AND id > ?)) "
+                                "GROUP BY day",
+                                (last_ts, last_ts, last_event_id),
+                            ).fetchall()
+                        else:
+                            rows = audit_db.execute(
+                                "SELECT DATE(ts, 'unixepoch') AS day, COUNT(*) AS cnt, "
+                                "MAX(ts) AS max_ts, 0 AS max_id "
+                                "FROM memory_audit_log "
+                                "WHERE ts > ? "
+                                "GROUP BY day",
+                                (last_ts,),
+                            ).fetchall()
+
+                    if not rows:
+                        continue
+
+                    new_max_ts = last_ts
+                    new_max_id = last_event_id
+                    for day, cnt, max_ts, max_id in rows:
+                        if not day or not cnt:
+                            continue
+                        synced_days.add(day)
+                        if max_ts is not None and float(max_ts) > new_max_ts:
+                            new_max_ts = float(max_ts)
+                            if max_id is not None:
+                                new_max_id = int(max_id)
+                        elif max_ts is not None and float(max_ts) == new_max_ts and max_id is not None:
+                            new_max_id = max(new_max_id, int(max_id))
+                        for dep_id in dep_ids:
+                            conn.execute(
+                                "INSERT INTO usage_records (deployment_id, day, mcp_calls) "
+                                "VALUES (?, ?, ?) "
+                                "ON CONFLICT(deployment_id, day) DO UPDATE SET "
+                                "mcp_calls = mcp_calls + excluded.mcp_calls",
+                                (dep_id, day, cnt),
+                            )
+                            total_synced += int(cnt)
+
+                    conn.execute(
+                        "INSERT INTO sync_watermarks (source, tenant_id, last_ts, last_event_id, updated_at) "
+                        "VALUES (?, ?, ?, ?, ?) "
+                        "ON CONFLICT(source, tenant_id) DO UPDATE SET "
+                        "last_ts = excluded.last_ts, "
+                        "last_event_id = excluded.last_event_id, "
+                        "updated_at = excluded.updated_at",
+                        (source_key, tenant_id, new_max_ts, new_max_id, time.time()),
+                    )
+                conn.commit()
         finally:
             audit_db.close()
 
-        if not rows:
-            return {"synced_days": 0, "total_calls": 0}
-
-        # Map days to call counts
-        day_counts = {r[0]: r[1] for r in rows if r[0]}
-
-        # For each deployment with an active subscription, update usage
-        total_synced = 0
-        with self._connect() as conn:
-            active_deps = conn.execute(
-                "SELECT DISTINCT deployment_id FROM subscriptions WHERE status = 'active'"
-            ).fetchall()
-            for (dep_id,) in active_deps:
-                for day, cnt in day_counts.items():
-                    conn.execute(
-                        "INSERT INTO usage_records (deployment_id, day, mcp_calls) "
-                        "VALUES (?, ?, ?) "
-                        "ON CONFLICT(deployment_id, day) DO UPDATE SET "
-                        "mcp_calls = mcp_calls + excluded.mcp_calls",
-                        (dep_id, day, cnt),
-                    )
-                    total_synced += cnt
-                conn.commit()
-
-        return {"synced_days": len(day_counts), "total_calls": total_synced}
+        return {"synced_days": len(synced_days), "total_calls": total_synced}

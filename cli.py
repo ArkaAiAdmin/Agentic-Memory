@@ -1152,6 +1152,11 @@ def api_server_main() -> None:
         default=os.environ.get("MEMORY_KERNEL_SOCKET", ""),
         help="Optional AF_UNIX socket path for shared local embedding daemon",
     )
+    parser.add_argument(
+        "--dev-open",
+        action="store_true",
+        help="Explicit opt-in: run with MEMORY_AUTH_MODE=open for local development only",
+    )
     
     # Handle sys.argv correctly
     args_slice = sys.argv[2:] if len(sys.argv) > 1 and sys.argv[1] == "api" else sys.argv[1:]
@@ -1177,13 +1182,14 @@ def api_server_main() -> None:
     api_token = getattr(cfg, "api_token", "") or os.environ.get("MEMORY_API_TOKEN", "")
     api_insecure_loopback = getattr(cfg, "api_insecure_loopback", False)
 
-    token_path = None
-    new_token_to_write = None
+    if parsed.dev_open:
+        os.environ["MEMORY_AUTH_MODE"] = "open"
+        logger.warning("--dev-open set: MEMORY_AUTH_MODE=open (local development only)")
+    else:
+        os.environ.setdefault("MEMORY_AUTH_MODE", "closed")
+
     if not api_token and not api_insecure_loopback:
-        token_path = (
-            Path(getattr(cfg, "db_path", "memory/memory.db")).resolve().parent
-            / ".api_token"
-        )
+        token_path = db_path_obj.resolve().parent / ".api_token"
         if token_path.exists():
             try:
                 existing = token_path.read_text(encoding="utf-8").strip()
@@ -1194,8 +1200,32 @@ def api_server_main() -> None:
 
         if not api_token:
             import secrets
-            api_token = secrets.token_hex(32)
-            new_token_to_write = api_token
+            candidate = secrets.token_hex(32)
+            try:
+                token_path.parent.mkdir(parents=True, exist_ok=True)
+                fd = os.open(
+                    str(token_path),
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                    0o600,
+                )
+                try:
+                    os.write(fd, candidate.encode("utf-8"))
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+                api_token = candidate
+                print(f"API token auto-generated and persisted at {token_path} (mode 0600)")
+            except FileExistsError:
+                logger.info("API token file already exists at %s; reading existing token", token_path)
+                try:
+                    existing = token_path.read_text(encoding="utf-8").strip()
+                    if existing:
+                        api_token = existing
+                except OSError as exc:
+                    logger.warning(f"Failed to read existing API token at {token_path}: {exc}")
+            except OSError as exc:
+                logger.warning(f"Failed to persist API token to {token_path}: {exc}")
+                api_token = candidate
 
     agent_id = _crdt_agent_id()
 
@@ -1255,16 +1285,6 @@ def api_server_main() -> None:
         unix_socket_path=parsed.unix_socket or "",
     )
     server.start()
-
-    if new_token_to_write and token_path:
-        try:
-            token_path.parent.mkdir(parents=True, exist_ok=True)
-            token_path.write_text(new_token_to_write, encoding="utf-8")
-            os.chmod(token_path, 0o600)
-            print(f"API server token (auto-generated): {new_token_to_write}")
-            print(f"Token persisted at {token_path} (mode 0600)")
-        except OSError as exc:
-            logger.warning(f"Failed to persist API token to {token_path}: {exc}")
 
     print(f"API server running on http://{host}:{port}")
     threading.Thread(target=_heartbeat_loop, name="api-heartbeat", daemon=True).start()

@@ -56,21 +56,41 @@ def __getattr__(name: str):
 def __dir__():
     return __all__
 
+def get_admin_tool(name: str):
+    """Explicitly look up a stripped ADMIN_TOOLS callable by name."""
+    import tool_registry
+
+    if name not in tool_registry.ADMIN_TOOLS:
+        raise KeyError(f"Not an admin tool: {name}")
+    for _mod_name in _all_mcp_names:
+        _mod = sys.modules.get(_mod_name)
+        if _mod is not None and hasattr(_mod, name):
+            return getattr(_mod, name)
+    raise AttributeError(f"Admin tool '{name}' not found in registered modules")
+
+
 # Phase 1: import all modules for @mcp.tool() registration side effects
 for _name in _all_mcp_names:
     importlib.import_module(_name)
 
-# Phase 2: populate globals() from imported modules (faster than __getattr__
-# for subsequent lookups, and required for ``from mcp_surface.mcp_tools import *``).
+# Phase 2: populate globals() with CORE tools + explicit extra helpers only.
+# Stripped ADMIN_TOOLS and DEPRECATED tools are NOT implicitly re-exported into
+# public REST/caller namespaces (use get_admin_tool() for explicit access).
+import tool_registry as _tool_registry
+
+_stripped_tools = frozenset(_tool_registry.ADMIN_TOOLS) | frozenset(_tool_registry.DEPRECATED)
+
 for _name in _all_mcp_names:
     _mod = sys.modules.get(_name)
     if _mod is None:
         continue
     for _attr_name in dir(_mod):
+        if _attr_name in _stripped_tools:
+            continue
         if _attr_name.startswith("memory_") or _attr_name in _extra_exports:
             globals()[_attr_name] = getattr(_mod, _attr_name)
 
 __all__ = sorted(
     k for k in globals()
-    if k.startswith("memory_") or k in _extra_exports
+    if (k.startswith("memory_") and k not in _stripped_tools) or k in _extra_exports
 )

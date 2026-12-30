@@ -385,10 +385,10 @@ class TestJournalGlobalTenantParity:
             assert denied.startswith("Error [AUTHORIZATION_DENIED]"), f"expected denial, got {denied!r}"
             assert not journal_path.exists() or dequeue_pending(journal_path) == []
 
-            # 2. Grant global ops:admin (tenant_id='default') -> succeeds with tenant_id='default'.
+            # 2. Grant global ops:admin (tenant_id='global') -> succeeds with tenant_id='default'.
             with sqlite3.connect(str(db_path)) as conn:
                 row = conn.execute(
-                    "SELECT id FROM roles WHERE name = 'ops:admin' AND tenant_id = 'default'"
+                    "SELECT id FROM roles WHERE name = 'ops:admin' AND tenant_id = 'global'"
                 ).fetchone()
                 assert row is not None
                 grant_role(conn, "agent-a", row[0])

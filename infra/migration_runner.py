@@ -290,7 +290,12 @@ def _migration_lock(conn: "AnyConnection | None" = None):
 # unindexed FOREIGN KEY columns (10WH AM W7-A).
 # 2026-12-27: bumped to 91 — add non-partial FK index on
 # shared_memories(source_note_id) without mutating merged migration 090.
-SCHEMA_VERSION = 91
+# 2026-12-31: bumped to 92 — auth/RBAC hardening: rebuild policies (+effect,
+# +'compliance'), acl_overrides (+'compliance'), principal_roles_audit
+# (+tenant_id, resource_id, effect), re-point role_gdpr_erase to
+# ('gdpr','compliance'), formalize memory_archive/sso_idp_cache, ensure
+# scoped kg_entities_fts triggers (Wave 0 P1-22).
+SCHEMA_VERSION = 92
 
 # Schema is locked at the version above. Set to False when a new
 # migration is intentionally added, then back to True once the

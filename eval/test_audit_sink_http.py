@@ -74,48 +74,50 @@ class TestAuthHeaders:
         assert sink.headers["Authorization"] == "Explicit token"
 
 
+def _mock_urlopen_resp(status: int) -> MagicMock:
+    m = MagicMock(status=status)
+    m.__enter__.return_value = m
+    m.__exit__.return_value = None
+    return m
+
+
 class TestRetries:
     def test_successful_post_no_retry(self):
         sink = _sink()
-        mock_resp = MagicMock(status_code=200)
-        with patch.object(sink._session, "post", return_value=mock_resp) as mock_post:
+        with patch("infra.ssrf.ssrf_safe_urlopen", return_value=_mock_urlopen_resp(200)) as mock_open:
             sink.emit(EVENT)
-        mock_post.assert_called_once()
+        mock_open.assert_called_once()
 
     def test_retries_on_5xx_then_succeeds(self):
         sink = _sink(max_retries=3, backoff_base_s=0.005, backoff_cap_s=0.02)
-        mock_resp_ok = MagicMock(status_code=200)
-        mock_resp_5xx = MagicMock(status_code=503)
-        responses = [mock_resp_5xx, mock_resp_5xx, mock_resp_ok]
-        with patch.object(sink._session, "post", side_effect=responses) as mock_post:
+        responses = [_mock_urlopen_resp(503), _mock_urlopen_resp(503), _mock_urlopen_resp(200)]
+        with patch("infra.ssrf.ssrf_safe_urlopen", side_effect=responses) as mock_open:
             sink.emit(EVENT)
-        assert mock_post.call_count == 3
+        assert mock_open.call_count == 3
 
     def test_no_retry_on_4xx(self):
         sink = _sink(max_retries=3, backoff_base_s=0.005, backoff_cap_s=0.02)
-        mock_resp = MagicMock(status_code=400)
-        with patch.object(sink._session, "post", return_value=mock_resp) as mock_post:
+        with patch("infra.ssrf.ssrf_safe_urlopen", return_value=_mock_urlopen_resp(400)) as mock_open:
             sink.emit(EVENT)
-        mock_post.assert_called_once()
+        mock_open.assert_called_once()
 
     def test_retries_on_network_error(self):
         sink = _sink(max_retries=2, backoff_base_s=0.005, backoff_cap_s=0.02)
-        with patch.object(
-            sink._session, "post", side_effect=ConnectionError("reset")
-        ) as mock_post:
+        with patch(
+            "infra.ssrf.ssrf_safe_urlopen", side_effect=ConnectionError("reset")
+        ) as mock_open:
             sink.emit(EVENT)
-        assert mock_post.call_count == 3  # initial + 2 retries
+        assert mock_open.call_count == 3  # initial + 2 retries
 
     def test_payload_and_headers_sent(self):
         sink = _sink(headers={"X-Custom": "val"})
-        mock_resp = MagicMock(status_code=200)
-        with patch.object(sink._session, "post", return_value=mock_resp) as mock_post:
+        with patch("infra.ssrf.ssrf_safe_urlopen", return_value=_mock_urlopen_resp(200)) as mock_open:
             sink.emit(EVENT)
-        mock_post.assert_called_once_with(
-            "https://sink.example.com/event",
-            data=ANY,
-            headers={"X-Custom": "val"},
-            timeout=1.0,
-        )
-        body = json.loads(mock_post.call_args[1]["data"])
+        mock_open.assert_called_once()
+        req = mock_open.call_args[0][0]
+        assert req.full_url == "https://sink.example.com/event"
+        assert req.get_header("X-custom") == "val"
+        assert mock_open.call_args[1]["timeout"] == 1.0
+        assert mock_open.call_args[1]["max_redirects"] == 0
+        body = json.loads(req.data)
         assert body["event"]["tool"] == "memory_search"

@@ -49,6 +49,14 @@ RUN pip install --no-cache-dir --upgrade pip && \
 # broken image that surfaces only at runtime.
 RUN python -c "import cli, mcp_surface.mcp_instance, infra.sync_server; print('imports ok')"
 
+# Run as a dedicated unprivileged user with ownership of /app and /data.
+RUN groupadd --system appuser && \
+    useradd --system --gid appuser --home-dir /app --shell /usr/sbin/nologin appuser && \
+    mkdir -p /data && \
+    chown -R appuser:appuser /app /data
+
+USER appuser
+
 # Entrypoint uses tini for signal handling. The script picks
 # the service from $SERVICE.
 ENTRYPOINT ["/usr/bin/tini", "--", "/app/docker/entrypoint.sh"]

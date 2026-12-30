@@ -39,6 +39,23 @@ _TENANT_TABLES: frozenset[str] = frozenset({
     "belief_assertions", "entailment_chains", "memory_skills",
     "shared_memories", "agent_messages",
 })
+_QUERY_MAX_ROWS = 1000
+_QUERY_TIMEOUT_S = 2.0
+_FTS_SHADOW_SUFFIXES = (
+    "_content", "_data", "_idx", "_docsize", "_config", "_stat", "_segments", "_segdir",
+)
+
+
+def _is_blocked_query_table(table_name: str, blocked_tables: frozenset[str]) -> bool:
+    """Return True if *table_name* is a system, sensitive, or FTS shadow table."""
+    tbl = (table_name or "").lower()
+    if not tbl:
+        return False
+    if tbl in blocked_tables or tbl.startswith("sqlite_"):
+        return True
+    if "_fts" in tbl:
+        return True
+    return any(tbl.endswith(suf) for suf in _FTS_SHADOW_SUFFIXES)
 _TENANT_SCHEMA_CACHE_MAXSIZE = 128
 _TENANT_SCHEMA_CACHE_LOCK = threading.Lock()
 _TENANT_SCHEMA_CACHE: OrderedDict[tuple[int, int, str, int], frozenset[str]] = OrderedDict()
@@ -1591,7 +1608,7 @@ class MemoriesMixin:
                 return
 
             # System, security, and internal state tables blocked from read-queries
-            _blocked_tables = {
+            _blocked_tables = frozenset({
                 "sqlite_master", "sqlite_schema", "sqlite_temp_master",
                 "_api_query_ctx",
                 "principals", "principal_identities", "principal_roles_audit",
@@ -1601,11 +1618,24 @@ class MemoriesMixin:
                 "saga_log", "saga_audit_log",
                 "file_locks", "system_locks", "distributed_locks",
                 "coordination_audit", "memory_audit_log",
-            }
+            })
             for tbl in _blocked_tables:
                 if (re.search(rf"\b{tbl}\b", sql_clean, re.IGNORECASE) or
                         re.search(rf"\b{tbl}\b", sql_no_comments, re.IGNORECASE)):
                     self._error("Access to system or sensitive tables is forbidden", 403)
+                    return
+
+            # Block FTS virtual/shadow tables and sqlite_* internal tables
+            # (restrict shadow suffixes to table position to avoid false positives on column names;
+            # _query_authorizer also enforces SQLITE_READ table blocking accurately).
+            for candidate_sql in (sql_clean, sql_no_comments):
+                if re.search(
+                    r"\b(sqlite_[a-zA-Z0-9_]*|[a-zA-Z0-9_]*_fts[a-zA-Z0-9_]*|_api_query_ctx)\b"
+                    r"|\b(?:from|join)\s+[`\"'\[]?[a-zA-Z0-9_]+(?:_content|_data|_idx|_docsize|_config|_stat|_segments|_segdir)\b",
+                    candidate_sql,
+                    re.IGNORECASE,
+                ):
+                    self._error("Access to internal or FTS shadow tables is forbidden", 403)
                     return
 
             params = req.get("params", [])
@@ -1614,6 +1644,7 @@ class MemoriesMixin:
             conn = connection_pool.get(str(self.server.db_path), timeout=5.0)
             created_views: list[str] = []
             created_ctx_table = False
+            deadline = time.monotonic() + _QUERY_TIMEOUT_S
             try:
                 import sqlite3
                 principal_id = getattr(self, "_principal_id", None)
@@ -1672,27 +1703,41 @@ class MemoriesMixin:
                         tbl = arg1.lower() if isinstance(arg1, str) else ""
                         db_n = dbname.lower() if isinstance(dbname, str) else ""
                         src = source.lower() if isinstance(source, str) else ""
+                        if not is_admin and db_n == "temp" and tbl == "_api_query_ctx" and src in scoped_tables:
+                            return sqlite3.SQLITE_OK
+                        if _is_blocked_query_table(tbl, _blocked_tables):
+                            return sqlite3.SQLITE_DENY
                         if not is_admin:
                             if db_n == "main" and tbl in scoped_tables and src == tbl:
-                                return sqlite3.SQLITE_OK
-                            if db_n == "temp" and tbl == "_api_query_ctx" and src in scoped_tables:
                                 return sqlite3.SQLITE_OK
                             if db_n == "temp" and tbl in scoped_tables:
                                 return sqlite3.SQLITE_OK
                             return sqlite3.SQLITE_DENY
-                        if tbl in _blocked_tables or tbl.startswith("sqlite_"):
-                            return sqlite3.SQLITE_DENY
                         return sqlite3.SQLITE_OK
                     return sqlite3.SQLITE_OK
 
+                def _progress_handler() -> int:
+                    return 1 if time.monotonic() >= deadline else 0
+
+                conn.set_progress_handler(_progress_handler, 1000)
                 conn.set_authorizer(_query_authorizer)
 
                 cursor = conn.execute(single_sql, params)
                 columns = [desc[0] for desc in cursor.description] if cursor.description else []
-                rows = cursor.fetchall()
+                rows = cursor.fetchmany(_QUERY_MAX_ROWS + 1)
+                truncated = len(rows) > _QUERY_MAX_ROWS
+                if truncated:
+                    rows = rows[:_QUERY_MAX_ROWS]
                 results = [dict(zip(columns, row)) for row in rows]
-                self._write_json({"results": results, "count": len(results)})
+                resp_payload: dict[str, Any] = {"results": results, "count": len(results)}
+                if truncated:
+                    resp_payload["truncated"] = True
+                self._write_json(resp_payload)
             finally:
+                try:
+                    conn.set_progress_handler(None, 0)
+                except Exception as prog_err:
+                    logger.warning("Failed to reset query progress handler: %s", prog_err)
                 try:
                     conn.set_authorizer(None)
                 except Exception as auth_err:
@@ -1718,6 +1763,8 @@ class MemoriesMixin:
                 or "is prohibited" in msg
             ):
                 self._error("Query forbidden", 403)
+            elif "interrupted" in msg:
+                self._error("Query timed out", 408)
             else:
                 self._error("Query execution failed", 400)
         except Exception as e:
@@ -1759,10 +1806,15 @@ class MemoriesMixin:
             from memory_integrity import repair_kg_orphans
             db_path = Path(str(self.server.db_path))
             with open_db(db_path, write=True) as conn:
-                cols = conn.execute("PRAGMA table_info(memories)").fetchall()
-                col_names = [c[1] for c in cols]
-                col_defs = ", ".join(f"{c[1]} {c[2]}" for c in cols)
-                conn.execute(f"CREATE TABLE IF NOT EXISTS memory_archive ({col_defs})")
+                has_archive = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_archive'"
+                ).fetchone()
+                if not has_archive:
+                    self._error("memory_archive table missing; run migrations", 500)
+                    return
+                mem_cols = [c[1] for c in conn.execute("PRAGMA table_info(memories)").fetchall()]
+                arch_cols = {c[1] for c in conn.execute("PRAGMA table_info(memory_archive)").fetchall()}
+                col_names = [c for c in mem_cols if c in arch_cols]
                 col_list = ",".join(col_names)
                 stale_rows = conn.execute(
                     f"SELECT {col_list} FROM memories "
@@ -2264,7 +2316,9 @@ class MemoriesMixin:
                 try:
                     self.send_response(304)
                     self.send_header("ETag", etag)
-                    self.send_header("Vary", "Accept-Encoding")
+                    self.send_header("Vary", "Origin, Accept-Encoding")
+                    self.send_header("X-Content-Type-Options", "nosniff")
+                    self.send_header("X-Frame-Options", "DENY")
                     self.send_header("Cache-Control", "no-cache")
                     self.send_header("Content-Length", "0")
                     origin = self.headers.get("Origin", "")
@@ -2297,8 +2351,12 @@ class MemoriesMixin:
             if use_gzip:
                 self.send_header("Content-Encoding", "gzip")
             self.send_header("Content-Length", str(len(payload)))
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
             if consider_gzip:
-                self.send_header("Vary", "Accept-Encoding")
+                self.send_header("Vary", "Origin, Accept-Encoding")
+            else:
+                self.send_header("Vary", "Origin")
             if etag is not None:
                 self.send_header("ETag", etag)
                 self.send_header("Cache-Control", "no-cache")

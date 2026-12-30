@@ -15,6 +15,7 @@ migration 047 — sso_idp_cache table).
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 import tempfile
@@ -146,15 +147,16 @@ class TestIdPMetadataCache(unittest.TestCase):
         finally:
             conn.close()
 
-    @patch("infra.authlib_sso._ssrf_validate_url")
-    @patch("infra.authlib_sso.requests.get")
-    def test_fetch_returns_from_cache_on_second_call(self, mock_get, mock_ssrf):
+    @patch("infra.authlib_sso.ssrf_safe_urlopen")
+    def test_fetch_returns_from_cache_on_second_call(self, mock_open):
         from infra.authlib_sso import IdPMetadataCache
         conn = self._conn()
         try:
-            mock_get.side_effect = [
-                MagicMock(text="<xml>remote</xml>", raise_for_status=lambda: None),
-            ]
+            resp = MagicMock()
+            resp.__enter__.return_value = resp
+            resp.__exit__.return_value = None
+            resp.read.return_value = b"<xml>remote</xml>"
+            mock_open.side_effect = [resp]
             result1 = IdPMetadataCache.fetch(
                 conn, "idp-1", "https://idp.example.com/metadata", force=False,
             )
@@ -164,36 +166,39 @@ class TestIdPMetadataCache(unittest.TestCase):
                 conn, "idp-1", "https://idp.example.com/metadata", force=False,
             )
             self.assertEqual(result2, "<xml>remote</xml>")
-            self.assertEqual(mock_get.call_count, 1)
+            self.assertEqual(mock_open.call_count, 1)
         finally:
             conn.close()
 
-    @patch("infra.authlib_sso._ssrf_validate_url")
-    @patch("infra.authlib_sso.requests.get")
-    def test_fetch_force_ignores_cache(self, mock_get, mock_ssrf):
+    @patch("infra.authlib_sso.ssrf_safe_urlopen")
+    def test_fetch_force_ignores_cache(self, mock_open):
         from infra.authlib_sso import IdPMetadataCache
         conn = self._conn()
         try:
-            mock_get.side_effect = [
-                MagicMock(text="<xml>v1</xml>", raise_for_status=lambda: None),
-                MagicMock(text="<xml>v2</xml>", raise_for_status=lambda: None),
-            ]
+            r1 = MagicMock()
+            r1.__enter__.return_value = r1
+            r1.__exit__.return_value = None
+            r1.read.return_value = b"<xml>v1</xml>"
+            r2 = MagicMock()
+            r2.__enter__.return_value = r2
+            r2.__exit__.return_value = None
+            r2.read.return_value = b"<xml>v2</xml>"
+            mock_open.side_effect = [r1, r2]
             IdPMetadataCache.fetch(conn, "idp-1", "https://idp.example.com/metadata", force=False)
             result2 = IdPMetadataCache.fetch(
                 conn, "idp-1", "https://idp.example.com/metadata", force=True,
             )
             self.assertEqual(result2, "<xml>v2</xml>")
-            self.assertEqual(mock_get.call_count, 2)
+            self.assertEqual(mock_open.call_count, 2)
         finally:
             conn.close()
 
-    @patch("infra.authlib_sso._ssrf_validate_url")
-    @patch("infra.authlib_sso.requests.get")
-    def test_fetch_http_error_raises(self, mock_get, mock_ssrf):
+    @patch("infra.authlib_sso.ssrf_safe_urlopen")
+    def test_fetch_http_error_raises(self, mock_open):
         from infra.authlib_sso import IdPMetadataCache
         conn = self._conn()
         try:
-            mock_get.side_effect = Exception("HTTP 500")
+            mock_open.side_effect = Exception("HTTP 500")
             with self.assertRaises(Exception):
                 IdPMetadataCache.fetch(
                     conn, "idp-1", "https://idp.example.com/metadata", force=True,
@@ -239,6 +244,7 @@ class TestSsoSessionOIDC(unittest.TestCase):
         )
 
     def test_authorization_url_builds_correctly(self):
+        from urllib.parse import parse_qs, urlparse
         from infra.authlib_sso import SsoSession
 
         session = SsoSession(self.config)
@@ -251,13 +257,18 @@ class TestSsoSessionOIDC(unittest.TestCase):
         self.assertIn("state=random-state-abc", url)
         self.assertIn("response_type=code", url)
         self.assertIn("scope=openid+email+profile", url)
-        self.assertIn("nonce=random-state-abc", url)
+        qs = parse_qs(urlparse(url).query)
+        self.assertEqual(qs.get("state"), ["random-state-abc"])
+        nonces = qs.get("nonce") or []
+        self.assertEqual(len(nonces), 1)
+        self.assertGreaterEqual(len(nonces[0]), 32)
+        self.assertNotEqual(nonces[0], "random-state-abc")
 
-    @patch("infra.authlib_sso._ssrf_validate_url")
-    @patch("infra.authlib_sso.requests.post")
-    def test_parse_callback_with_code_exchange(self, mock_post, _mock_ssrf):
+    @patch("infra.authlib_sso.ssrf_safe_urlopen")
+    def test_parse_callback_with_code_exchange(self, mock_open):
         """OIDC callback with 'code' triggers token exchange."""
         from infra.authlib_sso import SsoSession
+        from urllib.parse import parse_qs, urlparse
 
         # Generate a valid id_token signed by a synthetic IdP key
         from joserfc.jwk import import_key
@@ -277,6 +288,10 @@ class TestSsoSessionOIDC(unittest.TestCase):
         kid = priv_dict.get("kid", "idp-key-1")
         pub_dict["kid"] = kid
 
+        session = SsoSession(self.config)
+        auth_url = session.authorization_url("https://sp.example.com/cb", state="st-code-1")
+        nonce = parse_qs(urlparse(auth_url).query)["nonce"][0]
+
         id_token_val = jose_jwt.encode(
             {"alg": "RS256", "kid": kid, "typ": "JWT"},
             {
@@ -285,6 +300,7 @@ class TestSsoSessionOIDC(unittest.TestCase):
                 "name": "Jane Doe",
                 "iss": "https://idp.example.com",
                 "aud": "client-123",
+                "nonce": nonce,
                 "exp": int(time.time()) + 3600,
                 "iat": int(time.time()),
             },
@@ -297,39 +313,42 @@ class TestSsoSessionOIDC(unittest.TestCase):
             else id_token_val
         )
 
-        mock_post.return_value = MagicMock(
-            json=lambda: {"id_token": id_token_str},
-            raise_for_status=lambda: None,
-        )
+        resp = MagicMock()
+        resp.__enter__.return_value = resp
+        resp.__exit__.return_value = None
+        resp.read.return_value = json.dumps({"id_token": id_token_str}).encode("utf-8")
+        mock_open.return_value = resp
 
-        session = SsoSession(self.config)
         identity = session.parse_callback(
             code="auth-code-xyz",
             jwks={"keys": [pub_dict]},
+            state="st-code-1",
         )
         self.assertEqual(identity.provider, "test-oidc")
         self.assertEqual(identity.external_sub, "ext-user-1")
         self.assertEqual(identity.email, "user@example.com")
         self.assertEqual(identity.display_name, "Jane Doe")
 
-    @patch("infra.authlib_sso._ssrf_validate_url")
-    @patch("infra.authlib_sso.requests.post")
-    def test_parse_callback_code_exchange_no_id_token(self, mock_post, _mock_ssrf):
+    @patch("infra.authlib_sso.ssrf_safe_urlopen")
+    def test_parse_callback_code_exchange_no_id_token(self, mock_open):
         """OIDC callback where token endpoint omits id_token."""
         from infra.authlib_sso import SsoSession, SsoAuthError
 
-        mock_post.return_value = MagicMock(
-            json=lambda: {"access_token": "at-xxx"},
-            raise_for_status=lambda: None,
-        )
+        resp = MagicMock()
+        resp.__enter__.return_value = resp
+        resp.__exit__.return_value = None
+        resp.read.return_value = b'{"access_token": "at-xxx"}'
+        mock_open.return_value = resp
 
         session = SsoSession(self.config)
+        session.authorization_url("https://sp.example.com/cb", state="st-code-2")
         with self.assertRaises(SsoAuthError):
-            session.parse_callback(code="auth-code-xyz")
+            session.parse_callback(code="auth-code-xyz", state="st-code-2")
 
     def test_parse_callback_with_direct_id_token(self):
         """OIDC callback with direct id_token (no code exchange)."""
         from infra.authlib_sso import SsoSession
+        from urllib.parse import parse_qs, urlparse
         from joserfc.jwk import import_key
         from joserfc import jwt as jose_jwt
         from cryptography.hazmat.primitives.asymmetric import rsa
@@ -347,6 +366,10 @@ class TestSsoSessionOIDC(unittest.TestCase):
         kid = priv_dict.get("kid", "idp-key-1")
         pub_dict["kid"] = kid
 
+        session = SsoSession(self.config)
+        auth_url = session.authorization_url("https://sp.example.com/cb", state="st-direct-1")
+        nonce = parse_qs(urlparse(auth_url).query)["nonce"][0]
+
         id_token_val = jose_jwt.encode(
             {"alg": "RS256", "kid": kid, "typ": "JWT"},
             {
@@ -354,6 +377,7 @@ class TestSsoSessionOIDC(unittest.TestCase):
                 "email": "user2@example.com",
                 "iss": "https://idp.example.com",
                 "aud": "client-123",
+                "nonce": nonce,
                 "exp": int(time.time()) + 3600,
                 "iat": int(time.time()),
             },
@@ -366,10 +390,10 @@ class TestSsoSessionOIDC(unittest.TestCase):
             else id_token_val
         )
 
-        session = SsoSession(self.config)
         identity = session.parse_callback(
             id_token=id_token_str,
             jwks={"keys": [pub_dict]},
+            state="st-direct-1",
         )
         self.assertEqual(identity.external_sub, "ext-user-2")
         self.assertEqual(identity.email, "user2@example.com")

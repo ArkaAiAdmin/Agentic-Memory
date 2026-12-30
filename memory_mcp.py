@@ -301,7 +301,8 @@ def _check_closed_auth_startup_diagnostic(
     or the principal already holds ``memory:read``. Never raises and never
     writes to stdout (safe for JSON-RPC stdio MCP servers).
     """
-    auth_mode = os.environ.get("MEMORY_AUTH_MODE", "closed").strip().lower()
+    from infra.authorizer import _auth_mode
+    auth_mode = _auth_mode()
     if auth_mode != "closed":
         return None
 

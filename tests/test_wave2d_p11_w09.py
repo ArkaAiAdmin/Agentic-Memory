@@ -603,7 +603,9 @@ class TestAmiSyncNativeRouting(TestCase):
             conn.commit()
             conn.close()
 
-            token = "test-wave2d-token"
+            import secrets
+
+            token = secrets.token_urlsafe(24)
             prev_token = os.environ.get("MEMORY_API_TOKEN")
             prev_auth_mode = os.environ.get("MEMORY_AUTH_MODE")
             os.environ["MEMORY_API_TOKEN"] = token
@@ -906,7 +908,9 @@ class TestWave2DR1Fixes(TestCase):
             conn.commit()
             conn.close()
 
-            token = "test-rbac-token"
+            import secrets
+
+            token = secrets.token_urlsafe(24)
             prev_token = os.environ.get("MEMORY_API_TOKEN")
             prev_auth_mode = os.environ.get("MEMORY_AUTH_MODE")
             os.environ["MEMORY_API_TOKEN"] = token
@@ -1303,7 +1307,9 @@ class TestWave2DR1Fixes(TestCase):
             conn.commit()
             conn.close()
 
-            token = "test-val-token"
+            import secrets
+
+            token = secrets.token_urlsafe(24)
             prev_token = os.environ.get("MEMORY_API_TOKEN")
             prev_auth_mode = os.environ.get("MEMORY_AUTH_MODE")
             os.environ["MEMORY_API_TOKEN"] = token

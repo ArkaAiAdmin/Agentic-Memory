@@ -33,7 +33,7 @@ import urllib.error
 from pathlib import Path
 from typing import Optional, cast
 
-from infra.ssrf import _ssrf_validate_url
+from infra.ssrf import ssrf_safe_urlopen
 
 logger = logging.getLogger(__name__)
 
@@ -155,11 +155,16 @@ def _do_request(req: urllib.request.Request, timeout: int) -> Optional[dict]:
     """
     import urllib.error as _ue
 
-    _ssrf_validate_url(req.full_url, allowed_hosts=frozenset({"127.0.0.1", "localhost"}))
     last_err: Optional[Exception] = None
     for attempt in range(_MAX_RETRIES):
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with ssrf_safe_urlopen(
+                req,
+                timeout=timeout,
+                allowed_hosts=frozenset({"127.0.0.1", "localhost"}),
+                allow_local=True,
+                max_bytes=16 * 1024 * 1024,
+            ) as resp:
                 body = resp.read().decode("utf-8")
                 return cast(Optional[dict], json.loads(body))
         except _ue.HTTPError as exc:

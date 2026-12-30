@@ -479,7 +479,7 @@ class APIConfig:
     api_token: str = ""
     insecure_loopback: bool = False
     dashboard_address: str = "127.0.0.1"
-    strict_token: bool = False
+    strict_token: bool = True
     rate_limit: int = 600
 
 
@@ -1164,7 +1164,7 @@ _CONFIG_FIELD_SPECS: tuple[tuple[str, str, str, str, type | None, Any], ...] = (
     ("api", "api_token", "MEMORY_API_TOKEN", "api.token", str, ""),
     ("api", "insecure_loopback", "MEMORY_API_INSECURE_LOOPBACK", "api.insecure_loopback", bool, False),
     ("api", "dashboard_address", "MEMORY_DASHBOARD_ADDRESS", "api.dashboard_address", str, "127.0.0.1"),
-    ("api", "strict_token", "MEMORY_API_STRICT_TOKEN", "api.strict_token", bool, False),
+    ("api", "strict_token", "MEMORY_API_STRICT_TOKEN", "api.strict_token", bool, True),
     ("api", "rate_limit", "MEMORY_API_RATE_LIMIT", "api.rate_limit", int, 600),
     # health_check
     ("health_check", "vec_index_drift_threshold", "MEMORY_VEC_INDEX_DRIFT_THRESHOLD", "health_check.vec_index_drift_threshold", int, 50),

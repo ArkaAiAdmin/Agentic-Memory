@@ -288,11 +288,31 @@ def resolve_policy(scope: str | None = None) -> DriftPolicy:
 
     # Legacy env-var opt-out —
     #   MEMORY_FAIL_ON_INTEGRITY_DRIFT=0 downgrades integrity hard_fail → warn.
-    _legacy = os.environ.get("MEMORY_FAIL_ON_INTEGRITY_DRIFT", "")
+    _legacy = os.environ.get("MEMORY_FAIL_ON_INTEGRITY_DRIFT", "").strip().lower()
     if _legacy in ("0", "false", "no"):
         legacy_merged: dict[str, DriftEnforceMode] = dict(policy.tier_modes)
         legacy_merged["integrity"] = DriftEnforceMode.WARN
         policy = DriftPolicy(**{**asdict(policy), "tier_modes": legacy_merged})
+        logger.warning(
+            "policy: MEMORY_FAIL_ON_INTEGRITY_DRIFT=%r downgraded integrity tier to warn",
+            _legacy,
+        )
+        try:
+            append_audit_event(
+                AuditEvent(
+                    timestamp=time.time(),
+                    scope=policy.scope,
+                    decision="drift_policy_bypass",
+                    tier="integrity",
+                    flag="MEMORY_FAIL_ON_INTEGRITY_DRIFT",
+                    mode="warn",
+                    reason=f"downgraded via env value {_legacy!r}",
+                    policy_hash=policy.policy_hash() if hasattr(policy, "policy_hash") else "",
+                ),
+                audit_path=getattr(policy, "audit_path", "memory/config_drift_audit.jsonl"),
+            )
+        except Exception as _aud_exc:
+            logger.warning("policy: failed to audit MEMORY_FAIL_ON_INTEGRITY_DRIFT bypass: %s", _aud_exc)
 
     try:
         from infra.toml_watch import current_mtime
@@ -326,7 +346,29 @@ def run_startup_enforcement() -> None:
     # Opt-out for processes that perform their own drift handling
     # (e.g. the config-drift surveillance cron, which detects and reports
     # drift via --enforce-scope rather than failing at import time).
-    if os.environ.get("MEMORY_CONFIG_DRIFT_SKIP_ENFORCEMENT", "") in ("1", "true", "yes"):
+    _skip_val = os.environ.get("MEMORY_CONFIG_DRIFT_SKIP_ENFORCEMENT", "").strip().lower()
+    if _skip_val in ("1", "true", "yes"):
+        logger.warning(
+            "startup enforcement bypassed via MEMORY_CONFIG_DRIFT_SKIP_ENFORCEMENT=%r",
+            _skip_val,
+        )
+        try:
+            _bypass_policy = resolve_policy()
+            append_audit_event(
+                AuditEvent(
+                    timestamp=time.time(),
+                    scope=_bypass_policy.scope,
+                    decision="drift_startup_bypass",
+                    tier="integrity",
+                    flag="MEMORY_CONFIG_DRIFT_SKIP_ENFORCEMENT",
+                    mode="warn",
+                    reason=f"startup enforcement skipped via env value {_skip_val!r}",
+                    policy_hash=_bypass_policy.policy_hash() if hasattr(_bypass_policy, "policy_hash") else "",
+                ),
+                audit_path=getattr(_bypass_policy, "audit_path", "memory/config_drift_audit.jsonl"),
+            )
+        except Exception as _aud_exc:
+            logger.warning("startup enforcement: failed to audit skip bypass: %s", _aud_exc)
         _active_has_inited = True
         return
 
@@ -407,7 +449,6 @@ def _is_test_environment() -> bool:
     """
     return (
         "pytest" in sys.modules
-        or "unittest" in sys.modules
         or os.environ.get("PYTEST_CURRENT_TEST") is not None
     )
 

@@ -130,7 +130,9 @@ def test_rest_categories_and_idempotency(temp_db, monkeypatch):
     port = s.getsockname()[1]
     s.close()
 
-    token = "test-token-1234"
+    import secrets
+
+    token = secrets.token_urlsafe(24)
     server = APIServer(
         db_path=temp_db,
         agent_id="test-agent",

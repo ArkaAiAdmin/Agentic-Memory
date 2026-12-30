@@ -362,7 +362,7 @@ class TestWireEfficiency(unittest.TestCase):
         self.assertNotIn("content-encoding", hdrs)
         self.assertEqual(json.loads(plain_bytes)["memories"][0]["content"], long_text)
 
-        # BREACH-safe: sensitive routes (/session, auth tools) NEVER gzipped even if >= 512 B, and Vary is absent
+        # BREACH-safe: sensitive routes (/session, auth tools) NEVER gzipped even if >= 512 B, and Vary excludes Accept-Encoding
         st, hdrs, sess_bytes = self._http(
             "POST",
             "/api/v1/memories/session/start",
@@ -372,7 +372,7 @@ class TestWireEfficiency(unittest.TestCase):
         self.assertEqual(st, 200)
         self.assertGreaterEqual(len(sess_bytes), 512)
         self.assertNotIn("content-encoding", hdrs)
-        self.assertNotIn("vary", hdrs)
+        self.assertNotIn("accept-encoding", hdrs.get("vary", "").lower())
 
         # Truncated gzip body without trailer is rejected with 400 (KERN-6)
         full_gz = gzip.compress(json.dumps({"content": "truncated test", "category": "sdk"}).encode("utf-8"))
@@ -947,33 +947,33 @@ class TestWireEfficiency(unittest.TestCase):
         try:
             conn.execute(
                 "INSERT OR REPLACE INTO principals (id, kind, display_name, tenant_id, created_at, updated_at) "
-                "VALUES ('kern1-admin', 'user', 'kern1-admin', 'default', datetime('now'), datetime('now'))"
+                "VALUES ('kern1-admin', 'user', 'kern1-admin', 'global', datetime('now'), datetime('now'))"
             )
             conn.execute(
                 "INSERT OR REPLACE INTO principal_identities (principal_id, provider, external_sub, tenant_id, created_at) "
-                "VALUES ('kern1-admin', 'oidc', 'sub-kern1-admin', 'default', datetime('now'))"
+                "VALUES ('kern1-admin', 'oidc', 'sub-kern1-admin', 'global', datetime('now'))"
             )
             conn.execute(
                 "INSERT OR IGNORE INTO roles (id, name, tenant_id, description) "
-                "VALUES ('role-kern1-admin', 'ops:admin', 'default', '')"
+                "VALUES ('role_ops_admin', 'ops:admin', 'global', '')"
             )
             conn.execute(
-                "INSERT INTO policies (role_id, resource, action) VALUES ('role-kern1-admin', 'ops', 'admin')"
+                "INSERT OR IGNORE INTO policies (role_id, resource, action) VALUES ('role_ops_admin', 'ops', 'admin')"
             )
             conn.execute(
-                "INSERT INTO policies (role_id, resource, action) VALUES ('role-kern1-admin', 'memory', 'read')"
+                "INSERT OR IGNORE INTO policies (role_id, resource, action) VALUES ('role_ops_admin', 'memory', 'read')"
             )
             conn.execute(
-                "INSERT INTO policies (role_id, resource, action) VALUES ('role-kern1-admin', 'memory', 'write')"
+                "INSERT OR IGNORE INTO policies (role_id, resource, action) VALUES ('role_ops_admin', 'memory', 'write')"
             )
             conn.execute(
                 "INSERT OR IGNORE INTO role_bindings (principal_id, role_id, granted_at, granted_by) "
-                "VALUES ('kern1-admin', 'role-kern1-admin', datetime('now'), 'test')"
+                "VALUES ('kern1-admin', 'role_ops_admin', datetime('now'), 'test')"
             )
             conn.commit()
             admin_jwt, _kid = sign_token(
                 conn,
-                {"sub": "sub-kern1-admin", "provider": "oidc", "tenant_id": "default"},
+                {"sub": "sub-kern1-admin", "provider": "oidc", "tenant_id": "global"},
                 expires_in=3600,
             )
         finally:

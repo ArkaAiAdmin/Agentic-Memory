@@ -66,7 +66,7 @@ class TestAPIServer(unittest.TestCase):
 
         cls.port = _get_free_port()
         cls.host = "127.0.0.1"
-        cls.token = "test-api-token-0123456789abcdef"
+        cls.token = "test-api-token-0123456789abcdef0"
         cls.server = APIServer(
             db_path=cls.db_path,
             agent_id="test-agent",
@@ -891,7 +891,7 @@ class TestAPIServer(unittest.TestCase):
                 )
                 for resource, action in policies:
                     conn.execute(
-                        "INSERT INTO policies (role_id, resource, action) VALUES (?, ?, ?)",
+                        "INSERT OR IGNORE INTO policies (role_id, resource, action) VALUES (?, ?, ?)",
                         (role_id, resource, action),
                     )
                 conn.execute(
@@ -993,8 +993,8 @@ class TestAPIServer(unittest.TestCase):
         # Authenticate as a resolved global-admin JWT principal so X-Tenant-ID switching is authorized
         admin_hdrs_42 = self._mint_principal_headers(
             "tools-global-admin",
-            "default",
-            roles=(("999", "ops:admin", "default", [("ops", "admin"), ("memory", "read"), ("memory", "write"), ("memory", "admin")]),),
+            "global",
+            roles=(("role_ops_admin", "ops:admin", "global", [("ops", "admin"), ("memory", "read"), ("memory", "write"), ("memory", "admin")]),),
             x_tenant_id="authenticated-tenant-42",
         )
         admin_hdrs_blank = dict(admin_hdrs_42)
@@ -1003,8 +1003,10 @@ class TestAPIServer(unittest.TestCase):
         received_kwargs = {}
         captured_agent = []
 
-        def dummy_search(*args, **kwargs):
+        def dummy_search(query="", tenant_id=None, **kwargs):
             received_kwargs.update(kwargs)
+            received_kwargs["query"] = query
+            received_kwargs["tenant_id"] = tenant_id
             captured_agent.append(agent_context.get_agent().agent_id)
             return json.dumps({"results": []})
 
@@ -1026,7 +1028,7 @@ class TestAPIServer(unittest.TestCase):
             self.assertEqual(received_kwargs.get("tenant_id"), "authenticated-tenant-42")
             self.assertTrue(len(captured_agent) > 0 and captured_agent[-1] is not None)
 
-            # 2. Blank X-Tenant-ID collapses to "default"
+            # 2. Blank X-Tenant-ID collapses to authenticated principal tenant ("global")
             received_kwargs.clear()
             status, data = self._http_request(
                 "/api/v1/tools/call",
@@ -1040,7 +1042,7 @@ class TestAPIServer(unittest.TestCase):
                 headers=admin_hdrs_blank,
             )
             self.assertEqual(status, 200)
-            self.assertEqual(received_kwargs.get("tenant_id"), "default")
+            self.assertEqual(received_kwargs.get("tenant_id"), "global")
 
     def test_non_admin_spoofed_header_write_denied(self):
         """Verify that a non-admin principal sending a spoofed X-Tenant-ID header

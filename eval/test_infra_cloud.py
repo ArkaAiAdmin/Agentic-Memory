@@ -107,7 +107,7 @@ def test_gateway_proxies_to_deployment(cloud_db: Path, fake_deployment: str):
     store = CloudStateStore(cloud_db)
     store.create_customer("c4", "c4@x.com")
     store.create_deployment("dep4", "c4", "t4", api_base=fake_deployment)
-    router = GatewayRouter(store)
+    router = GatewayRouter(store, allow_local=True)
     out = router.route("dep4", "memories/stats", method="GET")
     assert out["status"] == 200
     assert b"proxied" in out["body"]

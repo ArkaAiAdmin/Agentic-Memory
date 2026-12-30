@@ -27,17 +27,22 @@ Security notes
 from __future__ import annotations
 
 import base64
+import hmac
 import json
 import logging
+import os
+import secrets
 import sqlite3
 import time
+import urllib.request
 import uuid
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlencode
 
-from infra.ssrf import _ssrf_validate_url
+from infra.crypto import CryptoError, decrypt_secret, encrypt_secret, load_master_key
+from infra.ssrf import ssrf_safe_urlopen
 
 try:
     import requests
@@ -125,20 +130,40 @@ class KeyManager:
 
     @staticmethod
     def _ensure_table(conn: sqlite3.Connection) -> None:
-        conn.execute(
-            f"CREATE TABLE IF NOT EXISTS {KeyManager.TABLE} ("
-            " kid TEXT PRIMARY KEY, public_jwk TEXT NOT NULL,"
-            " private_jwk TEXT NOT NULL, created_at TEXT NOT NULL,"
-            " revoked_at TEXT)"
-        )
+        # Schema is owned by migrations/047_idem_token_key.sql (no runtime DDL).
+        return None
+
+    @staticmethod
+    def _kek_for_conn(conn: sqlite3.Connection, *, create: bool) -> bytes:
+        from pathlib import Path
+
+        env_raw = os.environ.get("MEMORY_MASTER_KEY")
+        if env_raw is not None and env_raw.strip():
+            return load_master_key(create=create)
+
+        key_path: Optional[Path] = None
+        db_file_found = ""
+        try:
+            for _seq, name, db_file in conn.execute("PRAGMA database_list").fetchall():
+                if name == "main":
+                    db_file_found = db_file or ""
+                    if db_file_found:
+                        key_path = Path(db_file_found).resolve().parent / ".master_key"
+                    break
+        except Exception:
+            key_path = None
+        if not db_file_found:
+            raise CryptoError(
+                "MEMORY_MASTER_KEY must be set for in-memory databases (refusing to touch host .master_key)"
+            )
+        return load_master_key(key_path=key_path, create=create)
 
     @staticmethod
     def generate(conn: sqlite3.Connection, alg: str = "RS256") -> str:
-        """Generate a new RSA key pair, store it, and return its ``kid``."""
+        """Generate a new RSA key pair, wrap private_jwk with KEK, and return its ``kid``."""
         from cryptography.hazmat.primitives import serialization
         from cryptography.hazmat.primitives.asymmetric import rsa
 
-        KeyManager._ensure_table(conn)
         priv = rsa.generate_private_key(public_exponent=65537, key_size=2048)
         priv_pem = priv.private_bytes(
             encoding=serialization.Encoding.PEM,
@@ -154,7 +179,8 @@ class KeyManager:
         kid = raw_kid if isinstance(raw_kid, str) else f"kid-{int(time.time())}-{uuid.uuid4().hex[:8]}"
         priv_dict["kid"] = kid
         pub_dict["kid"] = kid
-        private_jwk = json.dumps(priv_dict)
+        kek = KeyManager._kek_for_conn(conn, create=True)
+        private_jwk = encrypt_secret(json.dumps(priv_dict), kek=kek)
         public_jwk = json.dumps(pub_dict)
         conn.execute(
             f"INSERT INTO {KeyManager.TABLE}"
@@ -165,10 +191,10 @@ class KeyManager:
         return kid
 
     @staticmethod
-    def get(conn: sqlite3.Connection, kid: str) -> Optional[Dict[str, Any]]:
-        KeyManager._ensure_table(conn)
+    def get_public(conn: sqlite3.Connection, kid: str) -> Optional[Dict[str, Any]]:
+        """Fetch only the public JWK metadata for *kid* (never reads ``private_jwk``)."""
         row = conn.execute(
-            f"SELECT kid, public_jwk, private_jwk, revoked_at FROM {KeyManager.TABLE}"
+            f"SELECT kid, public_jwk, revoked_at FROM {KeyManager.TABLE}"
             " WHERE kid = ?",
             (kid,),
         ).fetchone()
@@ -177,25 +203,58 @@ class KeyManager:
         return {
             "kid": row[0],
             "public_jwk": json.loads(row[1]),
-            "private_jwk": json.loads(row[2]),
+            "revoked_at": row[2],
+        }
+
+    @staticmethod
+    def get(
+        conn: sqlite3.Connection,
+        kid: str,
+        *,
+        decrypt_private: bool = False,
+    ) -> Optional[Dict[str, Any]]:
+        row = conn.execute(
+            f"SELECT kid, public_jwk, private_jwk, revoked_at FROM {KeyManager.TABLE}"
+            " WHERE kid = ?",
+            (kid,),
+        ).fetchone()
+        if not row:
+            return None
+        if decrypt_private:
+            kek = KeyManager._kek_for_conn(conn, create=False)
+            priv_val: Any = json.loads(decrypt_secret(row[2], kek=kek))
+        else:
+            priv_val = row[2]
+        return {
+            "kid": row[0],
+            "public_jwk": json.loads(row[1]),
+            "private_jwk": priv_val,
             "revoked_at": row[3],
         }
 
     @staticmethod
-    def get_active(conn: sqlite3.Connection) -> Optional[Dict[str, Any]]:
+    def get_active(
+        conn: sqlite3.Connection,
+        *,
+        decrypt_private: bool = False,
+    ) -> Optional[Dict[str, Any]]:
         """Return the most-recently created non-revoked key, generating one if none."""
-        KeyManager._ensure_table(conn)
         row = conn.execute(
             f"SELECT kid, public_jwk, private_jwk, revoked_at FROM {KeyManager.TABLE}"
             " WHERE revoked_at IS NULL ORDER BY created_at DESC LIMIT 1"
         ).fetchone()
         if not row:
             kid = KeyManager.generate(conn)
-            return KeyManager.get(conn, kid)
+            return KeyManager.get(conn, kid, decrypt_private=decrypt_private)
+        if decrypt_private:
+            kek = KeyManager._kek_for_conn(conn, create=False)
+            priv_val: Any = json.loads(decrypt_secret(row[2], kek=kek))
+        else:
+            priv_val = row[2]
         return {
             "kid": row[0],
             "public_jwk": json.loads(row[1]),
-            "private_jwk": json.loads(row[2]),
+            "private_jwk": priv_val,
             "revoked_at": row[3],
         }
 
@@ -245,13 +304,18 @@ def sign_token(
     kid: Optional[str] = None,
 ) -> tuple[str, str]:
     """Sign a JWT with an (active) signing key. Returns ``(token, kid)``."""
-    key = KeyManager.get_active(conn) if kid is None else KeyManager.get(conn, kid)
+    key = (
+        KeyManager.get_active(conn, decrypt_private=True)
+        if kid is None
+        else KeyManager.get(conn, kid, decrypt_private=True)
+    )
     if key is None:
         raise SsoConfigError("No signing key available")
     if key.get("revoked_at"):
         raise SsoConfigError(f"Signing key {key['kid']} is revoked")
     now = int(time.time())
     payload = dict(claims)
+    payload.setdefault("jti", uuid.uuid4().hex)
     payload.setdefault("iat", now)
     payload.setdefault("nbf", now)
     payload["exp"] = now + expires_in
@@ -274,12 +338,12 @@ def verify_token(
     audience: str = "agentic-memory-api",
     alg: str = "RS256",
 ) -> Dict[str, Any]:
-    """Verify a token minted by this service (looks up ``kid`` in header)."""
+    """Verify a token minted by this service (looks up ``kid`` in header, public_jwk only)."""
     header = _jwt_unverified_header(token)
     kid = header.get("kid")
     if not kid:
         raise SsoAuthError("Token missing 'kid' header")
-    key = KeyManager.get(conn, kid)
+    key = KeyManager.get_public(conn, kid)
     if key is None:
         raise SsoAuthError(f"Unknown signing key: {kid}")
     if key.get("revoked_at"):
@@ -350,7 +414,7 @@ def verify_oidc_id_token(
 
 
 def _select_jwk(jwks: Dict[str, Any], kid: Optional[str]) -> Dict[str, Any]:
-    """Pick a public JWK from a JWKS document by kid (or the only key)."""
+    """Pick a public JWK from a JWKS document by kid (reject kid-less fallback when >1 key)."""
     keys: List[Dict[str, Any]] = (jwks.get("keys") if isinstance(jwks, dict) else None) or []
     if not keys:
         # Allow being passed a single key dict directly.
@@ -362,14 +426,21 @@ def _select_jwk(jwks: Dict[str, Any], kid: Optional[str]) -> Dict[str, Any]:
             if k.get("kid") == kid:
                 return k
         raise SsoAuthError(f"No JWK matching kid={kid}")
+    if len(keys) > 1:
+        raise SsoAuthError("JWT missing 'kid' header; cannot select from multiple JWKS keys")
     return keys[0]
 
 
 def fetch_jwks(jwks_url: str, timeout: float = 10.0) -> Dict[str, Any]:
-    _ssrf_validate_url(jwks_url)
-    resp = requests.get(jwks_url, timeout=timeout)
-    resp.raise_for_status()
-    jwks: Dict[str, Any] = resp.json()
+    with ssrf_safe_urlopen(
+        jwks_url,
+        timeout=timeout,
+        allow_local=False,
+        max_redirects=0,
+        max_bytes=1 * 1024 * 1024,
+    ) as resp:
+        raw = resp.read()
+    jwks: Dict[str, Any] = json.loads(raw.decode("utf-8"))
     return jwks
 
 
@@ -448,29 +519,86 @@ def _validate_audience(assertion: Any, expected_audience: Optional[str]) -> None
         )
 
 
+def _validate_saml_bindings(
+    root: Any,
+    assertion: Any,
+    *,
+    expected_issuer: Optional[str] = None,
+    expected_in_response_to: Optional[str] = None,
+    expected_recipient: Optional[str] = None,
+) -> None:
+    if expected_issuer:
+        assertion_issuer_el = _find_first(assertion, "Issuer")
+        response_issuer_el = None
+        for child in root:
+            if _local(child.tag) == "Issuer":
+                response_issuer_el = child
+                break
+        if assertion_issuer_el is None and response_issuer_el is None:
+            raise SsoAuthError(
+                f"SAML issuer mismatch: expected {expected_issuer!r}, got ''"
+            )
+        if assertion_issuer_el is not None:
+            a_val = (assertion_issuer_el.text or "").strip()
+            if a_val != expected_issuer:
+                raise SsoAuthError(
+                    f"SAML assertion issuer mismatch: expected {expected_issuer!r}, got {a_val!r}"
+                )
+        if response_issuer_el is not None:
+            r_val = (response_issuer_el.text or "").strip()
+            if r_val != expected_issuer:
+                raise SsoAuthError(
+                    f"SAML response issuer mismatch: expected {expected_issuer!r}, got {r_val!r}"
+                )
+    if expected_in_response_to:
+        irt = (root.get("InResponseTo") or "").strip()
+        if not irt:
+            scd = _find_first(assertion, "SubjectConfirmationData")
+            irt = (scd.get("InResponseTo") or "").strip() if scd is not None else ""
+        if irt != expected_in_response_to:
+            raise SsoAuthError("SAML InResponseTo mismatch")
+    if expected_recipient:
+        scd = _find_first(assertion, "SubjectConfirmationData")
+        recipient = (scd.get("Recipient") or "").strip() if scd is not None else ""
+        if recipient != expected_recipient:
+            raise SsoAuthError("SAML Recipient mismatch")
+
+
 def parse_saml_response(
     saml_response_b64: str,
     *,
     expected_audience: Optional[str] = None,
+    expected_issuer: Optional[str] = None,
+    expected_in_response_to: Optional[str] = None,
+    expected_recipient: Optional[str] = None,
 ) -> SsoIdentity:
     """Decode and extract identity from a base64 SAML 2.0 ``SAMLResponse``.
 
     Performs structural validation (subject NameID, issuer, audience,
-    time windows). Raising on missing/expired assertions or mismatched
-    audience. Signature verification is separate (see
-    :func:`verify_saml_signature`).
+    InResponseTo, Recipient, time windows). Raising on missing/expired
+    assertions or mismatched bindings. Signature verification is separate
+    (see :func:`verify_saml_signature`).
     """
     try:
         raw = base64.b64decode(saml_response_b64, validate=True)
     except Exception as exc:
         raise SsoAuthError(f"Invalid base64 SAMLResponse: {exc}") from exc
-    return _parse_saml_assertion(raw, expected_audience=expected_audience)
+    return _parse_saml_assertion(
+        raw,
+        expected_audience=expected_audience,
+        expected_issuer=expected_issuer,
+        expected_in_response_to=expected_in_response_to,
+        expected_recipient=expected_recipient,
+    )
 
 
 def _parse_saml_assertion(
     raw: bytes,
     *,
     expected_audience: Optional[str] = None,
+    expected_issuer: Optional[str] = None,
+    expected_in_response_to: Optional[str] = None,
+    expected_recipient: Optional[str] = None,
 ) -> SsoIdentity:
     try:
         root = _safe_parse(raw)
@@ -493,6 +621,13 @@ def _parse_saml_assertion(
         if noa and _parse_saml_time(noa) < now - 60:
             raise SsoAuthError("SAML assertion expired")
     _validate_audience(assertion, expected_audience)
+    _validate_saml_bindings(
+        root,
+        assertion,
+        expected_issuer=expected_issuer,
+        expected_in_response_to=expected_in_response_to,
+        expected_recipient=expected_recipient,
+    )
     # Subject / NameID
     subject = _find_first(assertion, "Subject")
     name_id = None
@@ -538,6 +673,9 @@ def verify_saml_signature(
     cert_pem: Optional[str] = None,
     *,
     expected_audience: Optional[str] = None,
+    expected_issuer: Optional[str] = None,
+    expected_in_response_to: Optional[str] = None,
+    expected_recipient: Optional[str] = None,
 ) -> None:
     """Verify the XML signature of a SAMLResponse with XXE/XSW/audience checks.
 
@@ -627,6 +765,13 @@ def verify_saml_signature(
 
     ctx.verify(sig)
     _validate_audience(assertion, expected_audience)
+    _validate_saml_bindings(
+        doc,
+        assertion,
+        expected_issuer=expected_issuer,
+        expected_in_response_to=expected_in_response_to,
+        expected_recipient=expected_recipient,
+    )
 
 
 def _find_first(element: ET.Element, local: str) -> Optional[ET.Element]:
@@ -653,8 +798,8 @@ def _parse_saml_time(value: str) -> float:
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
         return dt.timestamp()
-    except Exception:  # noqa: BLE001
-        return 0.0
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise SsoAuthError(f"Unparseable SAML timestamp: {value!r}") from exc
 
 
 # ---------------------------------------------------------------------------
@@ -668,11 +813,8 @@ class IdPMetadataCache:
 
     @staticmethod
     def _ensure_table(conn: sqlite3.Connection) -> None:
-        conn.execute(
-            f"CREATE TABLE IF NOT EXISTS {IdPMetadataCache.TABLE} ("
-            " id TEXT PRIMARY KEY, metadata_xml TEXT NOT NULL,"
-            " fetched_at TEXT NOT NULL DEFAULT (datetime('now')))"
-        )
+        # Schema is owned by migrations/047_idem_token_key.sql and 092_auth_rbac_hardening.sql.
+        return None
 
     @staticmethod
     def get(conn: sqlite3.Connection, idp_id: str) -> Optional[str]:
@@ -708,10 +850,14 @@ class IdPMetadataCache:
             cached = cls.get(conn, idp_id)
             if cached:
                 return cached
-        _ssrf_validate_url(metadata_url)
-        resp = requests.get(metadata_url, timeout=timeout, allow_redirects=False)
-        resp.raise_for_status()
-        xml_text = resp.text
+        with ssrf_safe_urlopen(
+            metadata_url,
+            timeout=timeout,
+            allow_local=False,
+            max_redirects=0,
+            max_bytes=2 * 1024 * 1024,
+        ) as resp:
+            xml_text = resp.read().decode("utf-8")
         cls.put(conn, idp_id, xml_text)
         return xml_text
 
@@ -756,20 +902,28 @@ class SsoSession:
 
     def __init__(self, config: SsoProviderConfig) -> None:
         self.config = config
+        self._expected_state: Optional[str] = None
         self._nonce: Optional[str] = None
+        self._state_consumed: bool = False
         self._redirect_uri: Optional[str] = None
 
-    def authorization_url(self, redirect_uri: str, state: str) -> str:
+    def authorization_url(self, redirect_uri: str, state: Optional[str] = None) -> str:
         if self.config.kind == "oidc":
+            eff_state = state if state else secrets.token_urlsafe(32)
+            nonce = secrets.token_urlsafe(32)
+            while nonce == eff_state:
+                nonce = secrets.token_urlsafe(32)
             params = {
                 "client_id": self.config.client_id,
                 "response_type": "code",
                 "scope": self.config.scopes,
                 "redirect_uri": redirect_uri,
-                "state": state,
-                "nonce": state,
+                "state": eff_state,
+                "nonce": nonce,
             }
-            self._nonce = state
+            self._expected_state = eff_state
+            self._nonce = nonce
+            self._state_consumed = False
             self._redirect_uri = redirect_uri
             return f"{self.config.authorize_url}?{urlencode(params)}"
         if self.config.kind == "saml":
@@ -792,10 +946,23 @@ class SsoSession:
         jwks: Optional[Dict[str, Any]] = None,
         cert_pem: Optional[str] = None,
         metadata_xml: Optional[str] = None,
+        state: Optional[str] = None,
+        expected_in_response_to: Optional[str] = None,
+        expected_recipient: Optional[str] = None,
     ) -> SsoIdentity:
         """Turn a provider callback into a normalised :class:`SsoIdentity`."""
         cfg = self.config
         if cfg.kind == "oidc":
+            expected_nonce = self._nonce
+            if self._state_consumed:
+                raise SsoAuthError("OIDC state/nonce already consumed (replay rejected)")
+            if not self._expected_state or not expected_nonce:
+                raise SsoAuthError("OIDC session missing expected state/nonce")
+            if not state or not hmac.compare_digest(state, self._expected_state):
+                raise SsoAuthError("OIDC state missing or mismatch")
+            self._state_consumed = True
+            self._expected_state = None
+            self._nonce = None
             if id_token is None:
                 if code is None:
                     raise SsoAuthError("OIDC callback requires 'code' or 'id_token'")
@@ -805,7 +972,7 @@ class SsoSession:
                 jwks or {},
                 issuer=cfg.issuer,
                 audience=cfg.client_id,
-                nonce=self._nonce,
+                nonce=expected_nonce,
             )
             sub = claims.get("sub", "")
             if not sub:
@@ -826,14 +993,23 @@ class SsoSession:
                 or (IdPMetadataCache.parse_saml_signing_cert(metadata_xml) if metadata_xml else None)
                 or None
             )
+            extra_bindings: Dict[str, str] = {}
+            if cfg.issuer:
+                extra_bindings["expected_issuer"] = cfg.issuer
+            if expected_in_response_to:
+                extra_bindings["expected_in_response_to"] = expected_in_response_to
+            if expected_recipient:
+                extra_bindings["expected_recipient"] = expected_recipient
             verify_saml_signature(
                 saml_response,
                 cert_pem=resolved_cert,
                 expected_audience=cfg.entity_id or None,
+                **extra_bindings,
             )
             identity = parse_saml_response(
                 saml_response,
                 expected_audience=cfg.entity_id or None,
+                **extra_bindings,
             )
             identity.provider = cfg.name
             return identity
@@ -843,21 +1019,27 @@ class SsoSession:
         cfg = self.config
         if not cfg.token_url:
             raise SsoConfigError("OIDC provider missing token_url")
-        _ssrf_validate_url(cfg.token_url)
-        resp = requests.post(
+        form_body = urlencode({
+            "grant_type": "authorization_code",
+            "code": code,
+            "client_id": cfg.client_id,
+            "client_secret": cfg.client_secret,
+            "redirect_uri": self._redirect_uri or "",
+        }).encode("utf-8")
+        req = urllib.request.Request(
             cfg.token_url,
-            data={
-                "grant_type": "authorization_code",
-                "code": code,
-                "client_id": cfg.client_id,
-                "client_secret": cfg.client_secret,
-                "redirect_uri": self._redirect_uri or "",
-            },
-            timeout=10.0,
-            allow_redirects=False,
+            data=form_body,
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+            method="POST",
         )
-        resp.raise_for_status()
-        data = resp.json()
+        with ssrf_safe_urlopen(
+            req,
+            timeout=10.0,
+            allow_local=False,
+            max_redirects=0,
+            max_bytes=1 * 1024 * 1024,
+        ) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
         id_token = data.get("id_token")
         if not id_token:
             raise SsoAuthError("OIDC token endpoint did not return id_token")

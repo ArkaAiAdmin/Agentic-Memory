@@ -245,6 +245,9 @@ class APIRequestHandler(
         self._finalize_connection_policy(204)
         self.send_response(204)
         self.send_header("Content-Length", "0")
+        self.send_header("Vary", "Origin")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
         origin = self.headers.get("Origin", "")
         for hdr, val in self._cors_headers(origin):
             self.send_header(hdr, val)
@@ -1047,13 +1050,20 @@ class APIRequestHandler(
                 self._error(f"Unknown tool: {tool_name}", 404)
                 return
 
+            from infra.authorizer import DISALLOWED_TOOL_OVERRIDE_KEYS as _disallowed_override_keys, log_authorization_decision
+            from infra.authorizer import check_nested_override_kwargs, extract_override_forbidden_error
+            if "kwargs" in args and (ovr_err := check_nested_override_kwargs(args.get("kwargs"))):
+                self._write_json({"error": ovr_err, "code": "override_forbidden"}, 400)
+                return
+
             tool_fn = getattr(tools, tool_name, None)
+            if tool_fn is None and is_ide_admin and hasattr(tools, "get_admin_tool"):
+                tool_fn = tools.get_admin_tool(tool_name)
             if tool_fn is None:
                 self._error(f"Unknown tool: {tool_name}", 404)
                 return
             sig = inspect.signature(tool_fn)
             has_var_keyword = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
-            _disallowed_override_keys = {"db_path", "safety_wiring", "tenant_id"}
             if has_var_keyword:
                 valid_args = {
                     k: v for k, v in args.items() if k not in _disallowed_override_keys
@@ -1067,10 +1077,9 @@ class APIRequestHandler(
 
             principal_id = getattr(self, "_principal_id", None)
             tenant_id = self._resolve_tenant_id()
-            if "tenant_id" in sig.parameters or has_var_keyword:
+            if "tenant_id" in sig.parameters:
                 valid_args["tenant_id"] = tenant_id
 
-            from infra.authorizer import log_authorization_decision
             if tool_name in ("memory_maintenance", "memory_compact", "memory_advanced"):
                 action = "admin"
                 resource = "ops"
@@ -1133,6 +1142,10 @@ class APIRequestHandler(
                 parsed = json.loads(result) if isinstance(result, str) else result
             except (json.JSONDecodeError, TypeError):
                 parsed = {"result": str(result)}
+
+            if (ovr_err := extract_override_forbidden_error(parsed)) is not None:
+                self._write_json({"error": _mask_secret_patterns(ovr_err), "code": "override_forbidden"}, 400)
+                return
 
             if action != "read":
                 self.server.bump_write_epoch()

@@ -17,6 +17,7 @@ All tests use a temp-file SQLite DB bootstrapped with the prod schema
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 import tempfile
@@ -283,10 +284,10 @@ class TestCallbackPrincipalIntegration(unittest.TestCase):
         import shutil
         shutil.rmtree(self.tmpdir, ignore_errors=True)
 
-    @patch("infra.authlib_sso._ssrf_validate_url")
-    @patch("infra.authlib_sso.requests.post")
-    def test_callback_creates_principal_and_mints_token(self, mock_post, _mock_ssrf):
+    @patch("infra.authlib_sso.ssrf_safe_urlopen")
+    def test_callback_creates_principal_and_mints_token(self, mock_open):
         """Full flow: OIDC callback -> identity -> principal -> JWT -> audit."""
+        from urllib.parse import parse_qs, urlparse
         from joserfc.jwk import import_key
         from joserfc import jwt as jose_jwt
         from cryptography.hazmat.primitives.asymmetric import rsa
@@ -309,6 +310,19 @@ class TestCallbackPrincipalIntegration(unittest.TestCase):
         kid = priv_dict.get("kid", "int-key-1")
         pub_dict["kid"] = kid
 
+        cfg = SsoProviderConfig(
+            name="int-oidc",
+            kind="oidc",
+            client_id="client-int",
+            client_secret="sec",
+            authorize_url="https://idp.example.com/auth",
+            token_url="https://idp.example.com/token",
+            issuer="https://idp.example.com",
+        )
+        session = SsoSession(cfg)
+        auth_url = session.authorization_url("https://sp.example.com/cb", state="st-int-1")
+        nonce = parse_qs(urlparse(auth_url).query)["nonce"][0]
+
         id_token_val = jose_jwt.encode(
             {"alg": "RS256", "kid": kid, "typ": "JWT"},
             {
@@ -317,6 +331,7 @@ class TestCallbackPrincipalIntegration(unittest.TestCase):
                 "name": "Integration User",
                 "iss": "https://idp.example.com",
                 "aud": "client-int",
+                "nonce": nonce,
                 "exp": int(time.time()) + 3600,
                 "iat": int(time.time()),
             },
@@ -329,27 +344,19 @@ class TestCallbackPrincipalIntegration(unittest.TestCase):
             else id_token_val
         )
 
-        mock_post.return_value = MagicMock(
-            json=lambda: {"id_token": id_token_str},
-            raise_for_status=lambda: None,
-        )
+        resp = MagicMock()
+        resp.__enter__.return_value = resp
+        resp.__exit__.return_value = None
+        resp.read.return_value = json.dumps({"id_token": id_token_str}).encode("utf-8")
+        mock_open.return_value = resp
 
         import sqlite3
         conn = sqlite3.connect(str(self.db_path))
 
-        cfg = SsoProviderConfig(
-            name="int-oidc",
-            kind="oidc",
-            client_id="client-int",
-            client_secret="sec",
-            authorize_url="https://idp.example.com/auth",
-            token_url="https://idp.example.com/token",
-            issuer="https://idp.example.com",
-        )
-        session = SsoSession(cfg)
         identity = session.parse_callback(
             code="code-1",
             jwks={"keys": [pub_dict]},
+            state="st-int-1",
         )
 
         # First call: creates

@@ -21,13 +21,15 @@ class TestKernelHealthAndErrors(unittest.TestCase):
         shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     def test_health_reports_healthy_on_valid_db(self):
+        import secrets
+
         port = 19877
         server = APIServer(
             db_path=str(self.db_path),
             agent_id="test",
             host="127.0.0.1",
             port=port,
-            token="test_tok",
+            token=secrets.token_urlsafe(24),
             insecure_loopback=True,
         )
         server.start()
@@ -42,13 +44,15 @@ class TestKernelHealthAndErrors(unittest.TestCase):
             server.stop()
 
     def test_tool_call_invalid_args_returns_400(self):
+        import secrets
+
         port = 19878
         server = APIServer(
             db_path=str(self.db_path),
             agent_id="test",
             host="127.0.0.1",
             port=port,
-            token="test_tok",
+            token=secrets.token_urlsafe(24),
             insecure_loopback=True,
         )
         server.start()

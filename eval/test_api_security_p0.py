@@ -13,7 +13,7 @@ import tempfile
 import types
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 INSTALL_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(INSTALL_DIR))
@@ -72,12 +72,12 @@ def _seed_principal(
         for resource, action, effect in policies:
             if has_effect:
                 conn.execute(
-                    "INSERT INTO policies (role_id, resource, action, effect) VALUES (?, ?, ?, ?)",
+                    "INSERT OR IGNORE INTO policies (role_id, resource, action, effect) VALUES (?, ?, ?, ?)",
                     (role_id, resource, action, effect),
                 )
             elif effect.lower() == "allow":
                 conn.execute(
-                    "INSERT INTO policies (role_id, resource, action) VALUES (?, ?, ?)",
+                    "INSERT OR IGNORE INTO policies (role_id, resource, action) VALUES (?, ?, ?)",
                     (role_id, resource, action),
                 )
         conn.execute(
@@ -387,13 +387,32 @@ class TestLane1A2ApiSecurityP0(unittest.TestCase):
             )
             sub_adm = _seed_principal(
                 conn,
-                "global-adm",
+                "default-ops-adm",
                 "default",
                 roles=(
                     (
-                        "r-global-adm",
+                        "r-default-ops-adm",
                         "ops:admin",
                         "default",
+                        [
+                            ("ops", "admin", "allow"),
+                            ("memory", "read", "allow"),
+                            ("memory", "write", "allow"),
+                            ("memory", "delete", "allow"),
+                            ("memory", "admin", "allow"),
+                        ],
+                    ),
+                ),
+            )
+            sub_global_adm = _seed_principal(
+                conn,
+                "global-adm",
+                "global",
+                roles=(
+                    (
+                        "role_ops_admin",
+                        "ops:admin",
+                        "global",
                         [
                             ("ops", "admin", "allow"),
                             ("memory", "read", "allow"),
@@ -436,9 +455,15 @@ class TestLane1A2ApiSecurityP0(unittest.TestCase):
         st_mem_adm, _ = self._req("GET", "/api/v1/memories", token=jwt_mem_adm, headers={"X-Tenant-ID": "tenant-b"})
         self.assertEqual(st_mem_adm, 403)
 
+        # P0 #1: default-tenant ops:admin must NOT get cross-tenant superadmin access.
         jwt_adm = _mint_jwt(self.db_path, {"sub": sub_adm, "provider": "oidc", "tenant_id": "default"})
         st_adm, _ = self._req("GET", "/api/v1/memories", token=jwt_adm, headers={"X-Tenant-ID": "tenant-b"})
-        self.assertEqual(st_adm, 200)
+        self.assertEqual(st_adm, 403)
+
+        # True global-tenant ops:admin retains cross-tenant access.
+        jwt_global_adm = _mint_jwt(self.db_path, {"sub": sub_global_adm, "provider": "oidc", "tenant_id": "global"})
+        st_global_adm, _ = self._req("GET", "/api/v1/memories", token=jwt_global_adm, headers={"X-Tenant-ID": "tenant-b"})
+        self.assertEqual(st_global_adm, 200)
 
     def test_bs006_saml_xxe_xsw_and_audience_rejected(self) -> None:
         xxe_utf8 = (
@@ -1011,21 +1036,26 @@ class TestLane1A2ApiSecurityP0(unittest.TestCase):
         self.assertAlmostEqual(_parse_saml_time("2026-01-01T00:00:00Z"), 1767225600.0, places=2)
         self.assertAlmostEqual(_parse_saml_time("2026-01-01T05:30:00+05:30"), 1767225600.0, places=2)
 
-        # IdPMetadataCache.fetch must disable redirects.
+        # IdPMetadataCache.fetch must use ssrf_safe_urlopen with max_redirects=0.
         conn = sqlite3.connect(":memory:")
         try:
-            fake_resp = types.SimpleNamespace(text="<EntityDescriptor/>", raise_for_status=lambda: None)
-            with (
-                patch("infra.authlib_sso._ssrf_validate_url") as mock_ssrf,
-                patch("infra.authlib_sso.requests.get", return_value=fake_resp) as mock_get,
-            ):
+            conn.execute(
+                "CREATE TABLE sso_idp_cache ("
+                "id TEXT PRIMARY KEY, metadata_xml TEXT NOT NULL, fetched_at TEXT NOT NULL)"
+            )
+            fake_resp = MagicMock()
+            fake_resp.__enter__.return_value = fake_resp
+            fake_resp.__exit__.return_value = None
+            fake_resp.read.return_value = b"<EntityDescriptor/>"
+            with patch("infra.authlib_sso.ssrf_safe_urlopen", return_value=fake_resp) as mock_open:
                 IdPMetadataCache.fetch(conn, "idp1", "https://idp.example.com/meta")
-            mock_ssrf.assert_called_once_with("https://idp.example.com/meta")
-            self.assertIs(mock_get.call_args.kwargs.get("allow_redirects"), False)
+            self.assertEqual(mock_open.call_args.args[0], "https://idp.example.com/meta")
+            self.assertEqual(mock_open.call_args.kwargs.get("max_redirects"), 0)
+            self.assertIs(mock_open.call_args.kwargs.get("allow_local"), False)
         finally:
             conn.close()
 
-        # _oidc_exchange_code must validate token_url via _ssrf_validate_url and disable redirects.
+        # _oidc_exchange_code must use ssrf_safe_urlopen with max_redirects=0.
         cfg = SsoProviderConfig(
             name="oidc-test",
             kind="oidc",
@@ -1034,18 +1064,16 @@ class TestLane1A2ApiSecurityP0(unittest.TestCase):
             token_url="https://idp.example.com/token",
         )
         session = SsoSession(cfg)
-        fake_post_resp = types.SimpleNamespace(
-            json=lambda: {"id_token": "hdr.pay.sig"},
-            raise_for_status=lambda: None,
-        )
-        with (
-            patch("infra.authlib_sso._ssrf_validate_url") as mock_ssrf,
-            patch("infra.authlib_sso.requests.post", return_value=fake_post_resp) as mock_post,
-        ):
+        fake_post_resp = MagicMock()
+        fake_post_resp.__enter__.return_value = fake_post_resp
+        fake_post_resp.__exit__.return_value = None
+        fake_post_resp.read.return_value = b'{"id_token": "hdr.pay.sig"}'
+        with patch("infra.authlib_sso.ssrf_safe_urlopen", return_value=fake_post_resp) as mock_open:
             tok = session._oidc_exchange_code("code-123")
         self.assertEqual(tok, "hdr.pay.sig")
-        mock_ssrf.assert_called_once_with("https://idp.example.com/token")
-        self.assertIs(mock_post.call_args.kwargs.get("allow_redirects"), False)
+        self.assertEqual(mock_open.call_args.args[0].full_url, "https://idp.example.com/token")
+        self.assertEqual(mock_open.call_args.kwargs.get("max_redirects"), 0)
+        self.assertIs(mock_open.call_args.kwargs.get("allow_local"), False)
 
     def test_r2_1_cross_tenant_admin_escalation_blocked(self) -> None:
         from agent_context import temporary_agent_context

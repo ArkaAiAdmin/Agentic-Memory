@@ -12,7 +12,7 @@ import urllib.error
 import time
 from typing import Any, Dict, List, Optional
 
-from infra.ssrf import _ssrf_validate_url
+from infra.ssrf import ssrf_safe_urlopen
 
 logger = logging.getLogger(__name__)
 
@@ -87,7 +87,6 @@ peer_directory = PeerDirectory()
 def send_gossip(target_url: str, local_agent_id: str, peers: List[Dict[str, Any]]) -> Optional[dict]:
     """POST local peer list to target peer's gossip endpoint."""
     url = f"{target_url.rstrip('/')}/sync/peers/gossip"
-    _ssrf_validate_url(url, allowed_hosts=frozenset({"127.0.0.1", "localhost"}))
     payload = {
         "agent_id": local_agent_id,
         "peers": peers,
@@ -102,7 +101,13 @@ def send_gossip(target_url: str, local_agent_id: str, peers: List[Dict[str, Any]
         )
         if SYNC_AUTH_TOKEN:
             req.add_header("Authorization", f"Bearer {SYNC_AUTH_TOKEN}")
-        with urllib.request.urlopen(req, timeout=5) as resp:
+        with ssrf_safe_urlopen(
+            req,
+            timeout=5,
+            allowed_hosts=frozenset({"127.0.0.1", "localhost"}),
+            allow_local=True,
+            max_bytes=1 * 1024 * 1024,
+        ) as resp:
             body = resp.read().decode("utf-8")
             return dict(json.loads(body))
     except Exception as e:

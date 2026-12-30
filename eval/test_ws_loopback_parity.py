@@ -20,13 +20,14 @@ class TestWSLoopbackParity(unittest.TestCase):
         shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     def test_ws_loopback_allowed_with_insecure_loopback(self):
+        import secrets
         port = 19876
         server = APIServer(
             db_path=str(self.db_path),
             agent_id="test",
             host="127.0.0.1",
             port=port,
-            token="secret_token",
+            token=secrets.token_urlsafe(32),
             insecure_loopback=True,
         )
         server.start()

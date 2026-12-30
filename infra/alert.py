@@ -12,7 +12,7 @@ import urllib.request
 from dataclasses import dataclass
 from email.mime.text import MIMEText
 
-from infra.ssrf import _ssrf_validate_url
+from infra.ssrf import ssrf_safe_urlopen
 
 logger = logging.getLogger(__name__)
 
@@ -94,8 +94,7 @@ def _alert_slack(webhook_url: str, severity: str, title: str, message: str) -> N
         headers={"Content-Type": "application/json"},
         method="POST",
     )
-    _ssrf_validate_url(webhook_url)
-    urllib.request.urlopen(req, timeout=10)
+    ssrf_safe_urlopen(req, timeout=10.0, max_bytes=65536)
 
 
 def _alert_email(config: AlertConfig, severity: str, title: str, message: str) -> None:
@@ -130,8 +129,7 @@ def _alert_pushover(user_key: str, api_token: str, severity: str, title: str, me
         data=data,
         method="POST",
     )
-    _ssrf_validate_url("https://api.pushover.net/1/messages.json")
-    urllib.request.urlopen(req, timeout=10)
+    ssrf_safe_urlopen(req, timeout=10.0, max_bytes=65536)
 
 
 def alert(severity: str, title: str, message: str, channel: str = "auto") -> dict[str, list[str]]:

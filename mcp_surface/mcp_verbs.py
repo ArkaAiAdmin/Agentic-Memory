@@ -1112,9 +1112,21 @@ def memory_audit(
 
         audit = memory_audit_query(
             since_ts=since_ts,
-            only_errors=not include_errors,
+            only_errors=False,
             limit=limit,
         )
+        if not include_errors:
+            try:
+                _parsed = json.loads(audit)
+                if isinstance(_parsed, dict) and isinstance(_parsed.get("rows"), list):
+                    _rows = [r for r in _parsed["rows"] if r.get("error") is None]
+                    _parsed["rows"] = _rows
+                    if isinstance(_parsed.get("summary"), dict):
+                        _parsed["summary"]["returned"] = len(_rows)
+                        _parsed["summary"]["errors"] = 0
+                    audit = json.dumps(_parsed)
+            except Exception:
+                pass
         cb = memory_circuit_breaker_status(limit=5)
         return f"## Recent Activity\n{audit}\n\n## Circuit Breaker\n{cb}"
     except Exception as e:

@@ -38,14 +38,17 @@ def test_api_server_category_project_metadata_session_and_compact():
             for cat in ("lessons", "decisions", "sessions", "projects", "skill_usage"):
                 (tmp_path / "memory" / cat).mkdir(parents=True, exist_ok=True)
 
+            import secrets
+
+            api_key_val = secrets.token_urlsafe(24)
             server = APIServer(
                 db_path=db_path,
                 agent_id="test-agent",
                 host="127.0.0.1",
                 port=0,
-                token="test-tok",
+                token=api_key_val,
             )
-            headers = {"Authorization": "Bearer test-tok"}
+            headers = {"Authorization": f"Bearer {api_key_val}"}
 
             # POST /api/v1/memories preserves skill_usage category, project, and metadata
             status, created = server.handle_request_direct(
@@ -188,14 +191,17 @@ def test_l2_03_memory_search_tool_call_project_and_tags_fallback():
             for cat in ("lessons", "decisions", "sessions", "projects", "skill_usage"):
                 (tmp_path / "memory" / cat).mkdir(parents=True, exist_ok=True)
 
+            import secrets
+
+            api_key_val = secrets.token_urlsafe(24)
             server = APIServer(
                 db_path=db_path,
                 agent_id="test-agent",
                 host="127.0.0.1",
                 port=0,
-                token="test-tok",
+                token=api_key_val,
             )
-            headers = {"Authorization": "Bearer test-tok"}
+            headers = {"Authorization": f"Bearer {api_key_val}"}
 
             # Create higher-ranked/more notes in another project + untagged notes
             for idx in range(6):
@@ -484,12 +490,14 @@ def test_pg_3_outbox_loop_canonical_memory_event_envelope():
         server = None
         try:
             bootstrap_temp_db_clean(db_path)
+            import secrets
+
             server = APIServer(
                 db_path=db_path,
                 agent_id="test-agent",
                 host="127.0.0.1",
                 port=0,
-                token="test-tok",
+                token=secrets.token_urlsafe(24),
             )
 
             captured: list[dict] = []
@@ -550,14 +558,17 @@ def test_l2r2_01_fts_tag_fallback_with_existing_project_and_tenants():
             for cat in ("lessons", "decisions", "sessions", "projects", "skill_usage"):
                 (tmp_path / "memory" / cat).mkdir(parents=True, exist_ok=True)
 
+            import secrets
+
+            api_key_val = secrets.token_urlsafe(24)
             server = APIServer(
                 db_path=db_path,
                 agent_id="test-agent",
                 host="127.0.0.1",
                 port=0,
-                token="test-tok",
+                token=api_key_val,
             )
-            headers = {"Authorization": "Bearer test-tok"}
+            headers = {"Authorization": f"Bearer {api_key_val}"}
 
             st, created = server.handle_request_direct(
                 method="POST",

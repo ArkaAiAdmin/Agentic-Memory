@@ -185,16 +185,26 @@ def test_mcp_auth_module_level_patch_not_frozen_by_getattr(
     monkeypatch.setenv("MEMORY_CONFIG_PATH", str(cfg_path))
     monkeypatch.delitem(mcp_auth.__dict__, "SsoSession", raising=False)
 
+    db_path = tmp_path / "memory.db"
+    from eval._fixtures import bootstrap_temp_db_clean
+
+    bootstrap_temp_db_clean(db_path)
+
     # Reading via PEP 562 __getattr__ must not freeze SsoSession in module globals.
     _ = mcp_auth.SsoSession
     assert "SsoSession" not in mcp_auth.__dict__
 
     fake_session = types.SimpleNamespace(
-        authorization_url=lambda redirect_uri, state="": f"https://patched.example/auth?state={state}"
+        _nonce="test-nonce",
+        authorization_url=lambda redirect_uri, state="": f"https://patched.example/auth?state={state}",
     )
     with mock.patch("mcp_surface.mcp_auth.SsoSession", return_value=fake_session):
-        login = json.loads(mcp_auth.memory_login_url(provider="acme", redirect_uri="https://app/cb"))
-    assert login == {"provider": "acme", "login_url": "https://patched.example/auth?state=acme"}
+        login = json.loads(
+            mcp_auth.memory_login_url(provider="acme", redirect_uri="https://app/cb", db_path=str(db_path))
+        )
+    assert login["provider"] == "acme"
+    assert login["state"]
+    assert login["login_url"] == f"https://patched.example/auth?state={login['state']}"
     assert "SsoSession" not in mcp_auth.__dict__
 
 

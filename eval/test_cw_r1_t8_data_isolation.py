@@ -145,9 +145,10 @@ class TestDeadLetterIsolation:
                 "backoff_cap_s": 0.0,
             }
         )
-        with patch.object(
-            sink._session, "post", return_value=MagicMock(status_code=503)
-        ):
+        mock_resp = MagicMock(status=503)
+        mock_resp.__enter__.return_value = mock_resp
+        mock_resp.__exit__.return_value = None
+        with patch("infra.ssrf.ssrf_safe_urlopen", return_value=mock_resp):
             sink.emit({"ts": 1.0, "tool": "memory_save"})
 
         expected = data_dir / "audit_sink_dead_letter.jsonl"

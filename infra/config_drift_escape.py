@@ -71,6 +71,7 @@ class EscapeHatch:
 
 
 _active_hatch: Optional[EscapeHatch] = None
+_active_env_value: Optional[str] = None
 
 
 def register_escape_hatch(policy, *, env_value: str | None = None) -> Optional[EscapeHatch]:
@@ -78,17 +79,23 @@ def register_escape_hatch(policy, *, env_value: str | None = None) -> Optional[E
     register it as the active global hatch. Returns the registered hatch
     or None if no valid hatch was set.
     """
-    global _active_hatch
+    global _active_hatch, _active_env_value
     if env_value is None:
         env_value = os.environ.get("MEMORY_ESCAPE_HATCH", "")
-    if not (env_value or "").strip():
+    normalized = (env_value or "").strip()
+    if not normalized:
         return None
+
+    # Never refresh issued_at when MEMORY_ESCAPE_HATCH is unchanged in env;
+    # a hatch expires strictly at its original issued_at + duration_secs.
+    if _active_hatch is not None and _active_env_value == normalized:
+        return _active_hatch if _active_hatch.is_active() else None
 
     if not policy.escape_hatch_enabled:
         logger.warning("escape: MEMORY_ESCAPE_HATCH set but escape_hatch_enabled=False in policy")
         return None
 
-    parts = env_value.split(";")
+    parts = normalized.split(";")
     if len(parts) != 5:
         logger.warning(
             "escape: MEMORY_ESCAPE_HATCH must be in format "
@@ -132,6 +139,7 @@ def register_escape_hatch(policy, *, env_value: str | None = None) -> Optional[E
         affirmation_interval_secs=max(reaffirm, 30),
     )
     _active_hatch = hatch
+    _active_env_value = normalized
     logger.warning(
         "escape: ACTIVATED scope=%s reason=%r operator=%s duration=%ds (max=%ds)",
         hatch.scope, hatch.reason, hatch.operator_id,
@@ -173,5 +181,6 @@ def is_ignored(tier: str, *, policy=None) -> bool:
 
 
 def reset_escape_hatch() -> None:
-    global _active_hatch
+    global _active_hatch, _active_env_value
     _active_hatch = None
+    _active_env_value = None

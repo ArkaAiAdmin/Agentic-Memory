@@ -121,7 +121,7 @@ def _grant_global_ops_admin(db_path: Path, principal_id: str) -> None:
 
     with sqlite3.connect(str(db_path)) as conn:
         row = conn.execute(
-            "SELECT id FROM roles WHERE name='ops:admin' AND tenant_id='default'"
+            "SELECT id FROM roles WHERE name='ops:admin' AND tenant_id='global'"
         ).fetchone()
         assert row is not None, "Expected global ops:admin role to be seeded"
         grant_role(conn, principal_id, row[0])

@@ -13,6 +13,7 @@ import logging
 import os
 import socket
 import sqlite3
+import struct
 import zlib
 from typing import TYPE_CHECKING, Any, Optional
 from urllib.parse import parse_qs, urlparse
@@ -180,23 +181,15 @@ class WebSocketHandlerMixin:
                         principal_id=pid,
                     )
                 if status == "unresolved":
-                    self._error("Unauthorized: principal not resolved", 401)
+                    self._send_ws_auth_error("Unauthorized: principal not resolved")
                     return False
-                self._error("Invalid token", 401)
+                self._send_ws_auth_error("Invalid token")
                 return False
-
-        if not static_token:
-            self._error(
-                "Auth required: set MEMORY_API_TOKEN or start the server with "
-                "insecure_loopback=True for local dev only",
-                401,
-            )
-            return False
 
         ws_protocols = self.headers.get("Sec-WebSocket-Protocol", "")
         if ws_protocols:
             for candidate in (p.strip() for p in ws_protocols.split(",")):
-                if timing_safe_compare(candidate, static_token):
+                if static_token and timing_safe_compare(candidate, static_token):
                     self._resolve_ws_principal(candidate)
                     self._ws_subprotocol = candidate
                     return self._bind_and_validate_tenant_header(
@@ -216,15 +209,37 @@ class WebSocketHandlerMixin:
                             principal_id=pid,
                         )
                     if status == "unresolved":
-                        self._error("Unauthorized: principal not resolved", 401)
+                        self._send_ws_auth_error("Unauthorized: principal not resolved")
                         return False
-            self._error("Unauthorized: Sec-WebSocket-Protocol token mismatch", 401)
+            self._send_ws_auth_error("Unauthorized: Sec-WebSocket-Protocol token mismatch")
             return False
-        self._error(
+
+        if not static_token:
+            self._send_ws_auth_error(
+                "Auth required: set MEMORY_API_TOKEN or start the server with "
+                "insecure_loopback=True for local dev only",
+            )
+            return False
+        self._send_ws_auth_error(
             "Unauthorized: provide token via Sec-WebSocket-Protocol or Authorization header",
-            401,
         )
         return False
+
+    def _send_ws_auth_error(self, message: str) -> None:
+        """Emit HTTP 401 with explicit WS close code 4401 metadata."""
+        body = json.dumps({"error": message, "ws_close_code": 4401}, separators=(",", ":")).encode("utf-8")
+        try:
+            self.send_response(401)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("X-WS-Close-Code", "4401")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Vary", "Origin")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        except Exception:
+            self._error(message, 401)
 
     def _resolve_ws_principal(self, raw_token: str) -> None:
         """Resolve principal from a WS bearer token and store on self."""
@@ -254,6 +269,11 @@ class WebSocketHandlerMixin:
                 sock.sendall(bytes(frame))
         except Exception:
             pass
+
+    def _send_ws_close_code(self, sock: socket.socket, code: int, reason: str = "") -> None:
+        """Send an RFC 6455 close frame carrying an explicit numeric status code."""
+        payload = struct.pack("!H", int(code)) + reason.encode("utf-8")[:123]
+        self._send_ws_close(sock, payload)
 
     def _handle_ws_handshake(self) -> None:
         """RFC 6455 WebSocket Handshake and protocol upgrade."""
@@ -315,14 +335,36 @@ class WebSocketHandlerMixin:
             client_id = f"{self.client_address[0]}:{self.client_address[1]}"
         else:
             client_id = f"unix:{id(self.connection)}"
+        ws_tenant_id = self._resolve_tenant_id()
+        ws_allow_all = False
+        if getattr(self, "_principal_id", None) and hasattr(self, "_is_global_rbac_admin"):
+            try:
+                from infra._lazy_imports import connection_pool, safe_close_db
+                _conn = connection_pool.get(str(self.server.db_path), timeout=2.0)
+                try:
+                    ws_allow_all = bool(self._is_global_rbac_admin(_conn, self._principal_id))
+                finally:
+                    safe_close_db(_conn)
+            except Exception:
+                ws_allow_all = False
         logger.info(f"WebSocket connected: {client_id}")
         with self.server._outbox_sync_lock:
             self.server.register_ws_client(
-                client_id, sock, deflate=ws_deflate, batch=ws_batch, server_bits=ws_server_bits,
+                client_id,
+                sock,
+                deflate=ws_deflate,
+                batch=ws_batch,
+                server_bits=ws_server_bits,
+                tenant_id=ws_tenant_id,
+                allow_all_tenants=ws_allow_all,
             )
             if since_event_id is not None:
                 replayed_max = self.server.replay_ws_outbox(
-                    sock, since_event_id=since_event_id, batch=ws_batch,
+                    sock,
+                    since_event_id=since_event_id,
+                    batch=ws_batch,
+                    tenant_id=ws_tenant_id,
+                    allow_all_tenants=ws_allow_all,
                 )
                 if replayed_max is not None:
                     self.server.set_ws_client_min_live_event_id(client_id, replayed_max)
@@ -540,6 +582,8 @@ class WebSocketServerMixin:
         deflate: bool = False,
         batch: bool = False,
         server_bits: int = 15,
+        tenant_id: str = "default",
+        allow_all_tenants: bool = False,
     ) -> None:
         with self._ws_lock:
             self._ws_clients[client_id] = sock
@@ -547,6 +591,8 @@ class WebSocketServerMixin:
                 "deflate": deflate,
                 "batch": batch,
                 "min_live_event_id": None,
+                "tenant_id": str(tenant_id or "default"),
+                "allow_all_tenants": bool(allow_all_tenants),
             }
             self._ws_sock_deflate[id(sock)] = deflate
             self._ws_sock_bits[id(sock)] = server_bits
@@ -567,21 +613,41 @@ class WebSocketServerMixin:
 
     @staticmethod
     def _build_outbox_event_data(row: tuple[Any, ...]) -> tuple[int, dict[str, Any]]:
-        event_id, event_type, note_id, payload_str, created_at = row
+        if len(row) >= 6:
+            event_id, event_type, note_id, payload_str, created_at, row_tenant = row[:6]
+        else:
+            event_id, event_type, note_id, payload_str, created_at = row[:5]
+            row_tenant = None
         try:
             payload = json.loads(payload_str)
         except Exception as _wp_exc:
             logger.warning("_build_outbox_event_data: broad except swallowed: %s", _wp_exc)
             payload = payload_str
+        tenant_id = row_tenant
+        if not tenant_id and isinstance(payload, dict):
+            tenant_id = payload.get("tenant_id")
+        tenant_id = str(tenant_id or "default")
         return int(event_id), {
             "id": event_id,
             "event_id": event_id,
             "event_type": event_type,
             "type": _srv()._OUTBOX_EVENT_TYPE_MAP.get(event_type, event_type),
             "note_id": note_id,
+            "tenant_id": tenant_id,
             "payload": payload,
             "created_at": created_at,
         }
+
+    @staticmethod
+    def _event_visible_to_client(event_data: dict[str, Any], meta: dict[str, Any]) -> bool:
+        """Strictly scope outbox events to the WS client's bound tenant."""
+        if meta.get("allow_all_tenants"):
+            return True
+        client_tenant = str(meta.get("tenant_id") or "")
+        event_tenant = str(event_data.get("tenant_id") or "")
+        if not client_tenant or not event_tenant:
+            return False
+        return client_tenant == event_tenant
 
     def send_ws_message(self, sock: socket.socket, message: str) -> bool:
         """Thread-safe WebSocket text frame transmission (RFC 7692 deflate-aware)."""
@@ -662,8 +728,16 @@ class WebSocketServerMixin:
                     if removed_sock is not None:
                         self._ws_sock_deflate.pop(id(removed_sock), None)
 
-    def replay_ws_outbox(self, sock: socket.socket, *, since_event_id: int, batch: bool) -> int | None:
-        """Replay missed memory_events rows after since_event_id on WS connect."""
+    def replay_ws_outbox(
+        self,
+        sock: socket.socket,
+        *,
+        since_event_id: int,
+        batch: bool,
+        tenant_id: str = "default",
+        allow_all_tenants: bool = False,
+    ) -> int | None:
+        """Replay missed memory_events rows after since_event_id on WS connect (tenant-scoped)."""
         if not self.db_path.exists():
             return None
         try:
@@ -694,8 +768,11 @@ class WebSocketServerMixin:
                     )
                     return table_max
                 rows = conn.execute(
-                    "SELECT id, event_type, note_id, payload, created_at "
-                    "FROM memory_events WHERE id > ? ORDER BY id ASC LIMIT ?",
+                    "SELECT e.id, e.event_type, e.note_id, e.payload, e.created_at, "
+                    "COALESCE(NULLIF(json_extract(e.payload, '$.tenant_id'), ''), m.tenant_id, 'default') "
+                    "FROM memory_events e "
+                    "LEFT JOIN memories m ON m.id = e.note_id "
+                    "WHERE e.id > ? ORDER BY e.id ASC LIMIT ?",
                     (since_event_id, _srv()._WS_OUTBOX_REPLAY_CAP + 1),
                 ).fetchall()
             finally:
@@ -716,20 +793,24 @@ class WebSocketServerMixin:
 
         built = [self._build_outbox_event_data(r) for r in rows]
         replayed_max = built[-1][0]
+        client_meta = {"tenant_id": str(tenant_id or "default"), "allow_all_tenants": bool(allow_all_tenants)}
+        visible = [(eid, d) for eid, d in built if self._event_visible_to_client(d, client_meta)]
+        if not visible:
+            return replayed_max
         if batch:
             self.send_ws_message(
                 sock,
                 json.dumps(
                     {
                         "type": "events_batch",
-                        "events": [d for _, d in built],
+                        "events": [d for _, d in visible],
                         "last_event_id": replayed_max,
                     },
                     separators=(",", ":"),
                 ),
             )
         else:
-            for eid, d in built:
+            for eid, d in visible:
                 self.send_ws_message(
                     sock,
                     json.dumps({"event": "memory_event", "event_id": eid, "data": d}, separators=(",", ":")),
@@ -780,8 +861,11 @@ class WebSocketServerMixin:
 
                     with self._outbox_sync_lock:
                         rows = outbox_conn.execute(
-                            "SELECT id, event_type, note_id, payload, created_at "
-                            "FROM memory_events WHERE id > ? ORDER BY id ASC LIMIT ?",
+                            "SELECT e.id, e.event_type, e.note_id, e.payload, e.created_at, "
+                            "COALESCE(NULLIF(json_extract(e.payload, '$.tenant_id'), ''), m.tenant_id, 'default') "
+                            "FROM memory_events e "
+                            "LEFT JOIN memories m ON m.id = e.note_id "
+                            "WHERE e.id > ? ORDER BY e.id ASC LIMIT ?",
                             (last_seen_id, _srv()._WS_OUTBOX_REPLAY_CAP),
                         ).fetchall()
                         if not rows:
@@ -823,34 +907,24 @@ class WebSocketServerMixin:
 
                         dead_clients: list[str] = []
                         if len(built) > 1 and batch_clients:
-                            full_batch_msg = json.dumps(
-                                {
-                                    "type": "events_batch",
-                                    "events": [d for _, d in built],
-                                    "last_event_id": last_seen_id,
-                                },
-                                separators=(",", ":"),
-                            )
                             for cid, sock, meta in batch_clients:
                                 min_eid = meta.get("min_live_event_id")
-                                if min_eid is not None:
-                                    filtered = [(eid, d) for eid, d in built if eid > min_eid]
-                                    if not filtered:
-                                        continue
-                                    msg = (
-                                        full_batch_msg
-                                        if len(filtered) == len(built)
-                                        else json.dumps(
-                                            {
-                                                "type": "events_batch",
-                                                "events": [d for _, d in filtered],
-                                                "last_event_id": filtered[-1][0],
-                                            },
-                                            separators=(",", ":"),
-                                        )
-                                    )
-                                else:
-                                    msg = full_batch_msg
+                                filtered = [
+                                    (eid, d)
+                                    for eid, d in built
+                                    if (min_eid is None or eid > min_eid)
+                                    and self._event_visible_to_client(d, meta)
+                                ]
+                                if not filtered:
+                                    continue
+                                msg = json.dumps(
+                                    {
+                                        "type": "events_batch",
+                                        "events": [d for _, d in filtered],
+                                        "last_event_id": filtered[-1][0],
+                                    },
+                                    separators=(",", ":"),
+                                )
                                 if not self.send_ws_message(sock, msg):
                                     dead_clients.append(cid)
                         else:
@@ -858,6 +932,8 @@ class WebSocketServerMixin:
                                 min_eid = meta.get("min_live_event_id")
                                 for eid, d in built:
                                     if min_eid is not None and eid <= min_eid:
+                                        continue
+                                    if not self._event_visible_to_client(d, meta):
                                         continue
                                     msg = json.dumps(
                                         {"event": "memory_event", "event_id": eid, "data": d},
@@ -871,6 +947,8 @@ class WebSocketServerMixin:
                             min_eid = meta.get("min_live_event_id")
                             for eid, d in built:
                                 if min_eid is not None and eid <= min_eid:
+                                    continue
+                                if not self._event_visible_to_client(d, meta):
                                     continue
                                 msg = json.dumps(
                                     {"event": "memory_event", "event_id": eid, "data": d},

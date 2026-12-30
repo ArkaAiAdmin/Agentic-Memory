@@ -31,27 +31,37 @@ cleanup() {
 trap cleanup SIGTERM SIGINT SIGHUP
 
 resolve_token() {
-    # Token: use the harness-owned file; fall back to memory.toml token, else generate.
+    # Token: use the harness-owned 0600 file only (no memory.toml fallback).
     if [[ -f "$TOKEN_FILE" ]]; then
         tr -d '[:space:]' < "$TOKEN_FILE"
-    elif [[ -s "$REPO_DIR/memory.toml" ]]; then
-        sed -n 's/^[[:space:]]*token[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$REPO_DIR/memory.toml" | head -1
     fi
 }
 
 port_healthy() {
     local tok="$1"
-    curl -sf -m 2 -H "Authorization: Bearer $tok" "http://$HOST:$PORT/health" >/dev/null 2>&1
+    [[ -n "$tok" ]] || return 1
+    printf 'header = "Authorization: Bearer %s"\n' "$tok" | curl -sf -m 2 -K - "http://$HOST:$PORT/health" >/dev/null 2>&1
 }
 
 while true; do
     TOKEN="$(resolve_token || true)"
     if [[ -z "$TOKEN" ]]; then
-        TOKEN="$(/usr/bin/python3 -c 'import secrets,string; print(secrets.choice(string.hexdigits*8))' 2>/dev/null || true)"
-        if [[ -n "$TOKEN" ]]; then
-            umask 077
-            printf '%s' "$TOKEN" > "$TOKEN_FILE"
-        fi
+        /usr/bin/python3 -c '
+import os, secrets, sys
+path = sys.argv[1]
+tok = secrets.token_urlsafe(48)
+os.makedirs(os.path.dirname(path), exist_ok=True)
+try:
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        os.write(fd, tok.encode("utf-8"))
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+except FileExistsError:
+    pass
+' "$TOKEN_FILE"
+        TOKEN="$(resolve_token || true)"
     fi
 
     if port_healthy "$TOKEN"; then
@@ -63,7 +73,7 @@ while true; do
     export AGENTIC_MEMORY_DIR="$REPO_DIR"
     export MEMORY_AGENT_ID=ami
     export MEMORY_SYNC_LISTEN_PORT=9880
-    export MEMORY_AUTH_MODE=token
+    export MEMORY_AUTH_MODE=closed
     export MEMORY_API_TOKEN="$TOKEN"
     export MEMORY_KERNEL_SOCKET="${MEMORY_KERNEL_SOCKET:-$REPO_DIR/memory/run/kernel.sock}"
     export MEMORY_EMBEDDING_DAEMON_SERVER=1

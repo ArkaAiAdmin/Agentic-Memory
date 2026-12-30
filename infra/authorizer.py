@@ -20,9 +20,11 @@ Design principles:
 from __future__ import annotations
 
 import hmac
+import json
 import logging
 import os
 from functools import lru_cache
+from typing import Any
 
 from infra.rbac import Principal, check_permission
 
@@ -191,7 +193,13 @@ def resolve_principal(
 
 def _auth_mode() -> str:
     """Return the configured auth mode: ``"closed"`` (default, secure) or ``"open"``."""
-    return os.environ.get("MEMORY_AUTH_MODE", "closed").strip().lower()
+    raw = os.environ.get("MEMORY_AUTH_MODE")
+    if raw is None or not raw.strip():
+        return "closed"
+    mode = raw.strip().lower()
+    if mode not in ("closed", "open"):
+        raise ValueError(f"Invalid MEMORY_AUTH_MODE={raw!r}; expected 'closed' or 'open'")
+    return mode
 
 
 # ---------------------------------------------------------------------------
@@ -206,7 +214,7 @@ def _auth_mode() -> str:
 # verb layer authorize correctly without weakening RBAC: canonical inputs pass
 # through unchanged, so direct callers (adversarial tests) are unaffected.
 
-_CANONICAL_ACTIONS = frozenset({"read", "write", "delete", "admin", "export"})
+_CANONICAL_ACTIONS = frozenset({"read", "write", "delete", "admin", "export", "compliance"})
 
 _ACTION_ALIASES = {
     "search": "read",
@@ -254,7 +262,7 @@ def _is_cross_tenant_admin(conn, principal_id) -> bool:
             "JOIN roles r ON r.id = rb.role_id "
             "WHERE rb.principal_id = ? "
             "  AND r.name = 'ops:admin' "
-            "  AND r.tenant_id IN ('default', 'global') "
+            "  AND r.tenant_id = 'global' "
             "LIMIT 1",
             (principal_id,),
         ).fetchone()
@@ -492,3 +500,42 @@ class Authorizer:
             resource=resource,
             db_path=self.db_path,
         )
+
+
+DISALLOWED_TOOL_OVERRIDE_KEYS: frozenset[str] = frozenset(
+    {"db_path", "safety_wiring", "tenant_id", "principal_id"}
+)
+
+
+def check_nested_override_kwargs(value: Any, depth: int = 0) -> str | None:
+    """Reject nested ``kwargs`` payloads attempting to override protected keys."""
+    if depth > 16:
+        return "override_forbidden: nested kwargs depth limit exceeded"
+    nested_dict: dict[str, Any] | None = None
+    if isinstance(value, dict):
+        nested_dict = value
+    elif isinstance(value, str) and value.strip():
+        try:
+            parsed_kw = json.loads(value)
+        except (json.JSONDecodeError, TypeError):
+            return "override_forbidden: malformed nested kwargs"
+        if isinstance(parsed_kw, dict):
+            nested_dict = parsed_kw
+    if nested_dict is None:
+        return None
+    bad_nested = sorted(DISALLOWED_TOOL_OVERRIDE_KEYS & set(nested_dict.keys()))
+    if bad_nested:
+        return f"override_forbidden: disallowed key(s) in kwargs: {', '.join(bad_nested)}"
+    if "kwargs" in nested_dict:
+        return check_nested_override_kwargs(nested_dict["kwargs"], depth + 1)
+    return None
+
+
+def extract_override_forbidden_error(parsed: Any) -> str | None:
+    """Return the error message if *parsed* signals an ``override_forbidden`` refusal."""
+    if isinstance(parsed, dict) and (
+        parsed.get("code") == "override_forbidden"
+        or str(parsed.get("error", "")).startswith("override_forbidden")
+    ):
+        return str(parsed.get("error", "override_forbidden"))
+    return None

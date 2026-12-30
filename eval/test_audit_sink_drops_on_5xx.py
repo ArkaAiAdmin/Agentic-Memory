@@ -40,25 +40,30 @@ def _sink(**overrides) -> HttpAuditSink:
 
 
 class TestDropOn5xx:
+    @staticmethod
+    def _resp(status: int) -> MagicMock:
+        m = MagicMock(status=status)
+        m.__enter__.return_value = m
+        m.__exit__.return_value = None
+        return m
+
     def test_drops_after_all_retries_exhausted(self, tmp_path: Path, monkeypatch):
         """emit never raises even when every attempt returns 500."""
         monkeypatch.setenv("MEMORY_DATA_DIR", str(tmp_path))
         monkeypatch.delenv("MEMORY_AUDIT_DEAD_LETTER_PATH", raising=False)
         sink = _sink(max_retries=3)
-        mock_resp = MagicMock(status_code=500)
-        with patch.object(sink._session, "post", return_value=mock_resp) as mock_post:
+        with patch("infra.ssrf.ssrf_safe_urlopen", return_value=self._resp(500)) as mock_open:
             sink.emit(EVENT)
-        assert mock_post.call_count == 4  # initial + 3 retries
+        assert mock_open.call_count == 4  # initial + 3 retries
 
     def test_logs_warning_on_drop(self, tmp_path: Path, monkeypatch):
         """A warning is logged when an event is dropped after retries."""
         monkeypatch.setenv("MEMORY_DATA_DIR", str(tmp_path))
         monkeypatch.delenv("MEMORY_AUDIT_DEAD_LETTER_PATH", raising=False)
         sink = _sink(max_retries=1)
-        mock_resp = MagicMock(status_code=500)
         logger = logging.getLogger("infra.audit_sink_http")
         with patch.object(logger, "warning") as mock_warn:
-            with patch.object(sink._session, "post", return_value=mock_resp):
+            with patch("infra.ssrf.ssrf_safe_urlopen", return_value=self._resp(500)):
                 sink.emit(EVENT)
         mock_warn.assert_called_once()
         assert "dropped event" in mock_warn.call_args[0][0]
@@ -74,8 +79,7 @@ class TestDropOn5xx:
         monkeypatch.setenv("MEMORY_DATA_DIR", str(tmp_path))
         monkeypatch.delenv("MEMORY_AUDIT_DEAD_LETTER_PATH", raising=False)
         sink = _sink(max_retries=1, backoff_base_s=0.001, backoff_cap_s=0.002)
-        mock_resp = MagicMock(status_code=500)
-        with patch.object(sink._session, "post", return_value=mock_resp) as mp:
+        with patch("infra.ssrf.ssrf_safe_urlopen", return_value=self._resp(500)) as mp:
             for _ in range(20):
                 sink.emit(EVENT)
         # 20 events * (1 initial + 1 retry) == 40 posts, none raised.

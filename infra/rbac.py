@@ -153,11 +153,60 @@ def get_principal_roles(conn: AnyConnection, principal_id: str) -> list[str]:
         return []
 
 
+def _audit_columns(conn: AnyConnection) -> set[str]:
+    """Return column names currently present on ``principal_roles_audit``."""
+    try:
+        return {
+            str(col[1])
+            for col in conn.execute("PRAGMA table_info(principal_roles_audit)").fetchall()
+        }
+    except Exception:
+        return set()
+
+
+def _insert_audit_row(
+    conn: AnyConnection,
+    *,
+    principal_id: str,
+    role_id: str,
+    action: str,
+    performed_by: str | None,
+    tenant_id: str | None = None,
+    resource_id: str | None = None,
+    effect: str | None = None,
+    reason: str | None = None,
+) -> None:
+    """Insert an audit row into ``principal_roles_audit`` across v45/v92 schemas."""
+    cols = _audit_columns(conn)
+    names = ["principal_id", "role_id", "action", "performed_by"]
+    vals: list[object] = [principal_id, role_id, action, performed_by]
+    if "reason" in cols:
+        names.append("reason")
+        vals.append(reason)
+    if "tenant_id" in cols:
+        names.append("tenant_id")
+        vals.append(tenant_id)
+    if "resource_id" in cols:
+        names.append("resource_id")
+        vals.append(resource_id)
+    if "effect" in cols:
+        names.append("effect")
+        vals.append(effect)
+    placeholders = ", ".join("?" for _ in names)
+    conn.execute(
+        f"INSERT INTO principal_roles_audit ({', '.join(names)}) VALUES ({placeholders})",
+        tuple(vals),
+    )
+
+
 def grant_role(
     conn: AnyConnection,
     principal_id: str,
     role_id: str,
     granted_by: str | None = None,
+    *,
+    tenant_id: str | None = None,
+    reason: str | None = None,
 ) -> bool:
     """Grant *role_id* to *principal_id*. Returns True on success."""
     try:
@@ -166,11 +215,14 @@ def grant_role(
             "VALUES (?, ?, ?)",
             (principal_id, role_id, granted_by),
         )
-        conn.execute(
-            "INSERT INTO principal_roles_audit "
-            "(principal_id, role_id, action, performed_by) "
-            "VALUES (?, ?, 'grant', ?)",
-            (principal_id, role_id, granted_by),
+        _insert_audit_row(
+            conn,
+            principal_id=principal_id,
+            role_id=role_id,
+            action="grant",
+            performed_by=granted_by,
+            tenant_id=tenant_id,
+            reason=reason,
         )
         conn.commit()
         return True
@@ -184,6 +236,9 @@ def revoke_role(
     principal_id: str,
     role_id: str,
     performed_by: str | None = None,
+    *,
+    tenant_id: str | None = None,
+    reason: str | None = None,
 ) -> bool:
     """Revoke *role_id* from *principal_id*. Returns True on success."""
     try:
@@ -191,16 +246,114 @@ def revoke_role(
             "DELETE FROM role_bindings WHERE principal_id = ? AND role_id = ?",
             (principal_id, role_id),
         )
-        conn.execute(
-            "INSERT INTO principal_roles_audit "
-            "(principal_id, role_id, action, performed_by) "
-            "VALUES (?, ?, 'revoke', ?)",
-            (principal_id, role_id, performed_by),
+        _insert_audit_row(
+            conn,
+            principal_id=principal_id,
+            role_id=role_id,
+            action="revoke",
+            performed_by=performed_by,
+            tenant_id=tenant_id,
+            reason=reason,
         )
         conn.commit()
         return True
     except Exception as exc:
         logger.warning("revoke_role failed: %s", exc)
+        return False
+
+
+_VALID_ACL_ACTIONS = frozenset({"read", "write", "delete", "admin", "export", "compliance"})
+_VALID_ACL_EFFECTS = frozenset({"allow", "deny"})
+
+
+def upsert_acl_override(
+    conn: AnyConnection,
+    principal_id: str,
+    resource_id: str,
+    action: str,
+    effect: str,
+    *,
+    granted_by: str | None = None,
+    tenant_id: str | None = None,
+    reason: str | None = None,
+) -> bool:
+    """Insert or update an ACL override without ``INSERT OR REPLACE`` and audit it."""
+    norm_action = (action or "").strip().lower()
+    norm_effect = (effect or "").strip().lower()
+    if norm_action not in _VALID_ACL_ACTIONS:
+        logger.warning("upsert_acl_override rejected invalid action: %r", action)
+        return False
+    if norm_effect not in _VALID_ACL_EFFECTS:
+        logger.warning("upsert_acl_override rejected invalid effect: %r", effect)
+        return False
+    try:
+        existing = conn.execute(
+            "SELECT id FROM acl_overrides "
+            "WHERE principal_id = ? AND resource_id = ? AND action = ?",
+            (principal_id, resource_id, norm_action),
+        ).fetchone()
+        if existing is not None:
+            conn.execute(
+                "UPDATE acl_overrides SET effect = ?, granted_by = ?, granted_at = datetime('now') "
+                "WHERE id = ?",
+                (norm_effect, granted_by, existing[0]),
+            )
+        else:
+            conn.execute(
+                "INSERT INTO acl_overrides (principal_id, resource_id, action, effect, granted_by) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (principal_id, resource_id, norm_action, norm_effect, granted_by),
+            )
+        _insert_audit_row(
+            conn,
+            principal_id=principal_id,
+            role_id="",
+            action="acl_upsert",
+            performed_by=granted_by,
+            tenant_id=tenant_id,
+            resource_id=resource_id,
+            effect=norm_effect,
+            reason=reason,
+        )
+        conn.commit()
+        return True
+    except Exception as exc:
+        logger.warning("upsert_acl_override failed: %s", exc)
+        return False
+
+
+def delete_acl_override(
+    conn: AnyConnection,
+    principal_id: str,
+    resource_id: str,
+    action: str,
+    *,
+    performed_by: str | None = None,
+    tenant_id: str | None = None,
+    reason: str | None = None,
+) -> bool:
+    """Delete an ACL override and record an audit row."""
+    norm_action = (action or "").strip().lower()
+    try:
+        cur = conn.execute(
+            "DELETE FROM acl_overrides "
+            "WHERE principal_id = ? AND resource_id = ? AND action = ?",
+            (principal_id, resource_id, norm_action),
+        )
+        _insert_audit_row(
+            conn,
+            principal_id=principal_id,
+            role_id="",
+            action="acl_delete",
+            performed_by=performed_by,
+            tenant_id=tenant_id,
+            resource_id=resource_id,
+            reason=reason,
+        )
+        conn.commit()
+        return cur.rowcount > 0
+    except Exception as exc:
+        logger.warning("delete_acl_override failed: %s", exc)
         return False
 
 

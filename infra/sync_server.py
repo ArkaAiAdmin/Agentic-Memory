@@ -60,9 +60,9 @@ os.environ.setdefault("MEMORY_AUTH_MODE", DEFAULT_AUTH_MODE)
 
 
 def _sync_auth_mode() -> str:
-    """Return effective auth mode, defaulting fail-closed."""
-    mode = os.environ.get("MEMORY_AUTH_MODE", DEFAULT_AUTH_MODE).strip().lower()
-    return mode or DEFAULT_AUTH_MODE
+    """Return effective auth mode via the central authorizer parser."""
+    from infra.authorizer import _auth_mode
+    return _auth_mode()
 
 
 # B8 fix: require a bearer token for all mutating endpoints.

@@ -35,7 +35,7 @@ def test_migration_002_plans_applied(test_dirs):
     db_path, cloud_db = test_dirs
     # Run migrations
     version = run_cloud_migrations(cloud_db)
-    assert version == 4
+    assert version == 5
     
     store = CloudStateStore(cloud_db)
     plans = store.list_plans()

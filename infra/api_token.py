@@ -9,8 +9,8 @@ from __future__ import annotations
 import re
 
 # Minimum entropy: 32 bytes (256 bits) of randomness.
-# The default local-dev token in memory.toml is 40 chars, which is above
-# this threshold. Operators should replace it with a 32+ byte random
+# Runtime startup auto-generates a 256-bit token into 0600 memory/.api_token
+# when MEMORY_API_TOKEN is unset; operators should supply a 32+ byte random
 # value for production deployments.
 _MIN_TOKEN_BYTES = 32
 

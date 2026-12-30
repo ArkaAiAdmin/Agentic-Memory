@@ -343,8 +343,8 @@ class TestWave2DSecurityAndIdeContract(unittest.TestCase):
         finally:
             conn.close()
         st_ssrf, data_ssrf = self._req("GET", "/gateway/dep-ssrf/api/v1/memories")
-        self.assertEqual(st_ssrf, 403)
-        self.assertIn("SSRF", json.dumps(data_ssrf))
+        self.assertEqual(st_ssrf, 400)
+        self.assertIn("ssrf", json.dumps(data_ssrf).lower())
 
         # Health endpoint caches belief_assertions schema flags after first call.
         st1, _ = self._req("GET", "/health")

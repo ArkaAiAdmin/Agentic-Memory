@@ -130,7 +130,7 @@ class AuthCloudMixin:
                 "JOIN roles r ON r.id = rb.role_id "
                 "WHERE rb.principal_id = ? "
                 "  AND r.name = 'ops:admin' "
-                "  AND r.tenant_id IN ('default', 'global') "
+                "  AND r.tenant_id = 'global' "
                 "LIMIT 1",
                 (principal_id,),
             ).fetchone()
@@ -141,8 +141,14 @@ class AuthCloudMixin:
 
     def _effective_auth_mode(self) -> str:
         """Return this server instance's auth mode (defaults to fail-closed)."""
-        raw = getattr(self.server, "auth_mode", None) or os.environ.get("MEMORY_AUTH_MODE") or _srv().DEFAULT_NETWORK_AUTH_MODE
-        return str(raw).strip().lower() or _srv().DEFAULT_NETWORK_AUTH_MODE
+        server_mode = getattr(self.server, "auth_mode", None)
+        if server_mode is not None and str(server_mode).strip():
+            mode = str(server_mode).strip().lower()
+            if mode not in ("closed", "open"):
+                raise ValueError(f"Invalid MEMORY_AUTH_MODE={server_mode!r}; expected 'closed' or 'open'")
+            return mode
+        from infra.authorizer import _auth_mode
+        return _auth_mode()
 
     def _authorize(
         self,
@@ -329,15 +335,27 @@ class AuthCloudMixin:
             )
         auth = self.headers.get("Authorization", "")
         bearer = ""
+        auth_via_cookie = False
         if auth.startswith("Bearer "):
             bearer = auth[7:].strip()
         else:
             cookie_tok = self._cookie_token()
             if cookie_tok:
                 bearer = cookie_tok.strip()
+                auth_via_cookie = True
         if not bearer:
             self._error("Authorization required: Bearer <token> or session cookie", 401)
             return False
+
+        # CSRF protection: cookie-authenticated state-changing requests must present
+        # an exact allowed Origin header (missing, null, or spoofed Origin -> 403).
+        if auth_via_cookie:
+            req_method = str(getattr(self, "command", "") or "").upper()
+            if req_method in ("POST", "PUT", "PATCH", "DELETE"):
+                origin = (self.headers.get("Origin") or "").strip()
+                if not origin or not _srv()._is_allowed_cors_origin(origin):
+                    self._error("Forbidden: CSRF origin check failed", 403)
+                    return False
 
         # Fast path: static bearer token check skips JWT DB lookups (F-026).
         from infra.authorizer import resolve_principal, timing_safe_compare
@@ -424,6 +442,8 @@ class AuthCloudMixin:
         # Validate the presented token against the same anchors _require_auth
         # trusts. Resolves a principal so the JWT can carry the identity.
         principal_id = None
+        principal_tenant = "default"
+        from infra.audit import enqueue_audit
         from infra.authorizer import timing_safe_compare
         legacy = getattr(self.server, "token", "") or os.environ.get("MEMORY_API_TOKEN", "")
         if legacy and timing_safe_compare(token, legacy):
@@ -431,6 +451,7 @@ class AuthCloudMixin:
             # principal (downstream RBAC is not enforced for it, matching the
             # pre-RBAC behaviour).
             principal_id = None
+            principal_tenant = "default"
         else:
             from infra.authorizer import resolve_principal
 
@@ -439,6 +460,7 @@ class AuthCloudMixin:
             )
             if principal is not None:
                 principal_id = principal.id
+                principal_tenant = getattr(principal, "tenant_id", None) or "default"
             else:
                 # Unknown token: fall back to static [api.principals] mapping so
                 # a configured token still logs in even if no DB principal row
@@ -448,8 +470,15 @@ class AuthCloudMixin:
                 entry = _load_principal_config().get(token)
                 if entry:
                     principal_id = entry.partition(":")[-1]
+                    principal_tenant = "default"
 
         if principal_id is None and not (legacy and timing_safe_compare(token, legacy)):
+            enqueue_audit(
+                str(self.server.db_path),
+                "auth.login",
+                {"auth_kind": "unknown"},
+                error="invalid_token",
+            )
             self._error("Invalid token", 403)
             return
 
@@ -459,13 +488,25 @@ class AuthCloudMixin:
             from infra.authlib_sso import sign_token
 
             is_legacy_tok = principal_id is None and bool(legacy and timing_safe_compare(token, legacy))
-            jwt_claims: dict[str, Any] = (
-                {"sub": "legacy", "provider": "dashboard", "auth_kind": "legacy", "tenant_id": "default"}
-                if is_legacy_tok
-                else {"sub": principal_id, "provider": "dashboard", "auth_kind": "dashboard_principal"}
-            )
             _conn = connection_pool.get(str(self.server.db_path), timeout=5.0)
             try:
+                if not is_legacy_tok and principal_id is not None:
+                    p_row = _conn.execute(
+                        "SELECT tenant_id FROM principals WHERE id = ? LIMIT 1",
+                        (principal_id,),
+                    ).fetchone()
+                    if p_row and p_row[0]:
+                        principal_tenant = str(p_row[0])
+                jwt_claims: dict[str, Any] = (
+                    {"sub": "legacy", "provider": "dashboard", "auth_kind": "legacy", "tenant_id": "default"}
+                    if is_legacy_tok
+                    else {
+                        "sub": principal_id,
+                        "provider": "dashboard",
+                        "auth_kind": "dashboard_principal",
+                        "tenant_id": principal_tenant,
+                    }
+                )
                 jwt_token, _kid = sign_token(
                     _conn,
                     jwt_claims,
@@ -478,11 +519,25 @@ class AuthCloudMixin:
             self._error("Login unavailable: token signing not configured", 503)
             return
 
+        enqueue_audit(
+            str(self.server.db_path),
+            "auth.login",
+            {"auth_kind": "legacy" if is_legacy_tok else "dashboard_principal", "tenant_id": principal_tenant},
+            principal_id=principal_id or "legacy",
+        )
         self._set_auth_cookie(jwt_token)
         self._write_json({"status": "ok", "principal_id": principal_id})
 
     def _handle_logout(self) -> None:
         """Clear the session cookie."""
+        from infra.audit import enqueue_audit
+
+        enqueue_audit(
+            str(self.server.db_path),
+            "auth.logout",
+            {"status": "ok"},
+            principal_id=getattr(self, "_principal_id", None),
+        )
         self._clear_auth_cookie()
         self._write_json({"status": "ok"})
 
@@ -728,12 +783,26 @@ class AuthCloudMixin:
                 if not self._can_mutate_rbac_tenant(conn, p_tenant) or not can_bind_role:
                     self._error("Forbidden: cross-tenant role binding denied", 403)
                     return
-                conn.execute(
-                    "INSERT OR IGNORE INTO role_bindings (principal_id, role_id, granted_at, granted_by) "
-                    "VALUES (?, ?, datetime('now'), ?)",
-                    (principal_id, role_id, getattr(self, "_principal_id", None) or "api"),
+                from infra.audit import enqueue_audit
+                from infra.rbac import grant_role
+
+                actor = getattr(self, "_principal_id", None) or "api"
+                ok = grant_role(
+                    conn,
+                    principal_id,
+                    role_id,
+                    granted_by=actor,
+                    tenant_id=p_tenant,
                 )
-                conn.commit()
+                if not ok:
+                    self._error("RBAC grant failed", 500)
+                    return
+                enqueue_audit(
+                    str(self.server.db_path),
+                    "rbac.grant",
+                    {"principal_id": principal_id, "role_id": role_id, "tenant_id": p_tenant},
+                    principal_id=actor,
+                )
                 self.server.bump_write_epoch()
                 self._write_json({"status": "granted"})
             finally:
@@ -762,14 +831,30 @@ class AuthCloudMixin:
                 if p_row is None or r_row is None:
                     self._error("Principal or role not found", 404)
                     return
-                if not self._can_mutate_rbac_tenant(conn, str(p_row[0] or "default")) or not self._can_mutate_rbac_tenant(conn, str(r_row[0] or "default")):
+                p_tenant = str(p_row[0] or "default")
+                if not self._can_mutate_rbac_tenant(conn, p_tenant) or not self._can_mutate_rbac_tenant(conn, str(r_row[0] or "default")):
                     self._error("Forbidden: cross-tenant role revocation denied", 403)
                     return
-                conn.execute(
-                    "DELETE FROM role_bindings WHERE principal_id=? AND role_id=?",
-                    (principal_id, role_id),
+                from infra.audit import enqueue_audit
+                from infra.rbac import revoke_role
+
+                actor = getattr(self, "_principal_id", None) or "api"
+                ok = revoke_role(
+                    conn,
+                    principal_id,
+                    role_id,
+                    performed_by=actor,
+                    tenant_id=p_tenant,
                 )
-                conn.commit()
+                if not ok:
+                    self._error("RBAC revoke failed", 500)
+                    return
+                enqueue_audit(
+                    str(self.server.db_path),
+                    "rbac.revoke",
+                    {"principal_id": principal_id, "role_id": role_id, "tenant_id": p_tenant},
+                    principal_id=actor,
+                )
                 self.server.bump_write_epoch()
                 self._write_json({"status": "revoked"})
             finally:
@@ -807,16 +892,38 @@ class AuthCloudMixin:
                 if p_row is None:
                     self._error("Principal not found", 404)
                     return
-                if not self._can_mutate_rbac_tenant(conn, str(p_row[0] or "default")):
+                p_tenant = str(p_row[0] or "default")
+                if not self._can_mutate_rbac_tenant(conn, p_tenant):
                     self._error("Forbidden: cross-tenant ACL mutation denied", 403)
                     return
-                conn.execute(
-                    "INSERT OR REPLACE INTO acl_overrides "
-                    "(principal_id, resource_id, action, effect, granted_at, granted_by) "
-                    "VALUES (?, ?, ?, ?, datetime('now'), ?)",
-                    (principal_id, resource_id, action, effect, getattr(self, "_principal_id", None) or "api"),
+                from infra.audit import enqueue_audit
+                from infra.rbac import upsert_acl_override
+
+                actor = getattr(self, "_principal_id", None) or "api"
+                ok = upsert_acl_override(
+                    conn,
+                    principal_id,
+                    resource_id,
+                    action,
+                    effect,
+                    granted_by=actor,
+                    tenant_id=p_tenant,
                 )
-                conn.commit()
+                if not ok:
+                    self._error("ACL rule creation failed", 500)
+                    return
+                enqueue_audit(
+                    str(self.server.db_path),
+                    "acl.add_rule",
+                    {
+                        "principal_id": principal_id,
+                        "resource_id": resource_id,
+                        "action": action,
+                        "effect": effect,
+                        "tenant_id": p_tenant,
+                    },
+                    principal_id=actor,
+                )
                 self.server.bump_write_epoch()
                 self._write_json({"status": "added"})
             finally:
@@ -845,14 +952,36 @@ class AuthCloudMixin:
                 if p_row is None:
                     self._error("Principal not found", 404)
                     return
-                if not self._can_mutate_rbac_tenant(conn, str(p_row[0] or "default")):
+                p_tenant = str(p_row[0] or "default")
+                if not self._can_mutate_rbac_tenant(conn, p_tenant):
                     self._error("Forbidden: cross-tenant ACL deletion denied", 403)
                     return
-                conn.execute(
-                    "DELETE FROM acl_overrides WHERE principal_id=? AND resource_id=? AND action=?",
-                    (principal_id, resource_id, action),
+                from infra.audit import enqueue_audit
+                from infra.rbac import delete_acl_override
+
+                actor = getattr(self, "_principal_id", None) or "api"
+                ok = delete_acl_override(
+                    conn,
+                    principal_id,
+                    resource_id,
+                    action,
+                    performed_by=actor,
+                    tenant_id=p_tenant,
                 )
-                conn.commit()
+                if not ok:
+                    self._error("ACL rule deletion failed", 500)
+                    return
+                enqueue_audit(
+                    str(self.server.db_path),
+                    "acl.delete_rule",
+                    {
+                        "principal_id": principal_id,
+                        "resource_id": resource_id,
+                        "action": action,
+                        "tenant_id": p_tenant,
+                    },
+                    principal_id=actor,
+                )
                 self.server.bump_write_epoch()
                 self._write_json({"status": "deleted"})
             finally:
@@ -879,7 +1008,7 @@ class AuthCloudMixin:
         Uses GatewayRouter for lookup, usage metering, and limit enforcement.
         """
         from infra_cloud.gateway import GatewayRouter
-        from infra.ssrf import _ssrf_validate_url
+        from infra.ssrf import SSRFBlocked, _ssrf_validate_url
 
         principal_id = getattr(self, "_principal_id", None)
         tenant_id = self._resolve_tenant_id()
@@ -920,6 +1049,13 @@ class AuthCloudMixin:
             if api_base:
                 try:
                     _ssrf_validate_url(str(api_base))
+                except SSRFBlocked as exc:
+                    logger.warning("_handle_gateway_proxy blocked SSRF api_base for %s: %s", deployment_id, exc)
+                    self._write_json(
+                        {"error": "outbound URL blocked by SSRF policy", "code": "ssrf_blocked"},
+                        400,
+                    )
+                    return
                 except Exception as exc:
                     logger.warning("_handle_gateway_proxy blocked SSRF api_base for %s: %s", deployment_id, exc)
                     self._error("Forbidden: deployment endpoint blocked by SSRF policy", 403)
@@ -1050,22 +1186,62 @@ class AuthCloudMixin:
             logger.warning("_handle_cloud_get_usage: %s", e)
             self._error("Failed to get usage stats", 500)
 
+    def _allowed_checkout_redirect_hosts(self) -> frozenset[str]:
+        extra = os.environ.get("MEMORY_CHECKOUT_REDIRECT_HOSTS", "")
+        hosts = {"app.agentic-memory.dev", "billing.agentic-memory.dev", "checkout.stripe.com"}
+        for h in extra.split(","):
+            cleaned = h.strip().lower()
+            if cleaned:
+                hosts.add(cleaned)
+        return frozenset(hosts)
+
     def _handle_cloud_checkout(self) -> None:
         """Create a real Stripe Checkout Session for plan upgrade/downgrade.
 
-        Requires env vars:
-          STRIPE_SECRET_KEY   — Stripe API secret key
-          STRIPE_WEBHOOK_SECRET — Stripe webhook signing secret (for verification)
-
-        The checkout session uses ``client_reference_id`` = deployment_id and
-        ``metadata.plan_id`` so the webhook handler can activate the subscription.
+        Requires authz, deployment ownership, and https allowlisted redirect URLs.
         """
+        from infra.ssrf import SSRFBlocked, validate_redirect_url
+
         try:
+            principal_id = getattr(self, "_principal_id", None)
+            tenant_id = self._resolve_tenant_id()
+            if not self._authorize(principal_id, "write", "ops", str(self.server.db_path), tenant_id=tenant_id):
+                self._error("Forbidden: missing authorization for checkout", 403)
+                return
+
             body = self._read_json_body() or {}
             dep_id = body.get("deployment_id")
             plan_id = body.get("plan_id")
             if not dep_id or not plan_id:
                 self._error("deployment_id and plan_id required", 400)
+                return
+
+            dep = self.cloud_store.get_deployment(dep_id)
+            if not dep:
+                self._error("deployment not found", 404)
+                return
+            if dep.get("customer_id") not in (principal_id, tenant_id):
+                from infra._lazy_imports import connection_pool, safe_close_db
+                conn = connection_pool.get(str(self.server.db_path), timeout=5.0)
+                try:
+                    is_global = self._is_global_rbac_admin(conn, principal_id)
+                finally:
+                    safe_close_db(conn)
+                if not is_global:
+                    self._error("Forbidden: deployment belongs to another customer", 403)
+                    return
+
+            allowed_hosts = self._allowed_checkout_redirect_hosts()
+            raw_success_url = body.get("success_url", "https://app.agentic-memory.dev/billing?success=1")
+            raw_cancel_url = body.get("cancel_url", "https://app.agentic-memory.dev/billing?canceled=1")
+            try:
+                success_url = validate_redirect_url(str(raw_success_url), allowed_hosts=allowed_hosts)
+                cancel_url = validate_redirect_url(str(raw_cancel_url), allowed_hosts=allowed_hosts)
+            except SSRFBlocked as exc:
+                self._write_json(
+                    {"error": f"Invalid redirect URL: {exc}", "code": "invalid_redirect_url"},
+                    400,
+                )
                 return
 
             plan = self.cloud_store.get_plan(plan_id)
@@ -1074,7 +1250,6 @@ class AuthCloudMixin:
                 return
 
             # Resolve Stripe Price ID: env var override > DB column
-            import os
             price_id = os.environ.get(f"STRIPE_PRICE_{plan_id.upper()}")
             if not price_id:
                 price_id = self.cloud_store.get_stripe_price_id(plan_id)
@@ -1094,20 +1269,18 @@ class AuthCloudMixin:
             import stripe
             stripe.api_key = stripe_key
 
-            dep = self.cloud_store.get_deployment(dep_id)
             customer_email = ""
-            if dep:
-                cust = self.cloud_store.get_customer(dep.get("customer_id", ""))
-                if cust:
-                    customer_email = cust.get("email", "")
+            cust = self.cloud_store.get_customer(dep.get("customer_id", ""))
+            if cust:
+                customer_email = cust.get("email", "")
 
             checkout_kwargs: dict[str, Any] = {
                 "mode": "subscription",
                 "line_items": [{"price": price_id, "quantity": 1}],
                 "client_reference_id": dep_id,
                 "metadata": {"plan_id": plan_id, "deployment_id": dep_id},
-                "success_url": body.get("success_url", "https://app.agentic-memory.dev/billing?success=1"),
-                "cancel_url": body.get("cancel_url", "https://app.agentic-memory.dev/billing?canceled=1"),
+                "success_url": success_url,
+                "cancel_url": cancel_url,
             }
             if customer_email:
                 checkout_kwargs["customer_email"] = customer_email
@@ -1135,6 +1308,12 @@ class AuthCloudMixin:
         """
         import uuid
         try:
+            principal_id = getattr(self, "_principal_id", None)
+            tenant_id = self._resolve_tenant_id()
+            if not self._authorize(principal_id, "write", "ops", str(self.server.db_path), tenant_id=tenant_id):
+                self._error("Forbidden: missing authorization for signup", 403)
+                return
+
             body = self._read_json_body() or {}
             email = body.get("email", "").strip()
             name = body.get("name", "").strip() or email
@@ -1188,14 +1367,29 @@ class AuthCloudMixin:
                 api_base=f"http://127.0.0.1:{self.server.port}",
             )
 
+            # Disallow free self-provisioning of paid/enterprise plans as active.
+            sub_status = "active"
+            if str(plan_id).strip().lower() != "free":
+                from infra._lazy_imports import connection_pool, safe_close_db
+                principal_id = getattr(self, "_principal_id", None)
+                is_global = False
+                conn = connection_pool.get(str(self.server.db_path), timeout=5.0)
+                try:
+                    is_global = self._is_global_rbac_admin(conn, principal_id)
+                finally:
+                    safe_close_db(conn)
+                if not is_global:
+                    sub_status = "pending_payment"
+
             # Create default subscription
             sub_id = f"sub_{uuid.uuid4().hex[:8]}"
             self.cloud_store.create_subscription(
                 subscription_id=sub_id,
                 deployment_id=deployment_id,
                 plan_id=plan_id,
-                status="active",
+                status=sub_status,
                 current_period_end=time.time() + 30 * 86400,
+                tenant_id=tenant_id,
             )
 
             self._write_json({
@@ -1205,7 +1399,7 @@ class AuthCloudMixin:
                 "plan_id": plan_id,
                 "mode": mode,
                 "db_path": mem_db_path,
-                "status": "active",
+                "status": sub_status,
             }, 201)
         except Exception as e:
             logger.warning("_handle_cloud_signup: %s", e)
@@ -1247,7 +1441,19 @@ class AuthCloudMixin:
                 self._error("Invalid webhook signature", 400)
                 return
 
+        event_id = str(event.get("id") or "").strip()
         event_type = event.get("type", "")
+        obj_for_dedup = event.get("data", {}).get("object", {}) if isinstance(event.get("data"), dict) else {}
+        dedup_dep_id = obj_for_dedup.get("client_reference_id") if isinstance(obj_for_dedup, dict) else None
+        if event_id:
+            is_new = self.cloud_store.record_stripe_webhook_event(
+                event_id=event_id,
+                event_type=event_type,
+                deployment_id=dedup_dep_id,
+            )
+            if not is_new:
+                self._write_json({"status": "duplicate", "event_id": event_id})
+                return
 
         if event_type == "checkout.session.completed":
             obj = event.get("data", {}).get("object", {})

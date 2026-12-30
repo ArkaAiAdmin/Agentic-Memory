@@ -84,7 +84,7 @@ class _ApiProcess:
         env = dict(os.environ)
         env.pop("MEMORY_DB_PATH", None)
         env["MEMORY_AGENT_ID"] = "TESTAGENT"
-        env["MEMORY_API_TOKEN"] = "test-token-000"
+        env["MEMORY_API_TOKEN"] = "test-token-000-0123456789abcdef012"
         env["MEMORY_SYNC_ENABLE_SERVER"] = "true"
         env["MEMORY_SYNC_LISTEN_HOST"] = "127.0.0.1"
         env["MEMORY_SYNC_LISTEN_PORT"] = str(self.sync_port)

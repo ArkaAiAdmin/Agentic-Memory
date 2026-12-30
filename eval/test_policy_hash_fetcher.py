@@ -122,11 +122,10 @@ class TestPolicyHashFetcher(unittest.TestCase):
             self.assertEqual(status, "unreachable")
 
     def test_fetch_with_sync_token_header(self):
-        import urllib.request as _urllib_request
         from unittest.mock import patch, MagicMock
         captured: dict = {}
 
-        def _fake_urlopen(req, timeout=None):
+        def _fake_urlopen(req, **kwargs):
             captured["auth_header"] = req.get_header("Authorization")
             mock_resp = MagicMock()
             mock_resp.read.return_value = b'{"policy_hash": "x"}'
@@ -134,7 +133,7 @@ class TestPolicyHashFetcher(unittest.TestCase):
             mock_resp.__exit__ = MagicMock(return_value=False)
             return mock_resp
 
-        with patch.object(_urllib_request, "urlopen", side_effect=_fake_urlopen):
+        with patch("infra.policy_hash_fetcher.ssrf_safe_urlopen", side_effect=_fake_urlopen):
             fetch_peer_policy_hash("http://example.com", sync_token="mytoken")
         self.assertEqual(captured.get("auth_header"), "Bearer mytoken")
 
@@ -142,7 +141,7 @@ class TestPolicyHashFetcher(unittest.TestCase):
         from unittest.mock import patch
         import email.message
         hdrs = email.message.Message()
-        with patch("urllib.request.urlopen", side_effect=urllib.error.HTTPError(
+        with patch("infra.policy_hash_fetcher.ssrf_safe_urlopen", side_effect=urllib.error.HTTPError(
             "url", 500, "err", hdrs, None,
         )):
             status, _, _ = fetch_peer_policy_hash("http://example.com")
@@ -151,7 +150,7 @@ class TestPolicyHashFetcher(unittest.TestCase):
     def test_fetch_socket_timeout_unreachable(self):
         from unittest.mock import patch
         import socket as sock
-        with patch("urllib.request.urlopen", side_effect=sock.timeout("timed out")):
+        with patch("infra.policy_hash_fetcher.ssrf_safe_urlopen", side_effect=sock.timeout("timed out")):
             status, _, _ = fetch_peer_policy_hash("http://example.com", timeout_s=0.1)
         self.assertEqual(status, "unreachable")
 

@@ -33,9 +33,8 @@ SECRET_PATTERNS: list[re.Pattern[str]] = [
     re.compile(r"-----BEGIN (RSA|EC|OPENSSH|DSA) PRIVATE KEY-----"),
 ]
 
-# Patterns explicitly allowed in test fixtures and local configs
+# Patterns explicitly allowed in test fixtures (never production config tokens)
 ALLOWLIST_PATTERNS = [
-    re.compile(r"am-local-stable-token-"),
     re.compile(r"test-api-token-"),
     re.compile(r"phase2-test-token-"),
     re.compile(r"test-tenant-isolation-token-"),

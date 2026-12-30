@@ -27,8 +27,8 @@ import json
 import logging
 import threading
 import time
-
-import requests
+import urllib.error
+import urllib.request
 
 
 logger = logging.getLogger(__name__)
@@ -55,7 +55,6 @@ class HttpAuditSink:
         self.backoff_cap = float(cfg.get("backoff_cap_s", DEFAULT_BACKOFF_CAP_S))
         fmt = (cfg.get("payload_format") or "splunk").lower()
         self.payload_format = fmt
-        self._session = requests.Session()
         self._lock = threading.Lock()
 
     def _build_body(self, event: dict) -> bytes:
@@ -69,27 +68,72 @@ class HttpAuditSink:
         ).encode("utf-8")
 
     def emit(self, event: dict) -> None:
+        from infra.ssrf import SSRFBlocked, ssrf_safe_urlopen
+
         body = self._build_body(event)
+        req = urllib.request.Request(
+            self.url,
+            data=body,
+            headers=dict(self.headers),
+            method="POST",
+        )
         last_exc: Exception | None = None
         with self._lock:
             for attempt in range(self.max_retries + 1):
                 try:
-                    resp = self._session.post(
-                        self.url,
-                        data=body,
-                        headers=self.headers,
+                    with ssrf_safe_urlopen(
+                        req,
                         timeout=self.timeout,
-                    )
-                    if resp.status_code < 500:
-                        # 2xx/3xx success; 4xx is a client error we won't retry.
-                        if resp.status_code >= 400:
+                        max_redirects=0,
+                        max_bytes=65536,
+                    ) as resp:
+                        status = int(getattr(resp, "status", 200))
+                    if 300 <= status < 400:
+                        last_exc = SSRFBlocked(
+                            f"audit http sink refused redirect HTTP {status}"
+                        )
+                        logger.warning(
+                            "audit http sink refused redirect HTTP %s from %s",
+                            status,
+                            self.url,
+                        )
+                        break
+                    if status < 500:
+                        if status >= 400:
                             logger.warning(
                                 "audit http sink got HTTP %s from %s (not retried)",
-                                resp.status_code,
+                                status,
                                 self.url,
                             )
                         return
-                    last_exc = RuntimeError(f"HTTP {resp.status_code}")
+                    last_exc = RuntimeError(f"HTTP {status}")
+                except urllib.error.HTTPError as exc:
+                    if 300 <= exc.code < 400:
+                        last_exc = SSRFBlocked(
+                            f"audit http sink refused redirect HTTP {exc.code}"
+                        )
+                        logger.warning(
+                            "audit http sink refused redirect HTTP %s from %s",
+                            exc.code,
+                            self.url,
+                        )
+                        break
+                    if exc.code < 500:
+                        logger.warning(
+                            "audit http sink got HTTP %s from %s (not retried)",
+                            exc.code,
+                            self.url,
+                        )
+                        return
+                    last_exc = RuntimeError(f"HTTP {exc.code}")
+                except SSRFBlocked as exc:
+                    last_exc = exc
+                    logger.warning(
+                        "audit http sink blocked URL by SSRF policy (url=%s): %s",
+                        self.url,
+                        exc,
+                    )
+                    break
                 except Exception as exc:  # network error / timeout
                     last_exc = exc
                 if attempt < self.max_retries:
@@ -105,7 +149,4 @@ class HttpAuditSink:
         record_dead_letter(event, str(last_exc), "HttpAuditSink")
 
     def flush(self) -> None:
-        try:
-            self._session.close()
-        except Exception:  # pragma: no cover - defensive
-            pass
+        return None
