@@ -123,10 +123,10 @@ class TestRetentionConfigAndAlignment:
         assert built.user_profile.ctr_data_window_days == 30
         assert built.user_profile.window_days == 30
 
-    def test_default_ttls_cover_ten_tables_with_g1_values(self) -> None:
+    def test_default_ttls_cover_eleven_tables_with_g1_values(self) -> None:
         from infra.telemetry_retention import DEFAULT_TTLS
 
-        assert len(DEFAULT_TTLS) == 10
+        assert len(DEFAULT_TTLS) == 11
         assert DEFAULT_TTLS == {
             "cron_runs": 14,
             "memory_ctr_feedback": 30,
@@ -138,6 +138,7 @@ class TestRetentionConfigAndAlignment:
             "answer_rerank_cache": 7,
             "memory_audit_log": 90,
             "memory_revision_log": 90,
+            "kg_extraction_stats": 30,
         }
 
 

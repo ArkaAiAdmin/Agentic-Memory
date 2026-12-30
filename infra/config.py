@@ -603,12 +603,20 @@ class RetentionConfig:
     memory_search_interaction_days: int = 30
     user_access_log_days: int = 30
     user_profile_access_log_days: int = 30
+    kg_extraction_stats_days: int = 30
     task_queue_days: int = 1
     saga_log_days: int = 1
     journal_applied_days: int = 7
     memory_audit_log_days: int = 90
     audit_log_min_days: int = 90
     memory_revision_log_days: int = 90
+
+    def __post_init__(self) -> None:
+        val = self.kg_extraction_stats_days
+        if isinstance(val, bool) or not isinstance(val, int) or val <= 0:
+            raise ValueError(
+                f"kg_extraction_stats_days must be a positive integer, got {val!r}"
+            )
 
 
 @dataclass(frozen=True)
@@ -1170,6 +1178,7 @@ _CONFIG_FIELD_SPECS: tuple[tuple[str, str, str, str, type | None, Any], ...] = (
     ("retention", "memory_search_interaction_days", "MEMORY_TTL_MEMORY_SEARCH_INTERACTION_DAYS", "retention.memory_search_interaction_days", int, 30),
     ("retention", "user_access_log_days", "MEMORY_TTL_USER_ACCESS_LOG_DAYS", "retention.user_access_log_days", int, 30),
     ("retention", "user_profile_access_log_days", "MEMORY_TTL_USER_PROFILE_ACCESS_LOG_DAYS", "retention.user_profile_access_log_days", int, 30),
+    ("retention", "kg_extraction_stats_days", "MEMORY_TTL_KG_EXTRACTION_STATS_DAYS", "retention.kg_extraction_stats_days", int, 30),
     ("retention", "task_queue_days", "MEMORY_TTL_TASK_QUEUE_DAYS", "retention.task_queue_days", int, 1),
     ("retention", "saga_log_days", "MEMORY_TTL_SAGA_LOG_DAYS", "retention.saga_log_days", int, 1),
     ("retention", "journal_applied_days", "MEMORY_RETENTION_JOURNAL_APPLIED_DAYS", "retention.journal_applied_days", int, 7),
