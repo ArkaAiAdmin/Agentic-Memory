@@ -99,10 +99,13 @@ $BLOCK_BEGIN
 # m  h  dom mon dow  command
 #
 # Consolidated scheduler: replaces 39 individual cron entries with 1.
+# Runs every 5 min (zero <5m jobs exist in cron/jobs.py; all offsets align to 5m).
+# Scheduler logs rotate in-process to scheduler.log via RotatingFileHandler;
+# residual stdout/stderr is isolated in scheduler.stderr.log to avoid inode races.
 # The scheduler checks which jobs are due and runs them sequentially.
 # Job registry: cron/jobs.py | Scheduler: cron/scheduler.py
 # Execution tracking: cron_runs table | Health: memory_system_health MCP tool
-*/5 *  *   *   *    MEMORY_DB_PATH=$DB_PATH $VENV_PY $ROOT/cron/scheduler.py >> $LOG_DIR/scheduler.log 2>&1
+*/5 *  *   *   *    MEMORY_DB_PATH=$DB_PATH $VENV_PY $ROOT/cron/scheduler.py >> $LOG_DIR/scheduler.stderr.log 2>&1
 $BLOCK_END
 EOF
 }

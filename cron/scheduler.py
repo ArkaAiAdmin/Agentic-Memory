@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import logging
+from logging.handlers import RotatingFileHandler
 import os
 import subprocess
 import sys
@@ -468,6 +469,146 @@ def _write_status(due_jobs: list[str], results: dict[str, dict]) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Logging hygiene (CW-R1-K8)
+# ---------------------------------------------------------------------------
+
+SCHEDULER_LOG_MAX_BYTES = 1_000_000
+SCHEDULER_LOG_BACKUP_COUNT = 3
+SCHEDULER_SLOW_TICK_MS = 1000
+
+
+def _parse_int_env(name: str, default: int, *, minimum: int) -> int:
+    """Parse an integer env var safely, falling back to *default* on bad input."""
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = int(raw.strip())
+    except ValueError:
+        return default
+    return value if value >= minimum else default
+
+
+def _resolve_scheduler_log_path() -> Path:
+    """Return the path to scheduler.log (honoring MEMORY_SCHEDULER_LOG_PATH)."""
+    override = os.environ.get("MEMORY_SCHEDULER_LOG_PATH", "").strip()
+    if override:
+        return Path(override).expanduser()
+    from infra.infrastructure import resolve_active_memory_dir
+
+    return resolve_active_memory_dir() / "scheduler.log"
+
+
+def _close_and_clear_logger_handlers(target_logger: logging.Logger) -> None:
+    """Close and detach existing handlers from *target_logger*."""
+    for handler in list(target_logger.handlers):
+        target_logger.removeHandler(handler)
+        try:
+            handler.close()
+        except Exception:
+            pass
+
+
+def _configure_logging(
+    *,
+    console_only: bool,
+    log_path: Path | None = None,
+    max_bytes: int | None = None,
+    backup_count: int | None = None,
+    debug_enabled: bool | None = None,
+) -> logging.Handler:
+    """Configure scheduler logging.
+
+    Interactive read-only modes (--list / --status / --dry-run) write plain
+    messages to stderr. Scheduled runs write to a bounded RotatingFileHandler
+    so scheduler.log cannot grow without bound.
+    """
+    _close_and_clear_logger_handlers(logger)
+    logger.propagate = False
+
+    if debug_enabled is None:
+        debug_enabled = os.environ.get("MEMORY_SCHEDULER_DEBUG", "").strip() == "1"
+
+    level = logging.DEBUG if debug_enabled else logging.INFO
+    handler: logging.Handler
+
+    if console_only:
+        handler = logging.StreamHandler(sys.stderr)
+        handler.setFormatter(logging.Formatter("%(message)s"))
+    else:
+        target_path = log_path if log_path is not None else _resolve_scheduler_log_path()
+        eff_max_bytes = (
+            max_bytes
+            if max_bytes is not None
+            else _parse_int_env(
+                "MEMORY_SCHEDULER_LOG_MAX_BYTES",
+                SCHEDULER_LOG_MAX_BYTES,
+                minimum=1,
+            )
+        )
+        eff_backup_count = (
+            backup_count
+            if backup_count is not None
+            else _parse_int_env(
+                "MEMORY_SCHEDULER_LOG_BACKUP_COUNT",
+                SCHEDULER_LOG_BACKUP_COUNT,
+                minimum=0,
+            )
+        )
+        try:
+            target_path.parent.mkdir(parents=True, exist_ok=True)
+            handler = RotatingFileHandler(
+                str(target_path),
+                maxBytes=eff_max_bytes,
+                backupCount=eff_backup_count,
+                encoding="utf-8",
+            )
+            handler.setFormatter(
+                logging.Formatter("%(asctime)s %(levelname)s %(message)s")
+            )
+        except OSError:
+            handler = logging.StreamHandler(sys.stderr)
+            handler.setFormatter(
+                logging.Formatter("%(asctime)s %(levelname)s %(message)s")
+            )
+
+    handler.setLevel(level)
+    logger.setLevel(level)
+    logger.addHandler(handler)
+    return handler
+
+
+def _log_job_result(
+    name: str,
+    result: dict,
+    *,
+    slow_threshold_ms: int = SCHEDULER_SLOW_TICK_MS,
+) -> None:
+    """Log job outcomes: fast completed ticks at DEBUG, slow at INFO, failures at WARNING."""
+    status = result.get("status", "unknown")
+    raw_dur = result.get("duration_ms")
+    dur = (
+        int(raw_dur)
+        if isinstance(raw_dur, (int, float)) and not isinstance(raw_dur, bool)
+        else 0
+    )
+    if status != "completed":
+        err = result.get("error") or ""
+        suffix = f" — {err}" if err else ""
+        logger.warning("[scheduler] %s: %s (%dms)%s", name, status, dur, suffix)
+    elif dur >= slow_threshold_ms:
+        logger.info(
+            "[scheduler] %s: %s (%dms, slow>=%dms)",
+            name,
+            status,
+            dur,
+            slow_threshold_ms,
+        )
+    else:
+        logger.debug("[scheduler] %s: %s (%dms)", name, status, dur)
+
+
+# ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
 
@@ -478,12 +619,8 @@ def main() -> int:
     list_mode = "--list" in args
     status_mode = "--status" in args
 
-    # Configure logging so --list / --status / dry-run output is visible.
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(message)s",
-        stream=sys.stderr,
-    )
+    # Configure stderr for interactive read-only modes, RotatingFileHandler for runs.
+    _configure_logging(console_only=(list_mode or status_mode or dry_run))
 
     # Step 8 (cron-pipeline-no-flock): when the process-singleton lock is
     # skipped, overlapping scheduler instances are observable + recoverable
@@ -543,15 +680,18 @@ def main() -> int:
             logger.info("  %s: %s %s", name, job.get('script', '?'), ' '.join(job.get('args', [])))
         return 0
 
+    slow_threshold_ms = _parse_int_env(
+        "MEMORY_SCHEDULER_SLOW_TICK_MS",
+        SCHEDULER_SLOW_TICK_MS,
+        minimum=0,
+    )
     results: dict[str, dict] = {}
     for name in due_jobs:
         job = JOBS[name]
-        logger.info("[scheduler] running %s...", name)
+        logger.debug("[scheduler] running %s...", name)
         result = _run_job(name, job)
         results[name] = result
-        status = result.get("status", "unknown")
-        dur = result.get("duration_ms", 0)
-        logger.info("[scheduler] %s: %s (%dms)", name, status, dur)
+        _log_job_result(name, result, slow_threshold_ms=slow_threshold_ms)
 
     _write_status(due_jobs, results)
     return 0
