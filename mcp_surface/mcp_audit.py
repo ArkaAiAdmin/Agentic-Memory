@@ -6,6 +6,7 @@ Extracted from mcp_maintenance.py to reduce module size.
 """
 
 import json
+import math
 import sqlite3
 from datetime import datetime, timezone
 from typing import Any, Optional, Union
@@ -35,7 +36,9 @@ def memory_audit() -> str:
         from infra.db import open_db
         with open_db(db_path, timeout=30.0, pooled=True, row_factory=sqlite3.Row, write=False) as db:
             rows = db.execute(
-                "SELECT id, content, created_at, updated_at, access_count, pinned FROM memories"
+                "SELECT id, LENGTH(COALESCE(content, '')) AS content_len, "
+                "SUBSTR(COALESCE(content, ''), 1, 80) AS content_preview, "
+                "created_at, updated_at, access_count, pinned FROM memories"
             ).fetchall()
         if not rows:
             return "No memories found to audit."
@@ -43,7 +46,16 @@ def memory_audit() -> str:
         metrics = []
         corrupted_dates = 0
         for row in rows:
-            content = row["content"] or ""
+            content_len = row["content_len"] or 0
+            raw_preview = row["content_preview"] or ""
+            if isinstance(raw_preview, (bytes, bytearray)):
+                raw_preview = raw_preview.decode("utf-8", errors="replace")
+            content_preview = (
+                str(raw_preview)
+                .replace("\x00", "")
+                .replace("\n", " ")
+                .replace("\r", "")
+            )
             access_count = row["access_count"] or 0
             created_at = row["created_at"]
             updated_at = row["updated_at"]
@@ -61,7 +73,7 @@ def memory_audit() -> str:
             days_since_updated = max(0.0, (now - updated).total_seconds() / 86400)
             rho = access_count / days_since_creation
             psi = days_since_updated / max(1, access_count)
-            omega = len(content) / max(1, access_count)
+            omega = content_len / max(1, access_count)
             metrics.append(
                 {
                     "id": row["id"],
@@ -70,9 +82,7 @@ def memory_audit() -> str:
                     "rho": rho,
                     "psi": psi,
                     "omega": omega,
-                    "content_preview": content[:80]
-                    .replace("\n", " ")
-                    .replace("\r", ""),
+                    "content_preview": content_preview,
                 }
             )
         n = len(metrics)
@@ -108,11 +118,15 @@ def memory_audit() -> str:
                 f"  [{m['id']}] omega={m['omega']:.1f}  accesses={m['access_count']}  {m['content_preview']}"
             )
         lines.append("")
+        max_never_shown = 25
         lines.append(
             f"--- Never Accessed ({len(never_accessed)} memories, candidates for deletion) ---"
         )
-        for m in never_accessed:
+        for m in never_accessed[:max_never_shown]:
             lines.append(f"  [{m['id']}] {m['content_preview']}")
+        omitted_never = len(never_accessed) - max_never_shown
+        if omitted_never > 0:
+            lines.append(f"  ... ({omitted_never} more omitted)")
         if corrupted_dates:
             lines.append("")
             lines.append(
@@ -286,6 +300,25 @@ def memory_circuit_breaker_status(
             ts_min, ts_max, limit}
     """
     try:
+        if (
+            isinstance(limit, bool)
+            or not isinstance(limit, int)
+            or limit < 1
+            or limit > 200
+        ):
+            return _err(ErrorCode.INVALID_PARAMS, "limit must be 1..200")
+        since_ts_param: float | None = None
+        if since_ts is not None:
+            if (
+                isinstance(since_ts, bool)
+                or not isinstance(since_ts, (int, float))
+                or not math.isfinite(since_ts)
+            ):
+                return _err(
+                    ErrorCode.INVALID_PARAMS,
+                    "since_ts must be a finite number (not bool)",
+                )
+            since_ts_param = float(since_ts)
         active_dir = _resolve_memory_dir()
         db_path = active_dir / "memory.db"
         if not db_path.exists():
@@ -293,30 +326,27 @@ def memory_circuit_breaker_status(
                 ErrorCode.DB_ERROR,
                 f"memory.db not found at {db_path} -- run memory_rebuild first.",
             )
-        if limit < 1 or limit > 200:
-            return _err(ErrorCode.INVALID_PARAMS, "limit must be 1..200")
-        where_parts = ["tool LIKE 'auto_save_circuit_%'"]
+        where_parts = [
+            "tool IN ('auto_save_circuit_open', 'auto_save_circuit_close')"
+        ]
         params: list[Any] = []
-        if since_ts is not None:
+        if since_ts_param is not None:
             where_parts.append("ts >= ?")
-            params.append(since_ts)
+            params.append(since_ts_param)
         where_sql = "WHERE " + " AND ".join(where_parts)
         from infra._lazy_imports import open_db
 
         with open_db(db_path, timeout=5.0, row_factory=sqlite3.Row, write=False) as db:
-            total = db.execute(
-                f"SELECT COUNT(*) FROM memory_audit_log {where_sql}", params
-            ).fetchone()[0]
-            open_count = db.execute(
-                f"SELECT COUNT(*) FROM memory_audit_log "
-                f"{where_sql} AND tool = 'auto_save_circuit_open'",
+            total, open_count, close_count, ts_min, ts_max = db.execute(
+                "SELECT "
+                "  COUNT(*), "
+                "  COALESCE(SUM(CASE WHEN tool = 'auto_save_circuit_open' THEN 1 ELSE 0 END), 0), "
+                "  COALESCE(SUM(CASE WHEN tool = 'auto_save_circuit_close' THEN 1 ELSE 0 END), 0), "
+                "  MIN(ts), "
+                "  MAX(ts) "
+                f"FROM memory_audit_log {where_sql}",
                 params,
-            ).fetchone()[0]
-            close_count = db.execute(
-                f"SELECT COUNT(*) FROM memory_audit_log "
-                f"{where_sql} AND tool = 'auto_save_circuit_close'",
-                params,
-            ).fetchone()[0]
+            ).fetchone()
             if total == 0:
                 return json.dumps(
                     {
@@ -332,10 +362,6 @@ def memory_circuit_breaker_status(
                         },
                     }
                 )
-            ts_min, ts_max = db.execute(
-                f"SELECT MIN(ts), MAX(ts) FROM memory_audit_log {where_sql}",
-                params,
-            ).fetchone()
             rows = db.execute(
                 f"SELECT id, ts, tool, args FROM memory_audit_log {where_sql} "
                 f"ORDER BY id DESC LIMIT ?",

@@ -760,12 +760,109 @@ def memory_note(
                     f"Action '{action}' requires self_editing=True.",
                 )
         if action == "read":
-            from search.orchestrator import search_memories
+            if (
+                not isinstance(note_id, str)
+                or not note_id.strip()
+                or "\x00" in note_id
+            ):
+                return _err(
+                    ErrorCode.INVALID_PARAMS,
+                    "note_id must be a non-empty string without NUL bytes",
+                )
+            clean_note_id = note_id.strip()
 
-            result = search_memories(
-                db_path=_resolve_db_path(), query=note_id, limit=1, tenant_id=resolved_tenant
+            has_full_content = "full_content" in kwargs
+            raw_full_content = kwargs.get("full_content", True)
+            if has_full_content and not isinstance(raw_full_content, bool):
+                return _err(
+                    ErrorCode.INVALID_PARAMS,
+                    f"full_content must be a bool, got {type(raw_full_content).__name__}",
+                )
+            full_content = raw_full_content if has_full_content else True
+
+            max_content_chars: int | None = None
+            if "max_content_chars" in kwargs and kwargs["max_content_chars"] is not None:
+                raw_max = kwargs["max_content_chars"]
+                if (
+                    isinstance(raw_max, bool)
+                    or not isinstance(raw_max, int)
+                    or raw_max <= 0
+                ):
+                    return _err(
+                        ErrorCode.INVALID_PARAMS,
+                        "max_content_chars must be a positive int (not bool)",
+                    )
+                max_content_chars = raw_max
+                if not has_full_content:
+                    full_content = False
+
+            from infra.db import open_db
+
+            with open_db(
+                _resolve_db_path(),
+                timeout=10.0,
+                write=False,
+                tenant_id=resolved_tenant,
+            ) as db:
+                row = db.execute(
+                    "SELECT id, content, tags, created_at, updated_at, "
+                    "importance, pinned, source_file "
+                    "FROM tenant_memories "
+                    "WHERE id = ? AND tenant_id = ? AND deleted_at IS NULL",
+                    (clean_note_id, resolved_tenant),
+                ).fetchone()
+            if not row:
+                return _err(
+                    ErrorCode.NOT_FOUND,
+                    f"note '{clean_note_id}' not found or deleted",
+                )
+            (
+                row_id,
+                raw_content,
+                raw_tags,
+                raw_created_at,
+                raw_updated_at,
+                raw_importance,
+                raw_pinned,
+                raw_source_file,
+            ) = row
+            if raw_content is None:
+                body = ""
+            elif isinstance(raw_content, (bytes, bytearray)):
+                body = raw_content.decode("utf-8", errors="replace")
+            else:
+                body = str(raw_content)
+            body = body.replace("\x00", "")
+            content_length = len(body)
+            truncated = False
+            if not full_content:
+                cap = max_content_chars if max_content_chars is not None else 1200
+                if content_length > cap:
+                    body = body[:cap]
+                    truncated = True
+            tags_val: list[str] = []
+            if raw_tags:
+                try:
+                    parsed_tags = json.loads(raw_tags)
+                    if isinstance(parsed_tags, list):
+                        tags_val = [str(t) for t in parsed_tags]
+                except (TypeError, ValueError):
+                    tags_val = []
+            return json.dumps(
+                {
+                    "ok": True,
+                    "note_id": row_id,
+                    "content": body,
+                    "content_length": content_length,
+                    "truncated": truncated,
+                    "tags": tags_val,
+                    "created_at": raw_created_at,
+                    "updated_at": raw_updated_at,
+                    "importance": raw_importance,
+                    "pinned": bool(raw_pinned),
+                    "source_file": raw_source_file,
+                }
             )
-            return str(result.get("output", str(result)))
         elif action == "delete":
             from mcp_surface.mcp_memory import memory_delete
 
