@@ -438,11 +438,31 @@ def test_hoisted_db_size_avoids_redundant_stat_and_checks_inode(tmp_path, monkey
             return orig_stat(path, *args, **kwargs)
 
         monkeypatch.setattr(kg_schema.os, "stat", _counting_stat)
+        next_size = None if db_size == 0 else db_size
         ensure_kg_schema(conn, _db_key=db_key, _db_size=db_size)
-        ensure_kg_crdt_schema(conn, _db_key=db_key, _db_size=db_size)
-        ensure_facts_schema(conn, _db_key=db_key, _db_size=db_size)
-        ensure_beliefs_schema(conn, _db_key=db_key, _db_size=db_size)
+        ensure_kg_crdt_schema(conn, _db_key=db_key, _db_size=next_size)
+        ensure_facts_schema(conn, _db_key=db_key, _db_size=next_size)
+        ensure_beliefs_schema(conn, _db_key=db_key, _db_size=next_size)
         assert stat_calls == 0
+        assert db_key in _KG_SCHEMA_GUARD._initialized
+        assert db_key in _KG_CRDT_SCHEMA_GUARD._initialized
+        assert db_key in _KG_ENTITY_REDIRECT_SCHEMA_GUARD._initialized
+        assert db_key in _FACTS_SCHEMA_GUARD._initialized
+        assert db_key in _BELIEF_SCHEMA_GUARD._initialized
+
+        # Standalone ensure_kg_crdt_schema on a fresh 0-byte DB must not evict
+        # _KG_CRDT_SCHEMA_GUARD when forwarding to ensure_kg_entity_redirect_schema.
+        zero_crdt_path = tmp_path / "zero_crdt.db"
+        crdt_conn = sqlite3.connect(str(zero_crdt_path))
+        try:
+            crdt_pair = kg_schema._resolve_db_key_and_size(crdt_conn)
+            assert crdt_pair is not None and crdt_pair[1] == 0
+            crdt_key = crdt_pair[0]
+            ensure_kg_crdt_schema(crdt_conn)
+            assert crdt_key in _KG_CRDT_SCHEMA_GUARD._initialized
+            assert crdt_key in _KG_ENTITY_REDIRECT_SCHEMA_GUARD._initialized
+        finally:
+            crdt_conn.close()
 
         # When _db_size is omitted and key[0] now points to a different 0-byte inode,
         # the guard must NOT evict the original inode's cache entry.

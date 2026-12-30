@@ -827,7 +827,10 @@ def ensure_kg_crdt_schema(
         in_outer=in_outer,
     )
     ensure_kg_entity_redirect_schema(
-        conn, _db_key=key, _db_size=size, _in_outer=in_outer
+        conn,
+        _db_key=key,
+        _db_size=None if size == 0 else size,
+        _in_outer=in_outer,
     )
 
 

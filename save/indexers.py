@@ -193,7 +193,11 @@ def _index_kg(db, note_id: str, content: str):
                 ).fetchall()
             }
             _record_kg_crdt_ops(
-                db, note_id, new_entity_ids, _db_key=db_key, _db_size=db_size
+                db,
+                note_id,
+                new_entity_ids,
+                _db_key=db_key,
+                _db_size=None if db_size == 0 else db_size,
             )
     except Exception as ke:
         logger.debug("KG indexing skipped for %s: %s", note_id, ke)
@@ -297,7 +301,9 @@ def _index_facts(db, note_id: str, content: str, belief_status: str = "active",
             pair = _resolve_db_key_and_size(db)
             db_key, db_size = (None, None) if pair is None else pair
             ensure_facts_schema(db, _db_key=db_key, _db_size=db_size)
-            ensure_beliefs_schema(db, _db_key=db_key, _db_size=db_size)
+            ensure_beliefs_schema(
+                db, _db_key=db_key, _db_size=None if db_size == 0 else db_size
+            )
             # belief_assertions now created inside index_facts_for_memory (G1)
             index_facts_for_memory(db, note_id, content,
                                    belief_status=belief_status,

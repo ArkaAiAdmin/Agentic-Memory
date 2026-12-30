@@ -1,8 +1,10 @@
 """Static guards for .github/workflows/*.yml files.
 
 Catches disallowed GitHub Actions expression contexts (e.g. ``runner.*``) in
-workflow-level or job-level ``env:`` and ``if:`` blocks that fail workflow
-validation with 0 jobs run.
+workflow-level (``env``, ``concurrency``, ``run-name``, ``defaults``) and
+job-level (``if``, ``env``, ``name``, ``runs-on``, ``strategy``,
+``concurrency``, ``environment``, ``defaults``) metadata scopes that fail
+workflow validation with 0 jobs run.
 """
 
 from __future__ import annotations
@@ -91,7 +93,8 @@ def test_all_workflows_avoid_runner_context_in_disallowed_scopes() -> None:
             all_violations.append(f"{wf.name}: {v}")
 
     assert all_violations == [], (
-        "Disallowed ${{ runner.* }} context found in workflow/job env or if:\n  - "
+        "Disallowed runner.* context found in workflow/job metadata scope "
+        "(env, if, runs-on, strategy, concurrency, environment, run-name, name, defaults):\n  - "
         + "\n  - ".join(all_violations)
     )
 
