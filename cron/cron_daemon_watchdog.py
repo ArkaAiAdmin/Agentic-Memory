@@ -45,8 +45,7 @@ def log(msg: str) -> None:
 
 
 def is_daemon_running() -> bool:
-    sys.path.insert(0, str(REPO / "background"))
-    from inbox import _is_daemon_running, _is_daemon_lock_held
+    from background.inbox import _is_daemon_running, _is_daemon_lock_held
 
     # Use flock as the primary liveness signal. The PID file has a race
     # window: between writing the PID and the daemon actually starting,

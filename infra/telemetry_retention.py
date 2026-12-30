@@ -1,6 +1,6 @@
 """Rolling TTL retention and daily rollup for unbounded telemetry/log tables.
 
-Manages the 10 high-churn kernel telemetry/log tables:
+Manages the 11 high-churn kernel telemetry/log tables:
   * ``cron_runs`` (14d default)
   * ``memory_ctr_feedback`` (30d default)
   * ``memory_search_interaction`` (30d default)
@@ -11,6 +11,7 @@ Manages the 10 high-churn kernel telemetry/log tables:
   * ``answer_rerank_cache`` — aged or orphaned rows (7d default)
   * ``memory_audit_log`` (90d default; compliance floor >= 90d)
   * ``memory_revision_log`` (90d default)
+  * ``kg_extraction_stats`` (30d default)
 
 Key properties:
   * Batched DELETEs by ``rowid`` (default 500 rows/commit) so SQLite write
@@ -28,6 +29,7 @@ Key properties:
 from __future__ import annotations
 
 import logging
+import math
 import os
 import sqlite3
 import time
@@ -52,6 +54,7 @@ DEFAULT_TTLS: dict[str, int] = {
     "answer_rerank_cache": 7,
     "memory_audit_log": 90,
     "memory_revision_log": 90,
+    "kg_extraction_stats": 30,
 }
 
 _CONFIG_RETENTION_ATTR: dict[str, str] = {
@@ -65,6 +68,7 @@ _CONFIG_RETENTION_ATTR: dict[str, str] = {
     "answer_rerank_cache": "answer_rerank_cache_days",
     "memory_audit_log": "memory_audit_log_days",
     "memory_revision_log": "memory_revision_log_days",
+    "kg_extraction_stats": "kg_extraction_stats_days",
 }
 
 _ROLLUP_TABLE_SQL = """
@@ -258,6 +262,22 @@ _RETENTION_SPECS: tuple[_RetentionSpec, ...] = (
             "GROUP BY 1, 3"
         ),
     ),
+    _RetentionSpec(
+        table="kg_extraction_stats",
+        is_epoch=True,
+        where_sql="created_at < ?",
+        rollup_sql=(
+            "SELECT date(created_at, 'unixepoch'), 'kg_extraction_stats', "
+            "CASE WHEN error IS NOT NULL AND error != '' THEN 'error' ELSE 'ok' END, "
+            "COUNT(*), "
+            "SUM(CASE WHEN error IS NOT NULL AND error != '' THEN 1 ELSE 0 END), "
+            "COALESCE(SUM(CASE WHEN duration_ms IS NOT NULL THEN duration_ms ELSE 0 END), 0.0), "
+            "SUM(CASE WHEN duration_ms IS NOT NULL THEN 1 ELSE 0 END), "
+            "MAX(duration_ms) "
+            "FROM kg_extraction_stats WHERE rowid IN ({placeholders}) "
+            "GROUP BY 1, 3"
+        ),
+    ),
 )
 
 
@@ -409,7 +429,7 @@ def _batched_rollup_and_delete(
 
     Returns ``(total_deleted, batches, total_rollup_buckets)``.
     """
-    chunk_limit = min(batch_size, 900)
+    chunk_limit = min(batch_size, DEFAULT_BATCH_SIZE) if spec.table == "kg_extraction_stats" else min(batch_size, 900)
     eff_where = where_sql if where_sql is not None else spec.where_sql
     select_sql = f"SELECT rowid FROM {spec.table} WHERE {eff_where} LIMIT ?"
     total_deleted = 0
@@ -462,7 +482,7 @@ def run_telemetry_retention(
     vacuum: bool = False,
     now_ts: float | None = None,
 ) -> dict[str, Any]:
-    """Run rolling TTL retention and daily rollup across all 10 telemetry tables.
+    """Run rolling TTL retention and daily rollup across all 11 telemetry tables.
 
     Args:
         db_path_or_conn: Path to ``memory.db`` or an open ``sqlite3.Connection``.
@@ -479,8 +499,28 @@ def run_telemetry_retention(
         vacuum: If True, run full ``VACUUM`` after pruning (skipped on dry_run).
         now_ts: Optional epoch timestamp override for deterministic tests.
     """
-    if batch_size < 1:
-        raise ValueError("batch_size must be >= 1")
+    if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size < 1:
+        raise ValueError(f"batch_size must be a positive integer, got {batch_size!r}")
+    if (
+        isinstance(incremental_vacuum_pages, bool)
+        or not isinstance(incremental_vacuum_pages, int)
+        or incremental_vacuum_pages < 0
+    ):
+        raise ValueError(
+            "incremental_vacuum_pages must be a non-negative integer, "
+            f"got {incremental_vacuum_pages!r}"
+        )
+    if now_ts is None:
+        ref_ts = time.time()
+    elif isinstance(now_ts, bool) or not isinstance(now_ts, (int, float)):
+        raise ValueError(f"now_ts must be a finite number, got {now_ts!r}")
+    else:
+        try:
+            ref_ts = float(now_ts)
+        except OverflowError as exc:
+            raise ValueError(f"now_ts must be a finite number, got {now_ts!r}") from exc
+        if not math.isfinite(ref_ts):
+            raise ValueError(f"now_ts must be a finite number, got {now_ts!r}")
 
     resolved_ttls, audit_floor_clamped = _resolve_ttls_with_meta(
         ttls, allow_audit_floor_override=allow_audit_floor_override
@@ -511,7 +551,6 @@ def run_telemetry_retention(
             prev_query_only = int(qo_row[0]) if qo_row and qo_row[0] is not None else 0
             conn.execute("PRAGMA query_only=ON")
 
-    ref_ts = time.time() if now_ts is None else float(now_ts)
     report: dict[str, Any] = {
         "dry_run": dry_run,
         "batch_size": batch_size,

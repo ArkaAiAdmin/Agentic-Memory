@@ -254,6 +254,289 @@ def _resolve_repo_path(raw: str) -> Path:
     return p if p.is_absolute() else (REPO_ROOT / p)
 
 
+_TRUTHY_FASTPATH_VALUES: frozenset[str] = frozenset({"", "1", "true", "yes", "on"})
+
+_ALLOWED_DAEMON_WATCHDOG_ENV_KEYS: frozenset[str] = frozenset({
+    "MEMORY_CRON_DAEMON_WATCHDOG_FASTPATH",
+})
+_ALLOWED_SYNC_USAGE_ENV_KEYS: frozenset[str] = frozenset({
+    "MEMORY_DB_PATH",
+    "MEMORY_CRON_SYNC_USAGE_FASTPATH",
+})
+_ALLOWED_REAP_STALE_ENV_KEYS: frozenset[str] = frozenset({
+    "MEMORY_DB_PATH",
+    "MEMORY_CRON_REAP_STALE_FASTPATH",
+})
+
+# Mirror cron/cron_reap_stale_tasks.py + coordination/{durability,messaging}.py
+_REAP_TASK_ABANDON_TIMEOUT_S = 600  # 10 minutes
+_REAP_STALE_PENDING_DAYS = 7
+_REAP_DEAD_LETTER_DAYS = 7
+_REAP_HEARTBEAT_TIMEOUT_S = 300  # coordination.durability.HEARTBEAT_TIMEOUT
+
+# NOTE (schema v91 frozen): agent_messages (indexes: to_agent+status, from_agent, tenant_id)
+# and agent_heartbeats (PK: agent_id) perform table scans here, matching the subprocess
+# cron_reap_stale_tasks.py; acceptable residual on small coordination tables without a new migration.
+# shared_tasks uses idx_shared_tasks_status; file_locks uses covering idx_file_locks_expires.
+_REAP_HAS_WORK_SQL = """
+SELECT EXISTS (
+    SELECT 1 FROM shared_tasks WHERE status = 'active' AND updated_at < ?
+    UNION ALL
+    SELECT 1 FROM shared_tasks WHERE status = 'pending' AND created_at < ?
+    UNION ALL
+    SELECT 1 FROM agent_messages WHERE status = 'pending' AND created_at < ?
+    UNION ALL
+    SELECT 1 FROM file_locks WHERE expires_at < ?
+    UNION ALL
+    SELECT 1 FROM agent_heartbeats WHERE last_heartbeat < ?
+)
+"""
+
+
+def _is_fastpath_enabled(flag_name: str, env_extra: dict[str, str]) -> bool:
+    """Return True iff *flag_name* is unset/blank or explicitly truthy.
+
+    Values are normalized with ``.strip().lower()``; falsey or unknown values
+    fail closed (return ``False``) so the caller falls through to subprocess.
+    """
+    for raw in (os.environ.get(flag_name), env_extra.get(flag_name)):
+        if raw is not None and raw.strip().lower() not in _TRUTHY_FASTPATH_VALUES:
+            return False
+    return True
+
+
+def _resolve_memory_dir_for_precheck(env_extra: dict[str, str]) -> Path | None:
+    """Resolve the active memory directory for a read-only cron pre-check."""
+    if "MEMORY_DB_PATH" in env_extra:
+        raw = env_extra["MEMORY_DB_PATH"].strip()
+        if not raw:
+            return None
+        return _resolve_repo_path(raw).parent
+    env_db = os.environ.get("MEMORY_DB_PATH", "").strip()
+    if env_db:
+        return _resolve_repo_path(env_db).parent
+    from infra.infrastructure import resolve_active_memory_dir
+
+    return resolve_active_memory_dir()
+
+
+def _resolve_cron_db_path_for_precheck(
+    env_extra: dict[str, str],
+    mem_dir: Path | None,
+) -> Path | None:
+    """Resolve the exact ``cron_runs`` DB path for a pre-check, preserving custom filenames."""
+    if "MEMORY_DB_PATH" in env_extra:
+        raw = env_extra["MEMORY_DB_PATH"].strip()
+        return _resolve_repo_path(raw) if raw else None
+    env_db = os.environ.get("MEMORY_DB_PATH", "").strip()
+    if env_db:
+        return _resolve_repo_path(env_db)
+    return (mem_dir / "memory.db") if mem_dir is not None else None
+
+
+def _record_precheck_complete(
+    name: str,
+    cron_db_path: Path | None,
+    duration_ms: int,
+    output: str,
+) -> dict:
+    """Record a completed pre-check run in ``cron_runs`` and return result dict."""
+    try:
+        from cron.cron_runs import record_complete, record_start
+
+        row_id = record_start(name, db_path=cron_db_path)
+        record_complete(
+            row_id,
+            status="completed",
+            duration_ms=duration_ms,
+            error=None,
+            output=output,
+            db_path=cron_db_path,
+        )
+    except Exception:
+        pass
+    return {
+        "status": "completed",
+        "duration_ms": duration_ms,
+        "returncode": 0,
+        "output": output,
+    }
+
+
+def _open_readonly_sqlite(db_path: Path, *, timeout: float = 5.0):
+    """Open *db_path* strictly read-only via ``mode=ro`` URI + ``query_only=1``."""
+    import sqlite3 as _sqlite3
+
+    conn = _sqlite3.connect(
+        f"{db_path.resolve().as_uri()}?mode=ro",
+        uri=True,
+        timeout=timeout,
+    )
+    try:
+        conn.execute("PRAGMA query_only=1")
+    except Exception:
+        conn.close()
+        raise
+    return conn
+
+
+def _run_daemon_watchdog_precheck(
+    name: str,
+    args: list[str],
+    env_extra: dict[str, str],
+) -> dict | None:
+    """Skip spawning ``cron_daemon_watchdog.py`` when daemon is already running.
+
+    Fails closed (returns ``None``) on opt-out/unknown env flag, unhandled env
+    or CLI args, ``is_daemon_running()`` returning ``False``, or any exception.
+    """
+    if not _is_fastpath_enabled("MEMORY_CRON_DAEMON_WATCHDOG_FASTPATH", env_extra):
+        return None
+    if any(k not in _ALLOWED_DAEMON_WATCHDOG_ENV_KEYS for k in env_extra):
+        return None
+    if args:
+        return None
+    env_db = os.environ.get("MEMORY_DB_PATH", "").strip()
+    if env_db and not Path(env_db).is_absolute() and Path.cwd().resolve() != REPO_ROOT.resolve():
+        return None
+
+    t0 = time.perf_counter()
+    try:
+        from cron.cron_daemon_watchdog import is_daemon_running
+
+        if not is_daemon_running():
+            return None
+        mem_dir = _resolve_memory_dir_for_precheck(env_extra)
+        cron_db_path = _resolve_cron_db_path_for_precheck(env_extra, mem_dir)
+    except Exception:
+        return None
+
+    duration_ms = int((time.perf_counter() - t0) * 1000)
+    return _record_precheck_complete(
+        name,
+        cron_db_path,
+        duration_ms,
+        "skipped: daemon already running",
+    )
+
+
+def _run_sync_usage_precheck(
+    name: str,
+    args: list[str],
+    env_extra: dict[str, str],
+) -> dict | None:
+    """Skip spawning ``cron_sync_usage.py`` when no cloud deployments exist.
+
+    Opens ``cloud_state.db`` read-only (``mode=ro`` URI + ``PRAGMA query_only=1``)
+    and skips only when the DB is missing or ``deployments`` is empty (and no
+    active ``subscriptions`` exist when that table is present). Fails closed on
+    any deployment, active subscription, or SQLite error.
+    """
+    if not _is_fastpath_enabled("MEMORY_CRON_SYNC_USAGE_FASTPATH", env_extra):
+        return None
+    if any(k not in _ALLOWED_SYNC_USAGE_ENV_KEYS for k in env_extra):
+        return None
+    if args:
+        return None
+
+    t0 = time.perf_counter()
+    try:
+        mem_dir = _resolve_memory_dir_for_precheck(env_extra)
+        if mem_dir is None:
+            return None
+        cloud_db = mem_dir / "cloud_state.db"
+        cron_db_path = _resolve_cron_db_path_for_precheck(env_extra, mem_dir)
+
+        if not cloud_db.exists():
+            output = "skipped: cloud_state.db not found"
+        else:
+            conn = _open_readonly_sqlite(cloud_db)
+            try:
+                if conn.execute("SELECT 1 FROM deployments LIMIT 1").fetchone() is not None:
+                    return None
+                has_subs = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='subscriptions'"
+                ).fetchone()
+                if has_subs is not None:
+                    if (
+                        conn.execute(
+                            "SELECT 1 FROM subscriptions WHERE status = 'active' LIMIT 1"
+                        ).fetchone()
+                        is not None
+                    ):
+                        return None
+            finally:
+                conn.close()
+            output = "skipped: no cloud deployments"
+    except Exception:
+        return None
+
+    duration_ms = int((time.perf_counter() - t0) * 1000)
+    return _record_precheck_complete(name, cron_db_path, duration_ms, output)
+
+
+def _run_reap_stale_tasks_precheck(
+    name: str,
+    args: list[str],
+    env_extra: dict[str, str],
+) -> dict | None:
+    """Skip spawning ``cron_reap_stale_tasks.py`` when no stale rows exist.
+
+    Opens ``memory.db`` read-only (``mode=ro`` URI + ``PRAGMA query_only=1``)
+    and evaluates a single ``SELECT EXISTS(...)`` matching all 5 predicates in
+    ``cron_reap_stale_tasks.py`` verbatim. Fails closed on missing DB, any
+    matching row, missing table, lock, or SQLite error.
+    """
+    if not _is_fastpath_enabled("MEMORY_CRON_REAP_STALE_FASTPATH", env_extra):
+        return None
+    if any(k not in _ALLOWED_REAP_STALE_ENV_KEYS for k in env_extra):
+        return None
+    if args:
+        return None
+
+    t0 = time.perf_counter()
+    try:
+        mem_dir = _resolve_memory_dir_for_precheck(env_extra)
+        if mem_dir is None:
+            return None
+        memory_db = _resolve_cron_db_path_for_precheck(env_extra, mem_dir)
+        if memory_db is None or not memory_db.exists():
+            return None
+
+        now = time.time()
+        stale_active_cutoff = now - _REAP_TASK_ABANDON_TIMEOUT_S
+        stale_pending_cutoff = now - (_REAP_STALE_PENDING_DAYS * 86400)
+        dead_letter_cutoff = now - (_REAP_DEAD_LETTER_DAYS * 86400)
+        stale_agent_cutoff = now - (_REAP_HEARTBEAT_TIMEOUT_S * 2)
+
+        conn = _open_readonly_sqlite(memory_db)
+        try:
+            row = conn.execute(
+                _REAP_HAS_WORK_SQL,
+                (
+                    stale_active_cutoff,
+                    stale_pending_cutoff,
+                    dead_letter_cutoff,
+                    now,
+                    stale_agent_cutoff,
+                ),
+            ).fetchone()
+            if not row or row[0]:
+                return None
+        finally:
+            conn.close()
+    except Exception:
+        return None
+
+    duration_ms = int((time.perf_counter() - t0) * 1000)
+    return _record_precheck_complete(
+        name,
+        memory_db,
+        duration_ms,
+        "skipped: no stale tasks, messages, locks, or agents",
+    )
+
+
 def _run_enqueue_in_process(
     name: str,
     args: list[str],
@@ -471,6 +754,22 @@ def _run_job(name: str, job: dict, dry_run: bool = False) -> dict:
     # proves every journal row is 'applied' (fails closed on any error).
     if script == "-m" and args and args[0] == "background.journal_reconciler":
         inproc_res = _run_journal_reconciler_precheck(name, args, env_extra)
+        if inproc_res is not None:
+            return inproc_res
+
+    # Fast paths (R2-K4): skip spawning idle watchdog / usage sync / reaper subprocesses.
+    if script == "cron/cron_daemon_watchdog.py":
+        inproc_res = _run_daemon_watchdog_precheck(name, args, env_extra)
+        if inproc_res is not None:
+            return inproc_res
+
+    if script == "cron/cron_sync_usage.py":
+        inproc_res = _run_sync_usage_precheck(name, args, env_extra)
+        if inproc_res is not None:
+            return inproc_res
+
+    if script == "cron/cron_reap_stale_tasks.py":
+        inproc_res = _run_reap_stale_tasks_precheck(name, args, env_extra)
         if inproc_res is not None:
             return inproc_res
 

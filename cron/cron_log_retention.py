@@ -2,7 +2,7 @@
 """Cron: log retention — keep log files and telemetry tables under control.
 
 Archives and truncates any log > 1MB (keeping at most 2 archive generations)
-and runs rolling TTL retention + daily rollups across the 10 unbounded SQLite
+and runs rolling TTL retention + daily rollups across the 11 unbounded SQLite
 telemetry/log tables via ``infra.telemetry_retention``, ephemeral table pruning,
 and sibling ``journal.db`` applied-row purging.
 

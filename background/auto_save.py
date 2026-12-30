@@ -74,8 +74,13 @@ os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 # invocation of the same subcommand. The other subcommands
 # (tool-complete, status, health-check) are read-only or
 # write-once-per-call and don't need the lock.
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "cron"))
-from _flock import acquire_lock_or_exit  # noqa: E402  # type: ignore[import]
+try:
+    from cron._flock import acquire_lock_or_exit
+except ImportError:
+    _cron_dir = str(Path(__file__).resolve().parent.parent / "cron")
+    if _cron_dir not in sys.path:
+        sys.path.insert(0, _cron_dir)
+    from _flock import acquire_lock_or_exit  # noqa: E402  # type: ignore[import]
 
 # H1 fix: configure root logging (idempotent).
 from infra.memory_common import (  # noqa: F401 — some names re-exported for other modules

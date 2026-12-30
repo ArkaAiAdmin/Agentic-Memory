@@ -27,8 +27,13 @@ _DEFAULT_INBOX_MAX_BYTES = 100 * 1024 * 1024  # 100 MB
 
 
 def _get_memory_dir() -> Path:
-    from background.auto_save import get_db_path
-    return get_db_path().parent
+    """Return the active memory root directory without importing auto_save."""
+    env = os.environ.get("MEMORY_DB_PATH", "").strip()
+    if env:
+        return Path(env).parent
+    from infra.infrastructure import resolve_active_memory_dir
+
+    return resolve_active_memory_dir()
 
 
 def get_auto_save_inbox_path() -> Path:
