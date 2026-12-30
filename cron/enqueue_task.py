@@ -36,29 +36,48 @@ if TYPE_CHECKING:
 
 
 
+def _parse_utc_timestamp(raw: str) -> float | None:
+    """Parse a SQLite ``datetime('now')`` or UTC ISO-8601 timestamp into epoch seconds."""
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    try:
+        dt = _dt.datetime.strptime(text, "%Y-%m-%d %H:%M:%S").replace(tzinfo=_dt.timezone.utc)
+        return dt.timestamp()
+    except ValueError:
+        pass
+    try:
+        iso = text[:-1] + "+00:00" if text.endswith("Z") else text
+        dt = _dt.datetime.fromisoformat(iso)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=_dt.timezone.utc)
+        return dt.timestamp()
+    except (ValueError, TypeError):
+        return None
+
+
 def _check_debounce(
     conn: AnyConnection, task_type: str, debounce_seconds: int
 ) -> tuple:
     """Return (is_debounced, reason_str).
 
-    Uses UTC-aware parsing because SQLite ``datetime('now')`` stores UTC.
+    Uses UTC-aware parsing because SQLite ``datetime('now')`` stores UTC, and
+    explicitly ignores legacy rows where ``completed_at IS NULL``.
     """
     if debounce_seconds <= 0:
         return False, ""
     row = conn.execute(
         "SELECT completed_at FROM task_queue "
-        "WHERE task_type = ? AND status = 'completed' "
+        "WHERE task_type = ? AND status = 'completed' AND completed_at IS NOT NULL "
         "ORDER BY completed_at DESC LIMIT 1",
         (task_type,),
     ).fetchone()
     if not row or not row[0]:
         return False, ""
-    try:
-        completed_dt = _dt.datetime.strptime(
-            row[0], "%Y-%m-%d %H:%M:%S"
-        ).replace(tzinfo=_dt.timezone.utc)
-        completed_ts = completed_dt.timestamp()
-    except (ValueError, TypeError):
+    completed_ts = _parse_utc_timestamp(row[0])
+    if completed_ts is None:
         return False, ""
     elapsed = time.time() - completed_ts
     if elapsed < debounce_seconds:

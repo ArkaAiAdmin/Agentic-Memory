@@ -107,23 +107,35 @@ def get_due_jobs(now: datetime | None = None) -> list[str]:
 # ---------------------------------------------------------------------------
 
 def _check_debounce_inproc(conn, task_type: str, debounce_seconds: int) -> tuple[bool, str]:
-    """Return (is_debounced, reason_str) using UTC-aware SQLite timestamps."""
+    """Return (is_debounced, reason_str) using UTC-aware SQLite/ISO timestamps.
+
+    Explicitly filters out legacy ``completed_at IS NULL`` rows so a NULL row
+    cannot mask a recently completed task or crash timestamp parsing.
+    """
     if debounce_seconds <= 0:
         return False, ""
     row = conn.execute(
         "SELECT completed_at FROM task_queue "
-        "WHERE task_type = ? AND status = 'completed' "
+        "WHERE task_type = ? AND status = 'completed' AND completed_at IS NOT NULL "
         "ORDER BY completed_at DESC LIMIT 1",
         (task_type,),
     ).fetchone()
-    if not row or not row[0]:
+    if not row or not row[0] or not isinstance(row[0], str):
         return False, ""
+    raw = row[0].strip()
+    if not raw:
+        return False, ""
+    completed_dt = None
     try:
-        from datetime import timezone as _tz
-        completed_dt = datetime.strptime(row[0], "%Y-%m-%d %H:%M:%S").replace(tzinfo=_tz.utc)
-        elapsed = time.time() - completed_dt.timestamp()
-    except (ValueError, TypeError):
-        return False, ""
+        completed_dt = datetime.strptime(raw, "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+    except ValueError:
+        try:
+            iso = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+            parsed = datetime.fromisoformat(iso)
+            completed_dt = parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
+        except (ValueError, TypeError):
+            return False, ""
+    elapsed = time.time() - completed_dt.timestamp()
     if elapsed < debounce_seconds:
         return True, f"last_completed={elapsed:.1f}s ago, debounce={debounce_seconds}s"
     return False, ""

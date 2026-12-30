@@ -159,7 +159,7 @@ JOBS: dict[str, dict] = {
         "offset_min": 0,
         # timeout applies to enqueue insert only — see cron_task_timeouts for execution timeout
         "script": "cron/enqueue_task.py",
-        "args": ["--task-type", "cron_daily_digest", "--payload", '{"args": ["daily-digest"]}'],
+        "args": ["--task-type", "cron_daily_digest", "--payload", '{"args": ["--daily-digest"]}'],
         "timeout": 120,
         "description": "Daily session digest",
     },
