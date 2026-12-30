@@ -439,6 +439,8 @@ def compute_semantic_merge_candidates(
         List of dicts: [{"keep_id": N, "merge_id": N, "keep_name": str,
                          "merge_name": str, "similarity": float}, ...]
     """
+    if max_pairs <= 0:
+        return []
     if threshold is None:
         threshold = get_config().kg_dedup_threshold if get_config is not None else 0.92
     try:
@@ -459,61 +461,77 @@ def compute_semantic_merge_candidates(
         )
         return []
 
-    # Fetch all entities grouped by type
+    # Fetch all entities grouped by type (include mentions to avoid N+1 lookup)
     entities = conn.execute(
-        "SELECT id, name, entity_type FROM kg_entities ORDER BY entity_type, name"
+        "SELECT id, name, entity_type, mentions FROM kg_entities ORDER BY entity_type, name"
     ).fetchall()
     if len(entities) < 2:
         return []
 
-    # Group by entity_type
-    by_type: dict[str, list[tuple[int, str]]] = {}
-    for eid, name, etype in entities:
-        by_type.setdefault(etype or "unknown", []).append((eid, name))
+    import heapq
 
-    candidates = []
+    # Group by entity_type
+    by_type: dict[str, list[tuple[int, str, int]]] = {}
+    for eid, name, etype, mentions in entities:
+        by_type.setdefault(etype or "unknown", []).append((eid, name, mentions or 0))
+
+    # Bounded min-heap storing (rounded_sim, -seq, candidate) so ties preserve
+    # exact original (etype, i, j) scan order while bounding RAM to O(max_pairs).
+    heap: list[tuple[float, int, dict]] = []
+    seq = 0
+    block_size = 256
+    prefilter = threshold - 1e-6
+
     for etype, group in by_type.items():
         if len(group) < 2:
             continue
         ids = [g[0] for g in group]
         names = [g[1] for g in group]
+        mentions_list = [g[2] for g in group]
         # Encode all names at once (batch is fast)
         vectors = es.encode(names)
         if vectors is None or len(vectors) != len(names):
             continue
-        # Pre-fetch mention counts to avoid N+1 in pairwise loop
-        mention_map = {}
-        for eid in ids:
-            row = conn.execute(
-                "SELECT mentions FROM kg_entities WHERE id = ?", (eid,)
-            ).fetchone()
-            mention_map[eid] = (row[0] or 0) if row else 0
-        # Pairwise cosine similarity (dot product — vectors are L2-normalized)
-        sim_matrix = np.dot(vectors, vectors.T)
-        # Find pairs above threshold (upper triangle only)
+        # Row-blocked upper-triangle cosine similarity (avoids O(N^2) dense matrix)
         n = len(ids)
-        for i in range(n):
-            for j in range(i + 1, n):
-                sim = float(sim_matrix[i, j])
-                if sim >= threshold:
-                    # Keep the entity with higher mention count or lower id
-                    keep_idx, merge_idx = i, j
-                    if mention_map.get(ids[merge_idx], 0) > mention_map.get(ids[keep_idx], 0):
-                        keep_idx, merge_idx = j, i
-                    candidates.append(
-                        {
-                            "keep_id": ids[keep_idx],
-                            "merge_id": ids[merge_idx],
-                            "keep_name": names[keep_idx],
-                            "merge_name": names[merge_idx],
-                            "entity_type": etype,
-                            "similarity": round(sim, 4),
-                        }
-                    )
+        for i0 in range(0, n, block_size):
+            i1 = min(i0 + block_size, n)
+            rows_len = i1 - i0
+            block_sim = np.dot(vectors[i0:i1], vectors[i0:].T)
+            tri_r, tri_c = np.tril_indices(rows_len)
+            block_sim[tri_r, tri_c] = -np.inf
+            hit_rows, hit_cols = np.nonzero(block_sim >= prefilter)
+            for r_idx, c_idx in zip(hit_rows.tolist(), hit_cols.tolist()):
+                sim = float(block_sim[r_idx, c_idx])
+                if sim < threshold:
+                    continue
+                i = i0 + r_idx
+                j = i0 + c_idx
+                # Keep the entity with higher mention count or lower index
+                keep_idx, merge_idx = i, j
+                if mentions_list[merge_idx] > mentions_list[keep_idx]:
+                    keep_idx, merge_idx = j, i
+                rounded_sim = round(sim, 4)
+                item = (
+                    rounded_sim,
+                    -seq,
+                    {
+                        "keep_id": ids[keep_idx],
+                        "merge_id": ids[merge_idx],
+                        "keep_name": names[keep_idx],
+                        "merge_name": names[merge_idx],
+                        "entity_type": etype,
+                        "similarity": rounded_sim,
+                    },
+                )
+                seq += 1
+                if len(heap) < max_pairs:
+                    heapq.heappush(heap, item)
+                elif (rounded_sim, -seq + 1) > (heap[0][0], heap[0][1]):
+                    heapq.heapreplace(heap, item)
 
-    # Sort by similarity descending, cap at max_pairs
-    candidates.sort(key=lambda x: float(x["similarity"]), reverse=True)  # type: ignore[arg-type]
-    return candidates[:max_pairs]
+    heap.sort(key=lambda x: (-x[0], -x[1]))
+    return [x[2] for x in heap]
 
 
 def dedup_entities_semantic(

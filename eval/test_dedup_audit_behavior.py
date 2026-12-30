@@ -245,3 +245,71 @@ class TestDedupCacheBehavior(TestCase):
         assert count == 1, (
             f"Expected exactly 1 DB row for cross-process-style dedup, got {count}"
         )
+
+
+class TestDedupCacheBoundedAndThreadSafe(TestCase):
+    """Tests for CW-R3-K4: bounded LRU/TTL sweep and thread safety."""
+
+    def setUp(self) -> None:
+        from background import auto_save
+
+        with auto_save._AUTO_SAVE_DEDUP_LOCK:
+            auto_save._AUTO_SAVE_DEDUP_CACHE.clear()
+
+    def tearDown(self) -> None:
+        from background import auto_save
+
+        with auto_save._AUTO_SAVE_DEDUP_LOCK:
+            auto_save._AUTO_SAVE_DEDUP_CACHE.clear()
+
+    def test_caps_size_evicts_oldest_keeps_newest(self) -> None:
+        from unittest.mock import patch
+        from background import auto_save
+
+        self.assertEqual(auto_save._AUTO_SAVE_DEDUP_MAX, 10_000)
+        cap = 100
+        with patch.object(auto_save, "_AUTO_SAVE_DEDUP_MAX", cap):
+            for i in range(cap + 500):
+                auto_save._record_dedup(f"k-{i}")
+            self.assertEqual(len(auto_save._AUTO_SAVE_DEDUP_CACHE), cap)
+            self.assertFalse(auto_save._should_skip_dedup("k-0"))
+            self.assertFalse(auto_save._should_skip_dedup("k-499"))
+            self.assertTrue(auto_save._should_skip_dedup(f"k-{cap + 499}"))
+
+    def test_expired_head_entries_purged_on_record(self) -> None:
+        import time
+        from background import auto_save
+
+        expired_ts = time.time() - auto_save._AUTO_SAVE_DEDUP_TTL_S - 10.0
+        with auto_save._AUTO_SAVE_DEDUP_LOCK:
+            for i in range(5):
+                auto_save._AUTO_SAVE_DEDUP_CACHE[f"old-{i}"] = expired_ts
+        auto_save._record_dedup("fresh-1")
+        self.assertEqual(list(auto_save._AUTO_SAVE_DEDUP_CACHE.keys()), ["fresh-1"])
+        self.assertTrue(auto_save._should_skip_dedup("fresh-1"))
+
+    def test_concurrent_record_and_check_no_errors(self) -> None:
+        import threading
+        from unittest.mock import patch
+        from background import auto_save
+
+        errors: list[BaseException] = []
+        cap = 50
+
+        def worker(tid: int) -> None:
+            try:
+                for i in range(200):
+                    key = f"t{tid}-k{i % 80}"
+                    auto_save._should_skip_dedup(key)
+                    auto_save._record_dedup(key)
+            except BaseException as exc:  # pragma: no cover - assertion fails on errors
+                errors.append(exc)
+
+        with patch.object(auto_save, "_AUTO_SAVE_DEDUP_MAX", cap):
+            threads = [threading.Thread(target=worker, args=(t,)) for t in range(8)]
+            for th in threads:
+                th.start()
+            for th in threads:
+                th.join(timeout=10)
+            self.assertEqual(errors, [])
+            self.assertLessEqual(len(auto_save._AUTO_SAVE_DEDUP_CACHE), cap)

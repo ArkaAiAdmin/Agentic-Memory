@@ -344,6 +344,160 @@ class TestRetentionStats(unittest.TestCase):
             )
             adaptive_retention.ADAPTIVE_RETENTION_ENABLED = original
 
+    def test_mixed_metadata_matches_python_reference(self):
+        """SQL aggregation excludes malformed JSON, strings, bools, arrays, NULL, and deleted rows."""
+        import tempfile
+
+        adaptive_retention.ADAPTIVE_RETENTION_ENABLED = True
+        with tempfile.NamedTemporaryFile(suffix=".db") as tf:
+            conn = sqlite3.connect(tf.name)
+            try:
+                conn.execute(
+                    "CREATE TABLE memories (id TEXT PRIMARY KEY, metadata TEXT, deleted_at TEXT)"
+                )
+                rows = [
+                    ("n1", json.dumps({"adaptive_halflife_days": 100}), None),
+                    ("n2", json.dumps({"adaptive_halflife_days": 200.5}), None),
+                    ("n3", json.dumps({"adaptive_halflife_days": "300"}), None),
+                    ("n4", json.dumps({"adaptive_halflife_days": True}), None),
+                    ("n5", json.dumps({"adaptive_halflife_days": False}), None),
+                    ("n6", json.dumps({"adaptive_halflife_days": [50]}), None),
+                    ("n7", json.dumps({"adaptive_halflife_days": None}), None),
+                    ("n8", "{bad json", None),
+                    ("n9", None, None),
+                    ("n10", json.dumps({"adaptive_halflife_days": 500}), "2026-01-01"),
+                    ("n11", json.dumps([1, 2, 3]), None),
+                ]
+                conn.executemany(
+                    "INSERT INTO memories (id, metadata, deleted_at) VALUES (?, ?, ?)",
+                    rows,
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+            # Reference: only valid numeric (non-bool) active rows -> [100, 200.5]
+            ref_vals = [100, 200.5]
+            expected = {
+                "enabled": True,
+                "notes_with_adaptive_halflife": len(ref_vals),
+                "mean_halflife_days": round(sum(ref_vals) / len(ref_vals), 1),
+                "min_halflife_days": round(min(ref_vals), 1),
+                "max_halflife_days": round(max(ref_vals), 1),
+            }
+            with patch.object(
+                adaptive_retention.connection_pool,
+                "get",
+                side_effect=lambda path: sqlite3.connect(path),
+            ):
+                stats = adaptive_retention.retention_stats(db_path=tf.name)
+            self.assertEqual(stats, expected)
+
+
+class _CountingConn:
+    """Thin wrapper counting SQL statements without altering sqlite3 behavior."""
+
+    def __init__(self, inner: sqlite3.Connection):
+        self._inner = inner
+        self.queries: list[str] = []
+
+    def execute(self, sql, params=()):
+        self.queries.append(sql)
+        return self._inner.execute(sql, params)
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+
+class TestRound3BatchAndCache(unittest.TestCase):
+    def setUp(self):
+        adaptive_retention.ADAPTIVE_RETENTION_ENABLED = True
+        adaptive_retention.invalidate_audit_hits_cache()
+
+    def test_access_count_validation_rejects_bool_and_negative(self):
+        conn = _new_db()
+        try:
+            for bad in (True, False, -1, -100):
+                with self.assertRaises(ValueError):
+                    adaptive_retention.compute_adaptive_halflife(
+                        "note-1", base_halflife=30.0, conn=conn, access_count=bad
+                    )
+        finally:
+            conn.close()
+
+    def test_batch_update_single_access_query_and_skips_unchanged_writes(self):
+        raw = sqlite3.connect(":memory:")
+        try:
+            raw.execute(
+                "CREATE TABLE memories ("
+                "  id TEXT PRIMARY KEY,"
+                "  content TEXT,"
+                "  metadata TEXT,"
+                "  deleted_at TEXT,"
+                "  updated_at TEXT"
+                ")"
+            )
+            adaptive_retention.ensure_adaptive_schema(raw)
+            for i in range(200):
+                raw.execute(
+                    "INSERT INTO memories (id, content, metadata, deleted_at) VALUES (?, ?, ?, NULL)",
+                    (f"n{i}", f"body {i}", "{}"),
+                )
+            for i in range(0, 200, 4):
+                raw.execute(
+                    "INSERT INTO user_access_log (note_id, access_ts, source) VALUES (?, ?, 'search')",
+                    (f"n{i}", 1700000000.0 + i),
+                )
+            # Bool value must NOT match numeric 180 or 1
+            raw.execute(
+                "UPDATE memories SET metadata = ? WHERE id = 'n1'",
+                (json.dumps({"adaptive_halflife_days": True, "base_halflife_days": True}),),
+            )
+            raw.commit()
+
+            conn = _CountingConn(raw)
+            res1 = adaptive_retention.batch_update_retention(
+                base_halflife=180.0, dry_run=False, db_path=":memory:", conn=conn
+            )
+            self.assertEqual(res1["total_notes"], 200)
+            self.assertEqual(res1["updated"], 200)
+            access_queries = [
+                q for q in conn.queries if "user_access_log" in q and q.lstrip().upper().startswith("SELECT")
+            ]
+            self.assertLessEqual(len(access_queries), 1, f"got {len(access_queries)} queries: {access_queries}")
+
+            # Second run on unchanged data must write 0 rows
+            conn2 = _CountingConn(raw)
+            res2 = adaptive_retention.batch_update_retention(
+                base_halflife=180.0, dry_run=False, db_path=":memory:", conn=conn2
+            )
+            self.assertEqual(res2["updated"], 0)
+            update_queries = [
+                q for q in conn2.queries if q.lstrip().upper().startswith("UPDATE")
+            ]
+            self.assertEqual(update_queries, [])
+        finally:
+            raw.close()
+
+    def test_audit_hits_cache_lru_capped_at_32(self):
+        cap = adaptive_retention._AUDIT_HITS_CACHE_MAX
+        self.assertEqual(cap, 32)
+        conn = _new_db()
+        try:
+            for i in range(cap + 10):
+                adaptive_retention.compute_adaptive_halflife(
+                    "note-1",
+                    base_halflife=30.0,
+                    db_path=f"/tmp/fake-db-{i}.db",
+                    conn=conn,
+                    access_count=0,
+                )
+            self.assertEqual(len(adaptive_retention._audit_hits_cache_by_db), cap)
+            self.assertNotIn("/tmp/fake-db-0.db", adaptive_retention._audit_hits_cache_by_db)
+            self.assertIn(f"/tmp/fake-db-{cap + 9}.db", adaptive_retention._audit_hits_cache_by_db)
+        finally:
+            conn.close()
+
 
 if __name__ == "__main__":
     unittest.main()

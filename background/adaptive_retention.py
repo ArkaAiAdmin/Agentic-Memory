@@ -19,7 +19,7 @@ if TYPE_CHECKING:
     from infra.db import AnyConnection
 import threading
 import time
-from collections import Counter
+from collections import Counter, OrderedDict
 from pathlib import Path
 from typing import Any, Optional
 
@@ -50,8 +50,17 @@ _MAX_BOOST_MULTIPLIER = 4.0  # max multiplier on base half-life
 # is called once per note (e.g. inside a per-note loop).
 # Callers that mutate the audit_log (e.g. crons) should call
 # invalidate_audit_hits_cache() to drop the stale entry.
-_audit_hits_cache_by_db: dict[str, dict[str, int]] = {}
+_AUDIT_HITS_CACHE_MAX = 32
+_audit_hits_cache_by_db: OrderedDict[str, dict[str, int]] = OrderedDict()
 _audit_hits_cache_lock = threading.Lock()
+
+
+def _cache_put_audit_hits(db_key: str, hits: dict[str, int]) -> None:
+    """Insert/refresh db_key in the LRU audit-hits cache (caller holds lock)."""
+    _audit_hits_cache_by_db[db_key] = hits
+    _audit_hits_cache_by_db.move_to_end(db_key)
+    while len(_audit_hits_cache_by_db) > _AUDIT_HITS_CACHE_MAX:
+        _audit_hits_cache_by_db.popitem(last=False)
 
 
 def _build_audit_hits_index(conn: AnyConnection) -> dict[str, int]:
@@ -153,6 +162,7 @@ def compute_adaptive_halflife(
     db_path: str | None = None,
     conn: AnyConnection | None = None,
     audit_hits: int | None = None,
+    access_count: int | None = None,
 ) -> float:
     """Compute adaptive half-life for a note based on its access history.
 
@@ -163,10 +173,17 @@ def compute_adaptive_halflife(
         note_id: the note to evaluate
         base_halflife: default half-life in days
         db_path: optional path to memory.db
+        conn: optional active connection
+        audit_hits: optional pre-computed audit log hits for this note
+        access_count: optional pre-computed user_access_log count for this note
 
     Returns:
         adapted half-life in days
     """
+    if access_count is not None:
+        if isinstance(access_count, bool) or not isinstance(access_count, int) or access_count < 0:
+            raise ValueError("access_count must be a non-negative int")
+
     import sys
 
     if not sys.modules[__name__].ADAPTIVE_RETENTION_ENABLED:
@@ -187,20 +204,23 @@ def compute_adaptive_halflife(
         if conn is None:
             conn = connection_pool.get(actual_db)
         try:
-            # Count access events for this note
-            access_count = 0
-            try:
-                row = conn.execute(
-                    "SELECT COUNT(*) FROM user_access_log WHERE note_id = ?", (note_id,)
-                ).fetchone()
-                if row is not None:
-                    access_count = row[0]
-            except sqlite3.OperationalError:
-                pass  # table doesn't exist yet
+            # Count access events for this note (use pre-computed value if provided)
+            if access_count is None:
+                total_access = 0
+                try:
+                    row = conn.execute(
+                        "SELECT COUNT(*) FROM user_access_log WHERE note_id = ?", (note_id,)
+                    ).fetchone()
+                    if row is not None:
+                        total_access = row[0]
+                except sqlite3.OperationalError:
+                    pass  # table doesn't exist yet
+            else:
+                total_access = access_count
 
             # Count search hits (via audit log) — use pre-computed value if available
             if audit_hits is not None:
-                access_count += audit_hits
+                total_access += audit_hits
             else:
                 # Use module-level cache to avoid O(N×M) audit_log re-scan when
                 # called once per note. Cache is per-db_path and invalidated on
@@ -208,17 +228,19 @@ def compute_adaptive_halflife(
                 cache_key = actual_db
                 with _audit_hits_cache_lock:
                     cached_hits_map = _audit_hits_cache_by_db.get(cache_key)
-                    if cached_hits_map is None:
+                    if cached_hits_map is not None:
+                        _audit_hits_cache_by_db.move_to_end(cache_key)
+                    else:
                         cached_hits_map = _build_audit_hits_index(conn)
-                        _audit_hits_cache_by_db[cache_key] = cached_hits_map
-                access_count += cached_hits_map.get(note_id, 0)
+                        _cache_put_audit_hits(cache_key, cached_hits_map)
+                total_access += cached_hits_map.get(note_id, 0)
         finally:
             if should_close:
                 safe_close_db(conn)
 
         # Compute multiplier: each access boosts half-life
         multiplier = min(
-            1.0 + (access_count * _ACCESS_BOOST_FACTOR), _MAX_BOOST_MULTIPLIER
+            1.0 + (total_access * _ACCESS_BOOST_FACTOR), _MAX_BOOST_MULTIPLIER
         )
         adapted = base_halflife * multiplier
         return max(_MIN_HALF_LIFE_DAYS, min(_MAX_HALF_LIFE_DAYS, adapted))
@@ -288,7 +310,17 @@ def batch_update_retention(
             # can reuse it without re-scanning.
             _audit_hits_cache = _build_audit_hits_index(conn_to_use)
             with _audit_hits_cache_lock:
-                _audit_hits_cache_by_db[actual_db] = _audit_hits_cache
+                _cache_put_audit_hits(actual_db, _audit_hits_cache)
+
+            # Pre-compute user_access_log counts once (avoids N+1 queries).
+            access_counts: dict[str, int] = {}
+            try:
+                for nid, cnt in conn_to_use.execute(
+                    "SELECT note_id, COUNT(*) FROM user_access_log GROUP BY note_id"
+                ).fetchall():
+                    access_counts[nid] = int(cnt)
+            except sqlite3.OperationalError:
+                access_counts = {}
 
             updated = 0
             halflife_dist: Counter[str] = Counter()
@@ -300,6 +332,7 @@ def batch_update_retention(
                     actual_db,
                     conn=conn_to_use,
                     audit_hits=_audit_hits_cache.get(note_id, 0),
+                    access_count=access_counts.get(note_id, 0),
                 )
 
                 # Bucket for distribution
@@ -317,7 +350,21 @@ def batch_update_retention(
                         meta = json.loads(meta_json or "{}")
                     except (json.JSONDecodeError, TypeError):
                         meta = {}
-                    meta["adaptive_halflife_days"] = round(halflife, 1)
+                    if not isinstance(meta, dict):
+                        meta = {}
+                    new_adaptive = round(halflife, 1)
+                    old_adaptive = meta.get("adaptive_halflife_days")
+                    old_base = meta.get("base_halflife_days")
+                    if (
+                        isinstance(old_adaptive, (int, float))
+                        and not isinstance(old_adaptive, bool)
+                        and old_adaptive == new_adaptive
+                        and isinstance(old_base, (int, float))
+                        and not isinstance(old_base, bool)
+                        and old_base == base_halflife
+                    ):
+                        continue
+                    meta["adaptive_halflife_days"] = new_adaptive
                     meta["base_halflife_days"] = base_halflife
                     from save.pipeline import update_memory_columns
 
@@ -364,27 +411,28 @@ def retention_stats(db_path: str | None = None) -> dict:
         return {"enabled": True, "error": "memory_common not found"}
 
     try:
-        import json
-
         conn = connection_pool.get(actual_db)
         try:
-            rows = conn.execute(
-                "SELECT metadata FROM memories WHERE deleted_at IS NULL"
-            ).fetchall()
+            row = conn.execute(
+                "SELECT COUNT(hl), AVG(hl), MIN(hl), MAX(hl) FROM ("
+                "  SELECT CASE"
+                "    WHEN metadata IS NOT NULL AND json_valid(metadata)"
+                "    THEN CASE"
+                "      WHEN json_type(metadata) = 'object'"
+                "       AND json_type(metadata, '$.adaptive_halflife_days') IN ('integer', 'real')"
+                "       AND typeof(json_extract(metadata, '$.adaptive_halflife_days')) IN ('integer', 'real')"
+                "      THEN json_extract(metadata, '$.adaptive_halflife_days')"
+                "    END"
+                "  END AS hl"
+                "  FROM memories"
+                "  WHERE deleted_at IS NULL"
+                ")"
+            ).fetchone()
         finally:
             safe_close_db(conn)
 
-        halflives = []
-        for (meta_json,) in rows:
-            try:
-                meta = json.loads(meta_json or "{}")
-                hl = meta.get("adaptive_halflife_days")
-                if hl is not None:
-                    halflives.append(hl)
-            except (json.JSONDecodeError, TypeError):
-                pass
-
-        if not halflives:
+        count = int(row[0] or 0) if row else 0
+        if count == 0:
             return {
                 "enabled": True,
                 "notes_with_adaptive_halflife": 0,
@@ -393,10 +441,10 @@ def retention_stats(db_path: str | None = None) -> dict:
 
         return {
             "enabled": True,
-            "notes_with_adaptive_halflife": len(halflives),
-            "mean_halflife_days": round(sum(halflives) / len(halflives), 1),
-            "min_halflife_days": round(min(halflives), 1),
-            "max_halflife_days": round(max(halflives), 1),
+            "notes_with_adaptive_halflife": count,
+            "mean_halflife_days": round(float(row[1]), 1),
+            "min_halflife_days": round(float(row[2]), 1),
+            "max_halflife_days": round(float(row[3]), 1),
         }
     except Exception as e:
         logger.warning("retention_stats failed: %s", e)

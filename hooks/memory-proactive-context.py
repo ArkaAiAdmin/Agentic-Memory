@@ -140,6 +140,17 @@ def _file_cache_put(
     _save_file_cache(cache_file, cache)
 
 
+_TEMPORAL_KG_CACHE_TTL_S = 600.0
+_TEMPORAL_KG_CACHE_MAX_ENTRIES = 16
+
+
+def _get_temporal_kg_cache_file(local_mem: Path) -> Path:
+    env_data_dir = os.environ.get("MEMORY_DATA_DIR", "").strip()
+    if env_data_dir:
+        return Path(env_data_dir).expanduser() / ".temporal_kg_alert_cache.json"
+    return local_mem / ".temporal_kg_alert_cache.json"
+
+
 def _temporal_kg_alert() -> None:
     """Phase 4 heuristic: surface temporal-KG misbehavior warning.
 
@@ -156,18 +167,77 @@ def _temporal_kg_alert() -> None:
             return
         _, local_mem, _ = get_memory_paths()
         db_path = local_mem / "memory.db"
-        if not db_path.exists():
+        if not db_path.exists() or not db_path.is_file():
             return
 
-        import sqlite3
+        st = db_path.stat()
+        mtime_ns = st.st_mtime_ns
+        db_size = st.st_size
+        now = time.time()
+        resolved_db = db_path.resolve()
+        cache_key = str(resolved_db)
+        cache_file = _get_temporal_kg_cache_file(local_mem)
+        cache = _load_file_cache(cache_file)
 
-        with sqlite3.connect(str(db_path)) as conn:
-            conn.row_factory = sqlite3.Row
-            total = conn.execute("SELECT COUNT(*) FROM kg_facts").fetchone()[0]
-            invalid = conn.execute(
-                "SELECT COUNT(*) FROM kg_facts WHERE valid_to IS NOT NULL "
-                "OR superseded_by IS NOT NULL"
-            ).fetchone()[0]
+        total: int | None = None
+        invalid: int | None = None
+        entry = cache.get(cache_key)
+        if isinstance(entry, dict):
+            ts = entry.get("ts")
+            c_total = entry.get("total")
+            c_invalid = entry.get("invalid")
+            if (
+                entry.get("mtime_ns") == mtime_ns
+                and entry.get("size") == db_size
+                and isinstance(ts, (int, float))
+                and not isinstance(ts, bool)
+                and 0 <= (now - ts) < _TEMPORAL_KG_CACHE_TTL_S
+                and isinstance(c_total, int)
+                and not isinstance(c_total, bool)
+                and isinstance(c_invalid, int)
+                and not isinstance(c_invalid, bool)
+            ):
+                total = c_total
+                invalid = c_invalid
+
+        if total is None or invalid is None:
+            import sqlite3
+
+            ro_uri = f"{resolved_db.as_uri()}?mode=ro"
+            conn = sqlite3.connect(ro_uri, uri=True, timeout=1.0)
+            try:
+                row = conn.execute(
+                    "SELECT COUNT(*), "
+                    "COALESCE(SUM(CASE WHEN invalid_at IS NOT NULL "
+                    "OR superseded_by IS NOT NULL THEN 1 ELSE 0 END), 0) "
+                    "FROM kg_facts"
+                ).fetchone()
+            except sqlite3.DatabaseError as e:
+                logger.debug("_temporal_kg_alert skipped: %s", e)
+                total, invalid = 0, 0
+            finally:
+                conn.close()
+            if total is None or invalid is None:
+                total = int(row[0] or 0) if row else 0
+                invalid = int(row[1] or 0) if row else 0
+            cache[cache_key] = {
+                "ts": now,
+                "mtime_ns": mtime_ns,
+                "size": db_size,
+                "total": total,
+                "invalid": invalid,
+            }
+            while len(cache) > _TEMPORAL_KG_CACHE_MAX_ENTRIES:
+                oldest_key = min(
+                    cache,
+                    key=lambda k: (
+                        cache[k].get("ts", 0)
+                        if isinstance(cache[k], dict)
+                        else 0
+                    ),
+                )
+                cache.pop(oldest_key, None)
+            _save_file_cache(cache_file, cache)
 
         if total >= 50 and invalid / max(total, 1) > 0.5:
             print("=== TEMPORAL-KG WARNING ===")
@@ -179,7 +249,7 @@ def _temporal_kg_alert() -> None:
             )
             print("=== END TEMPORAL-KG WARNING ===")
     except Exception as e:
-        logger.warning("_temporal_kg_alert failed: %s", e)
+        logger.debug("_temporal_kg_alert failed: %s", e)
 
 
 def _health_alerts() -> None:

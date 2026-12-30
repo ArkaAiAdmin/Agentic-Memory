@@ -53,8 +53,10 @@ import json
 import os
 import re
 import sys
+import threading
 import time
 import datetime
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Callable, Protocol
 
@@ -203,7 +205,9 @@ def _resolve_hook_errors_log() -> Path:
 
 ARCHIVE_DIR_NAME = "archive"
 
-_AUTO_SAVE_DEDUP_CACHE: dict[str, float] = {}
+_AUTO_SAVE_DEDUP_CACHE: OrderedDict[str, float] = OrderedDict()
+_AUTO_SAVE_DEDUP_LOCK = threading.Lock()
+_AUTO_SAVE_DEDUP_MAX = 10_000
 _AUTO_SAVE_DEDUP_TTL_S = 24 * 3600
 _DEDUP_LOCK_STALE_S = 300  # 5 min — stale lock holder is assumed dead
 
@@ -265,16 +269,28 @@ def _dedup_key(tool: str, params: str, result_preview: str) -> str:
 
 def _should_skip_dedup(key: str) -> bool:
     now = time.time()
-    last = _AUTO_SAVE_DEDUP_CACHE.get(key)
-    if last is None:
-        return False
-    if now - last > _AUTO_SAVE_DEDUP_TTL_S:
-        del _AUTO_SAVE_DEDUP_CACHE[key]
-        return False
-    return True
+    with _AUTO_SAVE_DEDUP_LOCK:
+        last = _AUTO_SAVE_DEDUP_CACHE.get(key)
+        if last is None:
+            return False
+        if now - last > _AUTO_SAVE_DEDUP_TTL_S:
+            _AUTO_SAVE_DEDUP_CACHE.pop(key, None)
+            return False
+        return True
 
 def _record_dedup(key: str) -> None:
-    _AUTO_SAVE_DEDUP_CACHE[key] = time.time()
+    now = time.time()
+    with _AUTO_SAVE_DEDUP_LOCK:
+        _AUTO_SAVE_DEDUP_CACHE[key] = now
+        _AUTO_SAVE_DEDUP_CACHE.move_to_end(key)
+        while _AUTO_SAVE_DEDUP_CACHE:
+            oldest_key, oldest_ts = next(iter(_AUTO_SAVE_DEDUP_CACHE.items()))
+            if now - oldest_ts > _AUTO_SAVE_DEDUP_TTL_S:
+                _AUTO_SAVE_DEDUP_CACHE.popitem(last=False)
+            else:
+                break
+        while len(_AUTO_SAVE_DEDUP_CACHE) > _AUTO_SAVE_DEDUP_MAX:
+            _AUTO_SAVE_DEDUP_CACHE.popitem(last=False)
 
 def _auto_save_ttl_hours() -> int:
     env_val = os.environ.get("AUTO_SAVE_TTL_HOURS")

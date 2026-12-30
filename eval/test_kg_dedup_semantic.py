@@ -11,7 +11,7 @@ import sqlite3
 import tempfile
 from unittest.mock import patch, MagicMock
 
-sys.path.insert(0, os.path.expanduser("~/.config/agentic-memory"))
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from knowledge_graph.kg_dedup import (
     merge_entities, compute_semantic_merge_candidates,
@@ -359,5 +359,105 @@ class TestDedupEntitiesSemantic:
                 remaining = conn.execute("SELECT COUNT(*) FROM kg_entities").fetchone()[0]
                 assert remaining >= 1
                 assert stats["semantic_entities_merged"] <= 2
+        finally:
+            conn.close()
+
+
+class _CountingSQLiteConn:
+    def __init__(self, inner):
+        self._inner = inner
+        self.queries = []
+
+    def execute(self, sql, params=()):
+        self.queries.append(sql)
+        return self._inner.execute(sql, params)
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+
+def _naive_semantic_candidates(conn, mock_es, threshold, max_pairs):
+    entities = conn.execute(
+        "SELECT id, name, entity_type, mentions FROM kg_entities ORDER BY entity_type, name"
+    ).fetchall()
+    by_type = {}
+    for eid, name, etype, mentions in entities:
+        by_type.setdefault(etype or "unknown", []).append((eid, name, mentions or 0))
+    out = []
+    for etype, group in by_type.items():
+        if len(group) < 2:
+            continue
+        ids = [g[0] for g in group]
+        names = [g[1] for g in group]
+        mentions = [g[2] for g in group]
+        vectors = mock_es.encode(names)
+        sim_matrix = np.dot(vectors, vectors.T)
+        n = len(ids)
+        for i in range(n):
+            for j in range(i + 1, n):
+                sim = float(sim_matrix[i, j])
+                if sim >= threshold:
+                    keep_idx, merge_idx = i, j
+                    if mentions[merge_idx] > mentions[keep_idx]:
+                        keep_idx, merge_idx = j, i
+                    out.append(
+                        {
+                            "keep_id": ids[keep_idx],
+                            "merge_id": ids[merge_idx],
+                            "keep_name": names[keep_idx],
+                            "merge_name": names[merge_idx],
+                            "entity_type": etype,
+                            "similarity": round(sim, 4),
+                        }
+                    )
+    out.sort(key=lambda x: float(x["similarity"]), reverse=True)
+    return out[:max_pairs] if max_pairs > 0 else []
+
+
+class TestRound3SemanticDedupBlocking:
+    def test_single_kg_entities_query(self):
+        conn, _ = _make_db()
+        try:
+            for i in range(20):
+                _insert_entity(conn, f"Ent_{i:02d}", "org", mentions=i + 1)
+            rng = np.random.default_rng(42)
+            vectors = {f"Ent_{i:02d}": rng.normal(size=32).astype(np.float32) for i in range(20)}
+            mock_es = _make_mock_embedding_search(vectors)
+            counting = _CountingSQLiteConn(conn)
+            with patch("embedding_search.get_embedding_search", return_value=mock_es):
+                compute_semantic_merge_candidates(counting, threshold=0.90)
+            kg_queries = [q for q in counting.queries if "kg_entities" in q]
+            assert len(kg_queries) == 1, f"expected 1 kg_entities query, got {len(kg_queries)}: {kg_queries}"
+        finally:
+            conn.close()
+
+    def test_multiblock_300_exact_parity_with_naive(self):
+        conn, _ = _make_db()
+        try:
+            n = 300  # > BLOCK (256)
+            rng = np.random.default_rng(7)
+            vectors = {}
+            base_a = rng.normal(size=64).astype(np.float32)
+            base_b = rng.normal(size=64).astype(np.float32)
+            for i in range(n):
+                name = f"Entity_{i:03d}"
+                _insert_entity(conn, name, "concept", mentions=(i % 7) + 1)
+                if i % 30 == 0:
+                    vectors[name] = base_a  # exact ties across blocks
+                elif i % 30 == 15:
+                    vectors[name] = base_b
+                else:
+                    v = rng.normal(size=64).astype(np.float32)
+                    if i in (1, 260):
+                        v = base_a * 0.95 + v * 0.05
+                    vectors[name] = v
+            mock_es = _make_mock_embedding_search(vectors)
+            with patch("embedding_search.get_embedding_search", return_value=mock_es):
+                actual = compute_semantic_merge_candidates(conn, threshold=0.90, max_pairs=25)
+                expected = _naive_semantic_candidates(conn, mock_es, threshold=0.90, max_pairs=25)
+                assert actual == expected
+                assert len(actual) == 25
+                assert compute_semantic_merge_candidates(conn, threshold=0.90, max_pairs=0) == []
+                assert compute_semantic_merge_candidates(conn, threshold=0.90, max_pairs=-5) == []
         finally:
             conn.close()
