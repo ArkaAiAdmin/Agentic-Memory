@@ -58,7 +58,7 @@ JOBS: dict[str, dict] = {
     # competing with MCP tool calls for the SQLiteWriteQueue thread).
     "journal_reconciler": {
         "freq": "5m",
-        "offset_min": 2,
+        "offset_min": 0,
         "script": "-m",
         "args": ["background.journal_reconciler", "--drain", "--max-entries=50"],
         "timeout": 120,
@@ -66,7 +66,7 @@ JOBS: dict[str, dict] = {
     },
     "pipeline_health": {
         "freq": "15m",
-        "offset_min": 1,
+        "offset_min": 0,
         "script": "cron/cron_pipeline_health.py",
         "timeout": 60,
         "description": "Write pipeline health sentinel metrics",
@@ -80,7 +80,7 @@ JOBS: dict[str, dict] = {
     },
     "daemon_watchdog": {
         "freq": "15m",
-        "offset_min": 3,
+        "offset_min": 5,
         "script": "cron/cron_daemon_watchdog.py",
         "timeout": 30,
         "description": "Monitor background daemon liveness",
@@ -131,7 +131,7 @@ JOBS: dict[str, dict] = {
     },
     "auto_retry_dead_tasks": {
         "freq": "1h",
-        "offset_min": 7,
+        "offset_min": 10,
         "script": "cron/enqueue_task.py",
         "args": ["--task-type", "cron_retry_dead_tasks"],
         "timeout": 60,
@@ -147,7 +147,7 @@ JOBS: dict[str, dict] = {
     },
     "sync_usage": {
         "freq": "15m",
-        "offset_min": 7,
+        "offset_min": 10,
         "script": "cron/cron_sync_usage.py",
         "timeout": 60,
         "description": "Sync cloud metering usage counters",
@@ -534,7 +534,7 @@ JOBS: dict[str, dict] = {
     },
     "rebuild_fts": {
         "freq": "1d",
-        "offset_min": 153,
+        "offset_min": 155,
         # timeout applies to enqueue insert only — see cron_task_timeouts for execution timeout
         "script": "cron/enqueue_task.py",
         "args": ["--task-type", "cron_rebuild_fts"],

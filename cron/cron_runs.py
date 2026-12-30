@@ -193,6 +193,8 @@ def query_recent(
 
 def cleanup_old(days: int = 30, db_path: str | Path | None = None) -> int:
     """Delete cron_runs older than N days. Returns count deleted."""
+    if isinstance(days, bool) or not isinstance(days, int) or days <= 0:
+        raise ValueError(f"days must be a positive integer, got {days!r}")
     conn = _get_db(db_path)
     try:
         cursor = conn.execute(

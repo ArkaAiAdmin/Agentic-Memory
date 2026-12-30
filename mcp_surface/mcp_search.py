@@ -147,7 +147,7 @@ def memory_search(
     global_db = global_mem / "memory.db"
 
     local_results: dict[str, Any] = {"results": [], "count": 0, "output": ""}
-    logger.warning(
+    logger.debug(
         "MCP_SEARCH: query=%r include_global=%s tenant_id=%s",
         query,
         include_global,
