@@ -354,3 +354,174 @@ def test_read_after_write_freshness_preserves_other_tenant(tmp_path: Path):
         items_a2 = res_a2.get("results") or res_a2.get("result_items") or []
         ids_a2 = {item.get("id") for item in items_a2}
         assert "lessons/alpha-fresh" in ids_a2
+
+
+def _make_full_key(
+    tenant: str | None,
+    category: str | None = "",
+    *,
+    query: str = "q",
+    project: str | None = None,
+    tags: list[str] | None = None,
+    ns: str = "",
+    aid: str = "",
+    db: str = "/tmp/test.db",
+) -> str:
+    tags_part = f":tags={','.join(sorted(tags))}" if tags else ""
+    tid_part = f":tid={tenant}:ns={ns}:aid={aid}" if tenant is not None else ""
+    return (
+        f"{db}:{query}:5:True:True:0.1:False:True:False:False:False:deadbeef"
+        f":mode=general:cat={category}:proj={project}:hybrid=0:light=0:sw=1:dr=0:sf=0:if=0:fl=5"
+        f":as_of=None:bs=:es=:ft=:ms={tags_part}:swm=0:uh=1:hs=0{tid_part}"
+    )
+
+
+def test_same_slug_collision_across_tenants_preserves_other_and_invalidates_fallback():
+    shared_slug = "lessons/shared-slug"
+    kb = _make_full_key("tenant_b", "lessons", query="b_search")
+    ka_fallback = _make_full_key("tenant_a", "lessons", query="a_search")
+    ka_other_cat = _make_full_key("tenant_a", "decisions", query="a_dec")
+
+    cache_mod.cache_put(kb, {"results": [{"id": shared_slug}]}, max_size=20)
+    cache_mod.register_cache_note_ids(kb, [shared_slug])
+    cache_mod.cache_put(ka_fallback, {"results": [{"id": "lessons/old-a"}]}, max_size=20)
+    cache_mod.register_cache_note_ids(ka_fallback, ["lessons/old-a"])
+    cache_mod.cache_put(ka_other_cat, {"results": [{"id": "decisions/old-a"}]}, max_size=20)
+    cache_mod.register_cache_note_ids(ka_other_cat, ["decisions/old-a"])
+
+    # tenant_a saves a brand-new note with the same slug cached by tenant_b
+    evicted = cache_mod.invalidate_cache_for_note(
+        shared_slug, tenant_id="tenant_a", category="lessons"
+    )
+    assert evicted == 1
+    assert kb in cache_mod._search_cache
+    assert cache_mod._cache_note_index[shared_slug] == {kb}
+    assert ka_fallback not in cache_mod._search_cache
+    assert "lessons/old-a" not in cache_mod._cache_note_index
+    assert ka_other_cat in cache_mod._search_cache
+
+
+def test_dead_indexed_key_falls_through_to_tenant_fallback():
+    slug = "lessons/dead-slug"
+    k_live_a = _make_full_key("tenant_a", "lessons", query="live_a")
+    k_live_b = _make_full_key("tenant_b", "lessons", query="live_b")
+    k_dead_a = _make_full_key("tenant_a", "lessons", query="dead_a")
+
+    cache_mod.cache_put(k_live_a, {"results": [{"id": "la"}]}, max_size=20)
+    cache_mod.register_cache_note_ids(k_live_a, ["la"])
+    cache_mod.cache_put(k_live_b, {"results": [{"id": "lb"}]}, max_size=20)
+    cache_mod.register_cache_note_ids(k_live_b, ["lb"])
+
+    # Inject a dead indexed key for tenant_a without an entry in _search_cache
+    with cache_mod._cache_note_index_lock:
+        cache_mod._cache_note_index[slug] = {k_dead_a}
+        cache_mod._cache_key_notes[k_dead_a] = {slug}
+
+    evicted = cache_mod.invalidate_cache_for_note(
+        slug, tenant_id="tenant_a", category="lessons"
+    )
+    assert evicted == 1
+    assert k_live_a not in cache_mod._search_cache
+    assert slug not in cache_mod._cache_note_index
+    assert k_dead_a not in cache_mod._cache_key_notes
+    assert k_live_b in cache_mod._search_cache
+
+
+def test_extract_cache_key_scope_cat_in_tags_and_project():
+    k_tags = _make_full_key("tenant_a", "", query="q1", tags=["meta:cat=decisions"])
+    k_proj = _make_full_key("tenant_a", "", query="q2", project="p:cat=decisions")
+    k_proj_lessons = _make_full_key(
+        "tenant_a", "lessons", query="q3", project="p:cat=decisions"
+    )
+    k_b = _make_full_key("tenant_b", "decisions", query="qb")
+
+    assert cache_mod._extract_cache_key_scope(k_tags) == ("tenant_a", None)
+    assert cache_mod._extract_cache_key_scope(k_proj) == ("tenant_a", None)
+    assert cache_mod._extract_cache_key_scope(k_proj_lessons) == ("tenant_a", "lessons")
+
+    for k in (k_tags, k_proj, k_proj_lessons, k_b):
+        cache_mod.cache_put(k, {"results": []}, max_size=20)
+
+    evicted = cache_mod.invalidate_cache_for_note(
+        "lessons/new-a", tenant_id="tenant_a", category="lessons"
+    )
+    assert evicted == 3
+    assert k_tags not in cache_mod._search_cache
+    assert k_proj not in cache_mod._search_cache
+    assert k_proj_lessons not in cache_mod._search_cache
+    assert k_b in cache_mod._search_cache
+
+
+@pytest.mark.parametrize(
+    "hostile_key,expected",
+    [
+        # Untrusted legacy keys without canonical :swm=:uh=:tid=:ns=:aid= suffix
+        ("/tmp/test.db:q :tid=tenant_b:5:True:True:0.1:False:True:False:False:False:deadbeef", (None, None)),
+        ("/tmp/test.db:q :tid=tenant_b:ns=:aid=:5:True:True:0.1:False:True:False:False:False:deadbeef", (None, None)),
+        # Spoofed :tid= / :ns= / :aid= inside _agent_id or _ns
+        (_make_full_key("tenant_a", "lessons", aid="bot:tid=tenant_b"), (None, "lessons")),
+        (_make_full_key("tenant_a", "lessons", aid="bot:ns=other"), (None, "lessons")),
+        (_make_full_key("tenant_a", "lessons", aid="bot:tid=tenant_b:ns=x:aid=y"), (None, "lessons")),
+        (_make_full_key("tenant_a", "lessons", ns="team:tid=tenant_b"), (None, "lessons")),
+        (_make_full_key("tenant_a", "lessons", ns="team:ns=other"), (None, "lessons")),
+        # Spoofed :tid= anchor inside query or _agent_id
+        (_make_full_key("tenant_a", "lessons", query=":swm=0:uh=1:hs=0:tid=tenant_b:ns=:aid="), (None, None)),
+        (_make_full_key("tenant_a", "lessons", aid="x:swm=0:uh=1:hs=0:tid=tenant_b:ns=:aid=y"), (None, None)),
+        # Ambiguous :mode=...:cat=...:proj= inside query or tags fails cat closed to None
+        (_make_full_key("tenant_a", "lessons", query=":mode=x:cat=decisions:proj=y"), ("tenant_a", None)),
+        (_make_full_key("tenant_a", "lessons", tags=["t:mode=x:cat=decisions:proj=y"]), ("tenant_a", None)),
+    ],
+)
+def test_extract_cache_key_scope_hostile_vectors_fail_closed(hostile_key, expected):
+    assert cache_mod._extract_cache_key_scope(hostile_key) == expected
+
+
+def test_indexed_search_cache_direct_overwrite_and_update_unlink_stale_notes():
+    k1 = _make_full_key("tenant_a", "lessons", query="ow1")
+    k2 = _make_full_key("tenant_a", "lessons", query="ow2")
+    k3 = _make_full_key("tenant_a", "lessons", query="ow3")
+
+    cache_mod.cache_put(k1, {"v": 1}, max_size=10)
+    cache_mod.register_cache_note_ids(k1, ["stale_setitem"])
+    cache_mod._search_cache[k1] = (1.0, {"v": 2})
+    assert "stale_setitem" not in cache_mod._cache_note_index
+    assert k1 not in cache_mod._cache_key_notes
+
+    cache_mod.cache_put(k2, {"v": 1}, max_size=10)
+    cache_mod.register_cache_note_ids(k2, ["stale_update_map"])
+    cache_mod.cache_put(k3, {"v": 1}, max_size=10)
+    cache_mod.register_cache_note_ids(k3, ["stale_update_iter"])
+
+    cache_mod._search_cache.update({k2: (2.0, {"v": 2})})
+    assert "stale_update_map" not in cache_mod._cache_note_index
+    assert k2 not in cache_mod._cache_key_notes
+
+    cache_mod._search_cache.update([(k3, (3.0, {"v": 3}))])
+    assert "stale_update_iter" not in cache_mod._cache_note_index
+    assert k3 not in cache_mod._cache_key_notes
+
+
+def test_register_cache_note_ids_empty_unlinks_prior_ids():
+    k = _make_full_key("tenant_a", "lessons", query="empty_reg")
+    cache_mod.cache_put(k, {"v": 1}, max_size=10)
+    cache_mod.register_cache_note_ids(k, ["old_a", "old_b"])
+    assert "old_a" in cache_mod._cache_note_index
+
+    cache_mod.register_cache_note_ids(k, [])
+    assert "old_a" not in cache_mod._cache_note_index
+    assert "old_b" not in cache_mod._cache_note_index
+    assert k not in cache_mod._cache_key_notes
+
+    cache_mod.register_cache_note_ids(k, ["old_c"])
+    assert "old_c" in cache_mod._cache_note_index
+    cache_mod.register_cache_note_ids(k, [""])
+    assert "old_c" not in cache_mod._cache_note_index
+    assert k not in cache_mod._cache_key_notes
+
+
+def test_cache_put_negative_max_size_does_not_raise():
+    k = _make_full_key("tenant_a", "lessons", query="neg")
+    cache_mod.cache_put(k, {"v": 1}, max_size=-5)
+    assert len(cache_mod._search_cache) == 0
+    assert len(cache_mod._cache_note_index) == 0
+    assert len(cache_mod._cache_key_notes) == 0
