@@ -42,7 +42,7 @@ _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 
 def _canonical_realpath(raw_path: object) -> str | None:
-    """Return canonical realpath for a non-empty path, or None on error."""
+    """Return canonical realpath for an existing non-empty path, or None on error."""
     if not isinstance(raw_path, (str, os.PathLike)):
         return None
     try:
@@ -52,13 +52,13 @@ def _canonical_realpath(raw_path: object) -> str | None:
     if not isinstance(path_str, str) or not path_str.strip() or "\x00" in path_str:
         return None
     try:
-        return os.path.realpath(path_str)
+        return os.path.realpath(path_str, strict=True)
     except (OSError, ValueError, TypeError):
         return None
 
 
 def _resolve_same_file(path_a: object, path_b: object) -> bool | None:
-    """Compare two paths by realpath (and samefile when both exist).
+    """Compare two paths by strict realpath and os.path.samefile.
 
     Returns None when identity cannot be determined safely (fail-closed).
     """
@@ -66,21 +66,10 @@ def _resolve_same_file(path_a: object, path_b: object) -> bool | None:
     real_b = _canonical_realpath(path_b)
     if real_a is None or real_b is None:
         return None
-    if real_a != real_b:
-        try:
-            exists_a = os.path.exists(real_a)
-            exists_b = os.path.exists(real_b)
-            if exists_a and exists_b:
-                return os.path.samefile(real_a, real_b)
-        except OSError:
-            return None
-        return False
     try:
-        if os.path.exists(real_a) and os.path.exists(real_b):
-            return os.path.samefile(real_a, real_b)
+        return os.path.samefile(real_a, real_b)
     except OSError:
         return None
-    return True
 
 
 def _check_db_readable(db_path: str) -> bool:
@@ -104,31 +93,34 @@ def _check_db_readable(db_path: str) -> bool:
                 pass
 
 
-def _verify_resolves_loopback_only(host: str, port: int) -> bool:
-    """Return True iff host resolves exclusively to loopback IP addresses."""
+def _resolve_loopback_ips(host: str, port: int) -> frozenset[str] | None:
+    """Return normalized loopback IP set iff host resolves exclusively to loopback."""
     if host in ("127.0.0.1", "::1"):
-        return True
+        return frozenset({host})
     try:
         infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
     except OSError:
-        return False
+        return None
     if not infos:
-        return False
+        return None
+    ips: set[str] = set()
     for info in infos:
         sockaddr = info[4]
         if not sockaddr or not isinstance(sockaddr[0], str):
-            return False
+            return None
         addr_str = sockaddr[0].split("%", 1)[0]
         try:
-            if not ipaddress.ip_address(addr_str).is_loopback:
-                return False
+            ip_obj = ipaddress.ip_address(addr_str)
         except ValueError:
-            return False
-    return True
+            return None
+        if not ip_obj.is_loopback:
+            return None
+        ips.add(str(ip_obj))
+    return frozenset(ips) if ips else None
 
 
-def _parse_loopback_host_port(raw_url: object) -> tuple[str, int] | None:
-    """Parse peer HTTP(S) URL if and only if it targets a loopback host."""
+def _parse_loopback_endpoint(raw_url: object) -> tuple[str, int, frozenset[str]] | None:
+    """Parse peer HTTP(S) URL iff it targets a loopback host with no extra components."""
     if not isinstance(raw_url, str) or not raw_url.strip():
         return None
     if any(ch in raw_url for ch in ("\x00", "\r", "\n", "\t")):
@@ -141,6 +133,17 @@ def _parse_loopback_host_port(raw_url: object) -> tuple[str, int] | None:
         if not parsed.netloc:
             return None
         if parsed.username is not None or parsed.password is not None:
+            return None
+        if parsed.path not in ("", "/") or parsed.query or parsed.fragment:
+            return None
+        hostport = parsed.netloc
+        if hostport.startswith("["):
+            close_idx = hostport.find("]")
+            if close_idx == -1:
+                return None
+            if hostport[close_idx + 1 :] == ":":
+                return None
+        elif hostport.endswith(":"):
             return None
         host = parsed.hostname
         if not host:
@@ -155,13 +158,22 @@ def _parse_loopback_host_port(raw_url: object) -> tuple[str, int] | None:
             return None
     except ValueError:
         return None
-    if not _verify_resolves_loopback_only(host, port):
+    ips = _resolve_loopback_ips(host, port)
+    if not ips:
         return None
-    return host, port
+    return host, port, ips
 
 
-def _parse_listen_endpoint(cfg) -> tuple[str, int] | None:
-    """Parse cfg's sync listen host/port if valid and loopback-only."""
+def _parse_loopback_host_port(raw_url: object) -> tuple[str, int] | None:
+    """Parse peer HTTP(S) URL if and only if it targets a loopback host."""
+    endpoint = _parse_loopback_endpoint(raw_url)
+    if endpoint is None:
+        return None
+    return endpoint[0], endpoint[1]
+
+
+def _parse_listen_target(cfg) -> tuple[str, int, frozenset[str]] | None:
+    """Parse cfg's sync listen host/port and loopback IPs if valid and loopback-only."""
     raw_host = getattr(cfg, "sync_listen_host", "127.0.0.1")
     raw_port = getattr(cfg, "sync_listen_port", 9877)
     if not isinstance(raw_host, str) or not raw_host.strip() or "\x00" in raw_host:
@@ -179,9 +191,38 @@ def _parse_listen_endpoint(cfg) -> tuple[str, int] | None:
         return None
     if not (1 <= port <= 65535):
         return None
-    if not _verify_resolves_loopback_only(host, port):
+    ips = _resolve_loopback_ips(host, port)
+    if not ips:
         return None
-    return host, port
+    return host, port, ips
+
+
+def _parse_listen_endpoint(cfg) -> tuple[str, int] | None:
+    """Parse cfg's sync listen host/port if valid and loopback-only."""
+    target = _parse_listen_target(cfg)
+    if target is None:
+        return None
+    return target[0], target[1]
+
+
+def _probe_any_listening(
+    ips: frozenset[str],
+    port: int,
+    listening_cache: dict[tuple[str, int], bool] | None = None,
+) -> bool:
+    """Return True if any (ip, port) accepts TCP connections."""
+    for ip in sorted(ips):
+        key = (ip, port)
+        if listening_cache is not None and key in listening_cache:
+            if listening_cache[key]:
+                return True
+            continue
+        is_up = _server_is_listening(ip, port)
+        if listening_cache is not None:
+            listening_cache[key] = is_up
+        if is_up:
+            return True
+    return False
 
 
 def _peer_targets_self_loopback(
@@ -191,11 +232,14 @@ def _peer_targets_self_loopback(
     local_agent_id: str | None = None,
     *,
     external_server_listening: bool | None = None,
+    listening_cache: dict[tuple[str, int], bool] | None = None,
+    listen_target: tuple[str, int, frozenset[str]] | None = None,
 ) -> bool:
     """Return True iff peer provably targets loopback bound to local_db_path.
 
     Fail-closed: returns False on any malformed URL, non-loopback host,
-    DNS failure, ambiguous/distinct DB path, realpath error, or uncertainty.
+    DNS failure, cross-family loopback mismatch, disabled server,
+    ambiguous/distinct DB path, realpath error, or uncertainty.
     """
     if not isinstance(peer, dict):
         return False
@@ -210,10 +254,10 @@ def _peer_targets_self_loopback(
     ):
         return False
 
-    peer_parsed = _parse_loopback_host_port(peer_url)
-    if peer_parsed is None:
+    peer_ep = _parse_loopback_endpoint(peer_url)
+    if peer_ep is None:
         return False
-    _peer_host, peer_port = peer_parsed
+    _peer_host, peer_port, peer_ips = peer_ep
 
     local_db_real = _canonical_realpath(local_db_path)
     if local_db_real is None:
@@ -232,18 +276,38 @@ def _peer_targets_self_loopback(
     if local_agent_id and peer_agent_id == local_agent_id:
         return True
 
-    listen_ep = _parse_listen_endpoint(cfg)
-    if listen_ep is None:
+    # Implicit listen-endpoint match requires this config to enable the local
+    # sync server; client-only nodes must not skip a peer on default port.
+    if not bool(getattr(cfg, "sync_enable_server", False)):
         return False
-    listen_host, listen_port = listen_ep
+
+    # Caller explicitly disallowed implicit listen-endpoint skips (e.g.
+    # main()'s sync loop when server_proc is None).
+    if external_server_listening is True:
+        return False
+
+    resolved_listen = (
+        listen_target if listen_target is not None else _parse_listen_target(cfg)
+    )
+    if resolved_listen is None:
+        return False
+    _listen_host, listen_port, listen_ips = resolved_listen
     if peer_port != listen_port:
         return False
 
-    # If an external server is already listening on listen_host:listen_port
-    # and the peer did not declare db_path, we cannot prove it serves our DB.
-    if external_server_listening is None:
-        external_server_listening = _server_is_listening(listen_host, listen_port)
-    if external_server_listening:
+    # IPv4 127.0.0.1 and IPv6 ::1 are distinct sockets; require overlap.
+    if not (peer_ips & listen_ips):
+        return False
+
+    # When server_proc bound listen_ips (external_server_listening=False),
+    # still probe peer_ips - listen_ips so a live peer on the other loopback
+    # family (e.g. ::1 for localhost when server bound 127.0.0.1) is synced.
+    probe_ips = (
+        (peer_ips - listen_ips)
+        if external_server_listening is False
+        else (peer_ips | listen_ips)
+    )
+    if probe_ips and _probe_any_listening(probe_ips, peer_port, listening_cache):
         return False
     return True
 
@@ -253,6 +317,8 @@ def _should_skip_self_loopback_sync(
     db_path: object,
     cfg,
     local_agent_id: str | None = None,
+    *,
+    db_readable_verified: bool = False,
 ) -> bool:
     """Return True iff EVERY configured peer is verified self-loopback.
 
@@ -263,29 +329,26 @@ def _should_skip_self_loopback_sync(
         if not peer_list:
             return False
         local_db_real = _canonical_realpath(db_path)
-        if local_db_real is None or not _check_db_readable(local_db_real):
+        if local_db_real is None:
+            return False
+        if not db_readable_verified and not _check_db_readable(local_db_real):
             return False
 
-        # Probe listener at most once when any peer lacks an explicit db_path
-        # and does not match local_agent_id.
-        cached_listening: bool | None = None
-        listen_ep = _parse_listen_endpoint(cfg)
+        listening_cache: dict[tuple[str, int], bool] = {}
+        listen_target = (
+            _parse_listen_target(cfg)
+            if bool(getattr(cfg, "sync_enable_server", False))
+            else None
+        )
 
         for peer in peer_list:
-            needs_probe = (
-                isinstance(peer, dict)
-                and ("db_path" not in peer or peer.get("db_path") is None)
-                and not (local_agent_id and peer.get("agent_id") == local_agent_id)
-                and listen_ep is not None
-            )
-            if needs_probe and cached_listening is None and listen_ep is not None:
-                cached_listening = _server_is_listening(listen_ep[0], listen_ep[1])
             if not _peer_targets_self_loopback(
                 peer,
                 local_db_real,
                 cfg,
                 local_agent_id=local_agent_id,
-                external_server_listening=cached_listening,
+                listening_cache=listening_cache,
+                listen_target=listen_target,
             ):
                 return False
         return True
@@ -303,7 +366,12 @@ def _server_is_listening(host: str, port: int, timeout: float = 1.0) -> bool:
         return False
 
 
-def _start_local_sync_server(cfg, db_path: object = None) -> subprocess.Popen | None:
+def _start_local_sync_server(
+    cfg,
+    db_path: object = None,
+    *,
+    db_readable_verified: bool | None = None,
+) -> subprocess.Popen | None:
     """Start the local CRDT sync server as a child process if configured.
 
     The sync server (``SyncServer``) is the peer endpoint configured in
@@ -323,11 +391,16 @@ def _start_local_sync_server(cfg, db_path: object = None) -> subprocess.Popen | 
         else (os.environ.get("MEMORY_DB_PATH") or getattr(cfg, "db_path", ""))
     )
     peers = getattr(cfg, "sync_peers", None)
-    if peers and _should_skip_self_loopback_sync(
-        peers=peers,
-        db_path=effective_db_path,
-        cfg=cfg,
-        local_agent_id=None,
+    if (
+        peers
+        and db_readable_verified is not False
+        and _should_skip_self_loopback_sync(
+            peers=peers,
+            db_path=effective_db_path,
+            cfg=cfg,
+            local_agent_id=None,
+            db_readable_verified=bool(db_readable_verified),
+        )
     ):
         logger.info("cron_crdt_sync: skipping local sync server spawn (self-loopback)")
         return None
@@ -403,9 +476,10 @@ def main() -> int:
 
     if local_db_readable and _should_skip_self_loopback_sync(
         peers=peers,
-        db_path=db_path,
+        db_path=local_db_real,
         cfg=cfg,
         local_agent_id=local_agent_id,
+        db_readable_verified=True,
     ):
         logger.info(
             "cron_crdt_sync: skipping self-loopback sync (%d peer(s) target local DB %s)",
@@ -417,10 +491,21 @@ def main() -> int:
     # Sprint 2.4 fix: the configured peer is typically the local sync server
     # (loopback). Nothing else starts it, so ensure it is listening before we
     # try to push/pull — otherwise every cycle fails with "Failed to push".
-    server_proc = _start_local_sync_server(cfg, db_path=db_path)
+    server_proc = _start_local_sync_server(
+        cfg,
+        db_path=local_db_real or db_path,
+        db_readable_verified=local_db_readable,
+    )
     if server_proc is not None:
         # Give the server a moment to fully warm up the schema/migrations.
         time.sleep(0.5)
+
+    loop_listening_cache: dict[tuple[str, int], bool] = {}
+    loop_listen_target = (
+        _parse_listen_target(cfg)
+        if server_proc is not None and bool(getattr(cfg, "sync_enable_server", False))
+        else None
+    )
 
     try:
         for peer in peers:
@@ -439,10 +524,12 @@ def main() -> int:
 
             if local_db_readable and _peer_targets_self_loopback(
                 peer,
-                db_path,
+                local_db_real,
                 cfg,
                 local_agent_id=local_agent_id,
-                external_server_listening=(False if server_proc is not None else None),
+                external_server_listening=(False if server_proc is not None else True),
+                listening_cache=loop_listening_cache,
+                listen_target=loop_listen_target,
             ):
                 logger.info(
                     "cron_crdt_sync: skipping self-loopback peer %s (%s)",

@@ -81,7 +81,7 @@ class TestCronCrdtSyncSelfLoopbackGate(unittest.TestCase):
         self.tmpdir = Path(self._tmp.name)
         self.db_a = _make_sqlite_db(self.tmpdir / "a" / "memory.db")
         self.db_b = _make_sqlite_db(self.tmpdir / "b" / "memory.db")
-        self._saved_env = os.environ.get("MEMORY_DB_PATH")
+        self._saved_env = os.environ.pop("MEMORY_DB_PATH", None)
         self._saved_argv = sys.argv[:]
         sys.argv = ["cron_crdt_sync.py"]
 
@@ -99,16 +99,51 @@ class TestCronCrdtSyncSelfLoopbackGate(unittest.TestCase):
         *,
         local_agent_id: str = "agent-local",
         initially_listening: bool = False,
+        listening_endpoints: set[tuple[str, int]] | None = None,
+        server_spawn_returns_none: bool = False,
         env_db_path: Path | None = None,
         sync_result: dict | None = None,
     ) -> tuple[int, MagicMock, MagicMock]:
-        state = {"listening": initially_listening}
+        listen_host = str(getattr(cfg, "sync_listen_host", "127.0.0.1")).strip().lower()
+        if listen_host.startswith("[") and listen_host.endswith("]"):
+            listen_host = listen_host[1:-1]
+        listen_port = int(getattr(cfg, "sync_listen_port", 9877))
+        active: set[tuple[str, int]] = set()
+        if listening_endpoints is not None:
+            for ep_host, ep_port in listening_endpoints:
+                norm_host = ep_host.strip().lower()
+                if norm_host.startswith("[") and norm_host.endswith("]"):
+                    norm_host = norm_host[1:-1]
+                active.add((norm_host, int(ep_port)))
+        elif initially_listening:
+            active.add((listen_host, listen_port))
 
-        def _fake_listen(_host, _port):
-            return state["listening"]
+        def _fake_listen(host, port):
+            norm_host = str(host).strip().lower()
+            if norm_host.startswith("[") and norm_host.endswith("]"):
+                norm_host = norm_host[1:-1]
+            port_int = int(port)
+            if (norm_host, port_int) in active:
+                return True
+            if norm_host == "localhost":
+                return (
+                    ("127.0.0.1", port_int) in active
+                    or ("::1", port_int) in active
+                )
+            return False
 
-        def _fake_popen(*_args, **_kwargs):
-            state["listening"] = True
+        def _fake_popen(*args, **_kwargs):
+            if server_spawn_returns_none:
+                raise OSError("spawn failed")
+            cmd = args[0] if args else []
+            bound_host = listen_host
+            bound_port = listen_port
+            if isinstance(cmd, (list, tuple)):
+                if "--host" in cmd:
+                    bound_host = str(cmd[cmd.index("--host") + 1]).strip().lower()
+                if "--port" in cmd:
+                    bound_port = int(cmd[cmd.index("--port") + 1])
+            active.add((bound_host, bound_port))
             return _mock_proc()
 
         popen_mock = MagicMock(side_effect=_fake_popen)
@@ -332,6 +367,159 @@ class TestCronCrdtSyncSelfLoopbackGate(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(popen_mock.call_count, 0)
         self.assertEqual(sync_mock.call_count, 0)
+
+    def test_cross_family_loopback_ipv4_vs_ipv6_does_not_skip(self):
+        """Disjoint 127.0.0.1 vs ::1 loopback families must never skip."""
+        cases = (
+            ("127.0.0.1", "http://[::1]:9877", {("::1", 9877)}),
+            ("127.0.0.1", "http://[::1]:9877", set()),
+            ("::1", "http://127.0.0.1:9877", {("127.0.0.1", 9877)}),
+            ("::1", "http://127.0.0.1:9877", set()),
+        )
+        for listen_host, peer_url, listening in cases:
+            with self.subTest(listen_host=listen_host, peer_url=peer_url, listening=listening):
+                peers = ({"name": "other-family", "url": peer_url, "agent_id": "agent-B"},)
+                cfg = _make_cfg(self.db_a, peers, listen_host=listen_host, listen_port=9877)
+                rc, popen_mock, sync_mock = self._run_main_with_mocks(
+                    cfg, listening_endpoints=listening
+                )
+                self.assertEqual(rc, 0)
+                self.assertEqual(popen_mock.call_count, 1)
+                self.assertEqual(sync_mock.call_count, 1)
+
+    def test_cross_family_localhost_peer_with_live_ipv6_listener_does_not_skip(self):
+        """localhost resolving to 127.0.0.1+::1 with live ::1 listener must sync."""
+        dual_stack = [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 9877)),
+            (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("::1", 9877, 0, 0)),
+        ]
+        peers = ({"name": "lh", "url": "http://localhost:9877", "agent_id": "agent-B"},)
+        cfg = _make_cfg(self.db_a, peers, listen_host="127.0.0.1", listen_port=9877)
+        with patch.object(cron_crdt_sync.socket, "getaddrinfo", return_value=dual_stack):
+            rc, popen_mock, sync_mock = self._run_main_with_mocks(
+                cfg, listening_endpoints={("::1", 9877)}
+            )
+        self.assertEqual(rc, 0)
+        self.assertEqual(popen_mock.call_count, 1)
+        self.assertEqual(sync_mock.call_count, 1)
+
+    def test_mixed_peers_still_probes_other_family_when_server_proc_started(self):
+        """After server_proc binds 127.0.0.1, live ::1 and localhost peers still sync."""
+        dual_stack = [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 9877)),
+            (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("::1", 9877, 0, 0)),
+        ]
+        for peer_name, peer_url in (
+            ("v6-peer", "http://[::1]:9877"),
+            ("lh-peer", "http://localhost:9877"),
+        ):
+            with self.subTest(peer_name=peer_name):
+                peers = (
+                    {"name": peer_name, "url": peer_url, "agent_id": "agent-B"},
+                    {"name": "remote", "url": "http://10.0.0.5:9877", "agent_id": "agent-R"},
+                )
+                cfg = _make_cfg(self.db_a, peers, listen_host="127.0.0.1", listen_port=9877)
+                with patch.object(cron_crdt_sync.socket, "getaddrinfo", return_value=dual_stack):
+                    rc, popen_mock, sync_mock = self._run_main_with_mocks(
+                        cfg, listening_endpoints={("::1", 9877)}
+                    )
+                self.assertEqual(rc, 0)
+                self.assertEqual(popen_mock.call_count, 1)
+                self.assertEqual(sync_mock.call_count, 2)
+                synced_names = [call.kwargs["peer_name"] for call in sync_mock.call_args_list]
+                self.assertEqual(synced_names, [peer_name, "remote"])
+
+    def test_disabled_server_implicit_loopback_does_not_skip(self):
+        """Client-only node (sync_enable_server=False) must not skip implicit loopback peer."""
+        peers = ({"name": "peer-default-port", "url": "http://127.0.0.1:9877", "agent_id": "agent-B"},)
+        cfg = _make_cfg(
+            self.db_a,
+            peers,
+            listen_host="127.0.0.1",
+            listen_port=9877,
+            enable_server=False,
+        )
+        rc, popen_mock, sync_mock = self._run_main_with_mocks(cfg, initially_listening=False)
+        self.assertEqual(rc, 0)
+        self.assertEqual(popen_mock.call_count, 0)
+        self.assertEqual(sync_mock.call_count, 1)
+
+    def test_server_proc_none_in_loop_disallows_implicit_loopback_skip(self):
+        """If server_proc is None in main()'s loop, implicit loopback peers must sync."""
+        peers = (
+            {"name": "loopback", "url": "http://127.0.0.1:9877", "agent_id": "agent-B"},
+            {"name": "remote", "url": "http://10.0.0.5:9877", "agent_id": "agent-R"},
+        )
+        cfg = _make_cfg(
+            self.db_a,
+            peers,
+            listen_host="127.0.0.1",
+            listen_port=9877,
+            enable_server=True,
+        )
+        rc, popen_mock, sync_mock = self._run_main_with_mocks(
+            cfg,
+            initially_listening=False,
+            server_spawn_returns_none=True,
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(popen_mock.call_count, 1)
+        self.assertEqual(sync_mock.call_count, 2)
+        synced_names = [call.kwargs["peer_name"] for call in sync_mock.call_args_list]
+        self.assertEqual(synced_names, ["loopback", "remote"])
+
+    def test_same_port_distinct_db_path_spawns_and_syncs(self):
+        """Same loopback host:port with distinct peer db_path MUST spawn and sync."""
+        self.assertNotEqual(os.path.realpath(self.db_a), os.path.realpath(self.db_b))
+        peers = (
+            {
+                "name": "peer-b-same-port",
+                "url": "http://127.0.0.1:9877",
+                "agent_id": "agent-B",
+                "db_path": str(self.db_b),
+            },
+        )
+        cfg = _make_cfg(self.db_a, peers, listen_host="127.0.0.1", listen_port=9877)
+        rc, popen_mock, sync_mock = self._run_main_with_mocks(cfg, initially_listening=False)
+        self.assertEqual(rc, 0)
+        self.assertEqual(popen_mock.call_count, 1)
+        self.assertEqual(sync_mock.call_count, 1)
+
+    def test_fail_closed_on_url_path_query_fragment_and_empty_port(self):
+        """Non-root paths, queries, fragments, and empty ports must fail closed."""
+        for bad_url in (
+            "http://127.0.0.1:9877/subpath",
+            "http://127.0.0.1:9877?x=1",
+            "http://127.0.0.1:9877#frag",
+            "http://127.0.0.1:",
+            "http://[::1]:",
+        ):
+            with self.subTest(bad_url=bad_url):
+                self.assertIsNone(cron_crdt_sync._parse_loopback_host_port(bad_url))
+                peers = ({"name": "bad", "url": bad_url, "agent_id": "agent-B"},)
+                cfg = _make_cfg(self.db_a, peers, listen_port=9877)
+                rc, popen_mock, sync_mock = self._run_main_with_mocks(cfg)
+                self.assertEqual(rc, 0)
+                self.assertEqual(popen_mock.call_count, 1)
+                self.assertEqual(sync_mock.call_count, 1)
+
+    def test_canonical_realpath_strict_rejects_nonexistent_parent_traversal(self):
+        """strict=True rejects unopenable .. traversal over nonexistent parents."""
+        bad_path = str(self.tmpdir / "nonexistent" / ".." / "a" / "memory.db")
+        self.assertIsNone(cron_crdt_sync._canonical_realpath(bad_path))
+        peers = (
+            {
+                "name": "bad-db",
+                "url": "http://127.0.0.1:9877",
+                "agent_id": "agent-B",
+                "db_path": bad_path,
+            },
+        )
+        cfg = _make_cfg(self.db_a, peers, listen_port=9877)
+        rc, popen_mock, sync_mock = self._run_main_with_mocks(cfg)
+        self.assertEqual(rc, 0)
+        self.assertEqual(popen_mock.call_count, 1)
+        self.assertEqual(sync_mock.call_count, 1)
 
 
 if __name__ == "__main__":
