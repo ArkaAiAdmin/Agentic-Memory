@@ -1,75 +1,251 @@
 name: Update Test Badge
 
 on:
-  push:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
     branches: [main]
 
 permissions:
   contents: read
 
-env:
-  KMP_DUPLICATE_LIB_OK: "TRUE"
-  OMP_NUM_THREADS: "1"
-  OBJC_DISABLE_INITIALIZE_FORK_SAFETY: "YES"
-  HF_HUB_OFFLINE: "1"
-  MEMORY_RERANKER_DISABLED: "1"
-  MEMORY_CTR_TUNING: "0"
+concurrency:
+  group: update-test-badge-main
+  cancel-in-progress: false
 
 jobs:
   update-badge:
-    runs-on: ubuntu-latest
-    timeout-minutes: 25
+    if: github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'main' && github.event.workflow_run.head_repository.full_name == github.repository && github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-slim
+    timeout-minutes: 10
     permissions:
       contents: write
+      actions: read
     steps:
-      - name: Checkout
+      - name: Checkout main
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
 
-      - name: Set up Python
+      - name: Set up Python 3.12
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-          cache: pip
-          cache-dependency-path: |
-            pyproject.toml
-            requirements.txt
 
-      - name: Install dependencies
-        run: |
-          python -m pip install --upgrade pip
-          python -m pip install -e ".[dev,auth]"
+      - name: Download CI test results artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          pattern: full-suite-results-ubuntu-latest-py3.12*
+          path: ${{ runner.temp }}/badge-artifacts
+          merge-multiple: false
 
-      - name: Run eval/ and tests/ via sharded runner and record real passed count
+      - name: Validate CI artifact and extract passed count
         id: count
+        env:
+          ARTIFACTS_DIR: ${{ runner.temp }}/badge-artifacts
         run: |
-          python eval/run_full_suite.py --fast
-          passed="$(python -c '
-          import re, sys
+          set -euo pipefail
+          python3 - <<'PY'
+          import os
+          import re
+          import stat
+          import sys
           from pathlib import Path
-          text = Path("eval/results/full_suite_results.txt").read_text(encoding="utf-8")
-          m = re.search(r"Total:\s*(\d+)\s*passed,\s*(\d+)\s*failed,\s*(\d+)\s*skipped,\s*(\d+)\s*xfailed", text)
-          if not m:
-              sys.stderr.write("Refusing to publish badge: could not parse summary line\n")
+
+          UNIFIED_NAME = "full-suite-results-ubuntu-latest-py3.12"
+          SHARD_RE = re.compile(r"^full-suite-results-ubuntu-latest-py3\.12-shard-([1-9][0-9]*)$")
+          TOTAL_LINE_RE = re.compile(r"^Total:", re.MULTILINE)
+          TOTAL_RE = re.compile(
+              r"^Total:\s*(\d+)\s*passed,\s*(\d+)\s*failed,\s*(\d+)\s*skipped,\s*(\d+)\s*xfailed\b",
+              re.MULTILINE,
+          )
+          TIMINGS_HEADER_RE = re.compile(r"^All File Timings\b", re.MULTILINE)
+          FAILURE_HEADER_RE = re.compile(r"^Failure details:", re.MULTILINE)
+          FILE_ROW_RE = re.compile(r"(?:(?:eval|tests)/)?[A-Za-z0-9_./-]+\.py\b")
+          SEPARATOR_RE = re.compile(r"^[\s\-=*]+$")
+          DEADLINE_MARKER = "WORKER ERROR: suite deadline exceeded"
+          COUNT_RE = re.compile(r"^[1-9][0-9]*$")
+
+
+          def fail(msg: str) -> None:
+              sys.stderr.write(f"Refusing to publish badge: {msg}\n")
               sys.exit(1)
-          passed, failed, skipped, xfailed = (int(g) for g in m.groups())
-          if failed > 0 or passed <= 0:
-              sys.stderr.write(f"Refusing to publish badge: passed={passed} failed={failed} skipped={skipped} xfailed={xfailed}\n")
-              sys.exit(1)
-          print(passed)
-          ')"
-          echo "count=${passed}" >> "$GITHUB_OUTPUT"
+
+
+          def read_regular_file_nofollow(path: Path) -> str:
+              try:
+                  lst = os.lstat(path)
+              except OSError as exc:
+                  fail(f"missing or unreadable artifact file {path}: {exc}")
+              if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
+                  fail(f"artifact file is not a regular non-symlink file: {path}")
+              flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+              try:
+                  fd = os.open(path, flags)
+              except OSError as exc:
+                  fail(f"failed to open artifact file safely {path}: {exc}")
+              try:
+                  with os.fdopen(fd, "r", encoding="utf-8") as fh:
+                      return fh.read()
+              except UnicodeDecodeError as exc:
+                  fail(f"artifact file is not valid UTF-8 {path}: {exc}")
+
+
+          def parse_timing_files(text: str, source: str) -> list[str]:
+              m = TIMINGS_HEADER_RE.search(text)
+              if not m:
+                  fail(f"missing 'All File Timings' header in {source}")
+              after = text[m.end():].splitlines()
+              rows: list[str] = []
+              seen: set[str] = set()
+              for line in after[1:]:
+                  stripped = line.strip()
+                  if not stripped or SEPARATOR_RE.match(stripped):
+                      continue
+                  if stripped.startswith("Failure details:") or stripped.startswith("Total:"):
+                      break
+                  fm = FILE_ROW_RE.search(stripped)
+                  if fm:
+                      label = fm.group(0)
+                      if label in seen:
+                          fail(f"duplicate file timing row '{label}' in {source}")
+                      seen.add(label)
+                      rows.append(label)
+              return rows
+
+
+          def parse_results_file(path: Path) -> tuple[int, list[str]]:
+              source = str(path)
+              text = read_regular_file_nofollow(path)
+              if DEADLINE_MARKER in text:
+                  fail(f"deadline exceeded marker found in {source}")
+              if not TIMINGS_HEADER_RE.search(text):
+                  fail(f"missing 'All File Timings' section in {source}")
+              if not FAILURE_HEADER_RE.search(text):
+                  fail(f"missing 'Failure details:' section in {source}")
+              total_lines = TOTAL_LINE_RE.findall(text)
+              if len(total_lines) != 1:
+                  fail(f"expected exactly 1 'Total:' line in {source}, found {len(total_lines)}")
+              matches = TOTAL_RE.findall(text)
+              if len(matches) != 1:
+                  fail(f"malformed 'Total:' summary line in {source}")
+              passed, failed, skipped, xfailed = (int(g) for g in matches[0])
+              if failed != 0 or passed <= 0:
+                  fail(
+                      f"invalid counts in {source}: passed={passed} failed={failed} "
+                      f"skipped={skipped} xfailed={xfailed}"
+                  )
+              timing_files = parse_timing_files(text, source)
+              return passed, timing_files
+
+
+          def assert_no_symlinks_in_dir(directory: Path) -> None:
+              try:
+                  lst = os.lstat(directory)
+              except OSError as exc:
+                  fail(f"cannot stat artifact directory {directory}: {exc}")
+              if stat.S_ISLNK(lst.st_mode) or not stat.S_ISDIR(lst.st_mode):
+                  fail(f"artifact path is not a regular non-symlink directory: {directory}")
+              for root, dirs, files in os.walk(directory, followlinks=False):
+                  root_path = Path(root)
+                  for name in dirs + files:
+                      entry = root_path / name
+                      if entry.is_symlink():
+                          fail(f"symlink rejected inside artifact directory: {entry}")
+
+
+          base_raw = os.environ.get("ARTIFACTS_DIR", "")
+          if not base_raw:
+              fail("ARTIFACTS_DIR env var is missing or empty")
+          base = Path(base_raw)
+          assert_no_symlinks_in_dir(base)
+
+          unified_dir = base / UNIFIED_NAME
+          if unified_dir.exists() or unified_dir.is_symlink():
+              assert_no_symlinks_in_dir(unified_dir)
+              total_passed, _ = parse_results_file(unified_dir / "full_suite_results.txt")
+          else:
+              entries = sorted(p for p in base.iterdir())
+              shards: dict[int, Path] = {}
+              for entry in entries:
+                  if entry.is_symlink():
+                      fail(f"symlink entry rejected in artifacts root: {entry}")
+                  m = SHARD_RE.match(entry.name)
+                  if not m:
+                      fail(f"unexpected artifact entry: {entry.name}")
+                  idx = int(m.group(1))
+                  assert_no_symlinks_in_dir(entry)
+                  shards[idx] = entry
+              if len(shards) < 2:
+                  fail(f"expected >=2 contiguous shards without unified artifact, found {len(shards)}")
+              expected = list(range(1, len(shards) + 1))
+              actual = sorted(shards)
+              if actual != expected:
+                  fail(f"non-contiguous shard indices: expected {expected}, got {actual}")
+              total_passed = 0
+              seen_files: set[str] = set()
+              for idx in expected:
+                  shard_passed, shard_files = parse_results_file(shards[idx] / "full_suite_results.txt")
+                  for label in shard_files:
+                      if label in seen_files:
+                          fail(f"overlapping timing row '{label}' across shards (shard-{idx})")
+                      seen_files.add(label)
+                  total_passed += shard_passed
+
+          count_str = str(total_passed)
+          if not COUNT_RE.fullmatch(count_str):
+              fail(f"final count failed strict positive-integer check: {count_str!r}")
+
+          github_output = os.environ.get("GITHUB_OUTPUT", "")
+          if not github_output:
+              fail("GITHUB_OUTPUT env var is missing or empty")
+          with open(github_output, "a", encoding="utf-8") as fh:
+              fh.write(f"count={count_str}\n")
+          print(f"Validated test count: {count_str}")
+          PY
 
       - name: Update README badge
+        env:
+          TEST_COUNT: ${{ steps.count.outputs.count }}
         run: |
-          count="${{ steps.count.outputs.count }}"
-          sed -i "s|tests-[0-9]*%20passed|tests-${count}%20passed|g" README.md
+          set -euo pipefail
+          if [[ ! "$TEST_COUNT" =~ ^[1-9][0-9]*$ ]]; then
+            echo "Refusing to update badge: invalid TEST_COUNT='$TEST_COUNT'" >&2
+            exit 1
+          fi
+          python3 - <<'PY'
+          import os
+          import re
+          import sys
+          from pathlib import Path
+
+          count = os.environ["TEST_COUNT"]
+          if not re.fullmatch(r"[1-9][0-9]*", count):
+              sys.exit(f"Invalid TEST_COUNT: {count!r}")
+          readme = Path("README.md")
+          text = readme.read_text(encoding="utf-8")
+          new_text, n = re.subn(r"tests-[0-9]+%20passed", f"tests-{count}%20passed", text)
+          if n == 0:
+              sys.exit("Refusing to update badge: tests-<N>%20passed pattern not found in README.md")
+          if new_text != text:
+              readme.write_text(new_text, encoding="utf-8")
+          PY
 
       - name: Commit if changed
+        env:
+          TEST_COUNT: ${{ steps.count.outputs.count }}
         run: |
+          set -euo pipefail
+          if [[ ! "$TEST_COUNT" =~ ^[1-9][0-9]*$ ]]; then
+            echo "Refusing to commit badge: invalid TEST_COUNT='$TEST_COUNT'" >&2
+            exit 1
+          fi
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add README.md
           if ! git diff --staged --quiet; then
-            git commit -m "chore: update test badge to ${{ steps.count.outputs.count }} passing [skip ci]"
-            git push
+            git commit -m "chore: update test badge to ${TEST_COUNT} passing [skip ci]"
+            git push origin HEAD:main
           fi
