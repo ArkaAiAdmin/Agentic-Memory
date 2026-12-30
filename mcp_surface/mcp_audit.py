@@ -309,16 +309,23 @@ def memory_circuit_breaker_status(
             return _err(ErrorCode.INVALID_PARAMS, "limit must be 1..200")
         since_ts_param: float | None = None
         if since_ts is not None:
-            if (
-                isinstance(since_ts, bool)
-                or not isinstance(since_ts, (int, float))
-                or not math.isfinite(since_ts)
-            ):
+            if isinstance(since_ts, bool) or not isinstance(since_ts, (int, float)):
                 return _err(
                     ErrorCode.INVALID_PARAMS,
                     "since_ts must be a finite number (not bool)",
                 )
-            since_ts_param = float(since_ts)
+            try:
+                since_ts_param = float(since_ts)
+            except OverflowError:
+                return _err(
+                    ErrorCode.INVALID_PARAMS,
+                    "since_ts must be a finite number (not bool)",
+                )
+            if not math.isfinite(since_ts_param):
+                return _err(
+                    ErrorCode.INVALID_PARAMS,
+                    "since_ts must be a finite number (not bool)",
+                )
         active_dir = _resolve_memory_dir()
         db_path = active_dir / "memory.db"
         if not db_path.exists():
@@ -326,6 +333,8 @@ def memory_circuit_breaker_status(
                 ErrorCode.DB_ERROR,
                 f"memory.db not found at {db_path} -- run memory_rebuild first.",
             )
+        # Intentionally exclude auto_save_circuit_skip (unwired helper
+        # _record_circuit_skip) so total_events == open_count + close_count.
         where_parts = [
             "tool IN ('auto_save_circuit_open', 'auto_save_circuit_close')"
         ]

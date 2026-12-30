@@ -771,8 +771,36 @@ def memory_note(
                 )
             clean_note_id = note_id.strip()
 
-            has_full_content = "full_content" in kwargs
-            raw_full_content = kwargs.get("full_content", True)
+            # Unwrap MCP wire kwargs envelope (dict or JSON-object str) before validation.
+            effective_kwargs = dict(kwargs)
+            if "kwargs" in effective_kwargs:
+                nested = effective_kwargs.pop("kwargs")
+                if isinstance(nested, dict):
+                    for k, v in nested.items():
+                        effective_kwargs.setdefault(k, v)
+                elif isinstance(nested, str) and nested.strip():
+                    try:
+                        parsed_nested = json.loads(nested)
+                    except ValueError:
+                        return _err(
+                            ErrorCode.INVALID_PARAMS,
+                            "kwargs must be a dict or JSON object",
+                        )
+                    if not isinstance(parsed_nested, dict):
+                        return _err(
+                            ErrorCode.INVALID_PARAMS,
+                            "kwargs must be a dict or JSON object",
+                        )
+                    for k, v in parsed_nested.items():
+                        effective_kwargs.setdefault(k, v)
+                elif nested is not None and nested != "":
+                    return _err(
+                        ErrorCode.INVALID_PARAMS,
+                        "kwargs must be a dict or JSON object",
+                    )
+
+            has_full_content = "full_content" in effective_kwargs
+            raw_full_content = effective_kwargs.get("full_content", True)
             if has_full_content and not isinstance(raw_full_content, bool):
                 return _err(
                     ErrorCode.INVALID_PARAMS,
@@ -781,8 +809,11 @@ def memory_note(
             full_content = raw_full_content if has_full_content else True
 
             max_content_chars: int | None = None
-            if "max_content_chars" in kwargs and kwargs["max_content_chars"] is not None:
-                raw_max = kwargs["max_content_chars"]
+            if (
+                "max_content_chars" in effective_kwargs
+                and effective_kwargs["max_content_chars"] is not None
+            ):
+                raw_max = effective_kwargs["max_content_chars"]
                 if (
                     isinstance(raw_max, bool)
                     or not isinstance(raw_max, int)

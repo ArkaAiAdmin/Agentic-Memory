@@ -255,6 +255,119 @@ def test_memory_note_read_rejects_invalid_kwargs_before_open_db(
     assert ErrorCode.INVALID_PARAMS.value in res
 
 
+@pytest.mark.parametrize(
+    "nested_kwargs",
+    [
+        {"max_content_chars": True},
+        {"max_content_chars": False},
+        {"max_content_chars": 0},
+        {"max_content_chars": -10},
+        {"max_content_chars": 12.5},
+        {"max_content_chars": "100"},
+        {"full_content": 1},
+        {"full_content": "true"},
+        {"full_content": None},
+        json.dumps({"max_content_chars": True}),
+        json.dumps({"max_content_chars": -5}),
+        json.dumps({"full_content": 1}),
+        "{not valid json",
+        "   ",
+        "[1, 2, 3]",
+        "42",
+        '"hello"',
+        "true",
+        "null",
+        123,
+        True,
+        ["max_content_chars"],
+    ],
+)
+def test_memory_note_read_rejects_invalid_nested_kwargs_before_open_db(
+    nested_kwargs: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = tmp_path / "memory.db"
+    _create_note_db(db_path)
+    monkeypatch.setenv("MEMORY_DB_PATH", str(db_path))
+    reset_config()
+
+    from mcp_surface import mcp_verbs
+
+    with (
+        mock.patch.object(mcp_verbs, "_check_authorization", return_value=None),
+        mock.patch("infra.db.open_db") as open_mock,
+    ):
+        res = mcp_verbs.memory_note(
+            note_id="lessons/a", action="read", kwargs=nested_kwargs
+        )
+
+    open_mock.assert_not_called()
+    assert ErrorCode.INVALID_PARAMS.value in res
+
+
+def test_memory_note_read_unwraps_nested_mcp_kwargs_envelope(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = tmp_path / "memory.db"
+    _create_note_db(db_path)
+    body = "alpha\x00beta\x00gamma-exact-payload"
+    _insert_note(db_path, "lessons/target", body, tenant_id="tenant-a")
+    monkeypatch.setenv("MEMORY_DB_PATH", str(db_path))
+    monkeypatch.setenv("MEMORY_TENANT_ID", "tenant-a")
+    reset_config()
+
+    from mcp_surface import mcp_verbs
+
+    try:
+        with mock.patch.object(mcp_verbs, "_check_authorization", return_value=None):
+            # Nested dict kwargs (MCP wire envelope) truncates content.
+            raw_dict = mcp_verbs.memory_note(
+                note_id="lessons/target",
+                action="read",
+                tenant_id="tenant-a",
+                kwargs={"max_content_chars": 5},
+            )
+            parsed_dict = json.loads(raw_dict)
+            assert parsed_dict["content"] == "alpha"
+            assert parsed_dict["truncated"] is True
+            assert parsed_dict["content_length"] == len("alphabetagamma-exact-payload")
+
+            # Nested JSON-string kwargs truncates content.
+            raw_json = mcp_verbs.memory_note(
+                note_id="lessons/target",
+                action="read",
+                tenant_id="tenant-a",
+                kwargs=json.dumps({"max_content_chars": 7}),
+            )
+            parsed_json = json.loads(raw_json)
+            assert parsed_json["content"] == "alphabe"
+            assert parsed_json["truncated"] is True
+
+            # Nested full_content=True overrides truncation.
+            raw_full = mcp_verbs.memory_note(
+                note_id="lessons/target",
+                action="read",
+                tenant_id="tenant-a",
+                kwargs=json.dumps({"max_content_chars": 5, "full_content": True}),
+            )
+            parsed_full = json.loads(raw_full)
+            assert parsed_full["content"] == "alphabetagamma-exact-payload"
+            assert parsed_full["truncated"] is False
+
+            # Explicit top-level kwarg takes precedence over nested default.
+            raw_precedence = mcp_verbs.memory_note(
+                note_id="lessons/target",
+                action="read",
+                tenant_id="tenant-a",
+                max_content_chars=3,
+                kwargs={"max_content_chars": 9},
+            )
+            parsed_precedence = json.loads(raw_precedence)
+            assert parsed_precedence["content"] == "alp"
+            assert parsed_precedence["truncated"] is True
+    finally:
+        reset_config()
+
+
 def test_memory_note_read_exact_pk_isolation_and_nul_strip(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -469,6 +582,8 @@ def test_memory_audit_handles_null_content_caps_never_accessed_and_avoids_full_s
         {"since_ts": float("nan")},
         {"since_ts": float("inf")},
         {"since_ts": float("-inf")},
+        {"since_ts": 10**400},
+        {"since_ts": -(10**400)},
         {"since_ts": "2026-01-01"},
     ],
 )
@@ -498,23 +613,19 @@ def test_circuit_breaker_status_uses_indexed_in_search_and_exact_keys(
     mem_dir = tmp_path / "memory"
     mem_dir.mkdir()
     db_path = mem_dir / "memory.db"
-    _create_note_db(db_path)
-
-    conn = sqlite3.connect(str(db_path))
-    try:
+    # Bootstrap via real migrations so EQP validates production schema/indexes.
+    with open_db(db_path, write=True) as conn:
         conn.executemany(
-            "INSERT INTO memory_audit_log (ts, tool, args) VALUES (?, ?, ?)",
+            "INSERT INTO memory_audit_log "
+            "(ts, tool, args, results_count, latency_ms) VALUES (?, ?, ?, ?, ?)",
             [
-                (100.0, "auto_save_circuit_open", json.dumps({"n": 1})),
-                (150.0, "auto_save_circuit_close", json.dumps({"n": 2})),
-                (200.0, "auto_save_circuit_open", json.dumps({"n": 3})),
-                (250.0, "auto_save_circuit_skip", json.dumps({"skip": True})),
-                (300.0, "memory_search", json.dumps({"q": "hi"})),
+                (100.0, "auto_save_circuit_open", json.dumps({"n": 1}), 0, 0.0),
+                (150.0, "auto_save_circuit_close", json.dumps({"n": 2}), 0, 0.0),
+                (200.0, "auto_save_circuit_open", json.dumps({"n": 3}), 0, 0.0),
+                (250.0, "auto_save_circuit_skip", json.dumps({"skip": True}), 0, 0.0),
+                (300.0, "memory_search", json.dumps({"q": "hi"}), 0, 0.0),
             ],
         )
-        conn.commit()
-    finally:
-        conn.close()
 
     from mcp_surface import mcp_audit
 
@@ -541,40 +652,66 @@ def test_circuit_breaker_status_uses_indexed_in_search_and_exact_keys(
         with real_open_db(*args, **kwargs) as c:
             yield _PlanSpyConn(c)
 
-    with (
-        mock.patch.object(mcp_audit, "_resolve_memory_dir", return_value=mem_dir),
-        mock.patch("infra._lazy_imports.open_db", side_effect=_spy_open_db),
+    for since_ts, exp_summary, exp_tools in (
+        (
+            None,
+            {
+                "total_events": 3,
+                "open_count": 2,
+                "close_count": 1,
+                "ts_min": 100.0,
+                "ts_max": 200.0,
+                "limit": 10,
+            },
+            [
+                "auto_save_circuit_open",
+                "auto_save_circuit_close",
+                "auto_save_circuit_open",
+            ],
+        ),
+        (
+            120.0,
+            {
+                "total_events": 2,
+                "open_count": 1,
+                "close_count": 1,
+                "ts_min": 150.0,
+                "ts_max": 200.0,
+                "limit": 10,
+            },
+            [
+                "auto_save_circuit_open",
+                "auto_save_circuit_close",
+            ],
+        ),
     ):
-        raw = mcp_audit.memory_circuit_breaker_status(limit=10, since_ts=120.0)
+        plans.clear()
+        with (
+            mock.patch.object(mcp_audit, "_resolve_memory_dir", return_value=mem_dir),
+            mock.patch("infra._lazy_imports.open_db", side_effect=_spy_open_db),
+        ):
+            raw = mcp_audit.memory_circuit_breaker_status(
+                limit=10, since_ts=since_ts
+            )
 
-    payload = json.loads(raw)
-    assert set(payload.keys()) == {"ok", "events", "summary"}
-    assert set(payload["summary"].keys()) == {
-        "total_events",
-        "open_count",
-        "close_count",
-        "ts_min",
-        "ts_max",
-        "limit",
-    }
-    assert payload["ok"] is True
-    assert payload["summary"] == {
-        "total_events": 2,
-        "open_count": 1,
-        "close_count": 1,
-        "ts_min": 150.0,
-        "ts_max": 200.0,
-        "limit": 10,
-    }
-    assert [e["tool"] for e in payload["events"]] == [
-        "auto_save_circuit_open",
-        "auto_save_circuit_close",
-    ]
-    # 1 folded aggregate query + 1 bounded LIMIT query.
-    assert len(plans) == 2
-    for sql, details in plans:
-        assert "LIKE" not in sql.upper()
-        assert "IN ('auto_save_circuit_open', 'auto_save_circuit_close')" in sql
-        joined = " | ".join(details)
-        assert "SEARCH" in joined, f"Expected SEARCH in query plan: {joined}"
-        assert "SCAN" not in joined, f"Unexpected SCAN in query plan: {joined}"
+        payload = json.loads(raw)
+        assert set(payload.keys()) == {"ok", "events", "summary"}
+        assert set(payload["summary"].keys()) == {
+            "total_events",
+            "open_count",
+            "close_count",
+            "ts_min",
+            "ts_max",
+            "limit",
+        }
+        assert payload["ok"] is True
+        assert payload["summary"] == exp_summary
+        assert [e["tool"] for e in payload["events"]] == exp_tools
+        # 1 folded aggregate query + 1 bounded LIMIT query.
+        assert len(plans) == 2
+        for sql, details in plans:
+            assert "LIKE" not in sql.upper()
+            assert "IN ('auto_save_circuit_open', 'auto_save_circuit_close')" in sql
+            joined = " | ".join(details)
+            assert "SEARCH" in joined, f"Expected SEARCH in query plan: {joined}"
+            assert "SCAN" not in joined, f"Unexpected SCAN in query plan: {joined}"
