@@ -22,13 +22,14 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs
 
 from infra.api_gdpr import GdprMixin
+from infra.api_observability import ObservabilityMixin
 
 logger = logging.getLogger(__name__)
 
 _COMPLIANCE_PREFIX = "/api/v1/compliance/"
 
 
-class ComplianceMixin(GdprMixin):
+class ComplianceMixin(GdprMixin, ObservabilityMixin):
     """HTTP route handlers for SOC 2 compliance, audit chain, and evidence packs."""
 
     if TYPE_CHECKING:

@@ -268,8 +268,8 @@ class APIRequestHandler(
             return
 
         # Regular REST API Routes
-        if path == "/health" or path == "":
-            self._handle_health()
+        if self._try_dispatch_observability("GET", path, parsed.query):
+            return
         elif path.startswith("/gateway/"):
             if not self._require_auth():
                 return

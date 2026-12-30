@@ -1,0 +1,65 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.agentic-memory.kernel-api</string>
+
+    <!--
+      Kernel API server for the Desktop IDE harness (canonical port 9876).
+      Rendered by scripts/install_launchagents.sh from this template.
+      The wrapper (scripts/kernel_api_server.sh) reads the live Bearer token
+      from the 0600 memory/.api_token file at runtime (never in this plist).
+    -->
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>__KERNEL_SCRIPT__</string>
+    </array>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>OBJC_DISABLE_INITIALIZE_FORK_SAFETY</key>
+        <string>YES</string>
+        <key>HF_HUB_OFFLINE</key>
+        <string>1</string>
+        <key>RAYON_NUM_THREADS</key>
+        <string>1</string>
+        <key>OMP_NUM_THREADS</key>
+        <string>1</string>
+        <key>OPENBLAS_NUM_THREADS</key>
+        <string>1</string>
+        <key>MKL_NUM_THREADS</key>
+        <string>1</string>
+        <key>VECLIB_MAXIMUM_THREADS</key>
+        <string>1</string>
+        <key>NUMEXPR_NUM_THREADS</key>
+        <string>1</string>
+        <key>TOKENIZERS_PARALLELISM</key>
+        <string>false</string>
+        <key>MEMORY_KERNEL_SOCKET</key>
+        <string>__SOCKET_PATH__</string>
+    </dict>
+
+    <key>KeepAlive</key>
+    <dict>
+        <key>SuccessfulExit</key>
+        <false/>
+    </dict>
+    <key>ThrottleInterval</key>
+    <integer>15</integer>
+
+    <key>RunAtLoad</key>
+    <true/>
+    <key>AbandonProcessGroup</key>
+    <false/>
+
+    <key>WorkingDirectory</key>
+    <string>__ROOT__</string>
+
+    <key>StandardOutPath</key>
+    <string>__LOG_DIR__/kernel_api.launchd.log</string>
+    <key>StandardErrorPath</key>
+    <string>__LOG_DIR__/kernel_api.launchd.log</string>
+</dict>
+</plist>

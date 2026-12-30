@@ -115,6 +115,13 @@ class AuthCloudMixin:
             times = [t for t in times if now - t < window]
             if len(times) >= limit:
                 store[key] = times
+                try:
+                    from infra.observability import get_registry
+                    hdrs = getattr(self, "headers", None)
+                    surface = "ws" if (hdrs and str(hdrs.get("Upgrade", "")).lower() == "websocket") else "http"
+                    get_registry().record_rate_limit_reject(surface)
+                except Exception:
+                    pass
                 return True
             times.append(now)
             store[key] = times
@@ -172,24 +179,40 @@ class AuthCloudMixin:
         effective_mode = self._effective_auth_mode()
         env_mode = os.environ.get("MEMORY_AUTH_MODE", "closed").strip().lower() or "closed"
         if effective_mode == env_mode:
-            return mcp_authorize(
+            allowed_res = mcp_authorize(
                 principal_id=principal_id,
                 action=action,
                 resource=resource,
                 db_path=target_db,
                 tenant_id=tenant_id,
             )
+            try:
+                from infra.observability import get_registry
+                get_registry().record_auth_decision("allow" if allowed_res else "deny")
+            except Exception:
+                pass
+            return allowed_res
 
         open_mode = effective_mode == "open"
         norm_action = _normalize_action(action)
         norm_resource = _normalize_resource(resource)
+
+        def _rec(ok: bool) -> bool:
+            try:
+                from infra.observability import get_registry
+
+                get_registry().record_auth_decision("allow" if ok else "deny")
+            except Exception:
+                pass
+            return ok
+
         if principal_id is None:
-            return open_mode
+            return _rec(open_mode)
         if not principal_id:
-            return False
+            return _rec(False)
         pid = str(principal_id).lower()
         if not target_db:
-            return open_mode
+            return _rec(open_mode)
         try:
             from infra.db import ProxyConnection, open_db
             from infra.rbac import check_permission
@@ -202,15 +225,15 @@ class AuthCloudMixin:
                 else:
                     allowed = check_permission(conn, pid, norm_resource, norm_action)
                 if not allowed:
-                    return open_mode
+                    return _rec(open_mode)
                 if tenant_id is not None:
                     p_tenant = _principal_tenant(conn, pid)
                     if p_tenant != tenant_id and not _is_cross_tenant_admin(conn, pid):
-                        return False
-                return True
+                        return _rec(False)
+                return _rec(True)
         except Exception as exc:
             logger.warning("_authorize failed (fail-%s): %s", "open" if open_mode else "closed", exc)
-            return open_mode
+            return _rec(open_mode)
 
     def _bind_and_validate_tenant_header(
         self,
@@ -321,6 +344,14 @@ class AuthCloudMixin:
             peer = str(self.client_address[0])
         else:
             peer = "unix"
+        def _record_auth(decision: str) -> None:
+            try:
+                from infra.observability import get_registry
+
+                get_registry().record_auth_decision(decision)
+            except Exception:
+                pass
+
         if (
             not is_unix
             and peer != "unix"
@@ -328,11 +359,13 @@ class AuthCloudMixin:
             and _srv()._is_loopback(peer)
         ):
             self._principal_id = getattr(self.server, "agent_id", "") or os.environ.get("MEMORY_AGENT_ID", "ami")
-            return self._bind_and_validate_tenant_header(
+            ok = self._bind_and_validate_tenant_header(
                 "default",
                 allow_cross_tenant_admin=False,
                 principal_id=self._principal_id,
             )
+            _record_auth("allow" if ok else "deny")
+            return ok
         auth = self.headers.get("Authorization", "")
         bearer = ""
         auth_via_cookie = False
@@ -344,6 +377,7 @@ class AuthCloudMixin:
                 bearer = cookie_tok.strip()
                 auth_via_cookie = True
         if not bearer:
+            _record_auth("unauthenticated")
             self._error("Authorization required: Bearer <token> or session cookie", 401)
             return False
 
@@ -354,13 +388,20 @@ class AuthCloudMixin:
             if req_method in ("POST", "PUT", "PATCH", "DELETE"):
                 origin = (self.headers.get("Origin") or "").strip()
                 if not origin or not _srv()._is_allowed_cors_origin(origin):
+                    _record_auth("deny")
                     self._error("Forbidden: CSRF origin check failed", 403)
                     return False
 
         # Fast path: static bearer token check skips JWT DB lookups (F-026).
+        from infra.api_token import resolve_api_token_from_env
         from infra.authorizer import resolve_principal, timing_safe_compare
 
-        static_token = getattr(self.server, "token", "") or os.environ.get("MEMORY_API_TOKEN", "")
+        static_token = str(getattr(self.server, "token", "") or "").strip()
+        if not static_token:
+            try:
+                static_token = resolve_api_token_from_env()
+            except ValueError:
+                static_token = ""
         if static_token and timing_safe_compare(bearer, static_token):
             principal = None
             try:
@@ -373,17 +414,21 @@ class AuthCloudMixin:
                 self._principal_id = principal.id
                 self._principal = principal
                 bound_tenant = getattr(principal, "tenant_id", None) or "default"
-                return self._bind_and_validate_tenant_header(
+                ok = self._bind_and_validate_tenant_header(
                     bound_tenant,
                     allow_cross_tenant_admin=True,
                     principal_id=self._principal_id,
                 )
+                _record_auth("allow" if ok else "deny")
+                return ok
             self._principal_id = getattr(self.server, "agent_id", "") or os.environ.get("MEMORY_AGENT_ID", "ami")
-            return self._bind_and_validate_tenant_header(
+            ok = self._bind_and_validate_tenant_header(
                 "default",
                 allow_cross_tenant_admin=False,
                 principal_id=self._principal_id,
             )
+            _record_auth("allow" if ok else "deny")
+            return ok
 
         # JWT path (only attempted for compact 3-part tokens).
         if bearer.count(".") == 2:
@@ -391,20 +436,26 @@ class AuthCloudMixin:
             if status == "ok" and pid is not None:
                 self._principal_id = pid
                 self._principal = principal
-                return self._bind_and_validate_tenant_header(
+                ok = self._bind_and_validate_tenant_header(
                     bound_tenant,
                     allow_cross_tenant_admin=allow_cross,
                     principal_id=pid,
                 )
+                _record_auth("allow" if ok else "deny")
+                return ok
             if status == "unresolved":
+                _record_auth("deny")
                 self._error("Unauthorized: principal not resolved", 401)
                 return False
+            _record_auth("deny")
             self._error("Invalid token", 401)
             return False
 
         if not static_token:
+            _record_auth("unauthenticated")
             self._error("Auth required: set MEMORY_API_TOKEN or request locally", 401)
             return False
+        _record_auth("deny")
         self._error("Invalid token", 401)
         return False
 

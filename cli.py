@@ -1055,36 +1055,105 @@ def dashboard_main() -> None:
         sys.exit(1)
 
     # Resolve the dashboard bind address. Default to loopback (127.0.0.1) so
-    # the UI is never exposed on all interfaces. The operator may override
-    # via the --address flag or the api.dashboard_address config value
-    # (MEMORY_DASHBOARD_ADDRESS). We never fall back to 0.0.0.0.
-    bind_address = parsed.address
-    if not bind_address:
+    # the UI is never exposed on all interfaces. Reject wildcard or non-loopback
+    # addresses fail-closed (0.0.0.0, ::, [::], etc.).
+    import ipaddress
+    import stat
+    from infra.infrastructure import resolve_active_memory_dir
+
+    raw_bind = parsed.address
+    if raw_bind is None or raw_bind.strip() == "":
         try:
             from config import get_config
 
-            bind_address = get_config().dashboard_address or "127.0.0.1"
+            raw_bind = get_config().dashboard_address or "127.0.0.1"
         except Exception as e:
             logger.warning("Unhandled exception in dashboard_main: %s", e)
-            bind_address = "127.0.0.1"
-    if bind_address in (None, "", "0.0.0.0"):
-        bind_address = "127.0.0.1"
+            raw_bind = "127.0.0.1"
 
-    _DASHBOARD_PID_FILE = (
-        Path.home() / ".config" / "agentic-memory" / "memory" / ".dashboard.pid"
-    )
+    bind_norm = str(raw_bind).strip().lower()
+    if bind_norm.startswith("[") and bind_norm.endswith("]"):
+        bind_norm = bind_norm[1:-1].strip()
+    if not bind_norm:
+        bind_norm = "127.0.0.1"
+
+    if bind_norm in ("0.0.0.0", "::", "0:0:0:0:0:0:0:0"):
+        print(
+            f"ERROR: refusing wildcard bind address {raw_bind!r} for dashboard (loopback only)",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    if bind_norm != "localhost":
+        try:
+            parsed_ip = ipaddress.ip_address(bind_norm)
+        except ValueError:
+            print(
+                f"ERROR: refusing non-loopback bind address {raw_bind!r} for dashboard (loopback only)",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        if not parsed_ip.is_loopback:
+            print(
+                f"ERROR: refusing non-loopback bind address {raw_bind!r} for dashboard (loopback only)",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+    bind_address = bind_norm
+
+    pid_file = resolve_active_memory_dir() / ".dashboard.pid"
+
+    def _reject_symlink_pid() -> None:
+        if os.path.islink(pid_file):
+            print(
+                f"ERROR: refusing symlink dashboard PID file: {pid_file}",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+
+    def _read_pid_safe() -> int:
+        _reject_symlink_pid()
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(str(pid_file), flags)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise OSError("PID file is not a regular file")
+            raw = os.read(fd, 64).decode("utf-8").strip()
+            pid = int(raw)
+            if pid <= 0:
+                raise ValueError(f"invalid pid: {pid}")
+            return pid
+        finally:
+            os.close(fd)
+
+    def _write_pid_safe(pid: int) -> None:
+        _reject_symlink_pid()
+        pid_file.parent.mkdir(parents=True, exist_ok=True)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(str(pid_file), flags, 0o600)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise OSError("PID file is not a regular file")
+            os.write(fd, str(pid).encode("utf-8"))
+        finally:
+            os.close(fd)
+
+    _reject_symlink_pid()
 
     if parsed.action == "start":
-        if _DASHBOARD_PID_FILE.exists():
+        if pid_file.exists():
             try:
-                old_pid = int(_DASHBOARD_PID_FILE.read_text().strip())
+                old_pid = _read_pid_safe()
                 os.kill(old_pid, 0)
                 print(
                     f"Dashboard already running (PID {old_pid}, http://localhost:{parsed.port})"
                 )
                 return
             except (ProcessLookupError, ValueError, OSError):
-                _DASHBOARD_PID_FILE.unlink(missing_ok=True)
+                _reject_symlink_pid()
+                pid_file.unlink(missing_ok=True)
 
         proc = subprocess.Popen(
             [
@@ -1101,35 +1170,38 @@ def dashboard_main() -> None:
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
-        _DASHBOARD_PID_FILE.write_text(str(proc.pid))
+        _write_pid_safe(proc.pid)
         print(f"Dashboard started (PID {proc.pid}): http://localhost:{parsed.port}")
 
     elif parsed.action == "stop":
-        if not _DASHBOARD_PID_FILE.exists():
+        if not pid_file.exists():
             print("Dashboard not running (no PID file)")
             return
         try:
-            pid = int(_DASHBOARD_PID_FILE.read_text().strip())
+            pid = _read_pid_safe()
             os.kill(pid, signal.SIGINT)
             try:
                 os.waitpid(pid, 0)
             except (ChildProcessError, OSError):
                 pass
-            _DASHBOARD_PID_FILE.unlink(missing_ok=True)
+            _reject_symlink_pid()
+            pid_file.unlink(missing_ok=True)
             print(f"Dashboard stopped (was PID {pid})")
         except (ProcessLookupError, ValueError, OSError) as exc:
             print(f"Dashboard stop failed: {exc}")
-            _DASHBOARD_PID_FILE.unlink(missing_ok=True)
+            _reject_symlink_pid()
+            pid_file.unlink(missing_ok=True)
 
     elif parsed.action == "status":
-        if _DASHBOARD_PID_FILE.exists():
+        if pid_file.exists():
             try:
-                pid = int(_DASHBOARD_PID_FILE.read_text().strip())
+                pid = _read_pid_safe()
                 os.kill(pid, 0)
                 print(f"Dashboard RUNNING (PID {pid}, http://localhost:{parsed.port})")
             except (ProcessLookupError, ValueError, OSError):
                 print("Dashboard PID file exists but process is dead (stale PID file)")
-                _DASHBOARD_PID_FILE.unlink(missing_ok=True)
+                _reject_symlink_pid()
+                pid_file.unlink(missing_ok=True)
         else:
             print("Dashboard not running")
 
@@ -1179,7 +1251,11 @@ def api_server_main() -> None:
     cfg = get_config()
     host = parsed.host or getattr(cfg, "api_listen_host", "127.0.0.1")
     port = parsed.port if parsed.port is not None else getattr(cfg, "api_listen_port", 9876)
-    api_token = getattr(cfg, "api_token", "") or os.environ.get("MEMORY_API_TOKEN", "")
+    api_token = str(getattr(cfg, "api_token", "") or "").strip()
+    if not api_token:
+        from infra.api_token import resolve_api_token_from_env
+
+        api_token = resolve_api_token_from_env()
     api_insecure_loopback = getattr(cfg, "api_insecure_loopback", False)
 
     if parsed.dev_open:
@@ -1287,10 +1363,21 @@ def api_server_main() -> None:
     server.start()
 
     print(f"API server running on http://{host}:{port}")
+    stop_event = threading.Event()
+
+    def _handle_stop_signal(_signum: int, _frame: Any) -> None:
+        stop_event.set()
+
+    signal.signal(signal.SIGTERM, _handle_stop_signal)
+    signal.signal(signal.SIGINT, _handle_stop_signal)
+
     threading.Thread(target=_heartbeat_loop, name="api-heartbeat", daemon=True).start()
     try:
-        threading.Event().wait()
+        while not stop_event.is_set():
+            stop_event.wait(timeout=1.0)
     except KeyboardInterrupt:
+        pass
+    finally:
         server.stop()
 
 

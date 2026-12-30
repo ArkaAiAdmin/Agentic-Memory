@@ -40,10 +40,13 @@ import sys
 import time
 from pathlib import Path
 
-from infra.infrastructure import resolve_active_memory_dir
-
 REPO = Path(__file__).resolve().parent.parent
 CRON_DIR = REPO / "cron"
+if str(REPO) not in sys.path:
+    sys.path.insert(0, str(REPO))
+
+from infra.infrastructure import resolve_active_memory_dir
+
 ACTIVE_MEM = resolve_active_memory_dir()
 TRACE_DIR = ACTIVE_MEM / "stack_traces"
 LOG_FILE = ACTIVE_MEM / "watchdog.log"
@@ -175,6 +178,18 @@ def dump_stack(pid: int, script: str) -> Path | None:
     return trace_path
 
 
+def _acquire_watchdog_lock() -> None:
+    try:
+        from _flock import acquire_lock_or_exit
+    except ImportError:
+        try:
+            from cron._flock import acquire_lock_or_exit
+        except ImportError:
+            log("ERROR: _flock module unavailable — refusing to run unlocked")
+            sys.exit(1)
+    acquire_lock_or_exit("cron_watchdog")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Capture stack traces of hung cron processes via py-spy."
@@ -190,7 +205,9 @@ def main() -> int:
         action="store_true",
         help="List what would be flagged without dumping stacks",
     )
+    # Parse args (--help exits 0) BEFORE acquiring flock.
     args = parser.parse_args()
+    _acquire_watchdog_lock()
 
     if not shutil.which("ps"):
         log("ps not on PATH; cannot enumerate processes")
@@ -223,12 +240,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    # Per-cron flock — required by the cron-scripts contract. See
-    # _scripts/add_flock_to_crons.py and eval/test_add_flock_to_crons.py.
-    # The watchdog itself is read-only and fast, but the flock keeps
-    # it from racing against other cron jobs that may be inspecting
-    # the same process table.
-    from _flock import acquire_lock_or_exit
-
-    acquire_lock_or_exit("cron_watchdog")
     sys.exit(main())

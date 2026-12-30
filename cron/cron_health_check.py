@@ -38,7 +38,6 @@ def _log_structured(level: str | int, event: str, **fields: Any) -> None:
     log_entry = {"event": event, **fields}
     getattr(logger, level)(_json.dumps(log_entry))
 
-from infra.memory_common import GLOBAL_MEM_DIR
 from infra.infrastructure import resolve_active_memory_dir
 from memory_integrity import check_index_integrity, find_kg_orphans
 
@@ -173,7 +172,7 @@ def _check_auto_save_health() -> dict:
         return {"status": "error", "message": str(e)}
 
 
-def _check_semantic_search() -> dict:
+def _check_semantic_search(db_path: Path | None = None) -> dict:
     """Quick check that semantic search is functional.
 
     Uses a thread join timeout instead of SIGALRM so PyTorch / OpenMP
@@ -182,7 +181,9 @@ def _check_semantic_search() -> dict:
     """
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-    db_path = GLOBAL_MEM_DIR / "memory.db"
+    if db_path is None:
+        env = os.environ.get("MEMORY_DB_PATH")
+        db_path = Path(env) if env else resolve_active_memory_dir() / "memory.db"
     if not db_path.exists():
         return {"status": "skipped", "reason": "no_db"}
 
@@ -280,6 +281,14 @@ def main() -> int:
         "overall_healthy": True,
     }
 
+    def _safe_alert(severity: str, title: str, message: str) -> None:
+        try:
+            from infra.alert import alert
+
+            alert(severity, title, message)
+        except Exception:
+            logger.warning("cron_health_check: alert delivery failed (title=%s)", title)
+
     # 1. FTS / index integrity (20s budget)
     def _do_index_check():
         idx = check_index_integrity(db_path, deep=False)
@@ -307,9 +316,12 @@ def main() -> int:
                 report["alerts"].append(
                     f"[CRITICAL index] {c.get('check', c.get('code', '?'))}: {c['message']}"
                 )
-                from infra.alert import alert
-
-                alert("critical", "Health check: index integrity", c['message'])
+                _safe_alert("critical", "Health check: index integrity", c['message'])
+        elif status in ("critical", "error"):
+            report["overall_healthy"] = False
+            reason = idx.get("error") or idx.get("message") or f"status={status}"
+            report["alerts"].append(f"[{status.upper()} index_integrity] {reason}")
+            _safe_alert("critical", "Health check: index integrity", reason)
         if warnings:
             for w in warnings[:3]:
                 report["alerts"].append(
@@ -338,10 +350,16 @@ def main() -> int:
     try:
         kg = _with_timeout(_CHECK_TIMEOUTS["kg_orphans"], _do_kg_check)
         report["checks"]["kg_orphans"] = kg
+        kg_status = kg.get("status", "error")
         total_orphans = kg.get("total", 0)
         orphan_counts = kg.get("counts", {})
-        _log_structured(logging.INFO if total_orphans == 0 else logging.WARNING, "check_kg_orphans", status=kg.get("status"), total=total_orphans, counts=orphan_counts)
-        if total_orphans > 0:
+        _log_structured(logging.INFO if kg_status == "ok" else logging.WARNING, "check_kg_orphans", status=kg_status, total=total_orphans, counts=orphan_counts)
+        if kg_status in ("critical", "error"):
+            report["overall_healthy"] = False
+            reason = kg.get("error") or kg.get("message") or f"status={kg_status}"
+            report["alerts"].append(f"[{kg_status.upper()} kg_orphans] {reason}")
+            _safe_alert("critical", "Health check: kg orphans", reason)
+        elif total_orphans > 0:
             report["alerts"].append(
                 f"[WARNING kg_orphans] {total_orphans} orphan KG entries "
                 f"(kg_edges={orphan_counts.get('kg_edges', 0)}, "
@@ -352,20 +370,25 @@ def main() -> int:
         _log_structured(logging.WARNING, "check_failed", check="kg_orphans", error=str(e))
         report["checks"]["kg_orphans"] = {"status": "error", "message": str(e)}
         report["alerts"].append(f"[ERROR kg_orphans] {e}")
+        report["overall_healthy"] = False
 
     # 3. Circuit breaker (10s budget)
     cb = _with_timeout(_CHECK_TIMEOUTS["circuit_breaker"], _check_circuit_breaker)
     report["checks"]["circuit_breaker"] = cb
+    cb_status = cb.get("status", "error")
     cb_open = cb.get("circuit_breaker_open", False)
-    _log_structured(logging.INFO if not cb_open else logging.WARNING, "check_circuit_breaker", circuit_breaker_open=cb_open, open_since=cb.get("open_since"))
+    _log_structured(logging.INFO if (cb_status == "ok" and not cb_open) else logging.WARNING, "check_circuit_breaker", status=cb_status, circuit_breaker_open=cb_open, open_since=cb.get("open_since"))
+    if cb_status in ("critical", "error"):
+        report["overall_healthy"] = False
+        reason = cb.get("error") or cb.get("message") or f"status={cb_status}"
+        report["alerts"].append(f"[{cb_status.upper()} circuit_breaker] {reason}")
+        _safe_alert("critical", "Health check: circuit breaker", reason)
     if cb_open:
         report["overall_healthy"] = False
         report["alerts"].append(
             f"[CRITICAL circuit_breaker] Open since {cb.get('open_since', 'unknown')}"
         )
-        from infra.alert import alert
-
-        alert(
+        _safe_alert(
             "critical",
             "Health check: circuit breaker open",
             f"Open since {cb.get('open_since', 'unknown')}",
@@ -374,44 +397,79 @@ def main() -> int:
     # 4. Auto-save health (10s budget)
     ash = _with_timeout(_CHECK_TIMEOUTS["auto_save"], _check_auto_save_health)
     report["checks"]["auto_save"] = ash
-    ash_healthy = ash.get("healthy", True)
-    _log_structured(logging.INFO if ash_healthy else logging.WARNING, "check_auto_save", healthy=ash_healthy, recent_autos=ash.get("auto_save_recent"))
-    if not ash_healthy:
+    ash_status = ash.get("status")
+    ash_healthy = ash.get("healthy", ash_status not in ("critical", "error"))
+    _log_structured(logging.INFO if (ash_healthy and ash_status not in ("critical", "error")) else logging.WARNING, "check_auto_save", status=ash_status, healthy=ash_healthy, recent_autos=ash.get("auto_save_recent"))
+    if ash_status in ("critical", "error"):
+        report["overall_healthy"] = False
+        reason = ash.get("error") or ash.get("message") or f"status={ash_status}"
+        report["alerts"].append(f"[{ash_status.upper()} auto_save] {reason}")
+        _safe_alert("critical", "Health check: auto_save", reason)
+    elif not ash_healthy:
         report["alerts"].append(
             f"[WARNING auto_save] healthy=False, recent_autos={ash.get('auto_save_recent', '?')}, "
             f"db_error={ash.get('db_error', 'none')}"
         )
 
-    # 5. Task queue watchdog (10s budget)
+    # 5. Task queue watchdog (10s budget) — strictly READ-ONLY probe
     def _do_task_queue_check():
-        from background.background_queue import reset_stuck_processing_tasks
         import sqlite3 as _sqlite3_q
 
-        with _sqlite3_q.connect(str(db_path)) as _qconn:
-            _qconn.row_factory = _sqlite3_q.Row
-            _stuck = reset_stuck_processing_tasks(_qconn, max_age_minutes=10)
-        return {"status": "ok" if _stuck == 0 else "warning", "stuck_reset": _stuck}
+        ro_uri = f"{db_path.resolve().as_uri()}?mode=ro"
+        _qconn = _sqlite3_q.connect(ro_uri, uri=True, timeout=5.0)
+        try:
+            tbl = _qconn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_queue'"
+            ).fetchone()
+            if not tbl:
+                return {"status": "ok", "stuck_count": 0, "read_only": True}
+            row = _qconn.execute(
+                "SELECT COUNT(*) FROM task_queue "
+                "WHERE status = 'processing' "
+                "AND started_at IS NOT NULL "
+                "AND started_at < datetime('now', '-10 minutes')"
+            ).fetchone()
+            _stuck = int(row[0]) if row else 0
+            return {
+                "status": "ok" if _stuck == 0 else "warning",
+                "stuck_count": _stuck,
+                "read_only": True,
+            }
+        finally:
+            _qconn.close()
 
     try:
         tq = _with_timeout(_CHECK_TIMEOUTS["task_queue"], _do_task_queue_check)
         report["checks"]["task_queue"] = tq
-        _stuck = tq.get("stuck_reset", 0)
-        _log_structured(logging.INFO if tq["status"] == "ok" else logging.WARNING, "check_task_queue", status=tq["status"], stuck_reset=_stuck)
-        if _stuck:
+        tq_status = tq.get("status", "error")
+        _stuck = tq.get("stuck_count", 0)
+        _log_structured(logging.INFO if tq_status == "ok" else logging.WARNING, "check_task_queue", status=tq_status, stuck_count=_stuck)
+        if tq_status in ("critical", "error"):
+            report["overall_healthy"] = False
+            reason = tq.get("error") or tq.get("message") or f"status={tq_status}"
+            report["alerts"].append(f"[{tq_status.upper()} task_queue] {reason}")
+            _safe_alert("critical", "Health check: task_queue", reason)
+        elif _stuck:
             report["alerts"].append(
-                f"[WARNING task_queue] reset {_stuck} stuck processing tasks"
+                f"[WARNING task_queue] {_stuck} stuck processing task(s) (>10m)"
             )
     except Exception as _tq_err:
         _log_structured(logging.WARNING, "check_failed", check="task_queue", error=str(_tq_err))
         report["checks"]["task_queue"] = {"status": "error", "message": str(_tq_err)}
         report["alerts"].append(f"[ERROR task_queue] {_tq_err}")
+        report["overall_healthy"] = False
 
-    # 6. Semantic search probe (10s budget — already has internal SIGALRM)
-    ss = _with_timeout(_CHECK_TIMEOUTS["semantic_search"], _check_semantic_search)
+    # 6. Semantic search probe (10s budget — already has internal thread timeout)
+    ss = _with_timeout(_CHECK_TIMEOUTS["semantic_search"], _check_semantic_search, db_path)
     report["checks"]["semantic_search"] = ss
     ss_status = ss.get("status", "error")
     _log_structured(logging.INFO if ss_status == "ok" else logging.WARNING, "check_semantic_search", status=ss_status, results_count=ss.get("results_count"))
-    if ss_status == "error":
+    if ss_status == "critical":
+        report["overall_healthy"] = False
+        reason = ss.get("error") or ss.get("message") or "status=critical"
+        report["alerts"].append(f"[CRITICAL semantic_search] {reason}")
+        _safe_alert("critical", "Health check: semantic_search", reason)
+    elif ss_status == "error":
         report["alerts"].append(
             f"[WARNING semantic_search] {ss.get('message', 'unknown')}"
         )
@@ -432,20 +490,23 @@ def main() -> int:
         report["alerts"].append(
             f"[CRITICAL disk_space] only {ds.get('free_gb')}GB free on {db_path.parent}"
         )
-        from infra.alert import alert
-
-        alert(
+        _safe_alert(
             "critical",
             "Health check: disk space critical",
             f"only {ds.get('free_gb')}GB free on {db_path.parent}",
         )
+    elif ds_status == "error":
+        report["overall_healthy"] = False
+        reason = ds.get("error") or ds.get("message") or "status=error"
+        report["alerts"].append(f"[ERROR disk_space] {reason}")
+        _safe_alert("critical", "Health check: disk space", reason)
     elif ds_status == "warning":
         report["alerts"].append(
             f"[WARNING disk_space] only {ds.get('free_gb')}GB free on {db_path.parent}"
         )
 
-    # Write status file
-    status_path = GLOBAL_MEM_DIR / ".health_status.json"
+    # Write status file alongside active DB (never hardcoded GLOBAL_MEM_DIR)
+    status_path = db_path.parent / ".health_status.json"
     try:
         status_path.write_text(json.dumps(report, indent=2))
     except OSError as exc:
@@ -465,9 +526,7 @@ def main() -> int:
         print("  No alerts.")
 
     if not report["overall_healthy"]:
-        from infra.alert import alert
-
-        alert("error", "System health degraded", "; ".join(report["alerts"][:5]))
+        _safe_alert("error", "System health degraded", "; ".join(report["alerts"][:5]))
 
     return 0 if report["overall_healthy"] else 1
 

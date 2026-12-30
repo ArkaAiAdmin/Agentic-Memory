@@ -80,11 +80,40 @@ services:
     volumes:
       - memory-data:/data
     ports:
-      - "9877:9877"
+      - "127.0.0.1:9877:9877"
     networks:
       - agentic-mem
     healthcheck:
-      test: ["CMD-SHELL", "port=\"$${MEMORY_SYNC_LISTEN_PORT:-9877}\"; if [ -n \"$${MEMORY_SYNC_TLS_CERT:-}\" ]; then curl -fsS --cacert \"$$MEMORY_SYNC_TLS_CERT\" \"https://127.0.0.1:$${port}/health\" >/dev/null; else curl -fsS \"http://127.0.0.1:$${port}/health\" >/dev/null; fi"]
+      test: ["CMD", "python", "/app/docker/healthcheck.py", "sync"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: agentic-memory:latest
+    container_name: agentic-memory-api
+    profiles: ["api", "all"]
+    restart: unless-stopped
+    environment:
+      SERVICE: api
+      MEMORY_DB_PATH: /data/memory.db
+      MEMORY_LOCAL_DIR: /data
+      MEMORY_AUTH_MODE: "closed"
+      MEMORY_API_LISTEN_PORT: "${MEMORY_API_LISTEN_PORT:-9876}"
+      MEMORY_API_TOKEN: "${MEMORY_API_TOKEN:-}"
+    volumes:
+      - memory-data:/data
+    ports:
+      - "127.0.0.1:${MEMORY_API_LISTEN_PORT:-9876}:${MEMORY_API_LISTEN_PORT:-9876}"
+    networks:
+      - agentic-mem
+    command: ["sh", "-c", "exec python cli.py api --host 0.0.0.0 --port \"${MEMORY_API_LISTEN_PORT:-9876}\" --db /data/memory.db"]
+    healthcheck:
+      test: ["CMD", "python", "/app/docker/healthcheck.py", "api"]
       interval: 30s
       timeout: 5s
       retries: 3

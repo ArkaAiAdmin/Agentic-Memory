@@ -14,46 +14,48 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 from infra.infrastructure import with_audit
 
 logger = logging.getLogger(__name__)
 
-# Lazy import to avoid startup cost — the MCP server imports all mcp_*.py
-# at module level, so heavy imports go inside functions.
+
+def _open_readonly(db_path: Path, timeout_s: float = 2.0) -> sqlite3.Connection:
+    bounded = max(0.1, min(float(timeout_s), 2.0))
+    uri = f"file:{quote(str(db_path), safe='/:')}?mode=ro"
+    conn = sqlite3.connect(uri, timeout=bounded, uri=True)
+    conn.execute(f"PRAGMA busy_timeout = {int(bounded * 1000)}")
+    conn.execute("PRAGMA query_only = ON")
+    return conn
 
 
 def _check_database(db_path: Path) -> dict[str, Any]:
-    """Check database accessibility and basic integrity."""
+    """Check database accessibility and basic integrity (read-only, non-mutating)."""
     if not db_path.exists():
         return {"status": "red", "details": "memory.db not found", "action": "Run: memory_organize(target='full')"}
 
+    conn: sqlite3.Connection | None = None
     try:
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro", timeout=5.0, uri=True)
-        conn.execute("PRAGMA journal_mode=WAL")
+        conn = _open_readonly(db_path, timeout_s=2.0)
 
-        # Schema version
         try:
             row = conn.execute("SELECT version FROM schema_version WHERE id=1").fetchone()
             schema_ver = row[0] if row else "unknown"
         except Exception:
             schema_ver = "unknown"
 
-        # Memory count
         try:
             count = conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0]
         except Exception:
             count = 0
 
-        # Vec index drift
         try:
             mem_count = conn.execute("SELECT COUNT(*) FROM memories WHERE deleted_at IS NULL").fetchone()[0]
             vec_count = conn.execute("SELECT COUNT(*) FROM memory_vec_keys").fetchone()[0]
             drift = abs(mem_count - vec_count)
         except Exception:
             drift = 0
-
-        conn.close()
 
         if drift > 100:
             return {
@@ -67,25 +69,27 @@ def _check_database(db_path: Path) -> dict[str, Any]:
             "action": None,
         }
 
-    except Exception as e:
-        return {"status": "red", "details": f"DB error: {e}", "action": "Check disk space and permissions"}
+    except Exception as exc:
+        logger.debug("_check_database failed: %s", type(exc).__name__)
+        return {"status": "red", "details": "database probe failed", "action": "Check disk space and permissions"}
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 def _check_search(db_path: Path) -> dict[str, Any]:
-    """Probe search functionality with a fast FTS-only path.
-
-    Uses mode="fts" + light=True to avoid triggering the heavy hybrid
-    pipeline. Skips probe or uses known-index term when write journal
-    has pending writes to prevent false alarms or lock contention.
-    """
+    """Probe search functionality with a fast FTS-only path."""
     if not db_path.exists():
         return {"status": "yellow", "details": "skipped (no DB)", "action": None}
 
-    # Check for pending journal writes — skip probe if journal has un-drained backlog
     journal_path = db_path.parent / "journal.db"
     if journal_path.exists():
         try:
             from infra.write_journal import journal_stats
+
             stats = journal_stats(journal_path)
             pending = stats.get("pending", 0)
             if pending > 0:
@@ -97,14 +101,15 @@ def _check_search(db_path: Path) -> dict[str, Any]:
         except Exception:
             pass
 
-    # Use a known-index term from DB if available, falling back to 'health check probe'
     search_term = "health check probe"
     try:
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro", timeout=2.0, uri=True)
-        row = conn.execute("SELECT category FROM memories WHERE deleted_at IS NULL LIMIT 1").fetchone()
-        conn.close()
-        if row and row[0]:
-            search_term = str(row[0])
+        conn = _open_readonly(db_path, timeout_s=2.0)
+        try:
+            row = conn.execute("SELECT category FROM memories WHERE deleted_at IS NULL LIMIT 1").fetchone()
+            if row and row[0]:
+                search_term = str(row[0])
+        finally:
+            conn.close()
     except Exception:
         pass
 
@@ -140,21 +145,26 @@ def _check_search(db_path: Path) -> dict[str, Any]:
             "action": None,
         }
 
-    except Exception as e:
-        return {"status": "red", "details": f"search failed: {e}", "action": "Run: memory_organize(target='rebuild') and check embedding model"}
+    except Exception as exc:
+        logger.debug("_check_search failed: %s", type(exc).__name__)
+        return {
+            "status": "red",
+            "details": "search probe failed",
+            "action": "Run: memory_organize(target='rebuild') and check embedding model",
+        }
 
 
 def _check_worker(db_path: Path) -> dict[str, Any]:
     """Check background worker health via cron_runs table."""
+    conn: sqlite3.Connection | None = None
     try:
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro", timeout=5.0, uri=True)
+        conn = _open_readonly(db_path, timeout_s=2.0)
         row = conn.execute(
             """SELECT started_at, status, duration_ms
                FROM cron_runs
                WHERE job_name = 'background_worker'
                ORDER BY started_at DESC LIMIT 1"""
         ).fetchone()
-        conn.close()
 
         if row is None:
             return {
@@ -164,9 +174,10 @@ def _check_worker(db_path: Path) -> dict[str, Any]:
             }
 
         last_run_str, status, duration_ms = row
-        # Parse relative time
         try:
             last_run = datetime.fromisoformat(last_run_str)
+            if last_run.tzinfo is None:
+                last_run = last_run.replace(tzinfo=timezone.utc)
             minutes_ago = int((datetime.now(timezone.utc) - last_run).total_seconds() / 60)
         except Exception:
             minutes_ago = -1
@@ -196,8 +207,13 @@ def _check_worker(db_path: Path) -> dict[str, Any]:
         }
 
     except Exception:
-        # cron_runs table may not exist yet
         return {"status": "yellow", "details": "cron_runs table not available", "action": None}
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 def _check_crons(db_path: Path) -> dict[str, Any]:
@@ -220,7 +236,7 @@ def _check_crons(db_path: Path) -> dict[str, Any]:
         }
 
     if failed > 3:
-        last_fail = recent.get("last_failure", {})
+        last_fail = recent.get("last_failure", {}) or {}
         return {
             "status": "red",
             "details": f"{failed}/{total} failed in 24h (last: {last_fail.get('job', '?')})",
@@ -242,35 +258,47 @@ def _check_crons(db_path: Path) -> dict[str, Any]:
 
 
 def _check_auto_save() -> dict[str, Any]:
-    """Check auto-save pipeline health."""
+    """Check auto-save pipeline health aligned with ``background.auto_save.health_check`` keys."""
     try:
         from background.auto_save import health_check
 
         result = health_check(minutes=30)
-        if result.get("status") == "error":
+        if not isinstance(result, dict):
+            return {"status": "yellow", "details": "auto-save probe returned invalid result", "action": None}
+
+        if result.get("db_error"):
             return {
                 "status": "red",
-                "details": result.get("message", "unknown error"),
-                "action": "Check auto-save daemon and circuit breaker",
+                "details": "auto-save database check failed",
+                "action": "Check auto-save daemon and database integrity",
             }
 
-        circuit_open = result.get("circuit_breaker_open", False)
-        if circuit_open:
+        healthy = bool(result.get("healthy", False))
+        recent_saves = int(result.get("auto_save_recent", 0) or 0)
+        db_writable = bool(result.get("db_writable", False))
+        hook_failures = int(result.get("hook_failure_count", 0) or 0)
+
+        if not db_writable:
             return {
                 "status": "red",
-                "details": "circuit breaker OPEN",
-                "action": "Auto-save is failing — check memory/.auto_save_daemon_manifest.json",
+                "details": "auto-save database is not writable",
+                "action": "Check auto-save daemon and database permissions",
             }
-
-        recent_saves = result.get("recent_saves", 0)
+        if not healthy:
+            return {
+                "status": "yellow",
+                "details": f"no recent auto-saves in last 30min (hook_failures={hook_failures})",
+                "action": "Verify auto-save daemon activity",
+            }
         return {
             "status": "green",
-            "details": f"circuit closed, {recent_saves} saves in last 30min",
+            "details": f"healthy, {recent_saves} saves in last 30min",
             "action": None,
         }
 
-    except Exception as e:
-        return {"status": "yellow", "details": f"auto-save check failed: {e}", "action": None}
+    except Exception as exc:
+        logger.debug("_check_auto_save failed: %s", type(exc).__name__)
+        return {"status": "yellow", "details": "auto-save check failed", "action": None}
 
 
 def _check_disk() -> dict[str, Any]:
@@ -298,27 +326,17 @@ def _check_disk() -> dict[str, Any]:
             "action": None,
         }
 
-    except Exception as e:
-        return {"status": "yellow", "details": f"disk check failed: {e}", "action": None}
+    except Exception as exc:
+        logger.debug("_check_disk failed: %s", type(exc).__name__)
+        return {"status": "yellow", "details": "disk check failed", "action": None}
 
 
 @with_audit("memory_system_health")
 def memory_system_health() -> str:
-    """Comprehensive system health: green/yellow/red with actionable next steps.
+    """Comprehensive system health: green/yellow/red with actionable next steps."""
+    from infra.infrastructure import resolve_active_memory_dir
 
-    Consolidates 6 health dimensions into one response:
-    - Database: accessibility, schema, vec index drift
-    - Search: semantic search probe
-    - Worker: background worker liveness
-    - Crons: cron job execution success rate
-    - Auto-Save: circuit breaker and recent activity
-    - Disk: free space
-
-    Each subsystem returns green/yellow/red with details and action.
-    """
-    from infra.memory_common import GLOBAL_MEM_DIR
-
-    db_path = GLOBAL_MEM_DIR / "memory.db"
+    db_path = resolve_active_memory_dir() / "memory.db"
 
     subsystems = {
         "database": _check_database(db_path),
@@ -329,7 +347,6 @@ def memory_system_health() -> str:
         "disk": _check_disk(),
     }
 
-    # Determine overall status
     statuses = [s["status"] for s in subsystems.values()]
     if "red" in statuses:
         overall = "critical"
@@ -338,14 +355,12 @@ def memory_system_health() -> str:
     else:
         overall = "healthy"
 
-    # Build action_required list
     action_required = [
         f"[{name}] {sub['action']}"
         for name, sub in subsystems.items()
         if sub.get("action")
     ]
 
-    # Recent crons summary
     try:
         from cron.cron_runs import query_recent
 

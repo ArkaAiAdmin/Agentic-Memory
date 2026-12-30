@@ -34,39 +34,45 @@ fi
 DB_PATH="$ROOT/memory/memory.db"
 LOG_DIR="$ROOT/memory"
 
+TOKEN_FILE="$ROOT/memory/.api_token"
+
 PLISTS=(
     "com.agentic-memory.background-worker"
     "com.agentic-memory.journal-reconciler"
 )
 
-# Read the sync token from memory.toml [api] token so worker subprocesses
-# can authenticate against the sync-opencode / sync-mimocode servers.
-SYNC_TOKEN="$(sed -n 's/^token *= *"\(.*\)"/\1/p' "$ROOT/memory.toml" | head -1)"
-if [ -z "$SYNC_TOKEN" ]; then
-    echo "WARNING: could not read token from $ROOT/memory.toml" >&2
-    echo "         Worker subprocesses will fail to authenticate against sync servers." >&2
-    SYNC_TOKEN="__UNSET__"
-fi
-
-# Serialize a path for safe embedding inside the plist XML.
-xml_escape() {
-    printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'
-}
-
+# NEVER extract or embed memory.toml tokens into a world-readable (chmod 644)
+# launchd plist. Instead strip MEMORY_API_TOKEN and pass MEMORY_API_TOKEN_FILE
+# pointing at the 0600 token file read at runtime. Also hoist ThrottleInterval
+# to the top level of the plist dict if nested under KeepAlive.
 render_plist() {
     local plist_name="$1"
-    local venv_xml db_xml log_xml root_xml token_xml
-    venv_xml="$(xml_escape "$VENV_PY")"
-    db_xml="$(xml_escape "$DB_PATH")"
-    log_xml="$(xml_escape "$LOG_DIR")"
-    root_xml="$(xml_escape "$ROOT")"
-    token_xml="$(xml_escape "$SYNC_TOKEN")"
-    sed -e "s|__VENV_PY__|$venv_xml|g" \
-        -e "s|__DB_PATH__|$db_xml|g" \
-        -e "s|__LOG_DIR__|$log_xml|g" \
-        -e "s|__ROOT__|$root_xml|g" \
-        -e "s|__SYNC_TOKEN__|$token_xml|g" \
-        "$SCRIPT_DIR/$plist_name.plist.in"
+    python3 -c '
+import plistlib, re, sys
+from pathlib import Path
+from xml.sax.saxutils import escape
+
+tmpl, venv_py, db_path, log_dir, root, token_file = sys.argv[1:7]
+text = Path(tmpl).read_text(encoding="utf-8")
+for key, val in (
+    ("__VENV_PY__", venv_py),
+    ("__DB_PATH__", db_path),
+    ("__LOG_DIR__", log_dir),
+    ("__ROOT__", root),
+    ("__SYNC_TOKEN__", ""),
+):
+    text = text.replace(key, escape(val, {"\"": "&quot;"}))
+raw = re.sub(rb"<!--.*?-->", b"", text.encode("utf-8"), flags=re.DOTALL)
+data = plistlib.loads(raw)
+env = data.get("EnvironmentVariables")
+if isinstance(env, dict):
+    env.pop("MEMORY_API_TOKEN", None)
+    env["MEMORY_API_TOKEN_FILE"] = token_file
+ka = data.get("KeepAlive")
+if isinstance(ka, dict) and "ThrottleInterval" in ka:
+    data.setdefault("ThrottleInterval", ka.pop("ThrottleInterval"))
+sys.stdout.buffer.write(plistlib.dumps(data, fmt=plistlib.FMT_XML))
+' "$SCRIPT_DIR/$plist_name.plist.in" "$VENV_PY" "$DB_PATH" "$LOG_DIR" "$ROOT" "$TOKEN_FILE"
 }
 
 case "${1:-install}" in
@@ -104,6 +110,10 @@ case "${1:-install}" in
         mkdir -p "$HOME/Library/LaunchAgents"
         for p in "${PLISTS[@]}"; do
             plist_dst="$HOME/Library/LaunchAgents/$p.plist"
+            if [ -L "$plist_dst" ]; then
+                echo "ERROR: refusing symlink destination: $plist_dst" >&2
+                exit 1
+            fi
             render_plist "$p" > "$plist_dst"
             chmod 644 "$plist_dst"
             # Load (or reload if already loaded). Errors here are non-fatal.

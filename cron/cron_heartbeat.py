@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
 """Cron wrapper: heartbeat — decay, tier assignment, archive stale notes."""
 
-from _flock import acquire_lock_or_exit
 import os
 import sqlite3
 import sys
 from pathlib import Path
+
+_cron_dir = os.path.dirname(os.path.abspath(__file__))
+if _cron_dir not in sys.path:
+    sys.path.insert(0, _cron_dir)
+from _flock import acquire_lock_or_exit
 
 # TOML is the source of truth for feature flags (see memory.toml).
 # The crontab entry already passes MEMORY_SELF_DIRECTED=1,
@@ -15,7 +19,6 @@ from pathlib import Path
 # when running manually (see A2 fix, contradiction-report).
 _repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 os.chdir(_repo_root)
-import os
 
 _parent = os.path.dirname(os.path.abspath(__file__))
 if os.path.basename(_parent) == "cron":
@@ -26,17 +29,17 @@ from self_directed import run_heartbeat
 
 
 def main() -> int:
-    acquire_lock_or_exit("cron_heartbeat")
-
-    # argparse handles --help and exits cleanly. The pipeline itself
-    # takes no flags.
+    # Handle --help before acquiring flock so operators can inspect usage
+    # even while a heartbeat run is active.
     if "--help" in sys.argv[1:] or "-h" in sys.argv[1:]:
         print("usage: %s [-h|--help]" % sys.argv[0], file=sys.stderr)
         print(
             "Cron job — runs the scheduled operation; no flags required.",
             file=sys.stderr,
         )
-        sys.exit(0)
+        return 0
+
+    acquire_lock_or_exit("cron_heartbeat")
 
     env = os.environ.get("MEMORY_DB_PATH")
     db_path = Path(env) if env else resolve_active_memory_dir() / "memory.db"
@@ -59,4 +62,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

@@ -91,11 +91,20 @@ else:
 
 
 def _effective_sync_token() -> str:
-    if "MEMORY_SYNC_TOKEN" in os.environ or "MEMORY_API_TOKEN" in os.environ:
-        return (
-            os.environ.get("MEMORY_SYNC_TOKEN", "").strip()
-            or os.environ.get("MEMORY_API_TOKEN", "").strip()
-        )
+    if (
+        "MEMORY_SYNC_TOKEN" in os.environ
+        or "MEMORY_API_TOKEN" in os.environ
+        or "MEMORY_API_TOKEN_FILE" in os.environ
+    ):
+        sync_tok = os.environ.get("MEMORY_SYNC_TOKEN", "").strip()
+        if sync_tok:
+            return sync_tok
+        try:
+            from infra.api_token import resolve_api_token_from_env
+
+            return resolve_api_token_from_env()
+        except ValueError:
+            return ""
     return SYNC_AUTH_TOKEN
 
 
@@ -819,7 +828,7 @@ class _SyncHandler(BaseHTTPRequestHandler):
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("Vary", "Origin")
 
-    def _json_response(self, data: object, status: int = 200) -> None:
+    def _json_response(self, data: object, status: int = 200, *, head_only: bool = False) -> None:
         if (
             status >= 400
             and getattr(self, "command", "") == "POST"
@@ -837,8 +846,10 @@ class _SyncHandler(BaseHTTPRequestHandler):
                             _ = self.rfile.read(cl_len)
                         except OSError as drain_exc:
                             logger.debug("sync_server: drain on error failed: %s", drain_exc)
+        body = json.dumps(data).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
         self._send_security_headers()
         if status == 413 or (status >= 400 and getattr(self, "close_connection", False)):
             self.send_header("Connection", "close")
@@ -848,7 +859,8 @@ class _SyncHandler(BaseHTTPRequestHandler):
         if _is_allowed_origin(origin):
             self.send_header("Access-Control-Allow-Origin", origin)
         self.end_headers()
-        self.wfile.write(json.dumps(data).encode("utf-8"))
+        if not head_only:
+            self.wfile.write(body)
         self.wfile.flush()
 
     def _error(self, message: str, status: int = 400) -> None:
@@ -1038,11 +1050,33 @@ class _SyncHandler(BaseHTTPRequestHandler):
     # Routes
     # ------------------------------------------------------------------
 
+    def _handle_readyz(self, *, head_only: bool = False) -> None:
+        from infra.observability import probe_readiness
+
+        status, payload = probe_readiness(db_path=self.db_path)
+        self._json_response(payload, status=status, head_only=head_only)
+
+    def do_HEAD(self) -> None:
+        parsed = urlparse(self.path)
+        path = parsed.path.rstrip("/")
+        if path == "/healthz":
+            self._json_response({"status": "alive"}, status=200, head_only=True)
+        elif path == "/readyz":
+            self._handle_readyz(head_only=True)
+        elif path == "/health" or path == "":
+            self._handle_health(head_only=True)
+        else:
+            self._json_response({"error": "Not found"}, status=404, head_only=True)
+
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
         path = parsed.path.rstrip("/")
 
-        if path == "/health" or path == "":
+        if path == "/healthz":
+            self._json_response({"status": "alive"}, status=200)
+        elif path == "/readyz":
+            self._handle_readyz()
+        elif path == "/health" or path == "":
             self._handle_health()
         elif path == "/crdt/changes":
             self._handle_changes(parse_qs(parsed.query))
@@ -1111,7 +1145,7 @@ class _SyncHandler(BaseHTTPRequestHandler):
     # /health
     # ------------------------------------------------------------------
 
-    def _handle_health(self) -> None:
+    def _handle_health(self, *, head_only: bool = False) -> None:
         note_count = 0
         try:
             db = Path(self.db_path)
@@ -1140,7 +1174,8 @@ class _SyncHandler(BaseHTTPRequestHandler):
                 # SEC: no agent_id/version for unauth callers (LOW-2);
                 # note_count stays (tenant-scoped).
                 "note_count": note_count,
-            }
+            },
+            head_only=head_only,
         )
 
     def _handle_get_peers(self) -> None:

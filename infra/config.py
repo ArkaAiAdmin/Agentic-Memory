@@ -1288,6 +1288,13 @@ def _build_config_from_toml(toml_data: dict) -> MemoryConfig:
         except ValueError:
             pass
 
+    if not str(sections["api"].get("api_token", "") or "").strip():
+        _token_file_env = os.environ.get("MEMORY_API_TOKEN_FILE", "").strip()
+        if _token_file_env:
+            from infra.api_token import read_token_file
+
+            sections["api"]["api_token"] = read_token_file(_token_file_env)
+
     # Backward-compat: fall back to legacy [search].hybrid_splade_weight when
     # MEMORY_HYBRID_SPLADE_WEIGHT is unset and [hybrid].splade_weight is absent.
     _splade_env = os.environ.get("MEMORY_HYBRID_SPLADE_WEIGHT", "").strip()

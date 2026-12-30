@@ -5,7 +5,7 @@
 #      so there is always a launchd-managed process guarding port 9876.
 #   2. Reads the live Bearer token from memory/.api_token (the same file the
 #      harness's get_or_create_api_token() uses), so auth always matches.
-#   3. If 127.0.0.1:9876 already answers /health, does nothing and re-checks
+#   3. If 127.0.0.1:9876 already answers /healthz, does nothing and re-checks
 #      in a few seconds (no double-bind, no fight with a harness-owned kernel).
 #   4. When the port is dead (harness died/never started/crashed), spawns the
 #      kernel exactly like the harness would (same --db, --port, env) and
@@ -31,7 +31,11 @@ cleanup() {
 trap cleanup SIGTERM SIGINT SIGHUP
 
 resolve_token() {
-    # Token: use the harness-owned 0600 file only (no memory.toml fallback).
+    # Token: use the harness-owned 0600 regular file only (never symlinks).
+    if [[ -L "$TOKEN_FILE" ]]; then
+        echo "ERROR: refusing symlink token file: $TOKEN_FILE" >&2
+        return 1
+    fi
     if [[ -f "$TOKEN_FILE" ]]; then
         tr -d '[:space:]' < "$TOKEN_FILE"
     fi
@@ -40,19 +44,31 @@ resolve_token() {
 port_healthy() {
     local tok="$1"
     [[ -n "$tok" ]] || return 1
-    printf 'header = "Authorization: Bearer %s"\n' "$tok" | curl -sf -m 2 -K - "http://$HOST:$PORT/health" >/dev/null 2>&1
+    # Reject control characters before feeding into curl -K - config.
+    [[ "$tok" != *$'\n'* && "$tok" != *$'\r'* ]] || return 1
+    local escaped_tok
+    escaped_tok="${tok//\\/\\\\}"
+    escaped_tok="${escaped_tok//\"/\\\"}"
+    printf 'header = "Authorization: Bearer %s"\n' "$escaped_tok" | curl -sf -m 2 -K - "http://$HOST:$PORT/healthz" >/dev/null 2>&1
 }
 
 while true; do
+    if [[ -L "$TOKEN_FILE" ]]; then
+        echo "ERROR: refusing symlink token file: $TOKEN_FILE" >&2
+        exit 1
+    fi
     TOKEN="$(resolve_token || true)"
     if [[ -z "$TOKEN" ]]; then
         /usr/bin/python3 -c '
 import os, secrets, sys
 path = sys.argv[1]
+if os.path.islink(path):
+    raise SystemExit(1)
 tok = secrets.token_urlsafe(48)
 os.makedirs(os.path.dirname(path), exist_ok=True)
+flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
 try:
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    fd = os.open(path, flags, 0o600)
     try:
         os.write(fd, tok.encode("utf-8"))
         os.fsync(fd)
@@ -65,7 +81,8 @@ except FileExistsError:
     fi
 
     if port_healthy "$TOKEN"; then
-        sleep "$CHECK_INTERVAL"
+        sleep "$CHECK_INTERVAL" &
+        wait $! || true
         continue
     fi
 

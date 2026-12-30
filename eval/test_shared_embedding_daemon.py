@@ -1317,7 +1317,14 @@ def test_p2_default_socket_path_under_memory_run(monkeypatch: pytest.MonkeyPatch
     plist_text = (
         REPO_ROOT / "scripts" / "launchd" / "com.agentic-memory.kernel-api.plist"
     ).read_text(encoding="utf-8")
-    assert "/Users/arka/.config/agentic-memory/memory/run/kernel.sock" in plist_text
+    assert "__SOCKET_PATH__" in plist_text
+    rendered = subprocess.run(
+        ["bash", str(REPO_ROOT / "scripts" / "install_launchagents.sh"), "--dry-run"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    assert str(REPO_ROOT / "memory" / "run" / "kernel.sock") in rendered
 
 
 def test_nit_read_raw_body_error_reports_actual_max_bytes() -> None:

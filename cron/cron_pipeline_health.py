@@ -28,9 +28,21 @@ import time
 from pathlib import Path
 from typing import Any
 
+_cron_dir = os.path.dirname(os.path.abspath(__file__))
+if _cron_dir not in sys.path:
+    sys.path.insert(0, _cron_dir)
 from _flock import acquire_lock_or_exit
 
 logger = logging.getLogger(__name__)
+
+
+def _safe_alert(severity: str, title: str, message: str) -> None:
+    try:
+        from infra.alert import alert
+
+        alert(severity, title, message)
+    except Exception:
+        logger.warning("cron_pipeline_health: alert delivery failed (title=%s)", title)
 
 def _log_structured(level: str | int, event: str, **fields: Any) -> None:
     import json as _json
@@ -54,18 +66,14 @@ if os.path.basename(_parent) == "cron":
     _parent = os.path.dirname(_parent)
 sys.path.insert(0, _parent)
 
-from infra.memory_config import GLOBAL_MEM_DIR
+from infra.infrastructure import resolve_active_memory_dir
 
 
 def _resolve_db() -> Path:
     env_path = os.environ.get("MEMORY_DB_PATH")
     if env_path:
         return Path(env_path)
-    # Use GLOBAL_MEM_DIR directly (CWD-independent). The default
-    # resolve_active_memory_dir() is CWD-relative and resolves to the
-    # wrong dir when this script chdir's into cron/ (see top of file),
-    # silently pointing the health check at an empty local DB.
-    return GLOBAL_MEM_DIR / "memory.db"
+    return resolve_active_memory_dir() / "memory.db"
 
 
 def _enqueue_sentinel(conn) -> int:
@@ -143,11 +151,12 @@ def _previous_sentinel_outcome(conn) -> dict:
 
 
 def _count_failures(conn, hours: int = 24) -> int:
+    if isinstance(hours, bool) or not isinstance(hours, (int, float)) or hours <= 0:
+        raise ValueError("hours must be a positive number")
     row = conn.execute(
         """SELECT COUNT(*) FROM task_queue
            WHERE status = 'failed'
-           AND (completed_at IS NOT NULL
-                OR julianday('now') - julianday(created_at) < ? / 24.0)""",
+           AND julianday('now') - julianday(COALESCE(completed_at, created_at)) < ? / 24.0""",
         (hours,),
     ).fetchone()
     return row[0] if row else 0
@@ -272,7 +281,35 @@ def _try_start_worker() -> bool:
     return False
 
 
+def _journal_failed_depth(db_path: Path) -> int | None:
+    """Count failed (DLQ) rows in journal.db, or None if the journal is off/absent."""
+    import sqlite3
+
+    journal_path = db_path.parent / "journal.db"
+    if not journal_path.exists():
+        return None
+    try:
+        uri = f"{journal_path.resolve().as_uri()}?mode=ro"
+        jconn = sqlite3.connect(uri, uri=True, timeout=5.0)
+        try:
+            row = jconn.execute(
+                "SELECT COUNT(*) FROM write_journal WHERE status = 'failed'"
+            ).fetchone()
+            return int(row[0]) if row else 0
+        finally:
+            jconn.close()
+    except Exception:
+        return None
+
+
 def main() -> int:
+    if "--help" in sys.argv[1:] or "-h" in sys.argv[1:]:
+        print(f"usage: {sys.argv[0]} [-h|--help]", file=sys.stderr)
+        print(
+            "Pipeline end-to-end health check (non-blocking two-phase sentinel + CQRS journal).",
+            file=sys.stderr,
+        )
+        return 0
     acquire_lock_or_exit("cron_pipeline_health")
     db_path = _resolve_db()
     if not db_path.exists():
@@ -295,6 +332,7 @@ def main() -> int:
         failures = _count_failures(conn, hours=24)
         pending = _pending_depth(conn)
         journal_pending = _journal_pending_depth(db_path)
+        journal_failed = _journal_failed_depth(db_path)
 
         print(f"journal_pending: {journal_pending}", flush=True)
         print(
@@ -308,12 +346,26 @@ def main() -> int:
             failed_last_24h=failures,
             pending_queue_depth=pending,
             journal_pending=journal_pending,
+            journal_failed=journal_failed,
             previous_sentinel=prev["state"],
             previous_sentinel_latency_s=prev["latency_s"],
         )
 
         if journal_pending is not None and journal_pending > JOURNAL_PENDING_WARN:
             _log_structured(logging.WARNING, "journal_backlog", journal_pending=journal_pending, threshold=JOURNAL_PENDING_WARN)
+            _safe_alert(
+                "warning",
+                "CQRS journal backlog",
+                f"journal_pending={journal_pending} exceeds threshold={JOURNAL_PENDING_WARN}",
+            )
+
+        if journal_failed is not None and journal_failed > 0:
+            _log_structured(logging.WARNING, "journal_dlq_nonzero", journal_failed=journal_failed)
+            _safe_alert(
+                "critical",
+                "CQRS journal dead letters",
+                f"journal_failed={journal_failed} dead-letter entries require attention",
+            )
 
         # Self-heal: attempt worker restart on any stall signal.
         stalled = (
@@ -322,13 +374,14 @@ def main() -> int:
         ) or (prev["state"] == "failed")
         if stalled and not _worker_alive():
             if _try_start_worker():
-                from infra.alert import alert
-
-                alert(
+                _safe_alert(
                     "warning",
                     "Background worker restarted",
                     "Pipeline health check initiated worker restart",
                 )
+
+        if journal_failed is not None and journal_failed > 0:
+            return 1
 
         # Verdict from the PREVIOUS sentinel.
         if prev["state"] in ("none",):
@@ -355,9 +408,7 @@ def main() -> int:
         return 0
     except Exception as exc:
         _log_structured(logging.ERROR, "pipeline_health_failed", error=str(exc), failed_tasks=failures, pending=pending)
-        from infra.alert import alert
-
-        alert(
+        _safe_alert(
             "critical",
             "Pipeline health check failed",
             f"error={exc}, failed_tasks={failures}, pending={pending}",

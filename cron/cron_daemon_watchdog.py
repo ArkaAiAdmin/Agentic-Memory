@@ -17,6 +17,7 @@ Usage (in crontab, every 5 minutes):
 
 from __future__ import annotations
 
+import json
 import subprocess
 import sys
 import time
@@ -30,6 +31,51 @@ from infra.infrastructure import resolve_active_memory_dir
 from infra.log import setup_logging
 logger = setup_logging("cron_daemon_watchdog")
 LOG_FILE = resolve_active_memory_dir() / "watchdog-daemon.log"
+STATE_FILE = resolve_active_memory_dir() / ".daemon_watchdog_state.json"
+
+BACKOFF_BASE_S = 30.0
+BACKOFF_MAX_S = 900.0
+ALERT_FAILURE_THRESHOLD = 3
+STABLE_RESET_S = 1800.0
+
+
+def _load_state() -> dict[str, float | int]:
+    try:
+        data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            return {
+                "consecutive_restarts": int(data.get("consecutive_restarts", 0)),
+                "last_restart_ts": float(data.get("last_restart_ts", 0.0)),
+            }
+    except (OSError, ValueError, TypeError):
+        pass
+    return {"consecutive_restarts": 0, "last_restart_ts": 0.0}
+
+
+def _save_state(state: dict[str, float | int]) -> None:
+    try:
+        STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        STATE_FILE.write_text(json.dumps(state), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def _backoff_seconds(consecutive_restarts: int) -> float:
+    if consecutive_restarts <= 0:
+        return 0.0
+    return float(min(BACKOFF_MAX_S, BACKOFF_BASE_S * (2 ** min(consecutive_restarts - 1, 10))))
+
+
+def _acquire_lock_or_fail() -> None:
+    try:
+        from _flock import acquire_lock_or_exit
+    except ImportError:
+        try:
+            from cron._flock import acquire_lock_or_exit
+        except ImportError:
+            log("ERROR: _flock module unavailable — refusing to run unlocked")
+            sys.exit(1)
+    acquire_lock_or_exit("cron_daemon_watchdog")
 
 
 def log(msg: str) -> None:
@@ -78,19 +124,49 @@ def start_daemon() -> bool:
 
 
 def main() -> int:
-    if not is_daemon_running():
-        log("daemon is NOT running — restarting")
-        if not start_daemon():
-            return 1
-    return 0
+    if "--help" in sys.argv[1:] or "-h" in sys.argv[1:]:
+        print("usage: %s [-h|--help]" % sys.argv[0], file=sys.stderr)
+        print("Watchdog — restarts the auto-save daemon with bounded backoff.", file=sys.stderr)
+        return 0
+
+    now = time.time()
+    state = _load_state()
+    restarts = int(state["consecutive_restarts"])
+    last_ts = float(state["last_restart_ts"])
+
+    if is_daemon_running():
+        if restarts > 0 and (now - last_ts) >= STABLE_RESET_S:
+            _save_state({"consecutive_restarts": 0, "last_restart_ts": 0.0})
+        return 0
+
+    delay = _backoff_seconds(restarts)
+    if restarts > 0 and (now - last_ts) < delay:
+        remaining = int(delay - (now - last_ts))
+        log(f"daemon down — restart suppressed by backoff ({remaining}s remaining, count={restarts})")
+        return 0
+
+    log("daemon is NOT running — restarting")
+    ok = start_daemon()
+    restarts += 1
+    _save_state({"consecutive_restarts": restarts, "last_restart_ts": now})
+    if restarts >= ALERT_FAILURE_THRESHOLD:
+        try:
+            from infra.alert import alert
+
+            next_backoff = int(_backoff_seconds(restarts))
+            alert(
+                "error",
+                "Auto-save daemon repeated crashes",
+                f"restart_attempts={restarts}, next_backoff_s={next_backoff}, last_start_ok={ok}",
+            )
+        except Exception:
+            log("failed to emit repeated-crash alert")
+    return 0 if ok else 1
 
 
 if __name__ == "__main__":
+    if "--help" in sys.argv[1:] or "-h" in sys.argv[1:]:
+        sys.exit(main())
     setup_logging("cron_daemon_watchdog", level="INFO", fmt="%(asctime)s %(name)s %(levelname)s %(message)s")
-    try:
-        from _flock import acquire_lock_or_exit
-
-        acquire_lock_or_exit("cron_daemon_watchdog")
-    except ImportError:
-        pass
+    _acquire_lock_or_fail()
     sys.exit(main())
