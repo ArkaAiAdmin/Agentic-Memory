@@ -327,6 +327,13 @@ class TestFindUnindexedMemoriesVecHealth(unittest.TestCase):
         result = mod.find_unindexed_memories(conn)
         self.assertEqual(result, ["lessons/orphan-2"])
 
+    def test_repair_unindexed_rejects_bool_and_non_int_max_batch(self) -> None:
+        conn = _make_db()
+        repair_fn = getattr(mod, "repair_unindexed")
+        for bad in (True, False, "10", 1.5, None):
+            with self.assertRaises(ValueError):
+                repair_fn(conn, max_batch=bad)
+
 
 if __name__ == "__main__":
     unittest.main()

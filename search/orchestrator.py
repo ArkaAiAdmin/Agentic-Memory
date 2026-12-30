@@ -27,6 +27,7 @@ Thread safety: uses module-level ``_db_columns_cache`` (Lock) and
 
 from __future__ import annotations
 
+import copy
 import os
 
 import logging
@@ -647,6 +648,29 @@ def clear_orchestrator_caches() -> None:
     _UISI_IDF_CACHE.clear()
 
 
+def _snapshot_search_result(result: dict) -> dict:
+    """Return a copy of *result* with nested mutable containers isolated."""
+    snap = dict(result)
+    for list_key in ("results", "result_items", "raw_results", "related_facts"):
+        val = snap.get(list_key)
+        if isinstance(val, list):
+            snap[list_key] = [
+                copy.deepcopy(it) if isinstance(it, (dict, list, set)) else it
+                for it in val
+            ]
+    for dict_key in (
+        "compute_budget",
+        "suggestions",
+        "phase_errors",
+        "phase_latencies",
+        "backlinks_map",
+    ):
+        val = snap.get(dict_key)
+        if isinstance(val, dict):
+            snap[dict_key] = copy.deepcopy(val)
+    return snap
+
+
 def _cache_store_result(cache_key: str, result: dict, db_path: Path | str | None = None) -> None:
     """Store a search result in the LRU cache and enforce the size cap.
 
@@ -673,12 +697,7 @@ def _cache_store_result(cache_key: str, result: dict, db_path: Path | str | None
         if item.get("id")
     ]
     if isinstance(result, dict):
-        result_to_store = dict(result)
-        if isinstance(result_to_store.get("results"), list):
-            result_to_store["results"] = [
-                dict(_it) if isinstance(_it, dict) else _it
-                for _it in result_to_store["results"]
-            ]
+        result_to_store = _snapshot_search_result(result)
     else:
         result_to_store = result
     cache_put(cache_key, result_to_store, max_size=SEARCH_CACHE_MAX)
@@ -843,15 +862,28 @@ def search_memories(
           - phase_errors: (optional) per-phase error counters
           - phase_latencies: (optional) per-phase latency in ms
     """
+    from search.phases.postprocess import (
+        DEFAULT_MAX_TOTAL_OUTPUT_CHARS,
+        _cap_formatted_output,
+        _normalize_full_content,
+        _normalize_max_content_chars,
+    )
+
+    _effective_full_content = _normalize_full_content(full_content)
+    _effective_max_content_chars = _normalize_max_content_chars(max_content_chars)
+
     db_path = Path(db_path)
     if not db_path.exists():
+        _missing_out = _err(
+            ErrorCode.DB_ERROR,
+            f"Memory database not found in current directory ({db_path}). Run memory_rebuild tool first.",
+        )
+        if not _effective_full_content:
+            _missing_out = _cap_formatted_output(_missing_out, DEFAULT_MAX_TOTAL_OUTPUT_CHARS)
         return {
             "results": [],
             "count": 0,
-            "output": _err(
-                ErrorCode.DB_ERROR,
-                f"Memory database not found in current directory ({db_path}). Run memory_rebuild tool first.",
-            ),
+            "output": _missing_out,
             "agent_scope": _get_agent_scope(),
             "query_id": uuid.uuid4().hex,
         }
@@ -859,10 +891,13 @@ def search_memories(
     # Guard: whitespace-only or empty queries should return 0 results
     # immediately, before reasoning-expand can inject spurious OR terms.
     if not query or not str(query).strip():
+        _empty_out = f"No memories matched the query: '{query}'"
+        if not _effective_full_content:
+            _empty_out = _cap_formatted_output(_empty_out, DEFAULT_MAX_TOTAL_OUTPUT_CHARS)
         return {
             "results": [],
             "count": 0,
-            "output": f"No memories matched the query: '{query}'",
+            "output": _empty_out,
             "suggestions": _build_zero_result_suggestions(db_path, query),
             "agent_scope": _get_agent_scope(),
             "query_id": uuid.uuid4().hex,
@@ -908,15 +943,6 @@ def search_memories(
     _heuristic_solvers_flag = int(
         os.environ.get("MEMORY_HEURISTIC_SOLVERS", "0").strip().lower() in ("1", "true", "yes")
     )
-    from search.phases.postprocess import (
-        DEFAULT_MAX_TOTAL_OUTPUT_CHARS,
-        _cap_formatted_output,
-        _normalize_full_content,
-        _normalize_max_content_chars,
-    )
-
-    _effective_full_content = _normalize_full_content(full_content)
-    _effective_max_content_chars = _normalize_max_content_chars(max_content_chars)
 
     _cache_enabled = _is_search_cache_enabled()
     _cache_suffix = (
@@ -976,12 +1002,7 @@ def search_memories(
                     _raw_cache_aliases.pop(_raw_cache_key, None)
                 elif not SEARCH_CACHE_TTL_ENABLED or _now_pre - _ts_pre <= SEARCH_CACHE_TTL:
                     cache_touch(_lookup_key)
-                    _pre_hit = dict(_cached_pre)
-                    if isinstance(_pre_hit.get("results"), list):
-                        _pre_hit["results"] = [
-                            dict(_it) if isinstance(_it, dict) else _it
-                            for _it in _pre_hit["results"]
-                        ]
+                    _pre_hit = _snapshot_search_result(_cached_pre)
                     _pre_hit["query_id"] = uuid.uuid4().hex
                 else:
                     _search_cache.pop(_lookup_key, None)
@@ -1159,12 +1180,7 @@ def search_memories(
                         _search_cache.pop(cache_key, None)
                     elif not SEARCH_CACHE_TTL_ENABLED or now - ts <= SEARCH_CACHE_TTL:
                         cache_touch(cache_key)
-                        cached_result = dict(cached_result)
-                        if isinstance(cached_result.get("results"), list):
-                            cached_result["results"] = [
-                                dict(_it) if isinstance(_it, dict) else _it
-                                for _it in cached_result["results"]
-                            ]
+                        cached_result = _snapshot_search_result(cached_result)
                         cached_result["query_id"] = uuid.uuid4().hex
                         return cached_result
                     else:
@@ -2151,6 +2167,7 @@ def search_memories(
                                         query=query,
                                         rerank=rerank,
                                         db_path=db_path,
+                                        _format_output=False,
                                     )
                                     result_items.extend(_swm_items)
                                 except Exception as _swm_rie:

@@ -279,7 +279,10 @@ def memory_search(
         [],
         query,
     )
-    return resolution_note + "No memories matched the query."
+    fallback_out = resolution_note + "No memories matched the query."
+    if not effective_full_content:
+        fallback_out = _cap_formatted_output(fallback_out, DEFAULT_MAX_TOTAL_OUTPUT_CHARS)
+    return fallback_out
 
 
 @mcp.tool()

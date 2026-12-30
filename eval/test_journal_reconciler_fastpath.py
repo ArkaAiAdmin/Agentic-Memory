@@ -398,3 +398,71 @@ def test_precheck_writes_cron_runs_to_resolved_data_dir_when_memory_db_path_unse
     finally:
         cron_conn.close()
     assert run_row == ("journal_reconciler", "completed", "skipped: no unapplied journal entries")
+
+
+@pytest.mark.parametrize("bad_flag", ["0", "false", "FALSE", "no", "off", "unknown"])
+def test_journal_fastpath_env_normalized_and_fails_closed(
+    tmp_path: Path, bad_flag: str
+) -> None:
+    memory_db, _ = _create_env_dbs(tmp_path, ["applied"])
+    job = {**RECONCILER_JOB, "env": {"MEMORY_CRON_JOURNAL_FASTPATH": bad_flag}}
+
+    with patch.dict(os.environ, _env_for(tmp_path, memory_db)):
+        with patch("subprocess.run") as mock_run:
+            mock_run.return_value.returncode = 0
+            mock_run.return_value.stdout = "ran"
+            mock_run.return_value.stderr = ""
+            res = scheduler._run_job("journal_reconciler", job, dry_run=False)
+
+    assert mock_run.call_count == 1
+    assert res["output"] == "ran"
+
+
+def test_journal_env_extra_relative_db_resolves_against_repo_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rel_dir = tmp_path / "repo_fake" / "sub"
+    mem_db, _ = _create_env_dbs(rel_dir, ["applied"])
+    custom_db = rel_dir / "custom.db"
+    custom_db.touch()
+    foreign_cwd = tmp_path / "other_cwd"
+    foreign_cwd.mkdir()
+    monkeypatch.chdir(foreign_cwd)
+    monkeypatch.setattr(scheduler, "REPO_ROOT", tmp_path / "repo_fake")
+
+    job = {**RECONCILER_JOB, "env": {"MEMORY_DB_PATH": "sub/custom.db"}}
+    with patch.dict(os.environ, {"MEMORY_CRON_JOURNAL_FASTPATH": "1"}):
+        with patch("subprocess.run", side_effect=AssertionError("should not spawn")):
+            res = scheduler._run_job("journal_reconciler", job, dry_run=False)
+
+    assert res["status"] == "completed"
+    conn = sqlite3.connect(str(mem_db))
+    try:
+        row = conn.execute("SELECT job_name, status FROM cron_runs LIMIT 1").fetchone()
+    finally:
+        conn.close()
+    assert row == ("journal_reconciler", "completed")
+
+
+@pytest.mark.parametrize(
+    "bad_timeout",
+    [float("inf"), float("-inf"), float("nan"), -0.1, True, False, 1e308],
+)
+def test_has_unapplied_entries_fails_closed_on_invalid_timeout(
+    tmp_path: Path, bad_timeout: object
+) -> None:
+    _, journal_db = _create_env_dbs(tmp_path, ["applied"])
+    call_fn = getattr(journal_reconciler, "has_unapplied_entries")
+    assert call_fn(journal_db, timeout=bad_timeout) is True
+
+
+def test_has_unapplied_entries_rejects_view_named_write_journal(tmp_path: Path) -> None:
+    journal_db = tmp_path / "journal.db"
+    conn = sqlite3.connect(str(journal_db))
+    try:
+        conn.execute("CREATE TABLE backing (id INTEGER, note_id TEXT, status TEXT)")
+        conn.execute("CREATE VIEW write_journal AS SELECT id, note_id, status FROM backing")
+        conn.commit()
+    finally:
+        conn.close()
+    assert journal_reconciler.has_unapplied_entries(journal_db) is True

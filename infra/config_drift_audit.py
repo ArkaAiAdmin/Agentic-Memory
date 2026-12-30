@@ -66,6 +66,7 @@ def _resolve_audit_path(configured: str) -> Path:
         elif install_root:
             base = Path(install_root).expanduser().resolve()
             rel = p
+            strict_symlink_env = "MEMORY_INSTALL_ROOT"
         elif global_dir:
             base = Path(global_dir).expanduser().resolve()
             rel = _strip_leading_memory_dir(p)
@@ -77,6 +78,7 @@ def _resolve_audit_path(configured: str) -> Path:
         else:
             base = Path(os.path.expanduser("~/.config/agentic-memory")).resolve()
             rel = p
+            strict_symlink_env = "default install root"
         base_norm = Path(os.path.normpath(str(base)))
         cand_norm = Path(os.path.normpath(str(base_norm / rel)))
         try:
@@ -86,13 +88,12 @@ def _resolve_audit_path(configured: str) -> Path:
                 f"Audit path {configured!r} escapes base directory {base_norm}"
             ) from exc
         p = cand_norm.resolve()
-        if strict_symlink_env:
-            try:
-                p.relative_to(base)
-            except ValueError as exc:
-                raise ValueError(
-                    f"Audit path {configured!r} escapes {strict_symlink_env} via symlink"
-                ) from exc
+        try:
+            p.relative_to(base)
+        except ValueError as exc:
+            raise ValueError(
+                f"Audit path {configured!r} escapes {strict_symlink_env} via symlink"
+            ) from exc
     p.parent.mkdir(parents=True, exist_ok=True)
     return p
 

@@ -190,9 +190,7 @@ def _run_journal_reconciler_precheck(
     ``NULL``), missing file/table, unexpected schema, lock, or SQLite error so
     the caller falls through to spawning the normal subprocess.
     """
-    if os.environ.get("MEMORY_CRON_JOURNAL_FASTPATH", "1") == "0":
-        return None
-    if env_extra.get("MEMORY_CRON_JOURNAL_FASTPATH") == "0":
+    if not _is_fastpath_enabled("MEMORY_CRON_JOURNAL_FASTPATH", env_extra):
         return None
     if any(k not in _ALLOWED_RECONCILER_ENV_KEYS for k in env_extra):
         return None
@@ -208,12 +206,12 @@ def _run_journal_reconciler_precheck(
             env_db = env_extra["MEMORY_DB_PATH"].strip()
             if not env_db:
                 return None
-            resolved_db = Path(env_db).resolve()
+            resolved_db = _resolve_repo_path(env_db).resolve()
             target_base = resolved_db.parent
             if not (target_base / "memory.db").is_file():
                 return None
             journal_path = target_base / "journal.db"
-            cron_db_path = resolved_db
+            cron_db_path = target_base / "memory.db"
         else:
             target_base, journal_path = _resolve_paths()
             if cron_db_path is None:
@@ -317,6 +315,18 @@ def _resolve_memory_dir_for_precheck(env_extra: dict[str, str]) -> Path | None:
         return _resolve_repo_path(env_db).parent
     from infra.infrastructure import resolve_active_memory_dir
 
+    # Subprocesses spawned by _run_job execute with cwd=REPO_ROOT.
+    # Avoid letting a foreign caller cwd with a local memory/memory.db diverge.
+    if Path.cwd().resolve() != REPO_ROOT.resolve():
+        repo_local = REPO_ROOT / "memory"
+        if (repo_local / "memory.db").is_file():
+            return repo_local
+        cwd_local = Path.cwd() / "memory"
+        if (cwd_local / "memory.db").is_file():
+            from infra.infrastructure import get_memory_paths
+
+            _, _, global_mem = get_memory_paths()
+            return Path(global_mem)
     return resolve_active_memory_dir()
 
 
@@ -818,12 +828,15 @@ def _run_job(name: str, job: dict, dry_run: bool = False) -> dict:
         except Exception:
             pass
 
-        return {
+        res = {
             "status": status,
             "duration_ms": duration_ms,
             "returncode": result.returncode,
             "output": output,
         }
+        if error is not None:
+            res["error"] = error
+        return res
 
     except subprocess.TimeoutExpired:
         duration_ms = int((time.time() - t0) * 1000)
@@ -836,7 +849,11 @@ def _run_job(name: str, job: dict, dry_run: bool = False) -> dict:
             )
         except Exception:
             pass
-        return {"status": "failed", "error": f"timeout after {timeout}s"}
+        return {
+            "status": "failed",
+            "duration_ms": duration_ms,
+            "error": f"timeout after {timeout}s",
+        }
 
     except Exception as e:
         duration_ms = int((time.time() - t0) * 1000)
@@ -849,7 +866,7 @@ def _run_job(name: str, job: dict, dry_run: bool = False) -> dict:
             )
         except Exception:
             pass
-        return {"status": "failed", "error": str(e)}
+        return {"status": "failed", "duration_ms": duration_ms, "error": str(e)}
 
 
 # ---------------------------------------------------------------------------
@@ -938,6 +955,36 @@ def _configure_logging(
     messages to stderr. Scheduled runs write to a bounded RotatingFileHandler
     so scheduler.log cannot grow without bound.
     """
+    if not console_only:
+        if max_bytes is not None:
+            if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes < 1:
+                raise ValueError(
+                    f"max_bytes must be a positive int (not bool), got {max_bytes!r}"
+                )
+            eff_max_bytes = max_bytes
+        else:
+            eff_max_bytes = _parse_int_env(
+                "MEMORY_SCHEDULER_LOG_MAX_BYTES",
+                SCHEDULER_LOG_MAX_BYTES,
+                minimum=1,
+            )
+        if backup_count is not None:
+            if (
+                isinstance(backup_count, bool)
+                or not isinstance(backup_count, int)
+                or backup_count < 1
+            ):
+                raise ValueError(
+                    f"backup_count must be a positive int (not bool), got {backup_count!r}"
+                )
+            eff_backup_count = backup_count
+        else:
+            eff_backup_count = _parse_int_env(
+                "MEMORY_SCHEDULER_LOG_BACKUP_COUNT",
+                SCHEDULER_LOG_BACKUP_COUNT,
+                minimum=1,
+            )
+
     _close_and_clear_logger_handlers(logger)
     logger.propagate = False
 
@@ -951,26 +998,10 @@ def _configure_logging(
         handler = logging.StreamHandler(sys.stderr)
         handler.setFormatter(logging.Formatter("%(message)s"))
     else:
-        target_path = log_path if log_path is not None else _resolve_scheduler_log_path()
-        eff_max_bytes = (
-            max_bytes
-            if max_bytes is not None
-            else _parse_int_env(
-                "MEMORY_SCHEDULER_LOG_MAX_BYTES",
-                SCHEDULER_LOG_MAX_BYTES,
-                minimum=1,
-            )
-        )
-        eff_backup_count = (
-            backup_count
-            if backup_count is not None
-            else _parse_int_env(
-                "MEMORY_SCHEDULER_LOG_BACKUP_COUNT",
-                SCHEDULER_LOG_BACKUP_COUNT,
-                minimum=0,
-            )
-        )
         try:
+            target_path = (
+                log_path if log_path is not None else _resolve_scheduler_log_path()
+            )
             target_path.parent.mkdir(parents=True, exist_ok=True)
             handler = RotatingFileHandler(
                 str(target_path),
@@ -981,7 +1012,7 @@ def _configure_logging(
             handler.setFormatter(
                 logging.Formatter("%(asctime)s %(levelname)s %(message)s")
             )
-        except OSError:
+        except (OSError, ValueError):
             handler = logging.StreamHandler(sys.stderr)
             handler.setFormatter(
                 logging.Formatter("%(asctime)s %(levelname)s %(message)s")
@@ -1034,8 +1065,11 @@ def main() -> int:
     list_mode = "--list" in args
     status_mode = "--status" in args
 
-    # Configure stderr for interactive read-only modes, RotatingFileHandler for runs.
-    _configure_logging(console_only=(list_mode or status_mode or dry_run))
+    _console_only = list_mode or status_mode or dry_run
+    # Configure stderr immediately for interactive read-only modes; defer
+    # RotatingFileHandler creation until after _sched_lock for scheduled runs.
+    if _console_only:
+        _configure_logging(console_only=True)
 
     # Step 8 (cron-pipeline-no-flock): when the process-singleton lock is
     # skipped, overlapping scheduler instances are observable + recoverable
@@ -1052,6 +1086,9 @@ def main() -> int:
             )
         else:
             _sched_lock("cron_pipeline_scheduler")
+
+    if not _console_only:
+        _configure_logging(console_only=False)
 
     now = datetime.now(timezone.utc)
 

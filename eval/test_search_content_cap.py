@@ -273,3 +273,100 @@ class TestOrchestratorAndMcpCacheIsolation:
 
         merged_full = mcp_search.memory_search(query="test", include_global=True, full_content=True)
         assert len(merged_full) > 40_000
+
+
+class TestDeferredKernelK1Hardening:
+    def test_early_return_validates_and_caps_output(self, tmp_path):
+        missing = tmp_path / "does_not_exist.db"
+        bad_fc: object = "true"
+        bad_mcc: object = True
+        with pytest.raises(ValueError, match="full_content must be a bool"):
+            search_memories(missing, "q", full_content=bad_fc)
+        with pytest.raises(ValueError, match="max_content_chars must be an int"):
+            search_memories(missing, "q", max_content_chars=bad_mcc)
+
+        db_path = tmp_path / "memory.db"
+        bootstrap_temp_db_clean(db_path)
+        huge_blank = " " * (DEFAULT_MAX_TOTAL_OUTPUT_CHARS + 5000)
+        res = search_memories(db_path, huge_blank)
+        assert res["count"] == 0
+        assert len(res["output"]) <= DEFAULT_MAX_TOTAL_OUTPUT_CHARS
+
+    def test_truncate_with_marker_uses_compact_marker_in_83_to_92_budget(self):
+        from search.phases.postprocess import _truncate_with_marker
+
+        text = "A" * 10_000_000
+        for budget in (83, 88, 92):
+            out = _truncate_with_marker(text, budget)
+            assert len(out) <= budget
+            assert "memory_note" not in out
+            assert out.startswith("A")
+            assert "[... truncated " in out
+
+    def test_huge_query_preview_does_not_starve_hits_and_omits_marker(self):
+        huge_query = "Q" * 10_000
+        rows = [_make_row(f"n{i}", "B" * 3000) for i in range(8)]
+        items = [{"id": f"n{i}"} for i in range(8)]
+        lines = _format_search_results(rows, huge_query, False, items, {})
+        joined = "\n\n".join(lines)
+        assert len(joined) <= DEFAULT_MAX_TOTAL_OUTPUT_CHARS
+        assert len(lines) >= 2
+        assert "[1] n0" in lines[1]
+        assert "[... truncated " in joined and "more result(s)" in joined
+
+    def test_cache_snapshot_isolates_nested_mutable_containers(self, tmp_path):
+        from search import orchestrator
+
+        _search_cache.clear()
+        db_path = tmp_path / "memory.db"
+        bootstrap_temp_db_clean(db_path)
+        key = f"{db_path}:snap_test"
+        original = {
+            "results": [{"id": "n1", "tags": ["a"], "metadata": {"k": "v"}}],
+            "raw_results": [["n1", {"nested": 1}]],
+            "related_facts": [{"subject": "s", "meta": {"m": 1}}],
+            "compute_budget": {"steps": [1]},
+            "count": 1,
+            "output": "ok",
+        }
+        orchestrator._cache_store_result(key, original, db_path=db_path)
+        original["results"][0]["tags"].append("mutated_caller")
+        original["results"][0]["metadata"]["k"] = "mutated"
+        original["raw_results"][0][1]["nested"] = 999
+        original["related_facts"][0]["meta"]["m"] = 999
+        original["compute_budget"]["steps"].append(999)
+
+        _, stored = _search_cache[key]
+        assert stored["results"][0]["tags"] == ["a"]
+        assert stored["results"][0]["metadata"]["k"] == "v"
+        assert stored["raw_results"][0][1]["nested"] == 1
+        assert stored["related_facts"][0]["meta"]["m"] == 1
+        assert stored["compute_budget"]["steps"] == [1]
+
+        snap = orchestrator._snapshot_search_result(stored)
+        snap["results"][0]["tags"].append("mutated_hit")
+        snap["results"][0]["metadata"]["k"] = "hit"
+        assert stored["results"][0]["tags"] == ["a"]
+        assert stored["results"][0]["metadata"]["k"] == "v"
+        _search_cache.clear()
+
+    def test_cap_formatted_output_and_resolution_note_fallback_strip_nul_and_cap(
+        self, tmp_path, monkeypatch
+    ):
+        from search.phases.postprocess import _cap_formatted_output
+
+        capped = _cap_formatted_output("abc\x00def" + ("X" * 200), 100)
+        assert "\x00" not in capped
+        assert len(capped) <= 100
+
+        monkeypatch.setattr(mcp_search, "_resolve_memory_dir", lambda: tmp_path)
+        monkeypatch.setenv("MEMORY_DB_PATH", str(tmp_path / "memory.db"))
+        monkeypatch.setattr(
+            mcp_search,
+            "_bb2_resolve",
+            lambda _q: {"reused": True, "expanded_query": "q", "added_terms": ["t\x00" + ("Z" * 10_000)]},
+        )
+        monkeypatch.setattr(mcp_search, "_record_spaced_repetition", lambda *_a, **_kw: None)
+        out = mcp_search.memory_search("q")
+        assert "\x00" not in out
+        assert len(out) <= DEFAULT_MAX_TOTAL_OUTPUT_CHARS

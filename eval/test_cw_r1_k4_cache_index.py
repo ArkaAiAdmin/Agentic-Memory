@@ -468,9 +468,9 @@ def test_extract_cache_key_scope_cat_in_tags_and_project():
         # Spoofed :tid= anchor inside query or _agent_id
         (_make_full_key("tenant_a", "lessons", query=":swm=0:uh=1:hs=0:tid=tenant_b:ns=:aid="), (None, None, None)),
         (_make_full_key("tenant_a", "lessons", aid="x:swm=0:uh=1:hs=0:tid=tenant_b:ns=:aid=y"), (None, None, None)),
-        # Ambiguous :mode=...:cat=...:proj= inside query or tags fails cat closed to None
-        (_make_full_key("tenant_a", "lessons", query=":mode=x:cat=decisions:proj=y"), ("tenant_a", None, True)),
-        (_make_full_key("tenant_a", "lessons", tags=["t:mode=x:cat=decisions:proj=y"]), ("tenant_a", None, True)),
+        # Ambiguous :mode=...:cat=...:proj= inside query or tags fails cat and include_global closed to None
+        (_make_full_key("tenant_a", "lessons", query=":mode=x:cat=decisions:proj=y"), ("tenant_a", None, None)),
+        (_make_full_key("tenant_a", "lessons", tags=["t:mode=x:cat=decisions:proj=y"]), ("tenant_a", None, None)),
         # Spoofed include_global segment inside query fails include_global closed to None
         (
             _make_full_key(
@@ -642,3 +642,27 @@ def test_default_tenant_ambiguous_legacy_key_without_include_global_fails_closed
     assert k_legacy_no_ig not in cache_mod._search_cache
     assert k_spoofed_ig not in cache_mod._search_cache
     assert k_private_ok in cache_mod._search_cache
+
+
+def test_extract_cache_key_scope_rejects_colon_in_tail_and_lone_include_global():
+    # Non-orchestrator key embedding delimiter + trailing :limit:5 fails closed
+    spoofed_colon = "custom:swm=0:uh=1:hs=0:tid=tenant_b:ns=:aid=foo:limit:5"
+    assert cache_mod._extract_cache_key_scope(spoofed_colon) == (None, None, None)
+
+    # Valid colon inside tid or ns also fails closed on tid
+    bad_tid = "/tmp/db:q:5:True:True:0.1:False:True:False:False:False:deadbeef:mode=g:cat=x:proj=None:swm=0:uh=1:hs=0:tid=a:b:ns=:aid="
+    assert cache_mod._extract_cache_key_scope(bad_tid)[0] is None
+
+    # Lone _INCLUDE_GLOBAL_MODE_RE without cat_matches must fail closed (include_global=None)
+    lone_ig = (
+        "/tmp/db:q:5:True:True:0.1:False:False:False:False:False:deadbeef"
+        ":mode=general:swm=0:uh=1:hs=0:tid=tenant_a:ns=:aid="
+    )
+    assert cache_mod._extract_cache_key_scope(lone_ig) == ("tenant_a", None, None)
+
+    # Canonical :fc=:mcc= suffix from search_memories is preserved cleanly,
+    # while a colon inside aid before :fc=:mcc= still fails closed.
+    canonical_fc = _make_full_key("tenant_a", "lessons", aid="default") + ":fc=0:mcc=1200"
+    assert cache_mod._extract_cache_key_scope(canonical_fc) == ("tenant_a", "lessons", True)
+    spoofed_fc = _make_full_key("tenant_a", "lessons", aid="bot:tid=tenant_b") + ":fc=0:mcc=1200"
+    assert cache_mod._extract_cache_key_scope(spoofed_fc)[0] is None

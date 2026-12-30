@@ -170,7 +170,7 @@ def _count_excluded_memories(conn, exclude_categories: frozenset[str]) -> int:
 def _eligible_active_memory_ids(
     conn,
     *,
-    exclude_categories: frozenset[str] | set[str] | tuple[str, ...] | list[str] | None = DEFAULT_EXCLUDE_CATEGORIES,
+    exclude_categories: str | frozenset[str] | set[str] | tuple[str, ...] | list[str] | None = DEFAULT_EXCLUDE_CATEGORIES,
 ) -> list[str]:
     excl = _normalize_exclude_categories(exclude_categories)
     excl_sql, excl_params = _category_exclusion_sql(conn, excl)
@@ -192,7 +192,7 @@ def inspect_vec_index_health(
     expected_model_id: str | None = None,
     expected_dim: int | None = None,
     eligible_active_count: int | None = None,
-    exclude_categories: frozenset[str] | set[str] | tuple[str, ...] | list[str] | None = DEFAULT_EXCLUDE_CATEGORIES,
+    exclude_categories: str | frozenset[str] | set[str] | tuple[str, ...] | list[str] | None = DEFAULT_EXCLUDE_CATEGORIES,
 ) -> dict[str, Any]:
     """Check memory_vec_idx count, dim, model_id, and blob against active encoder."""
     model_id, exp_dim = resolve_active_encoder_spec(expected_model_id, expected_dim)
@@ -645,7 +645,7 @@ def repair_unindexed(
     expected_dim: int | None = None,
     max_batch: int = DEFAULT_MAX_BATCH,
     time_budget_s: float = DEFAULT_TIME_BUDGET_S,
-    exclude_categories: frozenset[str] | set[str] | tuple[str, ...] | list[str] | None = DEFAULT_EXCLUDE_CATEGORIES,
+    exclude_categories: str | frozenset[str] | set[str] | tuple[str, ...] | list[str] | None = DEFAULT_EXCLUDE_CATEGORIES,
 ) -> dict:
     """Main repair logic with bounded single-transaction batch enqueue and time budget.
 
@@ -675,7 +675,11 @@ def repair_unindexed(
     safe_time_budget_s = budget_val
     deadline = started + safe_time_budget_s
     budget_exhausted = False
-    safe_max_batch = max(0, int(max_batch))
+    if isinstance(max_batch, bool) or not isinstance(max_batch, int):
+        raise ValueError(
+            f"max_batch must be an int (not bool), got {type(max_batch).__name__}"
+        )
+    safe_max_batch = max(0, max_batch)
     effective_excluded = _normalize_exclude_categories(exclude_categories)
 
     if safe_time_budget_s == 0.0 or time.monotonic() >= deadline:

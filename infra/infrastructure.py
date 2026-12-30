@@ -74,8 +74,8 @@ def _resolve_active_db_path(base_dir: Path | None = None) -> str:
         base_dir: optional explicit memory directory. When provided,
                   bypasses CWD-based path resolution (see resolve_active_memory_dir).
     """
-    env_path = os.environ.get("MEMORY_DB_PATH")
-    if env_path is not None:
+    env_path = os.environ.get("MEMORY_DB_PATH", "").strip()
+    if env_path:
         return env_path
     try:
         return str(resolve_active_memory_dir(base_dir=base_dir) / "memory.db")

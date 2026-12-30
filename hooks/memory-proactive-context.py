@@ -15,8 +15,10 @@ Hooks that do the same thing: the on-demand and session-start hooks also call ``
 """
 
 import hashlib
+import math
 import os
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any, Set
@@ -109,11 +111,30 @@ def _load_file_cache(cache_file: Path) -> dict:
 
 
 def _save_file_cache(cache_file: Path, cache: dict) -> None:
+    tmp_path: str | None = None
     try:
         cache_file.parent.mkdir(parents=True, exist_ok=True)
-        cache_file.write_text(json.dumps(cache, separators=(",", ":")))
+        payload = json.dumps(cache, separators=(",", ":"))
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=cache_file.parent,
+            prefix=f".{cache_file.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp:
+            tmp_path = tmp.name
+            tmp.write(payload)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        os.replace(tmp_path, cache_file)
+        tmp_path = None
     except OSError:
-        pass
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
 
 
 def _file_cache_get(
@@ -149,6 +170,15 @@ def _get_temporal_kg_cache_file(local_mem: Path) -> Path:
     if env_data_dir:
         return Path(env_data_dir).expanduser() / ".temporal_kg_alert_cache.json"
     return local_mem / ".temporal_kg_alert_cache.json"
+
+
+def _cache_entry_ts(entry: object) -> float:
+    if not isinstance(entry, dict):
+        return 0.0
+    ts = entry.get("ts")
+    if isinstance(ts, (int, float)) and not isinstance(ts, bool) and math.isfinite(ts):
+        return float(ts)
+    return 0.0
 
 
 def _temporal_kg_alert() -> None:
@@ -191,6 +221,7 @@ def _temporal_kg_alert() -> None:
                 and entry.get("size") == db_size
                 and isinstance(ts, (int, float))
                 and not isinstance(ts, bool)
+                and math.isfinite(ts)
                 and 0 <= (now - ts) < _TEMPORAL_KG_CACHE_TTL_S
                 and isinstance(c_total, int)
                 and not isinstance(c_total, bool)
@@ -214,7 +245,11 @@ def _temporal_kg_alert() -> None:
                 ).fetchone()
             except sqlite3.DatabaseError as e:
                 logger.debug("_temporal_kg_alert skipped: %s", e)
-                total, invalid = 0, 0
+                err_msg = str(e).lower()
+                if "no such table" in err_msg or "no such column" in err_msg:
+                    total, invalid = 0, 0
+                else:
+                    return
             finally:
                 conn.close()
             if total is None or invalid is None:
@@ -228,14 +263,7 @@ def _temporal_kg_alert() -> None:
                 "invalid": invalid,
             }
             while len(cache) > _TEMPORAL_KG_CACHE_MAX_ENTRIES:
-                oldest_key = min(
-                    cache,
-                    key=lambda k: (
-                        cache[k].get("ts", 0)
-                        if isinstance(cache[k], dict)
-                        else 0
-                    ),
-                )
+                oldest_key = min(cache, key=lambda k: _cache_entry_ts(cache[k]))
                 cache.pop(oldest_key, None)
             _save_file_cache(cache_file, cache)
 

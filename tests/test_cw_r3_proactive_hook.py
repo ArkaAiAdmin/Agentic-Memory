@@ -173,3 +173,70 @@ def test_missing_kg_facts_table_fails_open(tmp_path: Path, monkeypatch, capsys, 
 
     assert capsys.readouterr().out == ""
     assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
+
+
+def test_save_file_cache_atomic_replace_and_cleanup_on_error(tmp_path: Path, monkeypatch):
+    hook = _load_hook_module()
+    cache_file = tmp_path / ".temporal_kg_alert_cache.json"
+    hook._save_file_cache(cache_file, {"k": {"ts": 1.0}})
+    assert json.loads(cache_file.read_text()) == {"k": {"ts": 1.0}}
+    assert list(tmp_path.glob("*.tmp")) == []
+
+    def _boom(_src, _dst):
+        raise OSError("replace failed")
+
+    monkeypatch.setattr(hook.os, "replace", _boom)
+    hook._save_file_cache(cache_file, {"k": {"ts": 2.0}})
+    assert json.loads(cache_file.read_text()) == {"k": {"ts": 1.0}}
+    assert list(tmp_path.glob("*.tmp")) == []
+
+
+def test_transient_database_locked_does_not_negative_cache(tmp_path: Path, monkeypatch):
+    hook = _load_hook_module()
+    local_mem = tmp_path / "local_mem"
+    data_dir = tmp_path / "data"
+    db_path = local_mem / "memory.db"
+    _create_real_kg_facts_db(db_path, total=60, invalid_count=40, superseded_count=0)
+
+    monkeypatch.setenv("MEMORY_DATA_DIR", str(data_dir))
+    monkeypatch.setenv("MEMORY_TEMPORAL_KG", "1")
+    monkeypatch.setattr(hook, "get_memory_paths", lambda: (tmp_path, local_mem, data_dir))
+
+    class _LockedConn:
+        def execute(self, *_a, **_kw):
+            raise sqlite3.OperationalError("database is locked")
+
+        def close(self):
+            pass
+
+    with patch.object(sqlite3, "connect", return_value=_LockedConn()):
+        hook._temporal_kg_alert()
+
+    cache_file = data_dir / ".temporal_kg_alert_cache.json"
+    assert not cache_file.exists()
+
+
+def test_corrupted_ts_entries_evict_cleanly_without_type_error(tmp_path: Path, monkeypatch):
+    hook = _load_hook_module()
+    local_mem = tmp_path / "local_mem"
+    data_dir = tmp_path / "data"
+    db_path = local_mem / "memory.db"
+    _create_real_kg_facts_db(db_path, total=10, invalid_count=1, superseded_count=0)
+    data_dir.mkdir(parents=True, exist_ok=True)
+    cache_file = data_dir / ".temporal_kg_alert_cache.json"
+
+    corrupted = {f"db_{i}": {"ts": 1000.0 + i} for i in range(16)}
+    corrupted["bad_none"] = {"ts": None}
+    corrupted["bad_str"] = {"ts": "bad"}
+    corrupted["bad_bool"] = {"ts": True}
+    corrupted["bad_inf"] = {"ts": float("inf")}
+    cache_file.write_text(json.dumps(corrupted))
+
+    monkeypatch.setenv("MEMORY_DATA_DIR", str(data_dir))
+    monkeypatch.setenv("MEMORY_TEMPORAL_KG", "1")
+    monkeypatch.setattr(hook, "get_memory_paths", lambda: (tmp_path, local_mem, data_dir))
+
+    hook._temporal_kg_alert()
+    saved = json.loads(cache_file.read_text())
+    assert len(saved) <= hook._TEMPORAL_KG_CACHE_MAX_ENTRIES
+    assert str(db_path.resolve()) in saved

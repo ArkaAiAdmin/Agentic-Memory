@@ -271,6 +271,50 @@ class TestConfigDriftAuditIsolation:
         with pytest.raises(ValueError, match="MEMORY_HOME"):
             _resolve_audit_path("memory/config_drift_audit.jsonl")
 
+    def test_relative_audit_path_blocks_symlinks_for_install_root_and_default(
+        self, tmp_path, monkeypatch
+    ):
+        from infra.config_drift_audit import _resolve_audit_path
+
+        outside = tmp_path / "outside_install.jsonl"
+        outside.write_text("")
+
+        install_root = tmp_path / "install_root"
+        install_root.mkdir(parents=True, exist_ok=True)
+        (install_root / "audit.jsonl").symlink_to(outside)
+        monkeypatch.delenv("MEMORY_DATA_DIR", raising=False)
+        monkeypatch.delenv("GLOBAL_MEM_DIR", raising=False)
+        monkeypatch.delenv("MEMORY_HOME", raising=False)
+        monkeypatch.setenv("MEMORY_INSTALL_ROOT", str(install_root))
+        with pytest.raises(ValueError, match="MEMORY_INSTALL_ROOT"):
+            _resolve_audit_path("audit.jsonl")
+
+        fake_home = tmp_path / "fake_home"
+        default_root = fake_home / ".config" / "agentic-memory"
+        default_root.mkdir(parents=True, exist_ok=True)
+        (default_root / "audit.jsonl").symlink_to(outside)
+        monkeypatch.delenv("MEMORY_INSTALL_ROOT", raising=False)
+        monkeypatch.setenv("HOME", str(fake_home))
+        with pytest.raises(ValueError, match="default install root"):
+            _resolve_audit_path("audit.jsonl")
+
+    def test_resolve_active_db_path_ignores_blank_memory_db_path(
+        self, tmp_path, monkeypatch
+    ):
+        from infra.infrastructure import _resolve_active_db_path
+
+        target = tmp_path / "fallback_data"
+        monkeypatch.setenv("MEMORY_DB_PATH", "   ")
+        monkeypatch.setenv("MEMORY_DATA_DIR", str(target))
+        monkeypatch.delenv("MEMORY_HOME", raising=False)
+        monkeypatch.delenv("GLOBAL_MEM_DIR", raising=False)
+        empty_cwd = tmp_path / "empty_cwd"
+        empty_cwd.mkdir()
+        monkeypatch.chdir(empty_cwd)
+        resolved = _resolve_active_db_path()
+        assert resolved != ""
+        assert Path(resolved) == target / "memory.db"
+
 
 class TestHookErrorsIsolation:
     def test_tool_complete_writes_hook_errors_to_memory_data_dir_even_with_local_db(

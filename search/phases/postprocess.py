@@ -32,6 +32,7 @@ DEFAULT_MAX_CONTENT_CHARS = 1200
 MIN_MAX_CONTENT_CHARS = 64
 MAX_MAX_CONTENT_CHARS = 50_000
 DEFAULT_MAX_TOTAL_OUTPUT_CHARS = 8000
+_MAX_QUERY_PREVIEW_CHARS = 256
 
 _TRUNC_MARKER_FULL = (
     "[... truncated {n} chars; fetch full note via memory_note or pass full_content=True]"
@@ -99,8 +100,8 @@ def _truncate_with_marker(text: str, budget: int) -> str:
     for template in (_TRUNC_MARKER_FULL, _TRUNC_MARKER_COMPACT):
         marker = template.format(n=len(text))
         prefix_budget = budget - len(sep) - len(marker)
-        if prefix_budget < 0:
-            if len(marker) <= budget:
+        if prefix_budget <= 0:
+            if template is _TRUNC_MARKER_COMPACT and len(marker) <= budget:
                 return marker
             continue
         for _ in range(4):
@@ -110,7 +111,11 @@ def _truncate_with_marker(text: str, budget: int) -> str:
             if new_prefix_budget == prefix_budget:
                 break
             prefix_budget = max(0, new_prefix_budget)
+        if prefix_budget <= 0 and template is _TRUNC_MARKER_FULL:
+            continue
         while prefix_budget >= 0:
+            if prefix_budget == 0 and template is _TRUNC_MARKER_FULL:
+                break
             n_rem = len(text) - prefix_budget
             marker = template.format(n=n_rem)
             result = (
@@ -126,9 +131,10 @@ def _truncate_with_marker(text: str, budget: int) -> str:
 def _cap_formatted_output(text: str, max_total_chars: int | None = None) -> str:
     """Enforce total response cap on an already-joined formatted output string."""
     total_cap = _normalize_max_total_chars(max_total_chars)
-    if len(text) <= total_cap:
-        return text
-    return _truncate_with_marker(text, total_cap)
+    clean_text = text.replace("\x00", "")
+    if len(clean_text) <= total_cap:
+        return clean_text
+    return _truncate_with_marker(clean_text, total_cap)
 
 
 def _format_search_results(
@@ -159,13 +165,17 @@ def _format_search_results(
     per_hit_cap = _normalize_max_content_chars(max_content_chars)
     total_cap = _normalize_max_total_chars(max_total_chars)
 
+    query_display = query
+    if not use_full:
+        query_display = str(query).replace("\x00", "")
+        if len(query_display) > _MAX_QUERY_PREVIEW_CHARS:
+            query_display = query_display[: _MAX_QUERY_PREVIEW_CHARS - 3] + "..."
     header = (
-        f"Search results for: '{query}' (Re-ranked)"
+        f"Search results for: '{query_display}' (Re-ranked)"
         if rerank
-        else f"Search results for: '{query}'"
+        else f"Search results for: '{query_display}'"
     )
     if not use_full:
-        header = header.replace("\x00", "")
         if len(header) > total_cap:
             header = _truncate_with_marker(header, total_cap)
     output = [header]
@@ -233,7 +243,13 @@ def _format_search_results(
         if remaining_total <= 0:
             break
 
-        avail_for_content = remaining_total - len(entry_header)
+        has_more = i < len(results_to_display)
+        reserve_after = (
+            joiner_len + len(_OMITTED_MARKER_COMPACT.format(n=len(results_to_display) - i))
+            if has_more
+            else 0
+        )
+        avail_for_content = remaining_total - len(entry_header) - reserve_after
         if avail_for_content < 0 or (
             i > 1 and avail_for_content < 32 and len(clean_content) > avail_for_content
         ):
@@ -248,9 +264,16 @@ def _format_search_results(
 
         if i == 1 and avail_for_content < 32 and len(clean_content) > avail_for_content:
             # Extremely tight total budget: still keep total output <= total_cap.
-            entry = _truncate_with_marker(f"{entry_header}{clean_content}", remaining_total)
+            entry_budget = max(0, remaining_total - reserve_after)
+            entry = _truncate_with_marker(f"{entry_header}{clean_content}", entry_budget)
             output.append(entry)
             total_len += joiner_len + len(entry)
+            if has_more:
+                omitted_msg = _OMITTED_MARKER_COMPACT.format(n=len(results_to_display) - i)
+                rem_after = total_cap - total_len - joiner_len
+                if len(omitted_msg) <= rem_after:
+                    output.append(omitted_msg)
+                    total_len += joiner_len + len(omitted_msg)
             break
 
         content_budget = min(per_hit_cap, avail_for_content)

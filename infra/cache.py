@@ -87,6 +87,7 @@ _INCLUDE_GLOBAL_MODE_RE = re.compile(
     r":[0-9a-f]{8}:mode="
 )
 _SCOPE_SENTINELS = (":tid=", ":ns=", ":aid=")
+_FC_MCC_SUFFIX_RE = re.compile(r":fc=[01]:mcc=\d+$")
 
 
 def _clear_index_entries() -> None:
@@ -158,13 +159,9 @@ def _extract_cache_key_scope(
     if aid_idx == -1:
         return (None, None, None)
     raw_ns = after_ns[:aid_idx]
-    raw_aid = after_ns[aid_idx + 5 :]
+    raw_aid = _FC_MCC_SUFFIX_RE.sub("", after_ns[aid_idx + 5 :], count=1)
 
-    if any(
-        s in part
-        for s in _SCOPE_SENTINELS
-        for part in (raw_tid, raw_ns, raw_aid)
-    ):
+    if any(":" in part for part in (raw_tid, raw_ns, raw_aid)):
         tid = None
     else:
         tid = _normalize_tenant_id(raw_tid)
@@ -179,7 +176,7 @@ def _extract_cache_key_scope(
     include_global: bool | None = None
     ig_matches = list(_INCLUDE_GLOBAL_MODE_RE.finditer(prefix))
     if len(ig_matches) == 1:
-        if len(cat_matches) != 1 or ig_matches[0].end() == cat_matches[0].start() + 6:
+        if len(cat_matches) == 1 and ig_matches[0].end() == cat_matches[0].start() + 6:
             raw_ig = ig_matches[0].group("include_global")
             if raw_ig == "True":
                 include_global = True

@@ -735,7 +735,6 @@ class TestSessionRecap:
             pinned=1,
         )
         # Insert a raw NULL content row (bypassing NOT NULL if schema allows).
-        has_null_row = False
         try:
             _insert_memory(
                 conn,
@@ -745,7 +744,6 @@ class TestSessionRecap:
                 importance=5,
                 pinned=1,
             )
-            has_null_row = True
         except sqlite3.IntegrityError:
             pass
         conn.commit()
@@ -769,8 +767,7 @@ class TestSessionRecap:
         assert f"- {cjk_big[: RECAP_LINE_MAX_CHARS - 1]}…" in output
         assert f"- {'🚀' * (RECAP_LINE_MAX_CHARS - 1)}…" in output
         assert dict_row["content"] is None
-        if has_null_row:
-            assert "- None" not in output
+        assert "- None" not in output
 
     def test_recap_uses_sql_substr_projection(self, tmp_path):
         """session_recap pushes SUBSTR(content, 1, ?) into SQLite for Tier-1/Tier-4."""

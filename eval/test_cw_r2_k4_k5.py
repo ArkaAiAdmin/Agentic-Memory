@@ -519,6 +519,32 @@ class TestR2K4SyncUsageFastpath:
         )
         assert resolved == scheduler.REPO_ROOT / "rel_dir"
 
+    def test_unset_memory_db_path_uses_repo_root_not_foreign_cwd(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from cron import scheduler
+
+        fake_repo = tmp_path / "fake_repo"
+        fake_repo.mkdir()
+        foreign_cwd = tmp_path / "foreign_cwd"
+        (foreign_cwd / "memory").mkdir(parents=True)
+        (foreign_cwd / "memory" / "memory.db").write_text("")
+        global_dir = tmp_path / "global_mem"
+        global_dir.mkdir()
+
+        monkeypatch.delenv("MEMORY_DB_PATH", raising=False)
+        monkeypatch.delenv("MEMORY_HOME", raising=False)
+        monkeypatch.setenv("GLOBAL_MEM_DIR", str(global_dir))
+        monkeypatch.setenv("MEMORY_DATA_DIR", str(global_dir))
+        monkeypatch.setattr(scheduler, "REPO_ROOT", fake_repo)
+        monkeypatch.chdir(foreign_cwd)
+
+        assert scheduler._resolve_memory_dir_for_precheck({}) == global_dir
+
+        (fake_repo / "memory").mkdir(parents=True)
+        (fake_repo / "memory" / "memory.db").write_text("")
+        assert scheduler._resolve_memory_dir_for_precheck({}) == fake_repo / "memory"
+
     def test_missing_deployments_table_and_inactive_sub_and_env_args(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:

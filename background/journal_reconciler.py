@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import math
 import os
 import signal
 import sqlite3
@@ -51,19 +52,30 @@ def has_unapplied_entries(journal_path: Path, timeout: float = 0.5) -> bool:
     """
     if not journal_path.is_file():
         return True
+    if (
+        isinstance(timeout, bool)
+        or not isinstance(timeout, (int, float))
+        or not math.isfinite(timeout)
+        or timeout < 0
+    ):
+        return True
     conn: sqlite3.Connection | None = None
     try:
+        timeout_ms_raw = float(timeout) * 1000.0
+        if not math.isfinite(timeout_ms_raw):
+            return True
+        busy_ms = min(2_147_483_647, max(1, int(timeout_ms_raw)))
         conn = sqlite3.connect(
             _journal_ro_uri(journal_path),
             uri=True,
             timeout=timeout,
         )
-        conn.execute(f"PRAGMA busy_timeout={max(1, int(timeout * 1000))}")
+        conn.execute(f"PRAGMA busy_timeout={busy_ms}")
         conn.execute("PRAGMA query_only=ON")
         table_row = conn.execute(
-            "SELECT type FROM sqlite_master WHERE name='write_journal'"
+            "SELECT type FROM sqlite_master WHERE name='write_journal' AND type='table'"
         ).fetchone()
-        if table_row is None or table_row[0] != "table":
+        if table_row is None:
             return True
         cols = {
             str(row[1])
@@ -73,7 +85,7 @@ def has_unapplied_entries(journal_path: Path, timeout: float = 0.5) -> bool:
             return True
         row = conn.execute(UNAPPLIED_ENTRY_SQL, (APPLIED_STATUS,)).fetchone()
         return row is not None
-    except (sqlite3.Error, OSError, ValueError):
+    except (sqlite3.Error, OSError, ValueError, OverflowError):
         return True
     finally:
         if conn is not None:

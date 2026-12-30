@@ -320,3 +320,109 @@ class TestCronGridAlignmentAndDispatch:
         assert "scheduler.stderr.log" in res.stdout
         assert ">> $LOG_DIR/scheduler.log" not in res.stdout
         assert "scheduler.log 2>&1" not in res.stdout
+
+
+class TestDeferredKernelK8Hardening:
+    @pytest.mark.parametrize("bad_val", [0, -1, True, False, "2"])
+    def test_configure_logging_rejects_invalid_backup_count_and_max_bytes(
+        self, tmp_path: Path, bad_val: Any
+    ) -> None:
+        from cron import scheduler
+
+        with pytest.raises(ValueError, match="backup_count"):
+            scheduler._configure_logging(
+                console_only=False,
+                log_path=tmp_path / "scheduler.log",
+                backup_count=bad_val,
+            )
+        with pytest.raises(ValueError, match="max_bytes"):
+            scheduler._configure_logging(
+                console_only=False,
+                log_path=tmp_path / "scheduler.log",
+                max_bytes=bad_val,
+            )
+
+    def test_configure_logging_env_backup_count_min_is_one(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from cron import scheduler
+
+        monkeypatch.setenv("MEMORY_SCHEDULER_LOG_BACKUP_COUNT", "0")
+        handler = scheduler._configure_logging(
+            console_only=False,
+            log_path=tmp_path / "scheduler.log",
+            debug_enabled=False,
+        )
+        try:
+            assert isinstance(handler, RotatingFileHandler)
+            assert handler.backupCount == scheduler.SCHEDULER_LOG_BACKUP_COUNT
+            assert handler.backupCount >= 1
+        finally:
+            scheduler._close_and_clear_logger_handlers(scheduler.logger)
+
+    def test_configure_logging_catches_value_error_from_path_resolver(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from cron import scheduler
+
+        def _boom() -> Path:
+            raise ValueError("bad log path")
+
+        monkeypatch.setattr(scheduler, "_resolve_scheduler_log_path", _boom)
+        handler = scheduler._configure_logging(console_only=False, debug_enabled=False)
+        try:
+            assert isinstance(handler, logging.StreamHandler)
+            assert not isinstance(handler, RotatingFileHandler)
+        finally:
+            scheduler._close_and_clear_logger_handlers(scheduler.logger)
+
+    def test_main_configures_file_logging_after_sched_lock(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from cron import scheduler
+
+        order: list[str] = []
+        monkeypatch.setattr(sys, "argv", ["scheduler.py"])
+        monkeypatch.delenv("MEMORY_CRON_NO_FLOCK", raising=False)
+        monkeypatch.setattr(scheduler, "_sched_lock", lambda *_a, **_kw: order.append("lock"))
+        monkeypatch.setattr(
+            scheduler,
+            "_configure_logging",
+            lambda *, console_only, **_kw: order.append(f"log:{console_only}"),
+        )
+        monkeypatch.setattr(scheduler, "get_due_jobs", lambda _now: [])
+
+        assert scheduler.main() == 0
+        assert order == ["lock", "log:False"]
+
+    def test_run_job_includes_error_and_duration_ms_on_failures(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from cron import scheduler
+
+        script = tmp_path / "fail_job.py"
+        script.write_text("import sys; sys.stderr.write('kaboom'); sys.exit(2)\n")
+        monkeypatch.setattr(scheduler, "REPO_ROOT", tmp_path)
+
+        res_fail = scheduler._run_job("fail", {"script": "fail_job.py", "timeout": 10})
+        assert res_fail["status"] == "failed"
+        assert "duration_ms" in res_fail
+        assert "error" in res_fail and "exit code 2" in res_fail["error"]
+
+        def _raise_timeout(*_a: Any, **_kw: Any) -> Any:
+            raise subprocess.TimeoutExpired(cmd=["x"], timeout=1)
+
+        monkeypatch.setattr(subprocess, "run", _raise_timeout)
+        res_timeout = scheduler._run_job("to", {"script": "fail_job.py", "timeout": 1})
+        assert res_timeout["status"] == "failed"
+        assert "duration_ms" in res_timeout
+        assert "timeout" in res_timeout["error"]
+
+        def _raise_runtime(*_a: Any, **_kw: Any) -> Any:
+            raise RuntimeError("boom-exc")
+
+        monkeypatch.setattr(subprocess, "run", _raise_runtime)
+        res_exc = scheduler._run_job("exc", {"script": "fail_job.py", "timeout": 1})
+        assert res_exc["status"] == "failed"
+        assert "duration_ms" in res_exc
+        assert res_exc["error"] == "boom-exc"
