@@ -630,7 +630,16 @@ def main():
         help="Remove stale entries (dead PIDs) from the manifest",
     )
 
-    args = p.parse_args()
+    argv = list(sys.argv[1:])
+    if argv and argv[0] == "--daily-digest":
+        argv = ["daily-digest", *argv[1:]]
+    elif argv and argv[0].startswith("-") and "--daily-digest" in argv:
+        end_opts = argv.index("--") if "--" in argv else len(argv)
+        if "--daily-digest" in argv[:end_opts]:
+            idx = argv.index("--daily-digest", 0, end_opts)
+            argv = ["daily-digest", *argv[:idx], *argv[idx + 1 :]]
+
+    args = p.parse_args(argv)
     if args.cmd == "tool-complete":
         result = tool_complete(args.tool, args.params, args.result_preview, args.ts, entry_id=args.entry_id or "")
         # Blocking confirmation path for critical saves.

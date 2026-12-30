@@ -8,7 +8,7 @@
   {"cmd": "python -m cron.cron_crdt_sync", "schedule": "0 * * * *"},
   {"cmd": "python -m cron.cron_retry_dead_tasks", "schedule": "0 * * * *"},
   {"cmd": "python -m cron.cron_policy_hash_status", "schedule": "0 * * * *"},
-  {"cmd": "python -m cron.enqueue_task --task-type cron_daily_digest --payload '{\"args\": [\"daily-digest\"]}'", "schedule": "0 0 * * *"},
+  {"cmd": "python -m cron.enqueue_task --task-type cron_daily_digest --payload '{\"args\": [\"--daily-digest\"]}'", "schedule": "0 0 * * *"},
   {"cmd": "python -m cron.cron_promote_drafts", "schedule": "0 */6 * * *"},
   {"cmd": "python -m cron.cron_purge_auto_saves", "schedule": "0 * * * *"},
   {"cmd": "python -m cron.cron_cleanup_auto_logs", "schedule": "0 * * * *"},

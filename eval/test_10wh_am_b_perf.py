@@ -310,11 +310,9 @@ def test_all_scheduled_cron_jobs_allowlisted_and_flags_valid() -> None:
                     skip_next = False
                     continue
                 if not a.startswith("-"):
-                    # daily_digest passes positional subcommand 'daily-digest' (pre-existing)
-                    assert name == "daily_digest" and a == "daily-digest", (
+                    raise AssertionError(
                         f"job {name} unexpected positional arg {a!r}"
                     )
-                    continue
                 flag = a.split("=", 1)[0]
                 assert flag in allowed, f"job {name} flag {flag!r} disallowed for {script_rel}"
                 if "=" not in a and flag in _FLAGS_WITH_VALUE:
@@ -548,3 +546,306 @@ def test_scheduler_inproc_db_isolation_early_errors_debounce_env_and_paths(
 def test_allowed_script_flags_trimmed_least_privilege() -> None:
     assert "--enforce-scope" not in _ALLOWED_SCRIPT_FLAGS["cron/cron_check_config_drift.py"]
     assert "--force-refresh" not in _ALLOWED_SCRIPT_FLAGS["cron/cron_policy_hash_status.py"]
+
+
+def test_k10_daily_digest_passes_real_handle_run_script_and_rejects_positional(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from background import auto_save, background_worker
+    from unittest.mock import MagicMock
+
+    job = JOBS["daily_digest"]
+    raw_args = job["args"]
+    ttype = raw_args[raw_args.index("--task-type") + 1]
+    payload = json.loads(raw_args[raw_args.index("--payload") + 1])
+    assert payload == {"args": ["--daily-digest"]}
+    payload["script"] = CRON_SCRIPT_MAP[ttype]
+
+    db_path = tmp_path / "digest.db"
+    conn = sqlite3.connect(str(db_path))
+    run_migrations(conn)
+    conn.commit()
+
+    fake_proc = MagicMock(returncode=0, stdout='{"ok": true}', stderr="")
+    with patch.object(background_worker.subprocess, "run", return_value=fake_proc) as mock_run:
+        out = background_worker.handle_run_script(payload, conn, db_path)
+    assert "auto_save.py" in out
+    invoked_cmd = mock_run.call_args[0][0]
+    assert invoked_cmd[1].endswith("auto_save.py")
+    assert invoked_cmd[2:] == ["--daily-digest"]
+
+    # Verify docker/schedule.json also uses --daily-digest and passes the real validator.
+    schedule_entries = json.loads((Path(__file__).resolve().parent.parent / "docker" / "schedule.json").read_text())
+    digest_entries = [e for e in schedule_entries if "cron_daily_digest" in e.get("cmd", "")]
+    assert len(digest_entries) == 1
+    cmd = digest_entries[0]["cmd"]
+    payload_raw = cmd.split("--payload ", 1)[1].strip()
+    if payload_raw.startswith("'") and payload_raw.endswith("'"):
+        payload_raw = payload_raw[1:-1]
+    docker_payload = json.loads(payload_raw)
+    assert docker_payload == {"args": ["--daily-digest"]}
+    docker_payload["script"] = CRON_SCRIPT_MAP["cron_daily_digest"]
+    with patch.object(background_worker.subprocess, "run", return_value=fake_proc):
+        assert "auto_save.py" in background_worker.handle_run_script(docker_payload, conn, db_path)
+
+    # Positional args and unknown flags must remain rejected by the real validator.
+    for bad_args in (["daily-digest"], ["evil"], ["--daily-digest", "evil"], ["--bogus"]):
+        with pytest.raises(ValueError):
+            background_worker.handle_run_script(
+                {"script": "auto_save.py", "args": bad_args}, conn, db_path
+            )
+    conn.close()
+
+    # Verify auto_save.main accepts --daily-digest and forwards to daily_digest().
+    calls: list[tuple] = []
+    monkeypatch.setattr(auto_save, "acquire_lock_or_exit", lambda *_a, **_kw: None)
+    monkeypatch.setattr(
+        auto_save,
+        "daily_digest",
+        lambda date=None, dry_run=False: (calls.append((date, dry_run)) or {"ok": True}),
+    )
+    for argv in (
+        ["auto_save.py", "--daily-digest", "--dry-run"],
+        ["auto_save.py", "--date", "2026-12-01", "--daily-digest"],
+    ):
+        monkeypatch.setattr("sys.argv", argv)
+        with pytest.raises(SystemExit) as exc:
+            auto_save.main()
+        assert exc.value.code == 0
+    assert calls == [(None, True), ("2026-12-01", False)]
+
+
+def test_k10_completion_sets_completed_at_and_debounce_handles_legacy_null(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import datetime as _dt
+    from background.background_queue import (
+        cleanup_old_tasks,
+        complete_task,
+        dequeue_task,
+        enqueue_task,
+        fail_task,
+        init_task_queue,
+    )
+    from cron import cron_retry_dead_tasks, enqueue_task as enqueue_mod
+
+    db_path = tmp_path / "queue.db"
+    conn = sqlite3.connect(str(db_path))
+    run_migrations(conn)
+    init_task_queue(conn)
+
+    # Legacy completed row with completed_at IS NULL must not crash or trigger debounce.
+    conn.execute(
+        "INSERT INTO task_queue (task_type, payload, status, created_at, completed_at) "
+        "VALUES ('cron_train_ltr', '{}', 'completed', datetime('now', '-10 days'), NULL)"
+    )
+    conn.commit()
+    assert enqueue_mod._check_debounce(conn, "cron_train_ltr", 3600)[0] is False
+    assert scheduler._check_debounce_inproc(conn, "cron_train_ltr", 3600)[0] is False
+
+    # Completing a task sets non-null UTC completed_at and suppresses both debounce helpers.
+    tid = enqueue_task(conn, "cron_train_ltr", {})
+    assert dequeue_task(conn)["id"] == tid
+    complete_task(conn, tid)
+    comp_at = conn.execute(
+        "SELECT completed_at FROM task_queue WHERE id = ?", (tid,)
+    ).fetchone()[0]
+    assert isinstance(comp_at, str) and len(comp_at) >= 19
+    assert enqueue_mod._check_debounce(conn, "cron_train_ltr", 3600)[0] is True
+    assert scheduler._check_debounce_inproc(conn, "cron_train_ltr", 3600)[0] is True
+
+    # ISO-8601 UTC format ('T' and 'Z') is also honored without bypassing debounce.
+    iso_now = _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    conn.execute("UPDATE task_queue SET completed_at = ? WHERE id = ?", (iso_now, tid))
+    conn.commit()
+    assert enqueue_mod._check_debounce(conn, "cron_train_ltr", 3600)[0] is True
+    assert scheduler._check_debounce_inproc(conn, "cron_train_ltr", 3600)[0] is True
+
+    # Permanent failure (exhaust=True) sets non-null completed_at.
+    ftid = enqueue_task(conn, "cron_daily_digest", {})
+    assert dequeue_task(conn)["id"] == ftid
+    fail_task(conn, ftid, "timeout", exhaust=True)
+    f_comp = conn.execute(
+        "SELECT status, completed_at FROM task_queue WHERE id = ?", (ftid,)
+    ).fetchone()
+    assert f_comp[0] == "failed" and f_comp[1] is not None
+
+    # cron_retry_dead_tasks sets non-null completed_at on legacy NULL failed rows
+    # and preserves existing historical completed_at on non-NULL failed rows.
+    conn.execute(
+        "INSERT OR REPLACE INTO cron_task_timeouts "
+        "(task_type, timeout_s, max_attempts, auto_retry_after_s, auto_retry_max_extra) "
+        "VALUES ('cron_retry_test', 60, 3, 1, 3), ('cron_retry_preserve', 60, 3, 1, 3)"
+    )
+    conn.execute(
+        "INSERT INTO task_queue (task_type, payload, status, attempts, max_attempts, completed_at) "
+        "VALUES ('cron_retry_test', '{}', 'failed', 3, 3, NULL)"
+    )
+    conn.execute(
+        "INSERT INTO task_queue (task_type, payload, status, attempts, max_attempts, completed_at) "
+        "VALUES ('cron_retry_preserve', '{}', 'failed', 3, 3, '2026-01-01 00:00:00')"
+    )
+    conn.commit()
+    pre_null = conn.execute(
+        "SELECT completed_at FROM task_queue WHERE task_type = 'cron_retry_test' AND status = 'failed'"
+    ).fetchone()
+    assert pre_null is not None and pre_null[0] is None
+    monkeypatch.setenv("MEMORY_DB_PATH", str(db_path))
+    retry_res = cron_retry_dead_tasks.retry_dead_tasks()
+    assert retry_res["total"] == 2
+    retired = conn.execute(
+        "SELECT status, completed_at FROM task_queue "
+        "WHERE task_type = 'cron_retry_test' AND status = 'completed'"
+    ).fetchone()
+    assert retired is not None and retired[1] is not None
+    preserved = conn.execute(
+        "SELECT status, completed_at FROM task_queue "
+        "WHERE task_type = 'cron_retry_preserve' AND status = 'completed'"
+    ).fetchone()
+    assert preserved is not None and preserved[1] == "2026-01-01 00:00:00"
+
+    # Mixed same-day ISO-8601 ('T'/'Z') older row + malformed string row + fresh
+    # SQLite datetime('now') row must NOT bypass debounce due to text sorting.
+    import time as _time
+    fixed_now = _dt.datetime(2026, 12, 30, 9, 5, 0, tzinfo=_dt.timezone.utc).timestamp()
+    monkeypatch.setattr(_time, "time", lambda: fixed_now)
+    conn.execute(
+        "INSERT INTO task_queue (task_type, payload, status, created_at, completed_at) "
+        "VALUES ('cron_mixed_ts', '{}', 'completed', '2026-12-30 00:50:00', '2026-12-30T01:00:00Z'), "
+        "('cron_mixed_ts', '{}', 'completed', '2026-12-30 00:55:00', 'invalid')"
+    )
+    conn.commit()
+    assert enqueue_mod._check_debounce(conn, "cron_mixed_ts", 3600)[0] is False
+    assert scheduler._check_debounce_inproc(conn, "cron_mixed_ts", 3600)[0] is False
+    conn.execute(
+        "INSERT INTO task_queue (task_type, payload, status, created_at, completed_at) "
+        "VALUES ('cron_mixed_ts', '{}', 'completed', '2026-12-30 08:59:00', '2026-12-30 09:00:00')"
+    )
+    conn.commit()
+    assert enqueue_mod._check_debounce(conn, "cron_mixed_ts", 3600)[0] is True
+    assert scheduler._check_debounce_inproc(conn, "cron_mixed_ts", 3600)[0] is True
+
+    # Legacy completed row with NULL completed_at and old created_at is cleaned up.
+    assert cleanup_old_tasks(conn, max_age_days=7) >= 1
+    conn.close()
+
+
+def test_k10_repair_unindexed_excludes_auto_save_and_bounds_time_without_deletion(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import time as _time
+    from cron import cron_repair_unindexed
+    import memory_integrity
+
+    conn = sqlite3.connect(":memory:")
+    conn.executescript(
+        "CREATE TABLE memories (id TEXT PRIMARY KEY, content TEXT DEFAULT '', "
+        "category TEXT DEFAULT '', deleted_at TEXT, created_at TEXT NOT NULL);"
+        "CREATE TABLE memory_embeddings (memory_id TEXT PRIMARY KEY, content_hash TEXT DEFAULT '', embedding BLOB);"
+        "CREATE TABLE memory_vec_keys (key INTEGER PRIMARY KEY, memory_id TEXT NOT NULL UNIQUE);"
+        "CREATE TABLE memory_vec_idx (id INTEGER PRIMARY KEY CHECK (id = 1), n_vectors INTEGER NOT NULL, "
+        "dim INTEGER NOT NULL, metric TEXT NOT NULL, quantization TEXT NOT NULL, connectivity INTEGER NOT NULL, "
+        "expansion_add INTEGER NOT NULL, expansion_search INTEGER NOT NULL, built_at REAL NOT NULL, "
+        "index_blob BLOB NOT NULL, key_count INTEGER NOT NULL, model_id TEXT DEFAULT '');"
+    )
+    conn.execute(
+        "INSERT INTO memories (id, content, category, created_at) "
+        "VALUES ('lessons/ok-1', 'important lesson', 'lessons', datetime('now', '-2 hours'))"
+    )
+    conn.execute(
+        "INSERT INTO memory_embeddings (memory_id, content_hash, embedding) VALUES ('lessons/ok-1', 'h', X'01020304')"
+    )
+    conn.execute("INSERT INTO memory_vec_keys (key, memory_id) VALUES (1, 'lessons/ok-1')")
+    conn.execute(
+        "INSERT INTO memory_vec_idx VALUES (1, 1, 768, 'cos', 'f16', 16, 128, 64, 1.0, X'01', 1, 'BAAI/bge-base-en-v1.5')"
+    )
+    conn.executemany(
+        "INSERT INTO memories (id, content, category, created_at) VALUES (?, ?, 'auto_save', datetime('now', '-2 hours'))",
+        [(f"auto_save/item-{i}", f"auto save body {i}") for i in range(2500)],
+    )
+    conn.commit()
+
+    # Default repair excludes auto_save, runs fast, and deletes 0 rows.
+    t0 = _time.monotonic()
+    res = cron_repair_unindexed.repair_unindexed(
+        conn, expected_model_id="BAAI/bge-base-en-v1.5", expected_dim=768, max_batch=50, time_budget_s=5.0
+    )
+    assert (_time.monotonic() - t0) < 5.0
+    assert (res["unindexed_found"], res["unvectorized_found"], res["tasks_enqueued"]) == (0, 0, 0)
+    assert res["excluded_count"] == 2500 and res["excluded_categories"] == ["auto_save"]
+    assert res["budget_exhausted"] is False
+    assert conn.execute("SELECT COUNT(*) FROM memories WHERE category = 'auto_save'").fetchone()[0] == 2500
+
+    # Integrity policy ignores unindexed auto_save rows, but catches real lesson drift.
+    tables = {"memories", "memory_embeddings", "memory_vec_keys", "memory_vec_idx"}
+    assert memory_integrity._check_vector_index_mismatch(conn, tables) is None
+    assert memory_integrity._check_embedding_drift(conn, tables) == []
+
+    conn.execute(
+        "INSERT INTO memories (id, content, category, created_at) "
+        "VALUES ('lessons/missing-1', 'real missing lesson', 'lessons', datetime('now', '-2 hours'))"
+    )
+    conn.commit()
+    assert memory_integrity._check_vector_index_mismatch(conn, tables) is not None
+    assert any(f["id"] == "embedding-count-drift" for f in memory_integrity._check_embedding_drift(conn, tables))
+
+    # Including auto_save stays strictly bounded by max_batch & time budget, zero deletions.
+    res_inc = cron_repair_unindexed.repair_unindexed(
+        conn, expected_model_id="BAAI/bge-base-en-v1.5", expected_dim=768,
+        max_batch=25, time_budget_s=5.0, exclude_categories=frozenset(),
+    )
+    assert res_inc["capped"] is True and res_inc["total_repaired"] == 25 and res_inc["elapsed_s"] < 5.0
+    assert conn.execute("SELECT COUNT(*) FROM memories WHERE category = 'auto_save'").fetchone()[0] == 2500
+
+    # Zero time budget short-circuits before upfront scans and enqueues no tasks.
+    for fn_name in ("_count_excluded_memories", "inspect_vec_index_health", "find_unindexed_memories"):
+        monkeypatch.setattr(
+            cron_repair_unindexed,
+            fn_name,
+            lambda *_a, _n=fn_name, **_kw: (_ for _ in ()).throw(AssertionError(f"{_n} must not run")),
+        )
+    res_zero = cron_repair_unindexed.repair_unindexed(
+        conn, expected_model_id="BAAI/bge-base-en-v1.5", expected_dim=768, max_batch=25, time_budget_s=0.0
+    )
+    assert res_zero["budget_exhausted"] is True and res_zero["tasks_enqueued"] == 0
+    monkeypatch.undo()
+
+    # Non-finite, negative, and bool time_budget_s are rejected cleanly.
+    for bad_budget in (float("inf"), float("-inf"), float("nan"), -1.0, True, False):
+        with pytest.raises(ValueError):
+            cron_repair_unindexed.repair_unindexed(
+                conn,
+                expected_model_id="BAAI/bge-base-en-v1.5",
+                expected_dim=768,
+                max_batch=25,
+                time_budget_s=bad_budget,
+            )
+    for bad_cli in ("inf", "nan", "-1"):
+        with pytest.raises(SystemExit) as exc:
+            cron_repair_unindexed.main(["--time-budget-s", bad_cli])
+        assert exc.value.code != 0
+
+    # Bare str exclude_categories is treated as a single category, not split into characters.
+    res_str_excl = cron_repair_unindexed.repair_unindexed(
+        conn,
+        expected_model_id="BAAI/bge-base-en-v1.5",
+        expected_dim=768,
+        max_batch=25,
+        time_budget_s=5.0,
+        exclude_categories="auto_save",
+    )
+    assert res_str_excl["excluded_categories"] == ["auto_save"]
+    assert res_str_excl["excluded_count"] == 2500
+
+    # Pre-existing indexed auto_save rows must not mask missing non-auto_save vec_keys.
+    conn.execute("INSERT INTO memory_vec_keys (key, memory_id) VALUES (2, 'auto_save/item-0')")
+    conn.execute("UPDATE memory_vec_idx SET n_vectors = 2, key_count = 2 WHERE id = 1")
+    conn.commit()
+    health_check = cron_repair_unindexed.inspect_vec_index_health(
+        conn, expected_model_id="BAAI/bge-base-en-v1.5", expected_dim=768
+    )
+    assert health_check["healthy"] is False
+    assert health_check["active_count"] == 2
+    assert health_check["vec_keys_count"] == 1
+    assert any("vec_keys_count_mismatch" in r for r in health_check["reasons"])
+    conn.close()

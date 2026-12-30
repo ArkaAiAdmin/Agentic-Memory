@@ -131,7 +131,9 @@ def retry_dead_tasks(
                     ),
                 )
                 conn.execute(
-                    "UPDATE task_queue SET status = 'completed' WHERE id = ? AND status = 'failed'",
+                    "UPDATE task_queue SET status = 'completed', "
+                    "completed_at = COALESCE(completed_at, datetime('now')) "
+                    "WHERE id = ? AND status = 'failed'",
                     (task_id,),
                 )
                 conn.commit()

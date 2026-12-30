@@ -18,7 +18,6 @@ import json
 import os
 import sys
 import time
-import datetime as _dt
 from pathlib import Path
 _repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 os.chdir(_repo_root)
@@ -27,6 +26,7 @@ if os.path.basename(_parent) == "cron":
     _parent = os.path.dirname(_parent)
 sys.path.insert(0, _parent)
 
+from cron._timestamps import parse_utc_timestamp as _parse_utc_timestamp
 from infra.infrastructure import resolve_active_memory_dir
 from infra.db_write_queue import sqlite_write_queue
 from typing import TYPE_CHECKING
@@ -41,24 +41,24 @@ def _check_debounce(
 ) -> tuple:
     """Return (is_debounced, reason_str).
 
-    Uses UTC-aware parsing because SQLite ``datetime('now')`` stores UTC.
+    Uses UTC-aware parsing and SQLite ``julianday()`` ordering so mixed
+    SQLite/ISO-8601 timestamps and malformed rows cannot mask newer completions,
+    and explicitly ignores legacy rows where ``completed_at IS NULL``.
     """
     if debounce_seconds <= 0:
         return False, ""
     row = conn.execute(
         "SELECT completed_at FROM task_queue "
         "WHERE task_type = ? AND status = 'completed' "
-        "ORDER BY completed_at DESC LIMIT 1",
+        "AND completed_at IS NOT NULL "
+        "AND julianday(completed_at) IS NOT NULL "
+        "ORDER BY julianday(completed_at) DESC LIMIT 1",
         (task_type,),
     ).fetchone()
     if not row or not row[0]:
         return False, ""
-    try:
-        completed_dt = _dt.datetime.strptime(
-            row[0], "%Y-%m-%d %H:%M:%S"
-        ).replace(tzinfo=_dt.timezone.utc)
-        completed_ts = completed_dt.timestamp()
-    except (ValueError, TypeError):
+    completed_ts = _parse_utc_timestamp(row[0])
+    if completed_ts is None:
         return False, ""
     elapsed = time.time() - completed_ts
     if elapsed < debounce_seconds:

@@ -742,9 +742,10 @@ def fail_task(conn: AnyConnection, task_id: int, error: str, *, exhaust: bool = 
             error,
         )
     else:
-        # Exhausted (or exhaust=True): mark as permanently failed
+        # Exhausted (or exhaust=True): mark as permanently failed with completion timestamp
         conn.execute(
-            "UPDATE task_queue SET status = 'failed', error = ? WHERE id = ?",
+            "UPDATE task_queue SET status = 'failed', error = ?, "
+            "completed_at = COALESCE(completed_at, datetime('now')) WHERE id = ?",
             (error, task_id),
         )
         attempts_limit = row[1] if row else 0
@@ -805,7 +806,7 @@ def cleanup_old_tasks(conn: AnyConnection, max_age_days: int = 7) -> int:
     cur = conn.execute(
         "DELETE FROM task_queue "
         "WHERE status IN ('completed', 'failed') "
-        "AND completed_at < datetime('now', ?)",
+        "AND COALESCE(completed_at, started_at, created_at) < datetime('now', ?)",
         (f"-{max_age_days} days",),
     )
     deleted = cur.rowcount or 0

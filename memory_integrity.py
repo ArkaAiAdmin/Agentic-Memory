@@ -295,9 +295,30 @@ def _check_vector_index_mismatch(
         if not idx_exists_row:
             return None
 
-        vec_keys_count_row = db.execute("SELECT COUNT(*) FROM memory_vec_keys").fetchone()
+        mem_cols = {
+            r[1] for r in db.execute("PRAGMA table_info(memories)").fetchall()
+        }
+        if "category" in mem_cols:
+            # Align vector-index policy with repair_unindexed: exclude ephemeral
+            # auto_save rows (plus soft-deleted / empty rows when columns exist)
+            # without deleting or mutating user memories.
+            filters = ["COALESCE(m.category, '') != 'auto_save'"]
+            if "deleted_at" in mem_cols:
+                filters.append("m.deleted_at IS NULL")
+            if "content" in mem_cols:
+                filters.append("COALESCE(m.content, '') != ''")
+            where_sql = " AND ".join(filters)
+            mem_count_row = db.execute(
+                f"SELECT COUNT(*) FROM memories m WHERE {where_sql}"
+            ).fetchone()
+            vec_keys_count_row = db.execute(
+                "SELECT COUNT(*) FROM memory_vec_keys vk "
+                f"INNER JOIN memories m ON m.id = vk.memory_id WHERE {where_sql}"
+            ).fetchone()
+        else:
+            vec_keys_count_row = db.execute("SELECT COUNT(*) FROM memory_vec_keys").fetchone()
+            mem_count_row = db.execute("SELECT COUNT(*) FROM memories").fetchone()
         vec_keys_count = int(vec_keys_count_row[0]) if vec_keys_count_row is not None else 0
-        mem_count_row = db.execute("SELECT COUNT(*) FROM memories").fetchone()
         mem_count = int(mem_count_row[0]) if mem_count_row is not None else 0
         if vec_keys_count != mem_count:
             return {
@@ -601,11 +622,16 @@ def _check_embedding_drift(
             }
             has_deleted = "deleted_at" in mem_cols
             m_active = "m.deleted_at IS NULL" if has_deleted else "1=1"
+            m_cat = (
+                "AND COALESCE(m.category, '') != 'auto_save'"
+                if "category" in mem_cols
+                else ""
+            )
             missing_cnt = _fetch_count(
                 db,
                 f"SELECT COUNT(*) FROM memories m "
                 f"LEFT JOIN memory_embeddings e ON e.memory_id = m.id "
-                f"WHERE {m_active} AND COALESCE(m.content, '') != '' "
+                f"WHERE {m_active} AND COALESCE(m.content, '') != '' {m_cat} "
                 "AND e.memory_id IS NULL",
             )
             orphan_where = (
@@ -623,7 +649,7 @@ def _check_embedding_drift(
                 active_non_empty = _fetch_count(
                     db,
                     f"SELECT COUNT(*) FROM memories m "
-                    f"WHERE {m_active} AND COALESCE(m.content, '') != ''",
+                    f"WHERE {m_active} AND COALESCE(m.content, '') != '' {m_cat}",
                 )
                 findings.append(
                     {

@@ -629,6 +629,7 @@ _DEFAULT_ALLOWED_SCRIPT_FLAGS: frozenset[str] = frozenset({
     "--check",
 })
 _ALLOWED_SCRIPT_FLAGS: dict[str, frozenset[str]] = {
+    "auto_save.py": _DEFAULT_ALLOWED_SCRIPT_FLAGS | {"--daily-digest"},
     "backfill_all.py": _DEFAULT_ALLOWED_SCRIPT_FLAGS | {"--incremental", "--full", "--health", "--auto"},
     "cron/cron_consolidate.py": _DEFAULT_ALLOWED_SCRIPT_FLAGS | {"--since"},
     "cron/cron_purge_expired.py": _DEFAULT_ALLOWED_SCRIPT_FLAGS,

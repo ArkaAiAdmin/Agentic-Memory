@@ -34,6 +34,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parent
 sys.path.insert(0, str(REPO_ROOT))
 
+from cron._timestamps import parse_utc_timestamp as _parse_utc_timestamp
 from cron.jobs import JOBS
 
 # Lock to prevent overlapping scheduler instances
@@ -108,23 +109,28 @@ def get_due_jobs(now: datetime | None = None) -> list[str]:
 # ---------------------------------------------------------------------------
 
 def _check_debounce_inproc(conn, task_type: str, debounce_seconds: int) -> tuple[bool, str]:
-    """Return (is_debounced, reason_str) using UTC-aware SQLite timestamps."""
+    """Return (is_debounced, reason_str) using UTC-aware SQLite/ISO timestamps.
+
+    Uses SQLite ``julianday()`` filtering/ordering so mixed ISO-8601 and SQLite
+    timestamps or malformed rows cannot mask newer completions, and explicitly
+    filters out legacy ``completed_at IS NULL`` rows.
+    """
     if debounce_seconds <= 0:
         return False, ""
     row = conn.execute(
         "SELECT completed_at FROM task_queue "
         "WHERE task_type = ? AND status = 'completed' "
-        "ORDER BY completed_at DESC LIMIT 1",
+        "AND completed_at IS NOT NULL "
+        "AND julianday(completed_at) IS NOT NULL "
+        "ORDER BY julianday(completed_at) DESC LIMIT 1",
         (task_type,),
     ).fetchone()
     if not row or not row[0]:
         return False, ""
-    try:
-        from datetime import timezone as _tz
-        completed_dt = datetime.strptime(row[0], "%Y-%m-%d %H:%M:%S").replace(tzinfo=_tz.utc)
-        elapsed = time.time() - completed_dt.timestamp()
-    except (ValueError, TypeError):
+    completed_ts = _parse_utc_timestamp(row[0])
+    if completed_ts is None:
         return False, ""
+    elapsed = time.time() - completed_ts
     if elapsed < debounce_seconds:
         return True, f"last_completed={elapsed:.1f}s ago, debounce={debounce_seconds}s"
     return False, ""

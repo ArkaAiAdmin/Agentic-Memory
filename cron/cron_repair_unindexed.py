@@ -18,9 +18,11 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import math
 import os
 import sqlite3
 import sys
+import time
 from pathlib import Path
 
 from typing import Any
@@ -28,6 +30,11 @@ from typing import Any
 # Default cap on per-note indexing tasks enqueued in a single cron run so
 # repair never floods tens of thousands of synchronous INSERT+COMMIT rows.
 DEFAULT_MAX_BATCH = 200
+# Hard wall-clock budget per run (well under the 120s cron timeout).
+DEFAULT_TIME_BUDGET_S = 30.0
+# Ephemeral auto-save records are excluded from repair/index-drift enforcement
+# without deleting or mutating any user auto_save memories.
+DEFAULT_EXCLUDE_CATEGORIES: frozenset[str] = frozenset({"auto_save"})
 
 # Ensure repo root is on sys.path for imports.
 _repo_root = Path(__file__).resolve().parent.parent
@@ -108,14 +115,73 @@ def resolve_active_encoder_spec(
     return model_id, dim
 
 
-def _eligible_active_memory_ids(conn) -> list[str]:
+def _normalize_exclude_categories(
+    exclude_categories: str | frozenset[str] | set[str] | tuple[str, ...] | list[str] | None,
+) -> frozenset[str]:
+    if exclude_categories is None:
+        return DEFAULT_EXCLUDE_CATEGORIES
+    if isinstance(exclude_categories, str):
+        raw = exclude_categories.strip()
+        return frozenset({raw}) if raw else frozenset()
+    return frozenset(c.strip() for c in exclude_categories if isinstance(c, str) and c.strip())
+
+
+def _memories_has_category_column(conn) -> bool:
+    try:
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(memories)").fetchall()}
+        return "category" in cols
+    except Exception:
+        return False
+
+
+def _category_exclusion_sql(
+    conn,
+    exclude_categories: frozenset[str],
+    *,
+    alias: str = "",
+) -> tuple[str, list[str]]:
+    if not exclude_categories or not _memories_has_category_column(conn):
+        return "", []
+    ordered = sorted(exclude_categories)
+    ph = ",".join("?" for _ in ordered)
+    col = f"{alias}.category" if alias else "category"
+    return f" AND COALESCE({col}, '') NOT IN ({ph})", ordered
+
+
+def _count_excluded_memories(conn, exclude_categories: frozenset[str]) -> int:
+    if not exclude_categories or not _memories_has_category_column(conn):
+        return 0
+    ordered = sorted(exclude_categories)
+    ph = ",".join("?" for _ in ordered)
+    try:
+        row = conn.execute(
+            "SELECT COUNT(*) FROM memories "
+            "WHERE deleted_at IS NULL "
+            "AND COALESCE(content, '') != '' "
+            "AND created_at < datetime('now', '-1 hour') "
+            f"AND COALESCE(category, '') IN ({ph})",
+            ordered,
+        ).fetchone()
+        return int(row[0]) if row else 0
+    except Exception:
+        return 0
+
+
+def _eligible_active_memory_ids(
+    conn,
+    *,
+    exclude_categories: frozenset[str] | set[str] | tuple[str, ...] | list[str] | None = DEFAULT_EXCLUDE_CATEGORIES,
+) -> list[str]:
+    excl = _normalize_exclude_categories(exclude_categories)
+    excl_sql, excl_params = _category_exclusion_sql(conn, excl)
     return [
         row[0]
         for row in conn.execute(
             "SELECT id FROM memories "
             "WHERE deleted_at IS NULL "
             "AND COALESCE(content, '') != '' "
-            "AND created_at < datetime('now', '-1 hour')"
+            f"AND created_at < datetime('now', '-1 hour'){excl_sql}",
+            excl_params,
         ).fetchall()
     ]
 
@@ -126,15 +192,19 @@ def inspect_vec_index_health(
     expected_model_id: str | None = None,
     expected_dim: int | None = None,
     eligible_active_count: int | None = None,
+    exclude_categories: frozenset[str] | set[str] | tuple[str, ...] | list[str] | None = DEFAULT_EXCLUDE_CATEGORIES,
 ) -> dict[str, Any]:
     """Check memory_vec_idx count, dim, model_id, and blob against active encoder."""
     model_id, exp_dim = resolve_active_encoder_spec(expected_model_id, expected_dim)
+    excl = _normalize_exclude_categories(exclude_categories)
     if eligible_active_count is None:
+        excl_sql, excl_params = _category_exclusion_sql(conn, excl)
         eligible_active_count = conn.execute(
             "SELECT COUNT(*) FROM memories "
             "WHERE deleted_at IS NULL "
             "AND COALESCE(content, '') != '' "
-            "AND created_at < datetime('now', '-1 hour')"
+            f"AND created_at < datetime('now', '-1 hour'){excl_sql}",
+            excl_params,
         ).fetchone()[0]
 
     health: dict[str, Any] = {
@@ -152,7 +222,15 @@ def inspect_vec_index_health(
     reasons: list[str] = health["reasons"]
 
     try:
-        vec_keys_count = conn.execute("SELECT COUNT(*) FROM memory_vec_keys").fetchone()[0]
+        excl_join_sql, excl_join_params = _category_exclusion_sql(conn, excl, alias="m")
+        vec_keys_count = conn.execute(
+            "SELECT COUNT(*) FROM memory_vec_keys vk "
+            "INNER JOIN memories m ON m.id = vk.memory_id "
+            "WHERE m.deleted_at IS NULL "
+            "AND COALESCE(m.content, '') != '' "
+            f"AND m.created_at < datetime('now', '-1 hour'){excl_join_sql}",
+            excl_join_params,
+        ).fetchone()[0]
         health["vec_keys_count"] = vec_keys_count
     except Exception as exc:
         reasons.append(f"vec_keys_unavailable:{exc}")
@@ -221,6 +299,7 @@ def find_unindexed_memories(
     *,
     expected_model_id: str | None = None,
     expected_dim: int | None = None,
+    exclude_categories: frozenset[str] | set[str] | tuple[str, ...] | list[str] | None = DEFAULT_EXCLUDE_CATEGORIES,
 ) -> list[str]:
     """Find memory IDs that need embedding/vector-index repair.
 
@@ -233,7 +312,8 @@ def find_unindexed_memories(
     eligible active memories so self-healing repairs instead of masking drift.
     """
     try:
-        eligible_ids = _eligible_active_memory_ids(conn)
+        excl = _normalize_exclude_categories(exclude_categories)
+        eligible_ids = _eligible_active_memory_ids(conn, exclude_categories=excl)
         if not eligible_ids:
             return []
 
@@ -257,6 +337,7 @@ def find_unindexed_memories(
                     expected_model_id=expected_model_id,
                     expected_dim=expected_dim,
                     eligible_active_count=len(eligible_ids),
+                    exclude_categories=excl,
                 )
                 if health["healthy"]:
                     return []
@@ -267,6 +348,7 @@ def find_unindexed_memories(
                 return eligible_ids
             return eligible_ids
 
+        excl_sql, excl_params = _category_exclusion_sql(conn, excl, alias="m")
         missing_embeddings = [
             row[0]
             for row in conn.execute(
@@ -275,7 +357,8 @@ def find_unindexed_memories(
                 "WHERE e.memory_id IS NULL "
                 "AND m.deleted_at IS NULL "
                 "AND COALESCE(m.content, '') != '' "
-                "AND m.created_at < datetime('now', '-1 hour')"
+                f"AND m.created_at < datetime('now', '-1 hour'){excl_sql}",
+                excl_params,
             ).fetchall()
         ]
         # Even with legacy memory_embeddings populated, flag corrupt vec_idx rows.
@@ -293,6 +376,7 @@ def find_unindexed_memories(
                 expected_model_id=expected_model_id,
                 expected_dim=expected_dim,
                 eligible_active_count=len(eligible_ids),
+                exclude_categories=excl,
             )
             if not health["healthy"]:
                 logger.warning(
@@ -306,19 +390,27 @@ def find_unindexed_memories(
         return []
 
 
-def find_unvectorized_memories(conn) -> list[str]:
+def find_unvectorized_memories(
+    conn,
+    *,
+    exclude_categories: frozenset[str] | set[str] | tuple[str, ...] | list[str] | None = DEFAULT_EXCLUDE_CATEGORIES,
+) -> list[str]:
     """Find memory IDs that exist but lack vec_keys.
 
-    Only considers active non-empty memories older than 1 hour.
+    Only considers active non-empty memories older than 1 hour (excluding
+    configured categories such as ``auto_save`` by default).
     """
     try:
+        excl = _normalize_exclude_categories(exclude_categories)
+        excl_sql, excl_params = _category_exclusion_sql(conn, excl, alias="m")
         return [row[0] for row in conn.execute(
             "SELECT m.id FROM memories m "
             "LEFT JOIN memory_vec_keys v ON v.memory_id = m.id "
             "WHERE v.memory_id IS NULL "
             "AND m.deleted_at IS NULL "
             "AND COALESCE(m.content, '') != '' "
-            "AND m.created_at < datetime('now', '-1 hour')"
+            f"AND m.created_at < datetime('now', '-1 hour'){excl_sql}",
+            excl_params,
         ).fetchall()]
     except Exception as exc:
         logger.warning("find_unvectorized_memories query failed: %s", exc)
@@ -362,14 +454,20 @@ def cleanup_permanently_failed_tasks(conn, days: int = 7) -> int:
         return 0
 
 
-def _fetch_memory_payloads(conn, memory_ids: list[str]) -> tuple[dict[str, dict[str, Any]], int]:
+def _fetch_memory_payloads(
+    conn,
+    memory_ids: list[str],
+    *,
+    deadline: float | None = None,
+) -> tuple[dict[str, dict[str, Any]], int, bool]:
     """Fetch ``{memory_id, content, tenant_id}`` payloads in bounded SQL chunks.
 
-    Returns ``(payloads_by_id, skipped_empty_content)``. Gracefully defaults
-    ``tenant_id`` to ``'default'`` on legacy/test schemas without that column.
+    Returns ``(payloads_by_id, skipped_empty_content, budget_exhausted)``.
+    Gracefully defaults ``tenant_id`` to ``'default'`` on legacy/test schemas
+    without that column.
     """
     if not memory_ids:
-        return {}, 0
+        return {}, 0, False
     cols = {row[1] for row in conn.execute("PRAGMA table_info(memories)").fetchall()}
     has_tenant = "tenant_id" in cols
     tenant_expr = "COALESCE(tenant_id, 'default')" if has_tenant else "'default'"
@@ -378,8 +476,12 @@ def _fetch_memory_payloads(conn, memory_ids: list[str]) -> tuple[dict[str, dict[
 
     payloads: dict[str, dict[str, Any]] = {}
     skipped_empty = 0
+    budget_exhausted = False
     chunk_size = 900
     for start in range(0, len(memory_ids), chunk_size):
+        if deadline is not None and time.monotonic() >= deadline:
+            budget_exhausted = True
+            break
         chunk = memory_ids[start : start + chunk_size]
         ph = ",".join("?" for _ in chunk)
         rows = conn.execute(
@@ -396,7 +498,7 @@ def _fetch_memory_payloads(conn, memory_ids: list[str]) -> tuple[dict[str, dict[
                 "content": content,
                 "tenant_id": tenant_id or "default",
             }
-    return payloads, skipped_empty
+    return payloads, skipped_empty, budget_exhausted
 
 
 def _has_active_vec_rebuild(conn) -> bool:
@@ -542,16 +644,60 @@ def repair_unindexed(
     expected_model_id: str | None = None,
     expected_dim: int | None = None,
     max_batch: int = DEFAULT_MAX_BATCH,
+    time_budget_s: float = DEFAULT_TIME_BUDGET_S,
+    exclude_categories: frozenset[str] | set[str] | tuple[str, ...] | list[str] | None = DEFAULT_EXCLUDE_CATEGORIES,
 ) -> dict:
-    """Main repair logic with bounded single-transaction batch enqueue.
+    """Main repair logic with bounded single-transaction batch enqueue and time budget.
 
     Emits ``{"memory_id": id, "content": content, "tenant_id": tenant_id}``
     matching ``background/background_worker.py`` handlers. When
     ``inspect_vec_index_health`` reports an unhealthy index (e.g., dim/count
     mismatch), enqueues a single deduplicated ``vec_index_rebuild`` task plus
     at most ``max_batch`` ``embedding_index`` tasks instead of ``3 * N`` tasks.
+    Ephemeral categories (default: ``{"auto_save"}``) are excluded without
+    deleting or mutating any memory rows.
     """
     from background.background_queue import init_task_queue
+
+    started = time.monotonic()
+    if isinstance(time_budget_s, bool):
+        raise ValueError("time_budget_s must be a finite non-negative number, not bool")
+    try:
+        budget_val = float(time_budget_s)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"time_budget_s must be a finite non-negative number, got {time_budget_s!r}"
+        ) from exc
+    if not math.isfinite(budget_val) or budget_val < 0.0:
+        raise ValueError(
+            f"time_budget_s must be finite and >= 0, got {time_budget_s!r}"
+        )
+    safe_time_budget_s = budget_val
+    deadline = started + safe_time_budget_s
+    budget_exhausted = False
+    safe_max_batch = max(0, int(max_batch))
+    effective_excluded = _normalize_exclude_categories(exclude_categories)
+
+    if safe_time_budget_s == 0.0 or time.monotonic() >= deadline:
+        summary = {
+            "unindexed_found": 0,
+            "unvectorized_found": 0,
+            "total_repaired": 0,
+            "tasks_enqueued": 0,
+            "vec_index_rebuild_enqueued": False,
+            "max_batch": safe_max_batch,
+            "capped": False,
+            "skipped_empty_content": 0,
+            "stale_tasks_cleaned": 0,
+            "excluded_categories": sorted(effective_excluded),
+            "excluded_count": 0,
+            "time_budget_s": safe_time_budget_s,
+            "budget_exhausted": True,
+            "elapsed_s": round(time.monotonic() - started, 4),
+            "vec_index_health": {"healthy": None, "reasons": ["budget_exhausted"]},
+        }
+        logger.info("repair_unindexed complete: %s", summary)
+        return summary
 
     has_task_queue = (
         conn.execute(
@@ -561,60 +707,83 @@ def repair_unindexed(
     )
     if not has_task_queue:
         init_task_queue(conn)
-    safe_max_batch = max(0, int(max_batch))
 
+    excluded_count = _count_excluded_memories(conn, effective_excluded)
     health = inspect_vec_index_health(
         conn,
         expected_model_id=expected_model_id,
         expected_dim=expected_dim,
+        exclude_categories=effective_excluded,
     )
     unindexed = set(
         find_unindexed_memories(
             conn,
             expected_model_id=expected_model_id,
             expected_dim=expected_dim,
+            exclude_categories=effective_excluded,
         )
     )
-    unvectorized = set(find_unvectorized_memories(conn))
+    unvectorized = (
+        set()
+        if time.monotonic() >= deadline
+        else set(find_unvectorized_memories(conn, exclude_categories=effective_excluded))
+    )
+    if time.monotonic() >= deadline:
+        budget_exhausted = True
     all_needing_repair = sorted(unindexed | unvectorized)
     capped = len(all_needing_repair) > safe_max_batch
-    batch_ids = all_needing_repair[:safe_max_batch]
+    batch_ids = [] if budget_exhausted else all_needing_repair[:safe_max_batch]
 
-    payloads_by_id, skipped_empty = _fetch_memory_payloads(conn, batch_ids)
+    payloads_by_id, skipped_empty, fetch_exhausted = _fetch_memory_payloads(
+        conn, batch_ids, deadline=deadline
+    )
+    budget_exhausted = budget_exhausted or fetch_exhausted
 
     tasks_to_enqueue: list[tuple[str, dict[str, Any], int]] = []
     vec_rebuild_task: tuple[dict[str, Any], int] | None = None
 
-    if not health["healthy"]:
-        reasons_tag = ",".join(str(r) for r in health.get("reasons", [])[:5])
-        vec_rebuild_task = (
-            {
-                "force": True,
-                "reason": f"repair_unindexed:{reasons_tag or 'unhealthy'}",
-            },
-            10,
-        )
-        for memory_id in batch_ids:
-            payload = payloads_by_id.get(memory_id)
-            if payload is None:
-                continue
-            tasks_to_enqueue.append(("embedding_index", payload, 0))
-    else:
-        for memory_id in batch_ids:
-            payload = payloads_by_id.get(memory_id)
-            if payload is None:
-                continue
-            if memory_id in unindexed or memory_id in unvectorized:
+    if not budget_exhausted:
+        if not health["healthy"]:
+            if batch_ids or health.get("active_count", 0) > 0:
+                reasons_tag = ",".join(str(r) for r in health.get("reasons", [])[:5])
+                vec_rebuild_task = (
+                    {
+                        "force": True,
+                        "reason": f"repair_unindexed:{reasons_tag or 'unhealthy'}",
+                    },
+                    10,
+                )
+            for memory_id in batch_ids:
+                if time.monotonic() >= deadline:
+                    budget_exhausted = True
+                    break
+                payload = payloads_by_id.get(memory_id)
+                if payload is None:
+                    continue
                 tasks_to_enqueue.append(("embedding_index", payload, 0))
-                tasks_to_enqueue.append(("kg_and_fact_index", payload, 0))
-            tasks_to_enqueue.append(("semantic_backlinks", payload, 0))
+        else:
+            for memory_id in batch_ids:
+                if time.monotonic() >= deadline:
+                    budget_exhausted = True
+                    break
+                payload = payloads_by_id.get(memory_id)
+                if payload is None:
+                    continue
+                if memory_id in unindexed or memory_id in unvectorized:
+                    tasks_to_enqueue.append(("embedding_index", payload, 0))
+                    tasks_to_enqueue.append(("kg_and_fact_index", payload, 0))
+                tasks_to_enqueue.append(("semantic_backlinks", payload, 0))
 
-    batch_result = _batch_enqueue_tasks(
-        conn,
-        tasks_to_enqueue,
-        vec_rebuild_task=vec_rebuild_task,
+    batch_result = (
+        {"count": 0, "vec_rebuild_inserted": False, "inserted_memory_ids": set()}
+        if budget_exhausted and not tasks_to_enqueue and vec_rebuild_task is None
+        else _batch_enqueue_tasks(
+            conn,
+            tasks_to_enqueue,
+            vec_rebuild_task=vec_rebuild_task,
+        )
     )
-    cleaned = cleanup_permanently_failed_tasks(conn)
+    cleaned = 0 if time.monotonic() >= deadline else cleanup_permanently_failed_tasks(conn)
 
     summary = {
         "unindexed_found": len(unindexed),
@@ -626,6 +795,11 @@ def repair_unindexed(
         "capped": capped,
         "skipped_empty_content": skipped_empty,
         "stale_tasks_cleaned": cleaned,
+        "excluded_categories": sorted(effective_excluded),
+        "excluded_count": excluded_count,
+        "time_budget_s": safe_time_budget_s,
+        "budget_exhausted": budget_exhausted,
+        "elapsed_s": round(time.monotonic() - started, 4),
         "vec_index_health": health,
     }
     logger.info("repair_unindexed complete: %s", summary)
@@ -644,9 +818,24 @@ def main(argv: list[str] | None = None):
         default=DEFAULT_MAX_BATCH,
         help=f"Maximum memories to enqueue per run (default: {DEFAULT_MAX_BATCH}).",
     )
+    parser.add_argument(
+        "--time-budget-s",
+        type=float,
+        default=DEFAULT_TIME_BUDGET_S,
+        help=f"Wall-clock time budget in seconds per run (default: {DEFAULT_TIME_BUDGET_S}).",
+    )
+    parser.add_argument(
+        "--include-auto-save",
+        action="store_true",
+        default=False,
+        help="Include category='auto_save' memories during repair.",
+    )
     args = parser.parse_args(argv)
     if args.max_batch < 0:
         parser.error("--max-batch must be >= 0")
+    if not math.isfinite(args.time_budget_s) or args.time_budget_s < 0:
+        parser.error("--time-budget-s must be a finite number >= 0")
+    exclude_categories = frozenset() if args.include_auto_save else DEFAULT_EXCLUDE_CATEGORIES
 
     # Flock protection: ensure only one instance runs at a time.
     try:
@@ -667,7 +856,12 @@ def main(argv: list[str] | None = None):
     env_db = os.environ.get("MEMORY_DB_PATH")
     db_path = Path(env_db) if env_db else resolve_active_memory_dir() / "memory.db"
     with open_db(db_path) as conn:
-        result = repair_unindexed(conn, max_batch=args.max_batch)
+        result = repair_unindexed(
+            conn,
+            max_batch=args.max_batch,
+            time_budget_s=args.time_budget_s,
+            exclude_categories=exclude_categories,
+        )
 
     print(f"Repair complete: {result}")
 
