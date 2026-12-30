@@ -303,7 +303,7 @@ def test_hybrid_with_chunk_vec_recovers_buried_long_doc_and_paraphrases() -> Non
 
     if importlib.util.find_spec("model2vec") is None:
         pytest.skip("model2vec not installed — skipping real embedding e2e check")
-    if os.environ.get("HF_HUB_OFFLINE") in ("1", "true", "TRUE", "yes"):
+    if os.environ.get("HF_HUB_OFFLINE", "").strip().lower() in ("1", "true", "yes", "on"):
         try:
             from huggingface_hub import try_to_load_from_cache
 

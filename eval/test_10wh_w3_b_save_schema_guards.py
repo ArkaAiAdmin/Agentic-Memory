@@ -384,6 +384,104 @@ def test_same_inode_empty_recreate_reruns_ddl(tmp_path, monkeypatch):
         conn2.close()
 
 
+def test_same_inode_non_empty_recreate_reruns_ddl(tmp_path, monkeypatch):
+    """Non-empty same-inode DB recreation (e.g. after open_db writes WAL/memories) reruns DDL."""
+    db_path = tmp_path / "same_ino_nonempty.db"
+    conn1 = sqlite3.connect(str(db_path))
+    try:
+        _ensure_all(conn1)
+        _assert_all_schema_objects(conn1)
+        st1 = os.stat(os.path.realpath(str(db_path)))
+    finally:
+        conn1.close()
+
+    # Recreate via open_db() so the new file is non-empty (>= 4096 bytes) before _ensure_all.
+    db_path.unlink()
+    with open_db(db_path) as conn2:
+        conn2.commit()
+    assert db_path.stat().st_size > 0
+
+    orig_stat = os.stat
+
+    def _fake_stat(path, *args, **kwargs):
+        st = orig_stat(path, *args, **kwargs)
+        if os.path.realpath(str(path)) == os.path.realpath(str(db_path)):
+            return os.stat_result(
+                (st.st_mode, st1.st_ino, st1.st_dev, st.st_nlink, st.st_uid, st.st_gid, st.st_size, st.st_atime, st.st_mtime, st.st_ctime)
+            )
+        return st
+
+    monkeypatch.setattr(kg_schema.os, "stat", _fake_stat)
+    conn3 = sqlite3.connect(str(db_path))
+    try:
+        _ensure_all(conn3)
+        _assert_all_schema_objects(conn3)
+    finally:
+        conn3.close()
+
+
+def test_hoisted_db_size_avoids_redundant_stat_and_checks_inode(tmp_path, monkeypatch):
+    """Passing _db_size skips redundant os.stat calls; mismatched inode ignores st_size==0."""
+    db_path = tmp_path / "hoist_stat.db"
+    conn = sqlite3.connect(str(db_path))
+    try:
+        pair = kg_schema._resolve_db_key_and_size(conn)
+        assert pair is not None
+        db_key, db_size = pair
+
+        stat_calls = 0
+        orig_stat = os.stat
+
+        def _counting_stat(path, *args, **kwargs):
+            nonlocal stat_calls
+            stat_calls += 1
+            return orig_stat(path, *args, **kwargs)
+
+        monkeypatch.setattr(kg_schema.os, "stat", _counting_stat)
+        ensure_kg_schema(conn, _db_key=db_key, _db_size=db_size)
+        ensure_kg_crdt_schema(conn, _db_key=db_key, _db_size=db_size)
+        ensure_facts_schema(conn, _db_key=db_key, _db_size=db_size)
+        ensure_beliefs_schema(conn, _db_key=db_key, _db_size=db_size)
+        assert stat_calls == 0
+
+        # When _db_size is omitted and key[0] now points to a different 0-byte inode,
+        # the guard must NOT evict the original inode's cache entry.
+        fake_key = (str(db_path), db_key[1], db_key[2] + 999999, db_key[3])
+        guard = _SchemaInitGuard(("kg_entities",))
+        guard._initialized.add(fake_key)
+        gen_before = guard._generation
+
+        def _zero_size_other_inode(path, *args, **kwargs):
+            st = orig_stat(path, *args, **kwargs)
+            return os.stat_result(
+                (st.st_mode, db_key[2], db_key[1], st.st_nlink, st.st_uid, st.st_gid, 0, st.st_atime, st.st_mtime, st.st_ctime)
+            )
+
+        monkeypatch.setattr(kg_schema.os, "stat", _zero_size_other_inode)
+        guard.run(conn, lambda _: True, db_key=fake_key)
+        assert fake_key in guard._initialized
+        assert guard._generation == gen_before
+    finally:
+        conn.close()
+
+
+def test_invalidate_absent_key_does_not_bump_generation():
+    """NIT-3: invalidate_key() is a no-op when key is absent from guard caches."""
+    guard = _SchemaInitGuard(("t",))
+    present_key = ("/fake/present.db", 1, 10, 91)
+    absent_key = ("/fake/absent.db", 1, 20, 91)
+    guard._initialized.add(present_key)
+    gen_before = guard._generation
+
+    guard.invalidate_key(absent_key)
+    assert guard._generation == gen_before
+    assert present_key in guard._initialized
+
+    guard.invalidate_key(present_key)
+    assert guard._generation == gen_before + 1
+    assert present_key not in guard._initialized
+
+
 def test_in_memory_connections_never_alias():
     """Repeated :memory: sqlite3.Connection instances always initialize cleanly."""
     for _ in range(10):

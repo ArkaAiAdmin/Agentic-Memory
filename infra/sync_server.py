@@ -42,9 +42,11 @@ import ssl
 import stat
 import threading
 import time
-from http.server import HTTPServer, BaseHTTPRequestHandler
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Optional
+
+from infra.http_server import NoFQDNThreadingHTTPServer
 
 if TYPE_CHECKING:
     from infra.mdns_discovery import MDNSAdvertiser, MDNSBrowser
@@ -2453,7 +2455,7 @@ class SyncServer:
         self.host = host
         self.port = port
         self.discover = discover
-        self._server: Optional[HTTPServer] = None
+        self._server: Optional[NoFQDNThreadingHTTPServer] = None
         self._thread: Optional[threading.Thread] = None
         self.advertiser: Optional[MDNSAdvertiser] = None
         self.browser: Optional[MDNSBrowser] = None
@@ -2506,19 +2508,6 @@ class SyncServer:
             )
             return False
 
-        try:
-            from http.server import ThreadingHTTPServer
-
-            server_cls: type[HTTPServer] = ThreadingHTTPServer
-        except ImportError:
-            from socketserver import ThreadingMixIn
-
-            class _ThreadingHTTPServer(ThreadingMixIn, HTTPServer):
-                allow_reuse_address = True
-                daemon_threads = True
-
-            server_cls = _ThreadingHTTPServer
-
         class _Handler(_SyncHandler):
             pass
 
@@ -2526,7 +2515,7 @@ class SyncServer:
         _Handler.server_agent_id = self.agent_id
         _Handler.server_tenant_id = self.tenant_id
 
-        self._server = server_cls((self.host, self.port), _Handler)
+        self._server = NoFQDNThreadingHTTPServer((self.host, self.port), _Handler)
         self._server.timeout = 1.0  # allow clean shutdown within 1s
 
         if tls_context is not None:

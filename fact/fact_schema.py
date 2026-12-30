@@ -171,6 +171,7 @@ def ensure_facts_schema(
     conn: AnyConnection,
     *,
     _db_key: DbKey | None | _UnsetType = _UNSET,
+    _db_size: int | None | _UnsetType = _UNSET,
 ) -> None:
     """Create the ``kg_facts`` table and indexes if they don't exist.
 
@@ -178,4 +179,6 @@ def ensure_facts_schema(
     Executes individual statements instead of ``executescript()`` so active
     transactions and sagas are never implicitly committed.
     """
-    _FACTS_SCHEMA_GUARD.run(conn, _init_facts_schema_unlocked, db_key=_db_key)
+    _FACTS_SCHEMA_GUARD.run(
+        conn, _init_facts_schema_unlocked, db_key=_db_key, db_size=_db_size
+    )

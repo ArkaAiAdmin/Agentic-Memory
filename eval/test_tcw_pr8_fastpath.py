@@ -34,6 +34,8 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from infra.http_server import NoFQDNThreadingHTTPServer
+
 
 class TestEmbeddingDaemonInstallerAndSyncNoise(unittest.TestCase):
     """PR-8 Area 1: daemon env wiring, cross-OS LaunchAgent guard, sync noise."""
@@ -597,7 +599,7 @@ class TestOptionalMLAndCircuitBreaker(unittest.TestCase):
             def log_message(self, format, *args):  # noqa: A002
                 return
 
-        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        srv = NoFQDNThreadingHTTPServer(("127.0.0.1", 0), _Handler)
         srv_port = srv.server_address[1]
         endpoint = f"http://127.0.0.1:{srv_port}"
         th = threading.Thread(target=srv.serve_forever, daemon=True)

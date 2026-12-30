@@ -20,10 +20,11 @@ Usage:
 import argparse
 import json
 import sys
-from http.server import HTTPServer, BaseHTTPRequestHandler
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from infra.http_server import NoFQDNHTTPServer
 from infra.infrastructure import resolve_active_memory_dir
 
 
@@ -168,7 +169,7 @@ if __name__ == "__main__":
     print(f"[metrics_server] DB: {DB}", file=sys.stderr)
     print(f"[metrics_server] Listening on {args.host}:{args.port}/metrics", file=sys.stderr)
 
-    server = HTTPServer((args.host, args.port), MetricsHandler)
+    server = NoFQDNHTTPServer((args.host, args.port), MetricsHandler)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

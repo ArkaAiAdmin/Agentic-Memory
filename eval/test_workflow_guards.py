@@ -17,36 +17,62 @@ import yaml
 REPO_ROOT = Path(__file__).resolve().parent.parent
 WORKFLOWS_DIR = REPO_ROOT / ".github" / "workflows"
 
-# GitHub Actions rejects `runner.*` in workflow-level and job-level `env:` / `if:`.
+# GitHub Actions rejects `runner.*` in workflow-level and job-level metadata scopes.
 _RUNNER_CTX_RE = re.compile(r"\$\{\{[^}]*\brunner\.[A-Za-z0-9_.-]+[^}]*\}\}")
 _BARE_RUNNER_CTX_RE = re.compile(r"(?<![A-Za-z0-9_.$])runner\.[A-Za-z0-9_.-]+")
+
+_DISALLOWED_WORKFLOW_KEYS = ("env", "concurrency", "run-name", "defaults")
+_DISALLOWED_JOB_KEYS = (
+    "if",
+    "env",
+    "name",
+    "runs-on",
+    "strategy",
+    "concurrency",
+    "environment",
+    "defaults",
+)
+
+
+def _scan_disallowed_value(
+    val: Any, path: str, violations: list[str], *, allow_bare: bool = False
+) -> None:
+    if isinstance(val, str):
+        if _RUNNER_CTX_RE.search(val) or (
+            allow_bare and _BARE_RUNNER_CTX_RE.search(val)
+        ):
+            violations.append(f"{path}: {val}")
+    elif isinstance(val, dict):
+        for k, v in val.items():
+            _scan_disallowed_value(v, f"{path}.{k}", violations, allow_bare=allow_bare)
+    elif isinstance(val, list):
+        for i, item in enumerate(val):
+            _scan_disallowed_value(
+                item, f"{path}[{i}]", violations, allow_bare=allow_bare
+            )
 
 
 def _collect_disallowed_runner_refs(doc: dict[str, Any]) -> list[str]:
     """Return human-readable locations where `runner.*` appears in disallowed scopes."""
     violations: list[str] = []
 
-    top_env = doc.get("env")
-    if isinstance(top_env, dict):
-        for k, v in top_env.items():
-            if isinstance(v, str) and _RUNNER_CTX_RE.search(v):
-                violations.append(f"workflow.env.{k}: {v}")
+    for key in _DISALLOWED_WORKFLOW_KEYS:
+        if key in doc:
+            _scan_disallowed_value(doc[key], f"workflow.{key}", violations)
 
     jobs = doc.get("jobs")
     if isinstance(jobs, dict):
         for job_id, job in jobs.items():
             if not isinstance(job, dict):
                 continue
-            job_if = job.get("if")
-            if isinstance(job_if, str) and (
-                _RUNNER_CTX_RE.search(job_if) or _BARE_RUNNER_CTX_RE.search(job_if)
-            ):
-                violations.append(f"jobs.{job_id}.if: {job_if}")
-            job_env = job.get("env")
-            if isinstance(job_env, dict):
-                for k, v in job_env.items():
-                    if isinstance(v, str) and _RUNNER_CTX_RE.search(v):
-                        violations.append(f"jobs.{job_id}.env.{k}: {v}")
+            for key in _DISALLOWED_JOB_KEYS:
+                if key in job:
+                    _scan_disallowed_value(
+                        job[key],
+                        f"jobs.{job_id}.{key}",
+                        violations,
+                        allow_bare=(key == "if"),
+                    )
 
     return violations
 
@@ -126,6 +152,76 @@ jobs:
       - run: echo ok
 """,
             ["jobs.build.if"],
+        ),
+        (
+            "job_runs_on_runner_os",
+            """
+name: Bad
+jobs:
+  build:
+    runs-on: ${{ runner.os }}-latest
+    steps:
+      - run: echo ok
+""",
+            ["jobs.build.runs-on"],
+        ),
+        (
+            "job_strategy_runner_arch",
+            """
+name: Bad
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        target:
+          - ${{ runner.arch }}
+    steps:
+      - run: echo ok
+""",
+            ["jobs.build.strategy.matrix.target[0]"],
+        ),
+        (
+            "job_concurrency_runner_name",
+            """
+name: Bad
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    concurrency:
+      group: ci-${{ runner.name }}
+      cancel-in-progress: true
+    steps:
+      - run: echo ok
+""",
+            ["jobs.build.concurrency.group"],
+        ),
+        (
+            "workflow_concurrency_and_run_name",
+            """
+name: Bad
+run-name: Build on ${{ runner.os }}
+concurrency:
+  group: wf-${{ runner.arch }}
+jobs:
+  build:
+    name: Job ${{ runner.os }}
+    runs-on: ubuntu-latest
+    environment:
+      name: ${{ runner.environment }}
+    defaults:
+      run:
+        working-directory: ${{ runner.temp }}
+    steps:
+      - run: echo ok
+""",
+            [
+                "workflow.run-name",
+                "workflow.concurrency.group",
+                "jobs.build.name",
+                "jobs.build.environment.name",
+                "jobs.build.defaults.run.working-directory",
+            ],
         ),
     ],
 )

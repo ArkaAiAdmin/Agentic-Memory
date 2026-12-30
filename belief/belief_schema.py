@@ -97,6 +97,7 @@ def ensure_beliefs_schema(
     conn: AnyConnection,
     *,
     _db_key: DbKey | None | _UnsetType = _UNSET,
+    _db_size: int | None | _UnsetType = _UNSET,
 ) -> None:
     """Create the ``belief_assertions`` table and indexes if they don't exist.
 
@@ -104,4 +105,6 @@ def ensure_beliefs_schema(
     Executes individual statements instead of ``executescript()`` so active
     transactions and sagas are never implicitly committed.
     """
-    _BELIEF_SCHEMA_GUARD.run(conn, _init_beliefs_schema_unlocked, db_key=_db_key)
+    _BELIEF_SCHEMA_GUARD.run(
+        conn, _init_beliefs_schema_unlocked, db_key=_db_key, db_size=_db_size
+    )

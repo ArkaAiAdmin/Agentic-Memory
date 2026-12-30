@@ -68,6 +68,20 @@ def _resolve_db_key(conn: AnyConnection) -> DbKey | None:
     return None if pair is None else pair[0]
 
 
+def _read_sqlite_schema_version(conn: AnyConnection) -> int | None:
+    """Read SQLite's page-1 schema cookie (cheap header read, no table scan)."""
+    try:
+        row = conn.execute("PRAGMA schema_version").fetchone()
+    except Exception:
+        return None
+    if row is None or len(row) < 1:
+        return None
+    try:
+        return int(row[0])
+    except (TypeError, ValueError):
+        return None
+
+
 class _SchemaInitGuard:
     """Thread-safe bounded cache preventing redundant DDL per ``(path, st_dev, st_ino, schema_version)``.
 
@@ -100,6 +114,7 @@ class _SchemaInitGuard:
         self._lock = threading.Lock()
         self._generation = 0
         self._initialized: set[DbKey] = set()
+        self._schema_versions: dict[DbKey, int] = {}
         self._pending: set[DbKey] = set()
         self._mem_initialized: weakref.WeakKeyDictionary[Any, set[int]] = (
             weakref.WeakKeyDictionary()
@@ -109,8 +124,16 @@ class _SchemaInitGuard:
 
     def invalidate_key(self, key: DbKey) -> None:
         with self._lock:
+            present = (
+                key in self._initialized
+                or key in self._pending
+                or key in self._schema_versions
+            )
+            if not present:
+                return
             self._generation += 1
             self._initialized.discard(key)
+            self._schema_versions.pop(key, None)
             self._pending.discard(key)
 
     @classmethod
@@ -124,8 +147,25 @@ class _SchemaInitGuard:
         with self._lock:
             self._generation += 1
             self._initialized.clear()
+            self._schema_versions.clear()
             self._pending.clear()
             self._mem_initialized.clear()
+
+    def _objects_present_on_conn(self, conn: AnyConnection) -> bool:
+        if not self._required_objects:
+            return False
+        placeholders = ",".join("?" for _ in self._required_objects)
+        try:
+            rows = conn.execute(
+                "SELECT name FROM sqlite_master "
+                "WHERE type IN ('table', 'index', 'trigger') "
+                f"AND name IN ({placeholders})",
+                self._required_objects,
+            ).fetchall()
+            present = {str(r[0]) for r in rows}
+            return all(name in present for name in self._required_objects)
+        except Exception:
+            return False
 
     def _committed_objects_present(self, resolved_path: str) -> bool:
         if not self._required_objects:
@@ -153,6 +193,7 @@ class _SchemaInitGuard:
         init_fn: Callable[[AnyConnection], bool | None],
         *,
         db_key: DbKey | None | _UnsetType = _UNSET,
+        db_size: int | None | _UnsetType = _UNSET,
         in_outer: bool | None = None,
     ) -> None:
         outer_txn = (
@@ -170,10 +211,15 @@ class _SchemaInitGuard:
         else:
             key = db_key
             if key is not None:
-                try:
-                    st_size = int(os.stat(key[0]).st_size)
-                except OSError:
-                    st_size = None
+                if isinstance(db_size, _UnsetType):
+                    try:
+                        st = os.stat(key[0])
+                        if int(st.st_dev) == key[1] and int(st.st_ino) == key[2]:
+                            st_size = int(st.st_size)
+                    except OSError:
+                        st_size = None
+                else:
+                    st_size = db_size
         if key is not None:
             # A 0-byte DB file cannot already hold committed schema objects;
             # evicting across all guards prevents immediate POSIX inode-reuse
@@ -185,25 +231,49 @@ class _SchemaInitGuard:
             else:
                 with self._lock:
                     gen = self._generation
-                    if key in self._initialized:
-                        return
+                    is_initialized = key in self._initialized
+                    stored_ver = (
+                        self._schema_versions.get(key) if is_initialized else None
+                    )
                     is_pending = key in self._pending
-                if is_pending and self._committed_objects_present(key[0]):
+                if is_initialized:
+                    if stored_ver is None:
+                        return
+                    cur_ver = _read_sqlite_schema_version(conn)
+                    if cur_ver is None or cur_ver == stored_ver:
+                        return
+                    # Schema cookie changed (another guard ran DDL or a non-empty
+                    # DB reused the same inode). Confirm required objects exist
+                    # once without re-running DDL; evict all guards if missing.
+                    if self._objects_present_on_conn(conn):
+                        with self._lock:
+                            if self._generation == gen and key in self._initialized:
+                                self._schema_versions[key] = cur_ver
+                        return
+                    self._invalidate_key_all(key)
+                    with self._lock:
+                        gen = self._generation
+                elif is_pending and self._committed_objects_present(key[0]):
+                    cur_ver = _read_sqlite_schema_version(conn)
                     with self._lock:
                         if self._generation != gen:
                             return
                         self._pending.discard(key)
                         if len(self._initialized) >= self._max_size:
                             self._initialized.clear()
+                            self._schema_versions.clear()
                         self._initialized.add(key)
+                        if cur_ver is not None:
+                            self._schema_versions[key] = cur_ver
                     return
-                if is_pending:
+                elif is_pending:
                     with self._lock:
                         if self._generation == gen:
                             self._pending.discard(key)
             if init_fn(conn) is False:
                 return
             still_in_txn = bool(getattr(conn, "in_transaction", False))
+            cur_ver = None if still_in_txn else _read_sqlite_schema_version(conn)
             with self._lock:
                 if self._generation != gen:
                     return
@@ -215,7 +285,10 @@ class _SchemaInitGuard:
                     self._pending.discard(key)
                     if len(self._initialized) >= self._max_size:
                         self._initialized.clear()
+                        self._schema_versions.clear()
                     self._initialized.add(key)
+                    if cur_ver is not None:
+                        self._schema_versions[key] = cur_ver
             return
 
         # :memory: or unstat-able connection — never alias via id(conn).
@@ -545,6 +618,7 @@ def ensure_kg_schema(
     conn: AnyConnection,
     *,
     _db_key: DbKey | None | _UnsetType = _UNSET,
+    _db_size: int | None | _UnsetType = _UNSET,
 ) -> None:
     """Create KG tables if they don't exist. Also add temporal columns to existing tables.
 
@@ -552,4 +626,6 @@ def ensure_kg_schema(
     individual statements without ``executescript()`` so active transactions
     and sagas are never implicitly committed.
     """
-    _KG_SCHEMA_GUARD.run(conn, _init_kg_schema_unlocked, db_key=_db_key)
+    _KG_SCHEMA_GUARD.run(
+        conn, _init_kg_schema_unlocked, db_key=_db_key, db_size=_db_size
+    )

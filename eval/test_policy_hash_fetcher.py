@@ -4,13 +4,14 @@ import socketserver
 import threading
 import time
 import unittest
-from http.server import HTTPServer, BaseHTTPRequestHandler
+from http.server import BaseHTTPRequestHandler
 import sys
 import os
 import urllib.error
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from infra.http_server import NoFQDNHTTPServer
 from infra.policy_hash_fetcher import (
     fetch_peer_policy_hash,
     fetch_all_peer_hashes,
@@ -65,7 +66,7 @@ def _free_port():
 class TestPolicyHashFetcher(unittest.TestCase):
     def test_fetch_ok_returns_payload(self):
         port = _free_port()
-        server = HTTPServer(("127.0.0.1", port), _ProbeHandler)
+        server = NoFQDNHTTPServer(("127.0.0.1", port), _ProbeHandler)
         t = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05})
         t.start()
         try:
@@ -85,7 +86,7 @@ class TestPolicyHashFetcher(unittest.TestCase):
         class _BoundTimeoutHandler(_TimeoutHandler):
             release_event = release
 
-        server = HTTPServer(("127.0.0.1", port), _BoundTimeoutHandler)
+        server = NoFQDNHTTPServer(("127.0.0.1", port), _BoundTimeoutHandler)
         t = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05})
         t.start()
         try:
@@ -101,7 +102,7 @@ class TestPolicyHashFetcher(unittest.TestCase):
 
     def test_fetch_auth_failed_401(self):
         port = _free_port()
-        server = HTTPServer(("127.0.0.1", port), _AuthHandler)
+        server = NoFQDNHTTPServer(("127.0.0.1", port), _AuthHandler)
         t = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05})
         t.start()
         try:

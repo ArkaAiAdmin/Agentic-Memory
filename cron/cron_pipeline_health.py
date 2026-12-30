@@ -241,23 +241,32 @@ def _try_start_worker() -> bool:
 
     try:
         repo_root = Path(__file__).resolve().parent.parent
-        venv_py = repo_root / "venv" / "bin" / "python"
-        if not venv_py.exists():
-            venv_py = repo_root / ".venv" / "bin" / "python"
-        if not venv_py.exists():
-            venv_py = Path(sys.executable)
+        python_bin = repo_root / ".venv" / "bin" / "python"
+        if not python_bin.exists():
+            python_bin = repo_root / "venv" / "bin" / "python"
+        if not python_bin.exists():
+            python_bin = Path(sys.executable)
         worker = repo_root / "background" / "background_worker.py"
-        if venv_py.exists() and worker.exists():
+        if python_bin.exists() and worker.exists():
             subprocess.Popen(
-                [str(venv_py), str(worker), "--once", "--max-tasks=50"],
+                [str(python_bin), str(worker), "--once", "--max-tasks=50"],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 cwd=str(repo_root),
             )
             _log_structured(logging.INFO, "worker_recovered", method="spawn")
             return True
-        _log_structured(logging.WARNING, "worker_recovery_failed", method="spawn",
-                        error="venv python or worker script missing")
+        missing = []
+        if not python_bin.exists():
+            missing.append("python executable")
+        if not worker.exists():
+            missing.append("worker script")
+        _log_structured(
+            logging.WARNING,
+            "worker_recovery_failed",
+            method="spawn",
+            error=f"{' and '.join(missing)} missing",
+        )
     except Exception as e:  # pragma: no cover
         _log_structured(logging.WARNING, "worker_recovery_failed", method="spawn", error=str(e))
     return False

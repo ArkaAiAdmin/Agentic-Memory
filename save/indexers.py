@@ -175,11 +175,12 @@ def _index_kg(db, note_id: str, content: str):
     """Index entities and relations into the knowledge graph."""
     try:
         from knowledge_graph import KG_ENABLED, ensure_kg_schema, index_kg_for_memory
-        from knowledge_graph.kg_schema import _resolve_db_key
+        from knowledge_graph.kg_schema import _resolve_db_key_and_size
 
         if KG_ENABLED:
-            db_key = _resolve_db_key(db)
-            ensure_kg_schema(db, _db_key=db_key)
+            pair = _resolve_db_key_and_size(db)
+            db_key, db_size = (None, None) if pair is None else pair
+            ensure_kg_schema(db, _db_key=db_key, _db_size=db_size)
             max_id_row = db.execute(
                 "SELECT COALESCE(MAX(id), 0) FROM kg_entities"
             ).fetchone()
@@ -191,7 +192,9 @@ def _index_kg(db, note_id: str, content: str):
                     "SELECT id FROM kg_entities WHERE id > ?", (pre_max_id,)
                 ).fetchall()
             }
-            _record_kg_crdt_ops(db, note_id, new_entity_ids, _db_key=db_key)
+            _record_kg_crdt_ops(
+                db, note_id, new_entity_ids, _db_key=db_key, _db_size=db_size
+            )
     except Exception as ke:
         logger.debug("KG indexing skipped for %s: %s", note_id, ke)
 
@@ -202,6 +205,7 @@ def _record_kg_crdt_ops(
     new_entity_ids: set[int] | None = None,
     *,
     _db_key: tuple[str, int, int, int] | None = None,
+    _db_size: int | None = None,
 ) -> None:
     """After entity/fact extraction, write CRDT ops for the written entities/edges.
 
@@ -216,7 +220,7 @@ def _record_kg_crdt_ops(
     try:
         from knowledge_graph.kg_crdt import record_entity_add, record_edge_add, ensure_kg_crdt_schema
 
-        ensure_kg_crdt_schema(db, _db_key=_db_key)
+        ensure_kg_crdt_schema(db, _db_key=_db_key, _db_size=_db_size)
         agent_id = "default"
         try:
             from agent_context import get_agent
@@ -288,11 +292,12 @@ def _index_facts(db, note_id: str, content: str, belief_status: str = "active",
         if KG_ENABLED:
             from belief import ensure_beliefs_schema
             from fact import ensure_facts_schema, index_facts_for_memory
-            from knowledge_graph.kg_schema import _resolve_db_key
+            from knowledge_graph.kg_schema import _resolve_db_key_and_size
 
-            db_key = _resolve_db_key(db)
-            ensure_facts_schema(db, _db_key=db_key)
-            ensure_beliefs_schema(db, _db_key=db_key)
+            pair = _resolve_db_key_and_size(db)
+            db_key, db_size = (None, None) if pair is None else pair
+            ensure_facts_schema(db, _db_key=db_key, _db_size=db_size)
+            ensure_beliefs_schema(db, _db_key=db_key, _db_size=db_size)
             # belief_assertions now created inside index_facts_for_memory (G1)
             index_facts_for_memory(db, note_id, content,
                                    belief_status=belief_status,

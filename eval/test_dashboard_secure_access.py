@@ -8,6 +8,7 @@ Locks in the security guarantees:
 """
 from __future__ import annotations
 
+import importlib
 import os
 import sqlite3
 import sys
@@ -18,8 +19,6 @@ import pytest
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # eval/ -> repo root
 if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
-
-REAL_DB = os.path.join(REPO_ROOT, "memory", "memory.db")
 
 # _ReadOnlyError exists on newer CPython; older versions raise OperationalError.
 _READ_ONLY_EXC = (sqlite3.OperationalError,)
@@ -50,13 +49,20 @@ def _import_api_client():
 
 
 @pytest.fixture
-def api_client(monkeypatch):
+def api_client(monkeypatch, tmp_path):
     """Provide a freshly imported dashboard.api_client with a fake streamlit."""
     ac = _import_api_client()
     import dashboard
 
-    # Point the dashboard module's DB at the real read-only-openable file.
-    monkeypatch.setattr(dashboard, "DB", REAL_DB)
+    # Create a minimal isolated SQLite DB so CI checkouts without memory/memory.db work.
+    tmp_db = tmp_path / "memory.db"
+    conn = sqlite3.connect(str(tmp_db))
+    try:
+        conn.execute("CREATE TABLE memories (id TEXT PRIMARY KEY, content TEXT)")
+        conn.commit()
+    finally:
+        conn.close()
+    monkeypatch.setattr(dashboard, "DB", str(tmp_db))
     monkeypatch.delenv("DASHBOARD_ALLOW_LOCAL_FALLBACK", raising=False)
     import streamlit as st
 
@@ -140,10 +146,26 @@ def test_auth_failure_reraises_with_fallback_enabled(api_client, monkeypatch):
 
 # ── 4. Transport failure falls back only when allowed ────────────────────
 def test_transport_failure_falls_back_when_allowed(api_client, monkeypatch):
+    import dashboard
+
     monkeypatch.setenv("DASHBOARD_ALLOW_LOCAL_FALLBACK", "1")
     _set_client(_make_client_transport_error())
+    called: list[tuple[str, list]] = []
+    orig_query = dashboard.query
+
+    def spy_query(sql, params=(), db_path=None):
+        called.append((sql, list(params)))
+        return orig_query(sql, params=params, db_path=db_path)
+
+    monkeypatch.setattr(dashboard, "query", spy_query)
     result = api_client._query_api("SELECT name FROM sqlite_master LIMIT 1")
-    assert result is not None
+    assert called == [("SELECT name FROM sqlite_master LIMIT 1", [])]
+    try:
+        importlib.import_module("pandas")
+    except ModuleNotFoundError:
+        pass
+    else:
+        assert result is not None
 
 
 def test_transport_failure_raises_when_not_allowed(api_client, monkeypatch):

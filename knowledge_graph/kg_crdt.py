@@ -69,7 +69,13 @@ import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Iterable, Optional
 
-from .kg_schema import _UNSET, DbKey, _resolve_db_key, _SchemaInitGuard, _UnsetType
+from .kg_schema import (
+    _UNSET,
+    DbKey,
+    _resolve_db_key_and_size,
+    _SchemaInitGuard,
+    _UnsetType,
+)
 
 if TYPE_CHECKING:
     from infra.db import AnyConnection
@@ -797,6 +803,7 @@ def ensure_kg_crdt_schema(
     conn: AnyConnection,
     *,
     _db_key: DbKey | None | _UnsetType = _UNSET,
+    _db_size: int | None | _UnsetType = _UNSET,
 ) -> None:
     """Create the CRDT tables if they don't exist.
 
@@ -805,22 +812,30 @@ def ensure_kg_crdt_schema(
     implicit outer commits so active transactions/sagas stay atomic.
     """
     in_outer = bool(getattr(conn, "in_transaction", False))
-    key: DbKey | None = (
-        _resolve_db_key(conn) if isinstance(_db_key, _UnsetType) else _db_key
-    )
+    size: int | None | _UnsetType
+    if isinstance(_db_key, _UnsetType):
+        pair = _resolve_db_key_and_size(conn)
+        key, size = (None, None) if pair is None else pair
+    else:
+        key = _db_key
+        size = _db_size
     _KG_CRDT_SCHEMA_GUARD.run(
         conn,
         lambda c: _init_kg_crdt_schema_unlocked(c, in_outer=in_outer),
         db_key=key,
+        db_size=size,
         in_outer=in_outer,
     )
-    ensure_kg_entity_redirect_schema(conn, _db_key=key, _in_outer=in_outer)
+    ensure_kg_entity_redirect_schema(
+        conn, _db_key=key, _db_size=size, _in_outer=in_outer
+    )
 
 
 def ensure_kg_entity_redirect_schema(
     conn: AnyConnection,
     *,
     _db_key: DbKey | None | _UnsetType = _UNSET,
+    _db_size: int | None | _UnsetType = _UNSET,
     _in_outer: bool | None = None,
 ) -> None:
     """Create the durable entity redirect map table if it doesn't exist.
@@ -834,13 +849,18 @@ def ensure_kg_entity_redirect_schema(
         if _in_outer is None
         else _in_outer
     )
-    key: DbKey | None = (
-        _resolve_db_key(conn) if isinstance(_db_key, _UnsetType) else _db_key
-    )
+    size: int | None | _UnsetType
+    if isinstance(_db_key, _UnsetType):
+        pair = _resolve_db_key_and_size(conn)
+        key, size = (None, None) if pair is None else pair
+    else:
+        key = _db_key
+        size = _db_size
     _KG_ENTITY_REDIRECT_SCHEMA_GUARD.run(
         conn,
         lambda c: _init_kg_entity_redirect_schema_unlocked(c, in_outer=in_outer),
         db_key=key,
+        db_size=size,
         in_outer=in_outer,
     )
 

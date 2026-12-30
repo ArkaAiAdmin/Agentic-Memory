@@ -2,11 +2,12 @@
 from __future__ import annotations
 
 import threading
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 
 import pytest
 
+from infra.http_server import NoFQDNHTTPServer
 from infra_cloud import CloudStateStore, GatewayRouter, run_cloud_migrations
 from infra_cloud.store import _CLOUD_SCHEMA_VERSION
 
@@ -77,7 +78,7 @@ class _FakeDeployment(BaseHTTPRequestHandler):
 
 @pytest.fixture
 def fake_deployment():
-    server = HTTPServer(("127.0.0.1", 0), _FakeDeployment)
+    server = NoFQDNHTTPServer(("127.0.0.1", 0), _FakeDeployment)
     port = server.server_address[1]
     t = threading.Thread(target=server.serve_forever, daemon=True)
     t.start()

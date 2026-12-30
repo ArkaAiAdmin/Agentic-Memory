@@ -16,8 +16,10 @@ import socket
 import threading
 import time
 import unittest
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler
 from typing import Any, Optional
+
+from infra.http_server import NoFQDNHTTPServer
 
 
 def _free_port() -> int:
@@ -110,10 +112,10 @@ class _MockLlamaCppHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
-def _start_server(handler_cls: type) -> tuple[HTTPServer, str, int]:
+def _start_server(handler_cls: type) -> tuple[NoFQDNHTTPServer, str, int]:
     """Start a mock server on a free port, return (server, host, port)."""
     port = _free_port()
-    server = HTTPServer(("127.0.0.1", port), handler_cls)
+    server = NoFQDNHTTPServer(("127.0.0.1", port), handler_cls)
     t = threading.Thread(target=server.serve_forever, daemon=True)
     t.start()
     # Brief sleep so the server is accepting connections by the time

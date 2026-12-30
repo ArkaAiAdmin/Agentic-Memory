@@ -16,10 +16,14 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 # and real MCP server readiness (`import memory_mcp; memory_mcp.mcp`).
 STUB_IMPORT_MEDIAN_MS_BUDGET = 25.0
 STUB_IMPORT_RSS_MB_BUDGET = 35.0
+def _is_truthy_env(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
+
+
 # Measured on feat/audit-p3-ssot-contracts after numpy deferral + full FP-001
 # tool registration; headroom absorbs loaded CI hosts while catching real regressions.
 SERVER_BOOT_MEDIAN_MS_BUDGET = (
-    1500.0 if os.environ.get("CI") or os.environ.get("GITHUB_ACTIONS") else 600.0
+    1500.0 if _is_truthy_env("CI") or _is_truthy_env("GITHUB_ACTIONS") else 600.0
 )
 SERVER_BOOT_RSS_MB_BUDGET = 120.0
 FORBIDDEN_EAGER_MODULES = (
@@ -34,10 +38,15 @@ _RSS_HELPER = (
     "def _current_rss_mb():\n"
     "    if sys.platform.startswith('linux'):\n"
     "        try:\n"
+    "            _vm_rss_kb = None\n"
     "            with open('/proc/self/status', 'r', encoding='utf-8') as _f:\n"
     "                for _line in _f:\n"
-    "                    if _line.startswith('VmRSS:'):\n"
+    "                    if _line.startswith('VmHWM:'):\n"
     "                        return int(_line.split()[1]) / 1024.0\n"
+    "                    if _line.startswith('VmRSS:'):\n"
+    "                        _vm_rss_kb = int(_line.split()[1])\n"
+    "            if _vm_rss_kb is not None:\n"
+    "                return _vm_rss_kb / 1024.0\n"
     "        except OSError:\n"
     "            pass\n"
     "    _rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss\n"
