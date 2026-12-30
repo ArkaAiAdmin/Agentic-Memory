@@ -7,12 +7,12 @@ You maintain **agentic-memory**. Run commands from repo root. Users (not maintai
 | # | When | Action |
 |---|---|---|
 | 1 | Session start | `agentic-memory_memory_session_start(query="<subsystem>")` — writes `.current_session.json` + returns briefing (hook runs automatically when wired; verb is fallback). |
-| 2 | Before task | `agentic-memory_memory_search(query="<topic>", light=true)` — triage with `light=true` first, then `memory_note(action="read")` only on matching IDs; skip `#1`/`#5` when `.current_session.json` is already active. |
+| 2 | Before task | `agentic-memory_memory_search(query="<topic>", light=true)` — triage with `light=true` first, then `memory_note(action="read")` only on matching IDs. |
 | 3 | After fix/decision | `agentic-memory_memory_save(category="lessons" or "decisions")`; if contradicting an existing note, search first and call `memory_note(note_id, action="supersede", rationale="...")` instead. |
 | 4 | After test/index/cron op | `agentic-memory_memory_advanced(operation="auto_save_status")` — only when cron is down or immediate results are needed (Rule 21) |
 | 5 | Session end | `agentic-memory_memory_save(category="sessions")`, then `memory_session_end(summary=...)` (no handle needed; falls back to state file / active session / no-op). |
 
-Minimum every session: #1 + #5. Save context-rich `projects` notes (`importance=4`) at milestones. `[session_memory] enabled = true` required; skill extraction vetoes eval residue (`skill_extractor.is_junk_memory_id`) & strips frontmatter (sweep: `scripts/purge_junk_skills.py`).
+Minimum per unmanaged session: #1 + #5 (skip when .current_session.json is already active). Save context-rich `projects` notes (`importance=4`) at milestones. `[session_memory] enabled = true` required; skill extraction vetoes eval residue (`skill_extractor.is_junk_memory_id`) & strips frontmatter (sweep: `scripts/purge_junk_skills.py`).
 **Self-editing (ON by default):** procedural `memory_save` auto-extracts skills into `memory_skills`.
 
 ## Hard Rules
@@ -73,5 +73,5 @@ Markers: 🔍 CI test (`eval/test_rule_enforcement.py`) · ⚙️ pre-commit hoo
 <!-- CODEGRAPH_START -->
 ## CodeGraph
 
-When `.codegraph/` exists at repo root, use it BEFORE grep/find or reading files: MCP `codegraph_explore` (symbols + verbatim source + call paths) or shell `codegraph explore "<symbols or question>"`. Skip if no `.codegraph/`.
+When `.codegraph/` exists at repo root, use it BEFORE grep/find or reading files: `ami-codegraph` MCP (`code_symbols`, `code_impact`, `code_context`) or CLI `codegraph explore "<symbols or question>"`. Skip if no `.codegraph/`.
 <!-- CODEGRAPH_END -->
