@@ -11,8 +11,8 @@ from dashboard.login import is_auth_enabled
 
 if is_auth_enabled():
     os.environ.pop("DASHBOARD_ALLOW_LOCAL_FALLBACK", None)
-else:
-    os.environ["DASHBOARD_ALLOW_LOCAL_FALLBACK"] = "1"
+# Legacy fallback is no longer forced on; operators must explicitly set
+# DASHBOARD_ALLOW_LOCAL_FALLBACK=1 when running offline without the REST API.
 
 import streamlit as st
 
@@ -69,7 +69,7 @@ def _resolve_api_base() -> str:
         port = os.environ.get("MEMORY_API_LISTEN_PORT", str(cfg.api_listen_port))
         return f"http://{host}:{port}"
     except Exception:
-        return "http://127.0.0.1:9879"
+        return "http://127.0.0.1:9876"
 
 base_url = _resolve_api_base()
 token = os.environ.get("MEMORY_API_TOKEN", "")

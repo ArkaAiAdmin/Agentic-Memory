@@ -241,6 +241,9 @@ class ObservabilityMixin(_ObsMixinBase):
         """
         norm_path = (path or "").rstrip("/")
         if norm_path not in ("", "/health", "/healthz", "/readyz", "/metrics"):
+            ui_dispatch = getattr(self, "_try_dispatch_ui", None)
+            if callable(ui_dispatch):
+                return bool(ui_dispatch(method, path, query_string))
             return False
         head_only = method.upper() == "HEAD"
         if norm_path == "/healthz":

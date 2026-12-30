@@ -196,7 +196,7 @@ All admin operations go through the `memory_maintenance` grouped tool, dispatche
 | `memory_crdt_status` | Return peer sync status: last sync time, error count, and pending |
 | `memory_crdt_sync` | Bulk-sync notes from a remote agent using CRDT conflict resolution. |
 | `memory_daily_digest` | Roll all auto-save notes for a given date into one daily note. |
-| `memory_dashboard` | Start, stop, or check the Streamlit dashboard server. |
+| `memory_dashboard` | Start, stop, or check the operator UI (/ui) or legacy Streamlit dashboard. |
 | `memory_dedup` | Find near-duplicate notes or suggest merges to collapse duplicate notes. |
 | `memory_detect_contradictions` | Run the contradiction detector over the corpus. |
 | `memory_facts_list` | List all extracted facts above a confidence threshold, ordered by confidence. |

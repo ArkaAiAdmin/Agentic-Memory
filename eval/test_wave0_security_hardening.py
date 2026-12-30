@@ -882,7 +882,8 @@ class TestWave0SecurityHardening(unittest.TestCase):
         self.assertEqual(st_ok, 200)
         self.assertEqual(hdrs_ok.get("access-control-allow-origin"), "http://localhost:3000")
 
-        # Cookie-authenticated state-changing request rejects missing/bad Origin with 403
+        # Cookie-authenticated state-changing request rejects missing/bad Origin
+        # and missing session-bound double-submit CSRF cookie/header with 403
         cookie_hdr = f"am_token={self.jwt_a_writer}"
         st_csrf_missing, _, _ = self._http(
             "POST",
@@ -898,11 +899,33 @@ class TestWave0SecurityHardening(unittest.TestCase):
             headers={"Cookie": cookie_hdr, "Origin": "https://localhost.evil.com"},
         )
         self.assertEqual(st_csrf_bad, 403)
-        st_csrf_ok, _, _ = self._http(
+        st_csrf_no_tok, _, _ = self._http(
             "POST",
             "/api/v1/query",
             {"sql": "SELECT id FROM memories"},
             headers={"Cookie": cookie_hdr, "Origin": "http://localhost:3000"},
+        )
+        self.assertEqual(st_csrf_no_tok, 403)
+
+        st_me, hdrs_me, data_me = self._http(
+            "GET",
+            "/api/v1/auth/me",
+            headers={"Cookie": cookie_hdr},
+        )
+        self.assertEqual(st_me, 200)
+        csrf_tok = data_me.get("csrf_token", "") if isinstance(data_me, dict) else ""
+        self.assertTrue(csrf_tok)
+        self.assertIn("am_csrf=", hdrs_me.get("set-cookie", ""))
+
+        st_csrf_ok, _, _ = self._http(
+            "POST",
+            "/api/v1/query",
+            {"sql": "SELECT id FROM memories"},
+            headers={
+                "Cookie": f"{cookie_hdr}; am_csrf={csrf_tok}",
+                "Origin": "http://localhost:3000",
+                "X-CSRF-Token": csrf_tok,
+            },
         )
         self.assertEqual(st_csrf_ok, 200)
 

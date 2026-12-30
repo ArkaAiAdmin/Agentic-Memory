@@ -91,4 +91,10 @@ test-clean: ## Clear pytest cache + temp junit XML
 precommit: ## Run pre-commit hooks (install first: pre-commit install)
 	pre-commit run --all-files
 
-.PHONY: precommit
+build-dashboard: ## Build React+TS+Vite Operator Dashboard SPA into dashboard_ui/dist/
+	pnpm --dir dashboard_ui build
+
+test-dashboard-ui: ## Run Vitest suite for Operator Dashboard SPA
+	pnpm --dir dashboard_ui test
+
+.PHONY: precommit build-dashboard test-dashboard-ui

@@ -24,13 +24,14 @@ from urllib.parse import parse_qs
 from infra.api_control_plane import ControlPlaneMixin
 from infra.api_gdpr import GdprMixin
 from infra.api_observability import ObservabilityMixin
+from infra.api_ui import UIMixin
 
 logger = logging.getLogger(__name__)
 
 _COMPLIANCE_PREFIX = "/api/v1/compliance/"
 
 
-class ComplianceMixin(ControlPlaneMixin, GdprMixin, ObservabilityMixin):
+class ComplianceMixin(ControlPlaneMixin, GdprMixin, ObservabilityMixin, UIMixin):
     """HTTP route handlers for SOC 2 compliance, audit chain, and evidence packs."""
 
     if TYPE_CHECKING:

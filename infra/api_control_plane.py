@@ -179,6 +179,7 @@ class ControlPlaneMixin(ControlPlaneOpsMixin):
         server: Any
         _authorize: Any
         _error: Any
+        _handle_auth_me: Any
         _rate_limited: Any
         _read_json_body: Any
         _read_optional_json_body: Any
@@ -203,7 +204,9 @@ class ControlPlaneMixin(ControlPlaneOpsMixin):
         qs = parse_qs(query_string) if query_string else {}
 
         if method == "GET":
-            if path == "/api/v1/observability/summary":
+            if path == "/api/v1/auth/me":
+                self._handle_auth_me()
+            elif path == "/api/v1/observability/summary":
                 self._handle_observability_summary(qs)
             elif path == "/api/v1/schema/tables":
                 self._handle_schema_tables(qs)

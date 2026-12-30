@@ -16,17 +16,41 @@ _DASHBOARD_PROCESS: subprocess.Popen | None = None
 _DASHBOARD_SCRIPT: Path | None = None
 
 
+def _canonical_api_port() -> int:
+    try:
+        from config import get_config
+
+        return int(getattr(get_config(), "api_listen_port", 9876) or 9876)
+    except Exception:
+        return 9876
+
+
 @mcp.tool()
 @with_audit("memory_dashboard")
-def memory_dashboard(action: str = "status", port: int = 8501) -> str:
-    """Start, stop, or check the Streamlit dashboard server.
+def memory_dashboard(action: str = "status", port: int = 8501, mode: str = "streamlit") -> str:
+    """Start, stop, or check the operator UI (/ui) or legacy Streamlit dashboard.
 
     Args:
         action: "start" to launch the server, "stop" to shut it down,
                 "status" to check if running (default).
-        port: HTTP port (default: 8501).
+        port: HTTP port (default: 8501 for Streamlit; ignored for mode="ui"
+              unless explicitly overriding the canonical API port 9876).
+        mode: "streamlit" (legacy default) or "ui" (built-in APIServer /ui SPA).
     """
     global _DASHBOARD_PROCESS, _DASHBOARD_SCRIPT
+    api_port = _canonical_api_port()
+    ui_url = f"http://127.0.0.1:{api_port}/ui"
+    norm_mode = (mode or "streamlit").strip().lower()
+    if norm_mode not in ("streamlit", "ui"):
+        return _err(ErrorCode.INVALID_PARAMS, f"Unknown dashboard mode: {mode!r}")
+
+    norm_action = (action or "").strip().lower()
+    if norm_action not in ("status", "start", "stop"):
+        return _err(ErrorCode.INVALID_PARAMS, f"Unknown dashboard action: {action!r}")
+
+    if isinstance(port, bool) or not isinstance(port, int) or port < 1 or port > 65535:
+        return _err(ErrorCode.INVALID_PARAMS, f"Invalid port {port!r}: must be an integer between 1 and 65535")
+
     stats = {}
     mem_dir = _resolve_memory_dir()
     db_path = mem_dir / "memory.db"
@@ -70,6 +94,31 @@ def memory_dashboard(action: str = "status", port: int = 8501) -> str:
             # the failure in the log so operators can investigate.
             logger.warning("memory_dashboard: stats unavailable: %s", e)
             stats = {"error": str(e), "ok": False}
+
+    if norm_mode == "ui":
+        import urllib.error
+        import urllib.request
+
+        target_port = int(port) if port and port != 8501 else api_port
+        target_ui_url = f"http://127.0.0.1:{target_port}/ui"
+        ready = False
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{target_port}/readyz", timeout=1.0) as resp:
+                ready = resp.status == 200
+        except (urllib.error.URLError, OSError):
+            ready = False
+        return json.dumps(
+            {
+                "ok": True,
+                "mode": "ui",
+                "status": "running" if ready else "not_running",
+                "port": target_port,
+                "ui_url": target_ui_url,
+                "dashboard_url": target_ui_url,
+                "start_command": "agentic-memory up",
+                "stats": stats,
+            }
+        )
 
     if action == "start":
         if _DASHBOARD_PROCESS is not None and _DASHBOARD_PROCESS.poll() is None:
@@ -122,6 +171,7 @@ def memory_dashboard(action: str = "status", port: int = 8501) -> str:
                     "pid": _DASHBOARD_PROCESS.pid,
                     "port": port,
                     "dashboard_url": f"http://localhost:{port}",
+                    "ui_url": ui_url,
                     "stats": stats,
                 }
             )
@@ -155,6 +205,7 @@ def memory_dashboard(action: str = "status", port: int = 8501) -> str:
                     "pid": _DASHBOARD_PROCESS.pid,
                     "port": port,
                     "dashboard_url": f"http://localhost:{port}",
+                    "ui_url": ui_url,
                     "stats": stats,
                 }
             )

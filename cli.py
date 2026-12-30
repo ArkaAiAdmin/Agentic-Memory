@@ -1027,32 +1027,15 @@ def dashboard_main() -> None:
         default=None,
         help="Bind address for the dashboard (default: 127.0.0.1, loopback only)",
     )
+    parser.add_argument(
+        "--ui",
+        action="store_true",
+        help="Show the built-in operator UI URL served by APIServer (/ui on api_listen_port)",
+    )
     parsed = parser.parse_args(sys.argv[2:])
 
     scripts_dir = os.path.dirname(os.path.abspath(__file__))
     dashboard_script = Path(scripts_dir) / "dashboard.py"
-
-    if not dashboard_script.exists():
-        print(f"ERROR: dashboard.py not found at {dashboard_script}")
-        sys.exit(1)
-
-    # Find streamlit binary
-    streamlit_bin = shutil.which("streamlit")
-    if not streamlit_bin:
-        bin_dir = Path(sys.executable).parent
-        for candidate in [
-            bin_dir / "streamlit",
-            Path(sys.prefix) / "bin" / "streamlit",
-        ]:
-            if candidate.exists():
-                streamlit_bin = str(candidate)
-                break
-    if not streamlit_bin:
-        print(
-            "ERROR: streamlit not found. Install with:\n"
-            f"  {sys.executable} -m pip install streamlit pandas plotly"
-        )
-        sys.exit(1)
 
     # Resolve the dashboard bind address. Default to loopback (127.0.0.1) so
     # the UI is never exposed on all interfaces. Reject wildcard or non-loopback
@@ -1100,6 +1083,45 @@ def dashboard_main() -> None:
             )
             sys.exit(1)
     bind_address = bind_norm
+
+    if parsed.ui:
+        try:
+            from config import get_config
+
+            api_port = int(getattr(get_config(), "api_listen_port", 9876) or 9876)
+        except Exception:
+            api_port = 9876
+        if parsed.port and parsed.port != 8501:
+            api_port = int(parsed.port)
+        ui_host = "127.0.0.1" if bind_address == "localhost" else bind_address
+        if ":" in ui_host and not ui_host.startswith("["):
+            ui_host = f"[{ui_host}]"
+        print(f"Operator UI: http://{ui_host}:{api_port}/ui")
+        if parsed.action == "start":
+            print("Start API + worker with: agentic-memory up")
+        return
+
+    if not dashboard_script.exists():
+        print(f"ERROR: dashboard.py not found at {dashboard_script}")
+        sys.exit(1)
+
+    # Find streamlit binary
+    streamlit_bin = shutil.which("streamlit")
+    if not streamlit_bin:
+        bin_dir = Path(sys.executable).parent
+        for candidate in [
+            bin_dir / "streamlit",
+            Path(sys.prefix) / "bin" / "streamlit",
+        ]:
+            if candidate.exists():
+                streamlit_bin = str(candidate)
+                break
+    if not streamlit_bin:
+        print(
+            "ERROR: streamlit not found. Install with:\n"
+            f"  {sys.executable} -m pip install streamlit pandas plotly"
+        )
+        sys.exit(1)
 
     pid_file = resolve_active_memory_dir() / ".dashboard.pid"
 
@@ -1388,7 +1410,193 @@ def auth_cli_main() -> int:
     return int(auth_main(sys.argv[2:]) or 0)
 
 
+def up_main() -> None:
+    """Launch the local API server + background worker and print the /ui URL."""
+    import argparse
+    import ipaddress
+    import secrets
+    import sqlite3
+    import threading
+    import time
+    import urllib.error
+    import urllib.request
+    from config import get_config
+    from infra.api_server import APIServer
+    from save_pipeline import _crdt_agent_id
+
+    parser = argparse.ArgumentParser(
+        description="Launch APIServer (with /ui operator dashboard) and background worker on loopback"
+    )
+    parser.add_argument("--port", type=int, help="API listen port (default: config api_listen_port / 9876)")
+    parser.add_argument("--host", help="Loopback bind host (default: 127.0.0.1)")
+    parser.add_argument("--db", help="Path to memory.db (overrides config)")
+    parser.add_argument("--no-worker", action="store_true", help="Do not launch background_worker.py")
+    parser.add_argument(
+        "--dev-open",
+        action="store_true",
+        help="Explicit opt-in: run with MEMORY_AUTH_MODE=open for local development only",
+    )
+    args_slice = sys.argv[2:] if len(sys.argv) > 1 and sys.argv[1] == "up" else sys.argv[1:]
+    parsed = parser.parse_args(args_slice)
+
+    cfg = get_config()
+    raw_host = parsed.host or getattr(cfg, "api_listen_host", "127.0.0.1") or "127.0.0.1"
+    host_norm = str(raw_host).strip().lower()
+    if host_norm.startswith("[") and host_norm.endswith("]"):
+        host_norm = host_norm[1:-1].strip()
+    if host_norm in ("0.0.0.0", "::", "0:0:0:0:0:0:0:0"):
+        print(f"ERROR: refusing wildcard bind address {raw_host!r} for up (loopback only)", file=sys.stderr)
+        sys.exit(1)
+    if host_norm != "localhost":
+        try:
+            ip_obj = ipaddress.ip_address(host_norm)
+        except ValueError:
+            print(f"ERROR: refusing non-loopback bind address {raw_host!r} for up (loopback only)", file=sys.stderr)
+            sys.exit(1)
+        if not ip_obj.is_loopback:
+            print(f"ERROR: refusing non-loopback bind address {raw_host!r} for up (loopback only)", file=sys.stderr)
+            sys.exit(1)
+    host = host_norm
+    port = parsed.port if parsed.port is not None else int(getattr(cfg, "api_listen_port", 9876) or 9876)
+    if isinstance(port, bool) or not isinstance(port, int) or port < 1 or port > 65535:
+        print(f"ERROR: invalid port {port!r} for up (must be 1..65535)", file=sys.stderr)
+        sys.exit(1)
+
+    db_path = parsed.db or cfg.db_path
+    os.environ.setdefault("MEMORY_DB_PATH", str(db_path))
+    db_path_obj = Path(db_path)
+    if not db_path_obj.exists():
+        db_path_obj.parent.mkdir(parents=True, exist_ok=True)
+        from infra.db_migrations import run_schema_setup
+        conn = sqlite3.connect(str(db_path_obj))
+        conn.execute("PRAGMA foreign_keys=ON")
+        run_schema_setup(conn)
+        conn.close()
+
+    if parsed.dev_open:
+        os.environ["MEMORY_AUTH_MODE"] = "open"
+        logger.warning("--dev-open set: MEMORY_AUTH_MODE=open (local development only)")
+    else:
+        os.environ.setdefault("MEMORY_AUTH_MODE", "closed")
+
+    def _read_regular_token(path: Path) -> str:
+        import stat as _stat
+
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(str(path), flags)
+        try:
+            fst = os.fstat(fd)
+            if not _stat.S_ISREG(fst.st_mode):
+                raise OSError(f"Token path is not a regular file: {path}")
+            return os.read(fd, 4096).decode("utf-8").strip()
+        finally:
+            os.close(fd)
+
+    api_token = str(getattr(cfg, "api_token", "") or "").strip()
+    if not api_token:
+        from infra.api_token import resolve_api_token_from_env
+        api_token = resolve_api_token_from_env()
+    api_insecure_loopback = getattr(cfg, "api_insecure_loopback", False)
+    token_path = db_path_obj.resolve().parent / ".api_token"
+    if not api_token and not api_insecure_loopback:
+        if token_path.exists() or token_path.is_symlink():
+            try:
+                api_token = _read_regular_token(token_path)
+            except OSError as exc:
+                print(f"ERROR: refusing unsafe API token file {token_path}: {exc}", file=sys.stderr)
+                sys.exit(1)
+        if not api_token:
+            candidate = secrets.token_hex(32)
+            try:
+                token_path.parent.mkdir(parents=True, exist_ok=True)
+                fd = os.open(str(token_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                try:
+                    os.write(fd, candidate.encode("utf-8"))
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+                api_token = candidate
+            except FileExistsError:
+                try:
+                    api_token = _read_regular_token(token_path)
+                except OSError as exc:
+                    print(f"ERROR: refusing unsafe API token file {token_path}: {exc}", file=sys.stderr)
+                    sys.exit(1)
+            except OSError:
+                api_token = candidate
+
+    stop_event = threading.Event()
+
+    def _handle_stop(_signum: int, _frame: Any) -> None:
+        stop_event.set()
+
+    signal.signal(signal.SIGTERM, _handle_stop)
+    signal.signal(signal.SIGINT, _handle_stop)
+
+    agent_id = _crdt_agent_id()
+    server = APIServer(
+        db_path=db_path_obj,
+        agent_id=agent_id,
+        host=host,
+        port=port,
+        token=api_token,
+        insecure_loopback=api_insecure_loopback,
+    )
+    server_started = False
+    worker_proc: subprocess.Popen[bytes] | None = None
+    try:
+        server.start()
+        server_started = True
+
+        worker_script = Path(__file__).resolve().parent / "background_worker.py"
+        if not parsed.no_worker and worker_script.exists() and not stop_event.is_set():
+            worker_env = os.environ.copy()
+            worker_env["MEMORY_DB_PATH"] = str(db_path_obj)
+            worker_proc = subprocess.Popen(
+                [sys.executable, str(worker_script)],
+                env=worker_env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+
+        url_host = f"[{host}]" if ":" in host else host
+        ready_url = f"http://{url_host}:{port}/readyz"
+        deadline = time.monotonic() + 5.0
+        ready = False
+        while time.monotonic() < deadline and not stop_event.is_set():
+            try:
+                with urllib.request.urlopen(ready_url, timeout=0.5) as resp:
+                    if resp.status == 200:
+                        ready = True
+                        break
+            except (urllib.error.URLError, OSError):
+                stop_event.wait(timeout=0.1)
+
+        if not stop_event.is_set():
+            print(f"Operator UI: http://{url_host}:{port}/ui")
+            print(f"API Server:  http://{url_host}:{port} ({'ready' if ready else 'starting'})")
+            if token_path.exists() and not token_path.is_symlink():
+                print(f"Token file:  {token_path} (mode 0600)")
+            if worker_proc is not None:
+                print(f"Worker PID:  {worker_proc.pid}")
+
+        while not stop_event.is_set():
+            stop_event.wait(timeout=1.0)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        if worker_proc is not None and worker_proc.poll() is None:
+            worker_proc.terminate()
+            try:
+                worker_proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                worker_proc.kill()
+        if server_started:
+            server.stop()
+
+
 COMMANDS: dict[str, Callable[[], int | None]] = {
+    "up": up_main,
     "server": server_main,
     "auth": auth_cli_main,
     "search": search_main,

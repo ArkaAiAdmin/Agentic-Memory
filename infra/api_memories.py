@@ -2631,7 +2631,7 @@ class MemoriesMixin:
         return [
             (
                 "Access-Control-Allow-Headers",
-                "Content-Type, Authorization, X-Idempotency-Key, If-None-Match, "
+                "Content-Type, Authorization, X-CSRF-Token, X-Tenant-ID, X-Idempotency-Key, If-None-Match, "
                 "Content-Encoding, Sec-WebSocket-Protocol, Sec-WebSocket-Key, Sec-WebSocket-Version",
             ),
             ("Access-Control-Expose-Headers", "ETag, Content-Encoding"),

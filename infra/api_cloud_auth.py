@@ -6,10 +6,15 @@ content-table SQL writes.
 
 from __future__ import annotations
 
+import base64
+import hashlib
+import hmac
 import json
 import logging
 import os
+import secrets
 import sqlite3
+import threading
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional
@@ -60,33 +65,142 @@ class AuthCloudMixin:
         )
         return "; Secure" if is_secure else ""
 
-    def _set_auth_cookie(self, token: str) -> None:
-        """Queue the HttpOnly JWT session cookie used by the dashboard.
+    _CSRF_COOKIE = "am_csrf"
+
+    def _csrf_hmac_key(self) -> bytes:
+        """Return a stable per-server CSPRNG secret for binding am_csrf to am_token."""
+        key = getattr(self.server, "_csrf_hmac_key", None)
+        if isinstance(key, bytes) and len(key) >= 32:
+            return key
+        lock = getattr(self.server, "_rate_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            setattr(self.server, "_rate_lock", lock)
+        with lock:
+            key = getattr(self.server, "_csrf_hmac_key", None)
+            if not (isinstance(key, bytes) and len(key) >= 32):
+                key = secrets.token_bytes(32)
+                setattr(self.server, "_csrf_hmac_key", key)
+            return key
+
+    def _compute_bound_csrf(self, session_token: str) -> str:
+        """Derive a session-bound CSRF token via HMAC-SHA256 over the active session token."""
+        digest = hmac.new(
+            self._csrf_hmac_key(),
+            f"am-csrf-v1:{session_token}".encode("utf-8"),
+            hashlib.sha256,
+        ).digest()
+        return base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
+
+    def _verify_cookie_csrf(self, cookie_token: str, *, check_origin: bool = True) -> bool:
+        """Verify Origin and session-bound double-submit CSRF cookie/header pair."""
+        def _deny(msg: str) -> bool:
+            try:
+                from infra.observability import get_registry
+
+                get_registry().record_auth_decision("deny")
+            except Exception:
+                pass
+            self._error(msg, 403)
+            return False
+
+        if check_origin:
+            origin = (self.headers.get("Origin") or "").strip()
+            if not origin or not _srv()._is_allowed_cors_origin(origin):
+                return _deny("Forbidden: CSRF origin check failed")
+
+        cookie_csrf = self._cookie_csrf().strip()
+        header_csrf = (self.headers.get("X-CSRF-Token") or "").strip()
+        expected_csrf = self._compute_bound_csrf(cookie_token)
+        if (
+            not cookie_csrf
+            or not header_csrf
+            or not hmac.compare_digest(cookie_csrf, header_csrf)
+            or not hmac.compare_digest(cookie_csrf, expected_csrf)
+        ):
+            return _deny("Forbidden: CSRF token validation failed")
+        return True
+
+    def _set_auth_cookie(self, token: str, csrf_token: str | None = None) -> None:
+        """Queue the HttpOnly JWT session cookie (and optional CSRF cookie).
 
         Stored on the handler and emitted by ``_write_json`` (which calls
         ``send_response`` first). Calling ``send_header`` directly here would
         prepend the cookie before the status line and corrupt the response.
         """
-        self._pending_cookies = [
-            f"{self._AUTH_COOKIE}={token}; HttpOnly; SameSite=Lax{self._cookie_security_attr()}; "
+        sec = self._cookie_security_attr()
+        cookies = [
+            f"{self._AUTH_COOKIE}={token}; HttpOnly; SameSite=Strict{sec}; "
             f"Path=/; Max-Age=3600",
         ]
+        if csrf_token:
+            cookies.append(
+                f"{self._CSRF_COOKIE}={csrf_token}; SameSite=Strict{sec}; "
+                f"Path=/; Max-Age=3600",
+            )
+        self._pending_cookies = cookies
+
+    def _set_csrf_cookie(self, csrf_token: str) -> None:
+        """Queue a non-HttpOnly SameSite=Strict double-submit CSRF cookie."""
+        sec = self._cookie_security_attr()
+        pending = list(getattr(self, "_pending_cookies", None) or [])
+        pending.append(
+            f"{self._CSRF_COOKIE}={csrf_token}; SameSite=Strict{sec}; Path=/; Max-Age=3600"
+        )
+        self._pending_cookies = pending
 
     def _clear_auth_cookie(self) -> None:
+        sec = self._cookie_security_attr()
         self._pending_cookies = [
-            f"{self._AUTH_COOKIE}=; HttpOnly; SameSite=Lax{self._cookie_security_attr()}; Path=/; Max-Age=0",
+            f"{self._AUTH_COOKIE}=; HttpOnly; SameSite=Strict{sec}; Path=/; Max-Age=0",
+            f"{self._CSRF_COOKIE}=; SameSite=Strict{sec}; Path=/; Max-Age=0",
         ]
 
-    def _cookie_token(self) -> str:
-        """Return the JWT from the session cookie, if present."""
+    def _cookie_value(self, name: str) -> str:
+        """Return the named cookie value from the Cookie header, if present."""
         raw = self.headers.get("Cookie", "")
         if not raw:
             return ""
+        prefix = f"{name}="
         for part in raw.split(";"):
             part = part.strip()
-            if part.startswith(f"{self._AUTH_COOKIE}="):
-                return part[len(self._AUTH_COOKIE) + 1 :]
+            if part.startswith(prefix):
+                return part[len(prefix) :]
         return ""
+
+    def _cookie_token(self) -> str:
+        """Return the JWT from the session cookie, if present."""
+        return self._cookie_value(self._AUTH_COOKIE)
+
+    def _cookie_csrf(self) -> str:
+        """Return the CSRF double-submit token from the cookie, if present."""
+        return self._cookie_value(self._CSRF_COOKIE)
+
+    def _principal_roles_and_admin(self, principal_id: str | None) -> tuple[list[str], bool]:
+        """Return ``(sorted_role_names, is_global_admin)`` for *principal_id*."""
+        if not principal_id:
+            return ([], False)
+        from infra._lazy_imports import connection_pool, safe_close_db
+
+        conn = None
+        try:
+            conn = connection_pool.get(str(self.server.db_path), timeout=5.0)
+            rows = conn.execute(
+                "SELECT DISTINCT r.name FROM role_bindings rb "
+                "JOIN roles r ON r.id = rb.role_id "
+                "WHERE rb.principal_id = ? "
+                "ORDER BY r.name",
+                (principal_id,),
+            ).fetchall()
+            roles = [str(r[0]) for r in rows if r and r[0]]
+            is_global_admin = self._is_global_rbac_admin(conn, principal_id)
+            return (roles, is_global_admin)
+        except Exception as exc:
+            logger.debug("_principal_roles_and_admin failed: %s", exc)
+            return ([], False)
+        finally:
+            if conn is not None:
+                safe_close_db(conn)
 
     def _rate_limited(self, key: str | None = None) -> bool:
         """Sliding-window per-key rate limit. Returns True if caller is limited.
@@ -295,19 +409,23 @@ class AuthCloudMixin:
                 return ("invalid", False, None, None, "default")
             sub = str(claims.get("sub") or "").strip()
             provider = str(claims.get("provider") or "").strip()
+            raw_auth_kind = str(claims.get("auth_kind") or "").strip()
             if (
-                claims.get("auth_kind") == "legacy"
+                raw_auth_kind == "legacy"
                 and provider == "dashboard"
                 and sub == "legacy"
             ):
+                self._auth_kind = "legacy"
                 legacy_id = getattr(self.server, "agent_id", "") or "legacy"
                 return ("ok", False, legacy_id, None, "default")
             if not sub or not provider:
                 return ("unresolved", False, None, None, "default")
             pid: str | None
-            if claims.get("auth_kind") == "dashboard_principal" and provider == "dashboard":
+            if raw_auth_kind == "dashboard_principal" and provider == "dashboard":
+                self._auth_kind = "dashboard_principal"
                 pid = sub
             else:
+                self._auth_kind = raw_auth_kind or "jwt"
                 pid = resolve_principal_by_external_sub(conn, provider, sub)
                 if not pid:
                     return ("unresolved", False, None, None, "default")
@@ -333,6 +451,7 @@ class AuthCloudMixin:
         self._principal = None
         self._principal_id = None
         self._tenant_id = None
+        self._auth_kind = ""
         from infra.api_unix_daemon import is_unix_connection
 
         is_unix = is_unix_connection(self)
@@ -359,6 +478,7 @@ class AuthCloudMixin:
             and _srv()._is_loopback(peer)
         ):
             self._principal_id = getattr(self.server, "agent_id", "") or os.environ.get("MEMORY_AGENT_ID", "ami")
+            self._auth_kind = "insecure_loopback"
             ok = self._bind_and_validate_tenant_header(
                 "default",
                 allow_cross_tenant_admin=False,
@@ -382,14 +502,12 @@ class AuthCloudMixin:
             return False
 
         # CSRF protection: cookie-authenticated state-changing requests must present
-        # an exact allowed Origin header (missing, null, or spoofed Origin -> 403).
+        # BOTH an exact allowed Origin header AND a session-bound X-CSRF-Token
+        # double-submit header (missing, blank, null, spoofed, or unbound -> 403).
         if auth_via_cookie:
             req_method = str(getattr(self, "command", "") or "").upper()
             if req_method in ("POST", "PUT", "PATCH", "DELETE"):
-                origin = (self.headers.get("Origin") or "").strip()
-                if not origin or not _srv()._is_allowed_cors_origin(origin):
-                    _record_auth("deny")
-                    self._error("Forbidden: CSRF origin check failed", 403)
+                if not self._verify_cookie_csrf(bearer, check_origin=True):
                     return False
 
         # Fast path: static bearer token check skips JWT DB lookups (F-026).
@@ -413,6 +531,7 @@ class AuthCloudMixin:
             if principal is not None:
                 self._principal_id = principal.id
                 self._principal = principal
+                self._auth_kind = "api_token"
                 bound_tenant = getattr(principal, "tenant_id", None) or "default"
                 ok = self._bind_and_validate_tenant_header(
                     bound_tenant,
@@ -422,6 +541,7 @@ class AuthCloudMixin:
                 _record_auth("allow" if ok else "deny")
                 return ok
             self._principal_id = getattr(self.server, "agent_id", "") or os.environ.get("MEMORY_AGENT_ID", "ami")
+            self._auth_kind = "legacy"
             ok = self._bind_and_validate_tenant_header(
                 "default",
                 allow_cross_tenant_admin=False,
@@ -480,6 +600,11 @@ class AuthCloudMixin:
         identity layer: it reuses the existing token trust anchor and the JWT
         signing/verification primitives — no new credential store.
         """
+        origin = (self.headers.get("Origin") or "").strip()
+        if origin and not _srv()._is_allowed_cors_origin(origin):
+            self._error("Forbidden: Origin not allowed", 403)
+            return
+
         try:
             req = self._read_json_body()
         except ValueError as e:
@@ -548,14 +673,22 @@ class AuthCloudMixin:
                     ).fetchone()
                     if p_row and p_row[0]:
                         principal_tenant = str(p_row[0])
+                csrf_nonce = secrets.token_urlsafe(16)
                 jwt_claims: dict[str, Any] = (
-                    {"sub": "legacy", "provider": "dashboard", "auth_kind": "legacy", "tenant_id": "default"}
+                    {
+                        "sub": "legacy",
+                        "provider": "dashboard",
+                        "auth_kind": "legacy",
+                        "tenant_id": "default",
+                        "csrf_nonce": csrf_nonce,
+                    }
                     if is_legacy_tok
                     else {
                         "sub": principal_id,
                         "provider": "dashboard",
                         "auth_kind": "dashboard_principal",
                         "tenant_id": principal_tenant,
+                        "csrf_nonce": csrf_nonce,
                     }
                 )
                 jwt_token, _kid = sign_token(
@@ -570,18 +703,71 @@ class AuthCloudMixin:
             self._error("Login unavailable: token signing not configured", 503)
             return
 
+        auth_kind = "legacy" if is_legacy_tok else "dashboard_principal"
+        csrf_token = self._compute_bound_csrf(jwt_token)
+        roles, is_global_admin = self._principal_roles_and_admin(principal_id)
+        response_principal_id = (
+            (getattr(self.server, "agent_id", "") or "legacy")
+            if is_legacy_tok
+            else principal_id
+        )
         enqueue_audit(
             str(self.server.db_path),
             "auth.login",
-            {"auth_kind": "legacy" if is_legacy_tok else "dashboard_principal", "tenant_id": principal_tenant},
-            principal_id=principal_id or "legacy",
+            {"auth_kind": auth_kind, "tenant_id": principal_tenant},
+            principal_id=response_principal_id or "legacy",
         )
-        self._set_auth_cookie(jwt_token)
-        self._write_json({"status": "ok", "principal_id": principal_id})
+        self._set_auth_cookie(jwt_token, csrf_token=csrf_token)
+        self._write_json(
+            {
+                "status": "ok",
+                "principal_id": response_principal_id,
+                "tenant_id": principal_tenant,
+                "roles": roles,
+                "is_global_admin": is_global_admin,
+                "auth_kind": auth_kind,
+                "csrf_token": csrf_token,
+            }
+        )
+
+    def _handle_auth_me(self) -> None:
+        """Return the authenticated caller's scoped identity and CSRF token.
+
+        Never returns raw bearer tokens or JWT values. Emits ``am_csrf`` only
+        when authenticated via session cookie (never for Bearer callers).
+        """
+        principal_id = getattr(self, "_principal_id", None)
+        tenant_id = self._resolve_tenant_id() if hasattr(self, "_resolve_tenant_id") else "default"
+        auth_kind = str(getattr(self, "_auth_kind", "") or "unknown")
+        roles, is_global_admin = self._principal_roles_and_admin(principal_id)
+        auth_header = (self.headers.get("Authorization") or "").strip()
+        cookie_tok = self._cookie_token().strip()
+        via_cookie = (not auth_header.startswith("Bearer ")) and bool(cookie_tok)
+        csrf_token = ""
+        if via_cookie:
+            expected_csrf = self._compute_bound_csrf(cookie_tok)
+            existing_csrf = self._cookie_csrf().strip()
+            csrf_token = expected_csrf
+            if not existing_csrf or not hmac.compare_digest(existing_csrf, expected_csrf):
+                self._set_csrf_cookie(expected_csrf)
+        self._write_json(
+            {
+                "principal_id": principal_id,
+                "tenant_id": tenant_id,
+                "roles": roles,
+                "is_global_admin": is_global_admin,
+                "auth_kind": auth_kind,
+                "csrf_token": csrf_token,
+            }
+        )
 
     def _handle_logout(self) -> None:
-        """Clear the session cookie."""
+        """Clear the session cookie (CSRF/Origin enforced when cookie is present)."""
         from infra.audit import enqueue_audit
+
+        cookie_tok = self._cookie_token().strip()
+        if cookie_tok and not self._verify_cookie_csrf(cookie_tok, check_origin=True):
+            return
 
         enqueue_audit(
             str(self.server.db_path),

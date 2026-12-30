@@ -121,10 +121,20 @@ class TestApiAuthCookie(unittest.TestCase):
     def test_login_valid_token_sets_cookie(self):
         resp = self._post("/api/v1/auth/login", {"token": self.token})
         self.assertEqual(resp.status, 200)
-        cookie = resp.headers.get("Set-Cookie", "")
-        self.assertIn("am_token=", cookie)
-        self.assertIn("HttpOnly", cookie)
-        self.assertIn("SameSite=Lax", cookie)
+        cookies = resp.headers.get_all("Set-Cookie") or []
+        auth_cookies = [c for c in cookies if c.startswith("am_token=")]
+        csrf_cookies = [c for c in cookies if c.startswith("am_csrf=")]
+        self.assertEqual(len(auth_cookies), 1)
+        self.assertIn("HttpOnly", auth_cookies[0])
+        self.assertIn("SameSite=Strict", auth_cookies[0])
+        self.assertEqual(len(csrf_cookies), 1)
+        self.assertNotIn("HttpOnly", csrf_cookies[0])
+        self.assertIn("SameSite=Strict", csrf_cookies[0])
+        body = json.loads(resp.read().decode("utf-8"))
+        self.assertEqual(body.get("status"), "ok")
+        self.assertTrue(body.get("csrf_token"))
+        self.assertNotIn("token", body)
+        self.assertNotIn(self.token, json.dumps(body))
 
     def test_invalid_token_rejected(self):
         with self.assertRaises(urllib.error.HTTPError) as ctx:
@@ -150,9 +160,15 @@ class TestApiAuthCookie(unittest.TestCase):
     def test_logout_clears_cookie(self):
         resp = self._post("/api/v1/auth/logout", {})
         self.assertEqual(resp.status, 200)
-        cookie = resp.headers.get("Set-Cookie", "")
-        self.assertIn("am_token=", cookie)
-        self.assertIn("Max-Age=0", cookie)
+        cookies = resp.headers.get_all("Set-Cookie") or []
+        auth_cookies = [c for c in cookies if c.startswith("am_token=")]
+        csrf_cookies = [c for c in cookies if c.startswith("am_csrf=")]
+        self.assertEqual(len(auth_cookies), 1)
+        self.assertIn("Max-Age=0", auth_cookies[0])
+        self.assertIn("SameSite=Strict", auth_cookies[0])
+        self.assertEqual(len(csrf_cookies), 1)
+        self.assertIn("Max-Age=0", csrf_cookies[0])
+        self.assertIn("SameSite=Strict", csrf_cookies[0])
 
     def test_rate_limit_returns_429(self):
         # rate_limit=3, so 3 quick POSTs succeed then the 4th is throttled.

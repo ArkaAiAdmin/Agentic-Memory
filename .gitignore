@@ -99,6 +99,7 @@ pnpm-workspace.yaml
 .env.local
 artifacts/
 *.html
+!dashboard_ui/index.html
 
 # Local Git LFS hooks auto-installed into core.hooksPath (.githooks/)
 .githooks/post-checkout

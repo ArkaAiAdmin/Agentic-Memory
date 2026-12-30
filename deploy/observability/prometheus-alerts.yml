@@ -1,0 +1,166 @@
+groups:
+  - name: agentic_memory_availability_and_api
+    rules:
+      - alert: AgenticMemoryDown
+        expr: agentic_memory_up == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Agentic Memory database probe is down"
+          description: "agentic_memory_up has reported 0 for over 1 minute."
+
+      - alert: AgenticMemoryHttp5xxRateHigh
+        expr: |
+          (
+            sum(rate(agentic_memory_http_requests_total{status_class="5xx"}[5m]))
+            /
+            clamp_min(sum(rate(agentic_memory_http_requests_total[5m])), 0.001)
+          ) > 0.05
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "High HTTP 5xx error ratio on Agentic Memory API"
+          description: "More than 5% of API requests returned 5xx responses over 5 minutes."
+
+      - alert: AgenticMemoryHttpLatencyP95High
+        expr: histogram_quantile(0.95, sum by (le, route_group) (rate(agentic_memory_http_request_duration_seconds_bucket[5m]))) > 2
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Elevated HTTP p95 latency"
+          description: "Route group {{ $labels.route_group }} p95 latency exceeded 2s for 10 minutes."
+
+  - name: agentic_memory_audit_and_compliance
+    rules:
+      - alert: AgenticMemoryAuditChainInvalid
+        expr: agentic_memory_audit_chain_valid == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Audit hash-chain integrity check failed"
+          description: "agentic_memory_audit_chain_valid reported 0. Investigate tampering or truncation immediately."
+
+      - alert: AgenticMemoryAuditDropsDetected
+        expr: increase(agentic_memory_audit_drops_total[5m]) > 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Audit events are being dropped"
+          description: "Target {{ $labels.target }} dropped audit events in the last 5 minutes."
+
+      - alert: AgenticMemoryAuditDeadLetterHigh
+        expr: agentic_memory_audit_dead_letter_entries >= 100
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Audit dead-letter queue exceeds critical threshold"
+          description: "Dead-letter JSONL file has reached {{ $value }} entries."
+
+      - alert: AgenticMemoryAuditQueueBacklog
+        expr: agentic_memory_audit_queue_depth > 500
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Audit queue depth is elevated"
+          description: "Target {{ $labels.target }} queue depth is {{ $value }}."
+
+      - alert: AgenticMemoryGdprOverdue
+        expr: agentic_memory_gdpr_overdue_requests > 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Overdue GDPR requests detected"
+          description: "{{ $value }} open GDPR requests are past their SLA due date."
+
+      - alert: AgenticMemoryConfigDriftCritical
+        expr: sum by (tier) (agentic_memory_config_drift_flags{tier=~"integrity|compliance"}) > 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Critical configuration drift flags active"
+          description: "{{ $value }} {{ $labels.tier }} config drift flags are active."
+
+      - alert: AgenticMemoryEscapeHatchActive
+        expr: agentic_memory_escape_hatch_active == 1
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Configuration drift escape hatch is active"
+          description: "An escape hatch bypass is currently enabled; confirm approval and expiration."
+
+  - name: agentic_memory_security
+    rules:
+      - alert: AgenticMemoryAuthDenySpike
+        expr: sum(increase(agentic_memory_auth_decisions_total{decision=~"deny|unauthenticated"}[5m])) > 50
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Spike in denied or unauthenticated requests"
+          description: "More than 50 auth denials/unauthenticated attempts occurred in the last 5 minutes."
+
+      - alert: AgenticMemoryRateLimitRejectsSpike
+        expr: sum by (surface) (increase(agentic_memory_rate_limit_rejects_total[5m])) > 25
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Rate-limit rejections spiking on {{ $labels.surface }}"
+          description: "Surface {{ $labels.surface }} rejected {{ $value }} requests in 5 minutes."
+
+  - name: agentic_memory_worker_journal_and_backup
+    rules:
+      - alert: AgenticMemoryWorkerHeartbeatStale
+        expr: agentic_memory_worker_heartbeat_age_seconds > 300
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Background worker heartbeat is stale"
+          description: "Latest worker heartbeat is {{ $value }}s old (threshold 300s)."
+
+      - alert: AgenticMemoryJournalOldestPendingHigh
+        expr: agentic_memory_journal_oldest_pending_seconds > 300
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Write journal drain lagging"
+          description: "Oldest pending write journal entry is {{ $value }}s old."
+
+      - alert: AgenticMemoryJournalFailedEntries
+        expr: agentic_memory_journal_entries{status="failed"} > 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Failed write journal entries detected"
+          description: "{{ $value }} write journal entries are in failed status."
+
+      - alert: AgenticMemoryBackupValidationFailed
+        expr: agentic_memory_backup_last_validate_ok == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Latest backup validation failed"
+          description: "agentic_memory_backup_last_validate_ok reported 0."
+
+      - alert: AgenticMemoryBackupStaleRPO
+        expr: (time() - agentic_memory_backup_last_success_timestamp_seconds) > 86400
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Backup RPO exceeded 24 hours"
+          description: "No validated backup has succeeded in the last 24 hours."
