@@ -377,6 +377,15 @@ def filter_results(results: list[dict]) -> tuple[list[dict], dict]:
 # ---------------------------------------------------------------------------
 
 
+# All 29 Unicode code points where str.isspace() is True, matching Python str.strip().
+_UNICODE_WHITESPACE = (
+    "\t\n\v\f\r\x1c\x1d\x1e\x1f "
+    "\x85\xa0\u1680"
+    "\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a"
+    "\u2028\u2029\u202f\u205f\u3000"
+)
+
+
 def quality_stats(conn: AnyConnection) -> dict:
     """Return quality-related statistics for the corpus."""
     import sys
@@ -385,30 +394,40 @@ def quality_stats(conn: AnyConnection) -> dict:
     if not _self.QUALITY_GATES_ENABLED:
         return {"enabled": False}
 
+    min_len = int(_self._MIN_CONTENT_LENGTH)
+
+    def _stats_sql(table: str) -> str:
+        return (
+            "SELECT "
+            "COUNT(*), "
+            "COALESCE(SUM(CASE WHEN len < ? THEN 1 ELSE 0 END), 0), "
+            "COALESCE(AVG(len), 0.0) "
+            "FROM ("
+            # Assumes NUL-free UTF-8 text; SQLite text functions stop at '\x00'.
+            "SELECT LENGTH(TRIM(COALESCE(content, ''), ?)) AS len "
+            f"FROM {table} WHERE deleted_at IS NULL LIMIT 10000"
+            ")"
+        )
+
+    params = (min_len, _UNICODE_WHITESPACE)
     try:
         try:
-            rows = conn.execute(
-                "SELECT content FROM tenant_memories WHERE deleted_at IS NULL LIMIT 10000"
-            ).fetchall()
+            row = conn.execute(_stats_sql("tenant_memories"), params).fetchone()
         except sqlite3.OperationalError:
             # Fall back to memories table when tenant_memories TEMP VIEW
             # is not available (e.g. bare test DBs without migrations).
-            rows = conn.execute(
-                "SELECT content FROM memories WHERE deleted_at IS NULL LIMIT 10000"
-            ).fetchall()
+            row = conn.execute(_stats_sql("memories"), params).fetchone()
 
-        total = len(rows)
-        too_short = sum(
-            1 for (c,) in rows if len((c or "").strip()) < _self._MIN_CONTENT_LENGTH
-        )
-        avg_length = sum(len((c or "").strip()) for (c,) in rows) / max(total, 1)
+        total = int(row[0]) if row else 0
+        too_short = int(row[1]) if row else 0
+        avg_length = float(row[2]) if row else 0.0
 
         return {
             "enabled": True,
             "total_notes": total,
             "too_short": too_short,
             "avg_content_length": round(avg_length, 1),
-            "min_content_length": _self._MIN_CONTENT_LENGTH,
+            "min_content_length": min_len,
         }
     except sqlite3.OperationalError:
         return {"enabled": True, "error": "quality stats unavailable"}
