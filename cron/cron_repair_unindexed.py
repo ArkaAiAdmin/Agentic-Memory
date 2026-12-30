@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import math
 import os
 import sqlite3
 import sys
@@ -115,10 +116,13 @@ def resolve_active_encoder_spec(
 
 
 def _normalize_exclude_categories(
-    exclude_categories: frozenset[str] | set[str] | tuple[str, ...] | list[str] | None,
+    exclude_categories: str | frozenset[str] | set[str] | tuple[str, ...] | list[str] | None,
 ) -> frozenset[str]:
     if exclude_categories is None:
         return DEFAULT_EXCLUDE_CATEGORIES
+    if isinstance(exclude_categories, str):
+        raw = exclude_categories.strip()
+        return frozenset({raw}) if raw else frozenset()
     return frozenset(c.strip() for c in exclude_categories if isinstance(c, str) and c.strip())
 
 
@@ -192,8 +196,8 @@ def inspect_vec_index_health(
 ) -> dict[str, Any]:
     """Check memory_vec_idx count, dim, model_id, and blob against active encoder."""
     model_id, exp_dim = resolve_active_encoder_spec(expected_model_id, expected_dim)
+    excl = _normalize_exclude_categories(exclude_categories)
     if eligible_active_count is None:
-        excl = _normalize_exclude_categories(exclude_categories)
         excl_sql, excl_params = _category_exclusion_sql(conn, excl)
         eligible_active_count = conn.execute(
             "SELECT COUNT(*) FROM memories "
@@ -218,7 +222,15 @@ def inspect_vec_index_health(
     reasons: list[str] = health["reasons"]
 
     try:
-        vec_keys_count = conn.execute("SELECT COUNT(*) FROM memory_vec_keys").fetchone()[0]
+        excl_join_sql, excl_join_params = _category_exclusion_sql(conn, excl, alias="m")
+        vec_keys_count = conn.execute(
+            "SELECT COUNT(*) FROM memory_vec_keys vk "
+            "INNER JOIN memories m ON m.id = vk.memory_id "
+            "WHERE m.deleted_at IS NULL "
+            "AND COALESCE(m.content, '') != '' "
+            f"AND m.created_at < datetime('now', '-1 hour'){excl_join_sql}",
+            excl_join_params,
+        ).fetchone()[0]
         health["vec_keys_count"] = vec_keys_count
     except Exception as exc:
         reasons.append(f"vec_keys_unavailable:{exc}")
@@ -648,10 +660,44 @@ def repair_unindexed(
     from background.background_queue import init_task_queue
 
     started = time.monotonic()
-    safe_time_budget_s = max(0.0, float(time_budget_s))
+    if isinstance(time_budget_s, bool):
+        raise ValueError("time_budget_s must be a finite non-negative number, not bool")
+    try:
+        budget_val = float(time_budget_s)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"time_budget_s must be a finite non-negative number, got {time_budget_s!r}"
+        ) from exc
+    if not math.isfinite(budget_val) or budget_val < 0.0:
+        raise ValueError(
+            f"time_budget_s must be finite and >= 0, got {time_budget_s!r}"
+        )
+    safe_time_budget_s = budget_val
     deadline = started + safe_time_budget_s
     budget_exhausted = False
+    safe_max_batch = max(0, int(max_batch))
     effective_excluded = _normalize_exclude_categories(exclude_categories)
+
+    if safe_time_budget_s == 0.0 or time.monotonic() >= deadline:
+        summary = {
+            "unindexed_found": 0,
+            "unvectorized_found": 0,
+            "total_repaired": 0,
+            "tasks_enqueued": 0,
+            "vec_index_rebuild_enqueued": False,
+            "max_batch": safe_max_batch,
+            "capped": False,
+            "skipped_empty_content": 0,
+            "stale_tasks_cleaned": 0,
+            "excluded_categories": sorted(effective_excluded),
+            "excluded_count": 0,
+            "time_budget_s": safe_time_budget_s,
+            "budget_exhausted": True,
+            "elapsed_s": round(time.monotonic() - started, 4),
+            "vec_index_health": {"healthy": None, "reasons": ["budget_exhausted"]},
+        }
+        logger.info("repair_unindexed complete: %s", summary)
+        return summary
 
     has_task_queue = (
         conn.execute(
@@ -661,7 +707,6 @@ def repair_unindexed(
     )
     if not has_task_queue:
         init_task_queue(conn)
-    safe_max_batch = max(0, int(max_batch))
 
     excluded_count = _count_excluded_memories(conn, effective_excluded)
     health = inspect_vec_index_health(
@@ -788,8 +833,8 @@ def main(argv: list[str] | None = None):
     args = parser.parse_args(argv)
     if args.max_batch < 0:
         parser.error("--max-batch must be >= 0")
-    if args.time_budget_s < 0:
-        parser.error("--time-budget-s must be >= 0")
+    if not math.isfinite(args.time_budget_s) or args.time_budget_s < 0:
+        parser.error("--time-budget-s must be a finite number >= 0")
     exclude_categories = frozenset() if args.include_auto_save else DEFAULT_EXCLUDE_CATEGORIES
 
     # Flock protection: ensure only one instance runs at a time.
