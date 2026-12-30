@@ -93,54 +93,70 @@ def _begin_immediate_with_retry(conn: sqlite3.Connection) -> None:
                 raise
 
 
-def _leading_sql_keyword(sql: str) -> str:
-    """Return the uppercased first SQL keyword, skipping whitespace, comments, and leading ';'."""
-    s = sql.lstrip()
-    while s:
-        if s.startswith("--"):
-            nl = s.find("\n")
-            s = s[nl + 1 :].lstrip() if nl != -1 else ""
-        elif s.startswith("/*"):
-            end = s.find("*/", 2)
-            s = s[end + 2 :].lstrip() if end != -1 else ""
-        elif s.startswith(";"):
-            s = s[1:].lstrip()
+def _skip_sql_ws_and_comments(sql: str, pos: int, *, skip_semicolons: bool = False) -> int:
+    """Advance past SQL whitespace, ``--`` / ``/* ... */`` comments, and optionally ``;``."""
+    n = len(sql)
+    while pos < n:
+        ch = sql[pos]
+        if ch.isspace() or (skip_semicolons and ch == ";"):
+            pos += 1
+        elif sql.startswith("--", pos):
+            nl = sql.find("\n", pos + 2)
+            pos = n if nl == -1 else nl + 1
+        elif sql.startswith("/*", pos):
+            end = sql.find("*/", pos + 2)
+            pos = n if end == -1 else end + 2
         else:
             break
-    if not s:
+    return pos
+
+
+def _scan_sql_token_end(sql: str, start: int) -> int:
+    """Return the exclusive end index of the SQL token starting at ``start``."""
+    n = len(sql)
+    end = start
+    while end < n and not sql[end].isspace() and sql[end] not in ("(", ";"):
+        if sql[end] == "-" and end + 1 < n and sql[end + 1] == "-":
+            break
+        if sql[end] == "/" and end + 1 < n and sql[end + 1] == "*":
+            break
+        end += 1
+    return end
+
+
+def _leading_sql_keyword(sql: str) -> str:
+    """Return the uppercased first SQL keyword, skipping whitespace, comments, and leading ';'."""
+    start = _skip_sql_ws_and_comments(sql, 0, skip_semicolons=True)
+    if start >= len(sql):
         return ""
-    for i, ch in enumerate(s):
-        if ch.isspace() or ch in ("(", ";"):
-            return s[:i].upper()
-    return s.upper()
+    return sql[start : _scan_sql_token_end(sql, start)].upper()
 
 
 def _is_rollback_to_savepoint(sql: str) -> bool:
     """Return True for ``ROLLBACK [TRANSACTION] TO [SAVEPOINT] <name>``."""
-    s = sql.lstrip()
-    while s:
-        if s.startswith("--"):
-            nl = s.find("\n")
-            s = s[nl + 1 :].lstrip() if nl != -1 else ""
-        elif s.startswith("/*"):
-            end = s.find("*/", 2)
-            s = s[end + 2 :].lstrip() if end != -1 else ""
-        elif s.startswith(";"):
-            s = s[1:].lstrip()
-        else:
+    n = len(sql)
+    pos = _skip_sql_ws_and_comments(sql, 0, skip_semicolons=True)
+    tokens: list[str] = []
+    while pos < n and len(tokens) < 4:
+        if sql[pos] == ";":
             break
-    tokens = s.replace(";", " ").split()
-    if len(tokens) < 3 or tokens[0].upper() != "ROLLBACK":
+        end = _scan_sql_token_end(sql, pos)
+        if end == pos:
+            break
+        tokens.append(sql[pos:end].upper())
+        pos = _skip_sql_ws_and_comments(sql, end)
+    if len(tokens) < 3 or tokens[0] != "ROLLBACK":
         return False
-    second = tokens[1].upper()
-    if second == "TO":
+    if tokens[1] == "TO":
         return True
-    return second == "TRANSACTION" and len(tokens) >= 4 and tokens[2].upper() == "TO"
+    return tokens[1] == "TRANSACTION" and len(tokens) >= 4 and tokens[2] == "TO"
 
 
 _NON_TXN_START_KEYWORDS = frozenset({"PRAGMA", "COMMIT", "END", "ROLLBACK", "RELEASE"})
 _TXN_END_KEYWORDS = frozenset({"COMMIT", "END", "ROLLBACK"})
-_SCHEMA_DDL_KEYWORDS = frozenset({"CREATE", "ALTER", "DROP", "VACUUM", "ATTACH", "DETACH", "REINDEX"})
+_SCHEMA_DDL_KEYWORDS = frozenset(
+    {"CREATE", "ALTER", "DROP", "VACUUM", "ATTACH", "DETACH", "REINDEX", "ANALYZE"}
+)
 
 
 class _DummyCursor:
@@ -994,6 +1010,7 @@ class SQLiteWriteQueue:
                                                 )
                                             elif action == "execute_batch":
                                                 started_in_txn = bool(conn.in_transaction)
+                                                needs_sv_refresh = False
                                                 batch_results: list[tuple[Any, Any, list, Any]] = []
                                                 try:
                                                     for sql, params in act_payload:
@@ -1030,15 +1047,21 @@ class SQLiteWriteQueue:
                                                                 started_txn_here = True
                                                             cursor = conn.execute(sql, params)
                                                             res_rows = cursor.fetchall() if cursor.description else []
+                                                        is_savepoint_rollback = _is_rollback_to_savepoint(sql)
                                                         if (
                                                             lead_kw in _TXN_END_KEYWORDS
-                                                            and not _is_rollback_to_savepoint(sql)
+                                                            and not is_savepoint_rollback
                                                             and not conn.in_transaction
                                                         ):
                                                             _release_txn_flock()
                                                             started_in_txn = False
-                                                        if started_txn_here or lead_kw in _SCHEMA_DDL_KEYWORDS or lead_kw == "PRAGMA" or _is_rollback_to_savepoint(sql):
-                                                            _refresh_txn_sv()
+                                                        if (
+                                                            started_txn_here
+                                                            or lead_kw in _SCHEMA_DDL_KEYWORDS
+                                                            or lead_kw == "PRAGMA"
+                                                            or is_savepoint_rollback
+                                                        ):
+                                                            needs_sv_refresh = True
                                                         batch_results.append(
                                                             (
                                                                 cursor.lastrowid,
@@ -1056,6 +1079,8 @@ class SQLiteWriteQueue:
                                                     if txn_sv_cell is not None:
                                                         txn_sv_cell[0] = None
                                                     raise
+                                                if needs_sv_refresh:
+                                                    _refresh_txn_sv()
                                                 pending_resp = (
                                                     "success",
                                                     batch_results,
@@ -1070,7 +1095,12 @@ class SQLiteWriteQueue:
                                                     _begin_immediate_with_retry(conn)
                                                     started_txn_here = True
                                                 cursor = conn.executemany(sql, params_seq)
-                                                if started_txn_here or lead_kw in _SCHEMA_DDL_KEYWORDS:
+                                                if (
+                                                    started_txn_here
+                                                    or lead_kw in _SCHEMA_DDL_KEYWORDS
+                                                    or lead_kw == "PRAGMA"
+                                                    or _is_rollback_to_savepoint(sql)
+                                                ):
                                                     _refresh_txn_sv()
                                                 pending_resp = (
                                                     "success",
@@ -1085,8 +1115,12 @@ class SQLiteWriteQueue:
                                             else:
                                                 sql_script = act_payload
                                                 _acquire_txn_flock(cmd_caller_tid)
-                                                conn.executescript(sql_script)
-                                                _refresh_txn_sv()
+                                                if txn_sv_cell is not None:
+                                                    txn_sv_cell[0] = None
+                                                try:
+                                                    conn.executescript(sql_script)
+                                                finally:
+                                                    _refresh_txn_sv()
                                                 pending_resp = (
                                                     "success",
                                                     (None, None, [], None),
@@ -1151,6 +1185,8 @@ class SQLiteWriteQueue:
                                 except Exception:
                                     in_txn = False
                                 if not in_txn:
+                                    if txn_sv_cell is not None:
+                                        txn_sv_cell[0] = None
                                     _release_txn_flock()
                                 resp_queue.put(("error", q_exc, in_txn))
                     finally:

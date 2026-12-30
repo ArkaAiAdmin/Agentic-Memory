@@ -322,9 +322,19 @@ def flush_telemetry_buffer(db_path: str | Path | None = None) -> int:
             return 0
     if db_path:
         try:
-            # strict=True avoids Python 3.11/3.12's double os.stat() inside Path.resolve(strict=False)
-            # while still raising FileNotFoundError (caught as OSError) for deleted DBs.
+            # strict=True avoids Python 3.11/3.12's extra os.stat() inside Path.resolve(strict=False)
+            # while resolving existing files/symlinks with 0 os.stat() calls.
             target_filter: str | None = str(Path(db_path).resolve(strict=True))
+        except FileNotFoundError:
+            if cached_resolved:
+                target_filter = cached_resolved
+            else:
+                try:
+                    # Match _resolve_path_and_inode() symmetry for missing/deleted DBs and broken
+                    # symlinks under symlinked parent directories when cache is cold.
+                    target_filter = str(Path(db_path).resolve(strict=False))
+                except OSError:
+                    target_filter = os.path.abspath(str(db_path))
         except OSError:
             target_filter = cached_resolved or os.path.abspath(str(db_path))
     else:

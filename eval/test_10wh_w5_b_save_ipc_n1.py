@@ -554,3 +554,134 @@ def test_r1_nit_regressions(tmp_path: Path, monkeypatch):
     monkeypatch.delenv("MEMORY_WRITE_QUEUE_RESP_TIMEOUT_S", raising=False)
     assert dwq._get_resp_timeout(42.0) == 42.0
     assert dwq._resp_timeout_cache == (None, None)
+
+
+def test_executescript_mid_script_error_refreshes_txn_sv_and_recreates_dropped_table(
+    tmp_path: Path,
+):
+    """P1-1: Failed executescript() refreshes/invalidates _txn_schema_version_cell even when in_transaction=True."""
+    from knowledge_graph.kg_schema import (
+        _read_sqlite_schema_version,
+        _resolve_db_key,
+        clear_kg_schema_cache,
+        ensure_kg_schema,
+    )
+
+    db_path = tmp_path / "execscript_err.db"
+    _init_items_db(db_path)
+    clear_kg_schema_cache()
+
+    sess = sqlite_write_queue.start_session(db_path)
+    try:
+        ensure_kg_schema(sess)
+        sess.commit()
+        key = _resolve_db_key(sess)
+        assert key is not None
+
+        # Warm _KG_SCHEMA_GUARD._initialized and enter an active transaction.
+        ensure_kg_schema(sess, _db_key=key)
+        sess.execute("SELECT 1")
+        assert sess.in_transaction is True
+        sv0 = _read_sqlite_schema_version(sess)
+        assert isinstance(sv0, int)
+
+        # Mid-script failure after DROP TABLE + BEGIN leaves in_transaction=True.
+        with pytest.raises(sqlite3.OperationalError, match="no_such_table_xyz"):
+            sess.executescript(
+                "DROP TABLE kg_entities; BEGIN; SELECT * FROM no_such_table_xyz;"
+            )
+        assert sess.in_transaction is True
+
+        # Capture cached cell BEFORE querying live PRAGMA schema_version.
+        cached_after = _read_sqlite_schema_version(sess)
+        live_sv = sess.execute("PRAGMA schema_version").fetchone()[0]
+        assert live_sv != sv0
+        assert cached_after == live_sv
+
+        # ensure_kg_schema with pre-resolved _db_key must recreate the dropped table.
+        ensure_kg_schema(sess, _db_key=key)
+        row = sess.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='kg_entities'"
+        ).fetchone()
+        assert row is not None and row[0] == "kg_entities"
+        sess.commit()
+
+        # Non-transactional executescript failure clears the cell to None.
+        sess.execute("SELECT 1")
+        assert sess._txn_schema_version_cell[0] is not None
+        with pytest.raises(sqlite3.OperationalError, match="no_such_table_abc"):
+            sess.executescript(
+                "DROP TABLE kg_entity_aliases; SELECT * FROM no_such_table_abc;"
+            )
+        assert sess.in_transaction is False
+        assert sess._txn_schema_version_cell[0] is None
+    finally:
+        sess.close()
+        clear_kg_schema_cache()
+
+
+def test_analyze_and_inline_comment_rollback_to_savepoint_refresh_txn_sv(tmp_path: Path):
+    """P2-2 & NIT-2: ANALYZE, inline-comment ROLLBACK TO SAVEPOINT, and execute_batch keep txn sv fresh."""
+    assert dwq._is_rollback_to_savepoint("ROLLBACK /* c */ TO SAVEPOINT sp1") is True
+    assert dwq._is_rollback_to_savepoint("ROLLBACK -- c\n TO sp1") is True
+    assert dwq._is_rollback_to_savepoint("ROLLBACK/*c*/TRANSACTION/*c*/TO/*c*/sp1") is True
+    assert dwq._is_rollback_to_savepoint("ROLLBACK; TO SAVEPOINT sp1") is False
+    assert dwq._is_rollback_to_savepoint("ROLLBACK") is False
+    assert dwq._leading_sql_keyword("ROLLBACK/*c*/TO sp1") == "ROLLBACK"
+
+    db_path = tmp_path / "ddl_sv.db"
+    _init_items_db(db_path)
+
+    sess = sqlite_write_queue.start_session(db_path)
+    try:
+        # ANALYZE creates sqlite_stat1 and bumps schema_version inside the transaction.
+        sess.execute("INSERT INTO items (name) VALUES ('seed')")
+        sv0 = sess._txn_schema_version_cell[0]
+        assert isinstance(sv0, int)
+        sess.execute("ANALYZE")
+        cell_after_analyze = sess._txn_schema_version_cell[0]
+        live_after_analyze = sess.execute("PRAGMA schema_version").fetchone()[0]
+        assert live_after_analyze > sv0
+        assert cell_after_analyze == live_after_analyze
+        sess.commit()
+
+        # Inline-comment ROLLBACK /* c */ TO SAVEPOINT refreshes txn sv back to pre-DDL cookie.
+        sess.execute("SELECT 1")
+        sv_before = sess._txn_schema_version_cell[0]
+        assert isinstance(sv_before, int)
+        sess.execute("SAVEPOINT sp1")
+        sess.execute("CREATE TABLE tmp_sp (id INTEGER)")
+        sv_during = sess._txn_schema_version_cell[0]
+        assert isinstance(sv_during, int) and sv_during > sv_before
+        sess.execute("ROLLBACK /* c */ TO SAVEPOINT sp1")
+        assert sess.in_transaction is True
+        cell_after_rb = sess._txn_schema_version_cell[0]
+        live_after_rb = sess.execute("PRAGMA schema_version").fetchone()[0]
+        assert cell_after_rb == live_after_rb == sv_before
+        sess.execute("RELEASE SAVEPOINT sp1")
+        sess.commit()
+
+        # Multi-DDL execute_batch refreshes txn sv once after the loop and clears on mid-batch error.
+        sess.execute_batch(
+            [
+                "CREATE TABLE b1 (id INTEGER)",
+                "CREATE TABLE b2 (id INTEGER)",
+                "CREATE TABLE b3 (id INTEGER)",
+            ]
+        )
+        cell_after_batch = sess._txn_schema_version_cell[0]
+        live_after_batch = sess.execute("PRAGMA schema_version").fetchone()[0]
+        assert cell_after_batch == live_after_batch
+
+        with pytest.raises(sqlite3.OperationalError):
+            sess.execute_batch(
+                [
+                    "CREATE TABLE b4 (id INTEGER)",
+                    "SELECT * FROM no_such_batch_table_xyz",
+                ]
+            )
+        assert sess.in_transaction is True
+        assert sess._txn_schema_version_cell[0] is None
+        sess.rollback()
+    finally:
+        sess.close()

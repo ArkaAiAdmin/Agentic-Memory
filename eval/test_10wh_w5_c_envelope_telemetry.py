@@ -623,6 +623,59 @@ class TestTelemetryPathCacheAndBatching:
         assert flushed == 1
         assert stat_count == 1
 
+    def test_flush_cold_cache_missing_deleted_and_broken_symlink_under_symlinked_dir(
+        self, tmp_path: Path
+    ) -> None:
+        """Cold-cache flush matches symlinked-parent keys for deleted, missing, and broken-symlink DBs."""
+        real_dir = tmp_path / "real_dir"
+        real_dir.mkdir()
+        link_dir = tmp_path / "link_dir"
+        link_dir.symlink_to(real_dir)
+
+        # 1. Deleted DB under symlinked parent dir after cache clear
+        deleted_db = link_dir / "deleted.db"
+        _init_telemetry_tables(deleted_db)
+        telemetry.flush_telemetry_buffer()
+        telemetry.clear_path_inode_cache()
+        telemetry._enqueue_batch(
+            [("phase_stats", ("qd", "fts", 1.0, 100.0))],
+            str(deleted_db),
+            "default",
+        )
+        assert telemetry.get_buffered_count() == 1
+        deleted_db.unlink()
+        telemetry.clear_path_inode_cache()
+        assert telemetry.flush_telemetry_buffer(deleted_db) == 0
+        assert telemetry.get_buffered_count() == 0
+
+        # 2. Never-existed DB under symlinked parent dir (never cached by _resolve_path_and_inode)
+        missing_db = link_dir / "never_existed.db"
+        telemetry._enqueue_batch(
+            [("phase_stats", ("qm", "fts", 1.0, 100.0))],
+            str(missing_db),
+            "default",
+        )
+        assert telemetry.get_buffered_count() == 1
+        telemetry.clear_path_inode_cache()
+        assert telemetry.flush_telemetry_buffer(missing_db) == 0
+        assert telemetry.get_buffered_count() == 0
+
+        # 3. Broken symlink (target unlinked) under symlinked parent dir after cache clear
+        target_db = real_dir / "gone_target.db"
+        _init_telemetry_tables(target_db)
+        broken_link = link_dir / "broken.db"
+        broken_link.symlink_to(target_db)
+        telemetry._enqueue_batch(
+            [("phase_stats", ("qb", "fts", 1.0, 100.0))],
+            str(broken_link),
+            "default",
+        )
+        assert telemetry.get_buffered_count() == 1
+        target_db.unlink()
+        telemetry.clear_path_inode_cache()
+        assert telemetry.flush_telemetry_buffer(broken_link) == 0
+        assert telemetry.get_buffered_count() == 0
+
     def test_enqueue_batch_parity_and_phase_latency_batching(self, tmp_path: Path) -> None:
         telemetry.flush_telemetry_buffer()
         telemetry.clear_path_inode_cache()

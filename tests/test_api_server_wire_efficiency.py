@@ -35,12 +35,19 @@ class _BufferedWSSocket:
         self._sock = sock
         self._prebuf = bytearray(prebuf)
 
-    def recv(self, n: int) -> bytes:
+    def recv(self, n: int, flags: int = 0) -> bytes:
         if self._prebuf:
             out = bytes(self._prebuf[:n])
-            del self._prebuf[:n]
+            if not (flags & socket.MSG_PEEK):
+                del self._prebuf[:n]
             return out
-        return self._sock.recv(n)
+        return self._sock.recv(n, flags)
+
+    def __enter__(self) -> _BufferedWSSocket:
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        self._sock.__exit__(*args)
 
     def __getattr__(self, name: str):
         return getattr(self._sock, name)
@@ -90,7 +97,13 @@ def _ws_handshake(
     return _BufferedWSSocket(sock, rest), hdrs
 
 
-def _ws_send_frame(sock: socket.socket, payload: bytes, *, opcode: int = 0x1, rsv1: bool = False) -> None:
+def _ws_send_frame(
+    sock: socket.socket | _BufferedWSSocket,
+    payload: bytes,
+    *,
+    opcode: int = 0x1,
+    rsv1: bool = False,
+) -> None:
     b1 = 0x80 | (0x40 if rsv1 else 0x00) | (opcode & 0x0F)
     header = bytearray([b1])
     length = len(payload)
@@ -108,7 +121,7 @@ def _ws_send_frame(sock: socket.socket, payload: bytes, *, opcode: int = 0x1, rs
     sock.sendall(bytes(header) + masked)
 
 
-def _ws_recv_exact(sock: socket.socket, n: int) -> bytes:
+def _ws_recv_exact(sock: socket.socket | _BufferedWSSocket, n: int) -> bytes:
     chunks: list[bytes] = []
     rem = n
     while rem > 0:
@@ -120,7 +133,7 @@ def _ws_recv_exact(sock: socket.socket, n: int) -> bytes:
     return b"".join(chunks)
 
 
-def _ws_recv_frame(sock: socket.socket) -> tuple[int, bool, bytes]:
+def _ws_recv_frame(sock: socket.socket | _BufferedWSSocket) -> tuple[int, bool, bytes]:
     hdr = _ws_recv_exact(sock, 2)
     if len(hdr) < 2:
         raise EOFError("WS connection closed")
