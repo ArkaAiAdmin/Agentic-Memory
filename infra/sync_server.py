@@ -1396,7 +1396,8 @@ class _SyncHandler(BaseHTTPRequestHandler):
         default_limit: int = 500,
         max_limit: int = 5000,
         require_since: bool = False,
-    ) -> Optional[tuple[Optional[int], int]]:
+        allow_float_since: bool = False,
+    ) -> Optional[tuple[Optional[int | float], int]]:
         """Shared auth/replay/tenant/pagination framing for all */changes pulls."""
         if not self._require_auth():
             return None
@@ -1409,12 +1410,17 @@ class _SyncHandler(BaseHTTPRequestHandler):
         if require_since and not raw_since:
             self._error("'since' query parameter is required (ISO-8601 or unix epoch)")
             return None
-        since: Optional[int] = None
+        since: Optional[int | float] = None
         if raw_since:
-            since = self._parse_since(raw_since)
+            if allow_float_since:
+                since = self._parse_since_float(raw_since)
+            else:
+                since = self._parse_since(raw_since)
             if since is None:
                 self._error(
-                    "Invalid 'since' parameter. Use ISO-8601 or unix epoch integer."
+                    "Invalid 'since' parameter. Use ISO-8601 or unix epoch."
+                    if allow_float_since
+                    else "Invalid 'since' parameter. Use ISO-8601 or unix epoch integer."
                 )
                 return None
 
@@ -1600,6 +1606,34 @@ class _SyncHandler(BaseHTTPRequestHandler):
                 dt = dt.replace(tzinfo=timezone.utc)
             epoch = int(dt.astimezone(timezone.utc).timestamp())
             _epoch_to_utc_iso(epoch)
+            return epoch
+        except (ValueError, TypeError, OSError, OverflowError):
+            return None
+
+    @staticmethod
+    def _parse_since_float(value: str) -> Optional[float]:
+        """Parse ``since`` as finite unix epoch (int/float) or UTC ISO-8601 string."""
+        import math
+
+        value = value.strip()
+        if not value:
+            return None
+        try:
+            epoch = float(value)
+            if not math.isfinite(epoch) or epoch < 0:
+                return None
+            _epoch_to_utc_iso(int(epoch))
+            return epoch
+        except (ValueError, OSError, OverflowError):
+            pass
+        try:
+            dt = datetime.fromisoformat(value)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            epoch = float(dt.astimezone(timezone.utc).timestamp())
+            if not math.isfinite(epoch) or epoch < 0:
+                return None
+            _epoch_to_utc_iso(int(epoch))
             return epoch
         except (ValueError, TypeError, OSError, OverflowError):
             return None
@@ -2500,7 +2534,12 @@ class _SyncHandler(BaseHTTPRequestHandler):
 
         Filters by tenant_id for tenant isolation.
         """
-        parsed = self._authorize_changes_request(query, default_limit=500, max_limit=5000)
+        parsed = self._authorize_changes_request(
+            query,
+            default_limit=500,
+            max_limit=5000,
+            allow_float_since=True,
+        )
         if parsed is None:
             return
         since, limit = parsed
@@ -2522,7 +2561,7 @@ class _SyncHandler(BaseHTTPRequestHandler):
                     f"""SELECT id, name, source_memory_id, topic, description,
                                triggers, steps, content_hash, hit_count,
                                last_used_at, hit_vector, last_used_vector,
-                               logical_clock, created_at, updated_at
+                               logical_clock, created_at, updated_at, tenant_id
                         FROM memory_skills
                         {where}
                         ORDER BY updated_at ASC
@@ -2533,7 +2572,7 @@ class _SyncHandler(BaseHTTPRequestHandler):
                     "id", "name", "source_memory_id", "topic", "description",
                     "triggers", "steps", "content_hash", "hit_count",
                     "last_used_at", "hit_vector", "last_used_vector",
-                    "logical_clock", "created_at", "updated_at",
+                    "logical_clock", "created_at", "updated_at", "tenant_id",
                 ]
                 skills = []
                 for row in rows:
@@ -2556,6 +2595,9 @@ class _SyncHandler(BaseHTTPRequestHandler):
                                 skill[col_name] = []
                         else:
                             skill[col_name] = raw_val
+                    raw_tid = skill.get("tenant_id")
+                    if not isinstance(raw_tid, str) or not raw_tid.strip():
+                        skill["tenant_id"] = self.server_tenant_id
                     skills.append(skill)
                 self._json_response({"skills": skills, "agent": agent, "ts": time.time()})
             finally:

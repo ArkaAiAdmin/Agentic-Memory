@@ -151,16 +151,16 @@ class TestInfraRateLimiter(unittest.TestCase):
             reset_rate_limiter,
         )
 
-        with patch.dict(
-            os.environ,
-            {
-                "MEMORY_RATE_LIMIT_MEMORY_MAINTENANCE": "60,2",
-                "MEMORY_RATE_LIMIT_MEMORY_SAVE": "60,2",
-            },
-            clear=False,
-        ):
-            configure_rate_limits()
-            try:
+        try:
+            with patch.dict(
+                os.environ,
+                {
+                    "MEMORY_RATE_LIMIT_MEMORY_MAINTENANCE": "60,2",
+                    "MEMORY_RATE_LIMIT_MEMORY_SAVE": "60,2",
+                },
+                clear=False,
+            ):
+                configure_rate_limits()
                 self.assertTrue(check_rate_limit("memory_maintenance"))
                 self.assertTrue(check_rate_limit("memory_maintenance"))
                 self.assertFalse(check_rate_limit("memory_maintenance"))
@@ -172,8 +172,8 @@ class TestInfraRateLimiter(unittest.TestCase):
 
                 reset_rate_limiter("memory_maintenance")
                 self.assertTrue(check_rate_limit("memory_maintenance"))
-            finally:
-                configure_rate_limits()
+        finally:
+            configure_rate_limits()
 
     def test_per_tenant_key_isolation_in_rate_limiter(self):
         from infra.memory_common import RateLimiter

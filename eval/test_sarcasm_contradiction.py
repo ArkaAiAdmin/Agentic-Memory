@@ -94,14 +94,48 @@ class TestSarcasmContradiction(unittest.TestCase):
         self.assertGreater(neg2, 0)
 
     def test_sarcasm_contradiction_semantic(self):
-        from infra.embedding_search import get_embedding_search
+        import importlib.util
+        import os
+        from types import SimpleNamespace
+        from unittest import mock
+        import infra.embedding_search as embedding_search
+        from infra.embedding_search import EmbeddingSearch, _MockEmbeddingModel
 
-        search = get_embedding_search()
-        if not search.wait_for_model(timeout_s=60.0):
-            raise unittest.SkipTest("model2vec not available or failed to load")
+        model2vec_id = "minishlab/potion-base-8M"
+        if importlib.util.find_spec("model2vec") is None:
+            raise unittest.SkipTest("model2vec not installed")
+        if os.environ.get("HF_HUB_OFFLINE", "").strip().lower() in ("1", "true", "yes", "on"):
+            from huggingface_hub import try_to_load_from_cache
 
-        if search.model is None or not getattr(search, "is_transformer", False):
-            raise unittest.SkipTest("real transformer model not available")
+            if not isinstance(try_to_load_from_cache(model2vec_id, "config.json"), str):
+                raise unittest.SkipTest(f"{model2vec_id} not cached locally")
+
+        model_cfg = SimpleNamespace(
+            embedding_backend="model2vec",
+            embedding_model_id=model2vec_id,
+            embedding_model_revision="",
+        )
+        with mock.patch.dict(
+            os.environ,
+            {
+                "MEMORY_TEST_EMBEDDING": "1",
+                "MEMORY_EMBEDDING_BACKEND": "model2vec",
+                "MEMORY_EMBEDDING_MODEL_ID": model2vec_id,
+                "MEMORY_EMBEDDING_MODEL_REVISION": "",
+            },
+        ):
+            os.environ.pop("MEMORY_EMBEDDING_DISABLED", None)
+            search = EmbeddingSearch()
+            search._load_model(config=model_cfg)
+            if not search.wait_for_model(timeout_s=60.0):
+                raise unittest.SkipTest("model2vec not available or failed to load")
+
+        if search.model is None or isinstance(search.model, _MockEmbeddingModel):
+            raise unittest.SkipTest("embedding model not available")
+
+        orig_singleton = embedding_search._es_singleton
+        embedding_search._es_singleton = search
+        self.addCleanup(setattr, embedding_search, "_es_singleton", orig_singleton)
 
         # Insert a note claiming the script works fine.
         _insert_note(
@@ -121,6 +155,7 @@ class TestSarcasmContradiction(unittest.TestCase):
         result = detect_contradictions_semantic(self.tmpdir)
         self.assertGreaterEqual(len(result), 1)
         top = result[0]
+        self.assertEqual(top["type"], "semantic_negation")
         # The contradiction should be between the existing note and the sarcastic note
         self.assertIn("lessons/compilation-existing", (top["source"], top["target"]))
         self.assertIn("lessons/compilation-sarcastic", (top["source"], top["target"]))

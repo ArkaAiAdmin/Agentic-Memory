@@ -614,8 +614,6 @@ class TestSaveSubsystemFacts(SavePipelineFixture, unittest.TestCase):
         )
 
     def test_facts_have_confidence(self):
-        if os.environ.get("MEMORY_LLM_EXTRACTION", "1") == "0":
-            self.skipTest("MEMORY_LLM_EXTRACTION=0: no KG facts extracted")
         result, slug = self.save(
             content="Python is a programming language.",
         )

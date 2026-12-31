@@ -1,13 +1,6 @@
 """Tests for integrations.crewai.memory.AgenticMemoryMemory.
 
 Tests the v0 (save/search) and v1 (remember/recall) interfaces.
-
-Skip guards:
-- All tests in this file require crewai installed (skipped on Python 3.14
-  because tiktoken does not build there).
-- v1-specific tests additionally require crewai >= 1.0.
-- The import of ``AgenticMemoryMemory`` itself does NOT require crewai;
-  only the spec compliance and tool tests do.
 """
 
 from __future__ import annotations
@@ -27,22 +20,8 @@ try:
 except ImportError:
     HAS_AGENTIC_MEMORY = False
 
-try:
-    import crewai as _crewai_mod
-
-    _CREWAI_VERSION = getattr(_crewai_mod, "__version__", "0.0.0")
-    _CREWAI_MAJOR = int(_CREWAI_VERSION.split(".")[0])
-    HAS_CREWAI = True
-except ImportError:
-    _CREWAI_VERSION = "0.0.0"
-    _CREWAI_MAJOR = 0
-    HAS_CREWAI = False
-
-
 def _fresh_db(name: str) -> Path:
-    p = Path(tempfile.mkdtemp(prefix=f"crewai_mem_{name}_")) / "memory.db"
-    os.environ["MEMORY_DB_PATH"] = str(p)
-    return p
+    return Path(tempfile.mkdtemp(prefix=f"crewai_mem_{name}_")) / "memory.db"
 
 
 # ── pytestmarks ───────────────────────────────────────────────────────────
@@ -50,11 +29,6 @@ def _fresh_db(name: str) -> Path:
 pytestmark = pytest.mark.skipif(
     not HAS_AGENTIC_MEMORY,
     reason="agentic-memory crewai integration not importable",
-)
-
-_skip_no_crewai = pytest.mark.skipif(
-    not HAS_CREWAI,
-    reason="crewai not installed — pip install on Python 3.11–3.13",
 )
 
 # ── Helpers ───────────────────────────────────────────────────────────────
@@ -96,7 +70,6 @@ class TestAgenticMemoryMemoryInit(unittest.TestCase):
         m = AgenticMemoryMemory(db_path=str(db), auto_tags=["crew-prod"])
         assert "crew-prod" in m.auto_tags
 
-    @_skip_no_crewai
     def test_v1_memory_kind_field_present(self):
         """AgenticMemoryMemory must expose memory_kind='memory' for v1 discriminated union."""
         db = _fresh_db("v1kind")
@@ -184,8 +157,17 @@ class TestAgenticMemoryMemoryV1(unittest.TestCase):
     """CrewAI v1 unified-memory protocol: remember/recall/recall with depth/filtering."""
 
     def setUp(self):
-        if not HAS_CREWAI:
-            self.skipTest("crewai not installed — pip install on Python 3.11–3.13")
+        self._orig_env = {
+            k: os.environ.get(k)
+            for k in ("MEMORY_DB_PATH", "AGENTIC_MEMORY_DB_PATH")
+        }
+
+    def tearDown(self):
+        for k, v in self._orig_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
 
     def test_remember_returns_record(self):
         db = _fresh_db("remember")
@@ -199,11 +181,11 @@ class TestAgenticMemoryMemoryV1(unittest.TestCase):
                 categories=["preferences", "ui"],
                 importance=0.8,
             )
-            assert record is not None
-            assert record.content == "The user prefers dark mode"
-            assert "preferences" in record.categories
-            assert "ui" in record.categories
-            assert record.importance == 0.8
+            assert isinstance(record, dict)
+            assert record["content"] == "The user prefers dark mode"
+            assert "preferences" in record["categories"]
+            assert "ui" in record["categories"]
+            assert record["importance"] == 0.8
         finally:
             os.environ.pop("AGENTIC_MEMORY_DB_PATH", None)
 
@@ -285,12 +267,12 @@ class TestAgenticMemoryMemoryV1(unittest.TestCase):
                 agent_role="architect",
                 importance=1.0,
             )
-            assert record is not None
-            assert record.metadata.get("project") == "data-pipeline"
-            assert record.metadata.get("agent_role") == "architect"
-            assert record.importance == 1.0
-            assert "decisions" in record.categories
-            assert "database" in record.categories
+            assert isinstance(record, dict)
+            assert record["metadata"].get("project") == "data-pipeline"
+            assert record["metadata"].get("agent_role") == "architect"
+            assert record["importance"] == 1.0
+            assert "decisions" in record["categories"]
+            assert "database" in record["categories"]
         finally:
             os.environ.pop("AGENTIC_MEMORY_DB_PATH", None)
 
@@ -298,7 +280,8 @@ class TestAgenticMemoryMemoryV1(unittest.TestCase):
         db = _fresh_db("readonly")
         m = AgenticMemoryMemory(db_path=str(db), read_only=True)
         result = m.remember("should not be saved", categories=["test"])
-        assert result is None
+        assert result == {}
+        assert m.recall("should not be saved", limit=5) == []
 
 
 class TestAgenticMemoryMemoryBackwardCompat(unittest.TestCase):

@@ -22,11 +22,13 @@ Run with:
 """
 
 import json
+import os
 import shutil
 import sys
 import tempfile
 import time
 from datetime import datetime, timezone
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 from pathlib import Path
@@ -104,15 +106,70 @@ class _TestBase(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
+        import importlib.util
+        import infra.embedding_search as embedding_search
+        from infra.embedding_search import EmbeddingSearch, _MockEmbeddingModel
+
+        model2vec_id = "minishlab/potion-base-8M"
+        if importlib.util.find_spec("model2vec") is None:
+            raise unittest.SkipTest("model2vec not installed")
+        if os.environ.get("HF_HUB_OFFLINE", "").strip().lower() in ("1", "true", "yes", "on"):
+            from huggingface_hub import try_to_load_from_cache
+
+            if not isinstance(try_to_load_from_cache(model2vec_id, "config.json"), str):
+                raise unittest.SkipTest(f"{model2vec_id} not cached locally")
+
+        model_cfg = SimpleNamespace(
+            embedding_backend="model2vec",
+            embedding_model_id=model2vec_id,
+            embedding_model_revision="",
+        )
+        with mock.patch.dict(
+            os.environ,
+            {
+                "MEMORY_TEST_EMBEDDING": "1",
+                "MEMORY_EMBEDDING_BACKEND": "model2vec",
+                "MEMORY_EMBEDDING_MODEL_ID": model2vec_id,
+                "MEMORY_EMBEDDING_MODEL_REVISION": "",
+            },
+        ):
+            os.environ.pop("MEMORY_EMBEDDING_DISABLED", None)
+            _es = EmbeddingSearch()
+            _es._load_model(config=model_cfg)
+            if (
+                not _es.wait_for_model(timeout_s=10.0)
+                or _es.model is None
+                or isinstance(_es.model, _MockEmbeddingModel)
+            ):
+                raise unittest.SkipTest("Real embedding model unavailable")
+
+        cls._model_donor = _es
+        orig_singleton = embedding_search._es_singleton
+        embedding_search._es_singleton = _es
+
+        def _restore_singleton():
+            embedding_search._es_singleton = orig_singleton
+
+        cls.addClassCleanup(_restore_singleton)
+
+    @classmethod
+    def _new_es(cls):
         from infra.embedding_search import EmbeddingSearch
-        _es = EmbeddingSearch()
-        if _es.model is None:
-            raise unittest.SkipTest("Embedding model unavailable")
+
+        es = EmbeddingSearch()
+        donor = cls._model_donor
+        es.model = donor.model
+        es.np = donor.np
+        es.is_transformer = donor.is_transformer
+        es._model_id = getattr(donor, "_model_id", None)
+        es._model_revision = donor._model_revision
+        es._model_loaded = True
+        es._model_load_failed = False
+        return es
 
     def setUp(self):
         super().setUp()
         import memory_mcp
-        from infra.embedding_search import EmbeddingSearch
 
         self._memory_mcp = memory_mcp
         self._orig_global = memory_mcp.GLOBAL_MEM_DIR
@@ -125,7 +182,7 @@ class _TestBase(unittest.TestCase):
         memory_mcp.resolve_active_memory_dir = lambda **_: self.test_mem
         _init_db(self.db_path)
         # Fresh EmbeddingSearch instance with its own cache for this test.
-        self.es = EmbeddingSearch()
+        self.es = self._new_es()
 
     def tearDown(self):
         self._memory_mcp.GLOBAL_MEM_DIR = self._orig_global
@@ -178,11 +235,8 @@ class TestIndexedPathFindsResults(_TestBase):
         rebuild_vec_index.rebuild_vec_index(self.db_path)
 
         # Self-es: indexed path.
-        # A fresh es instance to use the full-scan path independently.
-        from infra.embedding_search import EmbeddingSearch
-
         es_indexed = self.es
-        es_full = EmbeddingSearch()
+        es_full = self._new_es()
         es_full.clear_vec_index_cache()
 
         results_indexed = es_indexed.search("cosine similarity", self.db_path, limit=3)

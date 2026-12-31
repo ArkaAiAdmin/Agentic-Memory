@@ -1214,3 +1214,20 @@ def reset_lazy_config_cache():
         reset_all_lazy_config_attrs()
     except Exception:
         pass
+
+
+@pytest.fixture(autouse=True)
+def reset_rate_limiter_state():
+    """Autouse fixture: restore infra.rate_limiter buckets across test boundaries."""
+
+    def _reset() -> None:
+        mod = sys.modules.get("infra.rate_limiter")
+        if mod is not None and getattr(mod, "RATE_LIMITERS", None):
+            try:
+                mod.configure_rate_limits()
+            except Exception:
+                pass
+
+    _reset()
+    yield
+    _reset()

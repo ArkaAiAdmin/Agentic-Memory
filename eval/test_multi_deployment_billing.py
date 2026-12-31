@@ -2,7 +2,9 @@ import inspect
 import json
 import os
 import socket
+import sys
 import time
+import types
 import urllib.request
 import urllib.parse
 from pathlib import Path
@@ -74,175 +76,202 @@ def test_api_endpoints_checkout_and_webhook(test_dirs):
     db_path, cloud_db = test_dirs
     run_cloud_migrations(cloud_db)
 
-    pytest.importorskip("stripe")
-    import stripe
     import unittest.mock
+
+    class _FakeSignatureVerificationError(Exception):
+        def __init__(self, message: str, sig_header: str = ""):
+            super().__init__(message)
+            self.sig_header = sig_header
+
+    fake_stripe_error = types.ModuleType("stripe.error")
+    setattr(fake_stripe_error, "SignatureVerificationError", _FakeSignatureVerificationError)
+
+    _mock_session = unittest.mock.MagicMock()
+    _mock_session.id = "cs_test_123"
+    _mock_session.url = "https://checkout.stripe.com/pay/cs_test_123"
+
+    fake_stripe = types.ModuleType("stripe")
+    setattr(fake_stripe, "api_key", "")
+    setattr(fake_stripe, "error", fake_stripe_error)
+    setattr(
+        fake_stripe,
+        "checkout",
+        types.SimpleNamespace(
+            Session=types.SimpleNamespace(
+                create=unittest.mock.MagicMock(return_value=_mock_session)
+            )
+        ),
+    )
+    setattr(
+        fake_stripe,
+        "Webhook",
+        types.SimpleNamespace(construct_event=unittest.mock.MagicMock()),
+    )
+
+    had_stripe = "stripe" in sys.modules
+    had_stripe_error = "stripe.error" in sys.modules
 
     # Preserve existing environment variables before overriding
     saved_env = {k: os.environ.get(k) for k in ("STRIPE_SECRET_KEY", "STRIPE_PRICE_PRO", "STRIPE_PRICE_ENTERPRISE", "STRIPE_WEBHOOK_SECRET")}
-    _orig_create = None
-    _orig_construct = None
     server = None
-    try:
-        os.environ["STRIPE_SECRET_KEY"] = "sk_test_fake"
-        os.environ["STRIPE_PRICE_PRO"] = "price_pro_test"
-        os.environ["STRIPE_PRICE_ENTERPRISE"] = "price_ent_test"
-        os.environ["STRIPE_WEBHOOK_SECRET"] = "whsec_test_secret"
+    with unittest.mock.patch.dict(
+        sys.modules, {"stripe": fake_stripe, "stripe.error": fake_stripe_error}
+    ):
+        try:
+            os.environ["STRIPE_SECRET_KEY"] = "sk_test_fake"
+            os.environ["STRIPE_PRICE_PRO"] = "price_pro_test"
+            os.environ["STRIPE_PRICE_ENTERPRISE"] = "price_ent_test"
+            os.environ["STRIPE_WEBHOOK_SECRET"] = "whsec_test_secret"
 
-        # Monkey-patch stripe.checkout.Session.create at module level (visible to server thread)
-        _mock_session = unittest.mock.MagicMock()
-        _mock_session.id = "cs_test_123"
-        _mock_session.url = "https://checkout.stripe.com/pay/cs_test_123"
-        if hasattr(stripe, 'checkout') and hasattr(stripe.checkout, 'Session'):
-            _orig_create = stripe.checkout.Session.create
-            stripe.checkout.Session.create = unittest.mock.MagicMock(return_value=_mock_session)
-        _orig_construct = getattr(stripe.Webhook, "construct_event", None)
+            # Start APIServer with a strict-compliant URL-safe token (>=32 chars)
+            import secrets
 
-        # Start APIServer
-        port = get_free_port()
-        token = "test-token-secret"
-        server = APIServer(
-            db_path=db_path,
-            agent_id="test-agent",
-            host="127.0.0.1",
-            port=port,
-            token=token
-        )
-        server.start()
-        
-        # Wait for server to start
-        for _ in range(20):
-            try:
-                s = socket.socket()
-                s.connect(("127.0.0.1", port))
-                s.close()
-                break
-            except Exception:
-                time.sleep(0.05)
-                
-        # Setup test customer and deployment in the cloud_state.db
-        store = CloudStateStore(cloud_db)
-        store.create_customer("cust_b", "b@example.com")
-        store.create_deployment("dep_b", "cust_b", "tenant_b", api_base=f"http://127.0.0.1:{port}")
+            port = get_free_port()
+            token = secrets.token_urlsafe(32)
+            server = APIServer(
+                db_path=db_path,
+                agent_id="cust_b",
+                host="127.0.0.1",
+                port=port,
+                token=token
+            )
+            server.start()
 
-        # Set Stripe env vars and fix placeholder price IDs so checkout can proceed
-        base_url = f"http://127.0.0.1:{port}"
-        # 1. Trigger Checkout Session (mock Stripe SDK)
-        checkout_payload = {
-            "deployment_id": "dep_b",
-            "plan_id": "pro"
-        }
-        req = urllib.request.Request(
-            f"{base_url}/api/v1/cloud/checkout",
-            data=json.dumps(checkout_payload).encode(),
-            headers={
-                "Content-Type": "application/json",
-                "Authorization": f"Bearer {token}"
-            },
-            method="POST"
-        )
+            # Wait for server to start
+            for _ in range(20):
+                try:
+                    s = socket.socket()
+                    s.connect(("127.0.0.1", port))
+                    s.close()
+                    break
+                except Exception:
+                    time.sleep(0.05)
 
-        with urllib.request.urlopen(req) as resp:
-            checkout_res = json.loads(resp.read().decode())
-            
-        assert checkout_res["status"] == "ok"
-        assert "checkout_url" in checkout_res
-        session_id = checkout_res["session_id"]
-        
-        # 2a. Negative test: Missing Stripe-Signature header -> 400
-        webhook_payload = {
-            "type": "checkout.session.completed",
-            "data": {
-                "object": {
-                    "client_reference_id": "dep_b",
-                    "metadata": {
-                        "plan_id": "pro"
-                    },
-                    "subscription": f"sub_stripe_{session_id}",
-                    "amount_total": 4900,
-                    "current_period_end": int(time.time()) + 30 * 86400,
+            # Setup test customer and deployment in the cloud_state.db
+            store = CloudStateStore(cloud_db)
+            store.create_customer("cust_b", "b@example.com")
+            store.create_deployment("dep_b", "cust_b", "tenant_b", api_base=f"http://127.0.0.1:{port}")
+
+            base_url = f"http://127.0.0.1:{port}"
+            # 1. Trigger Checkout Session (mock Stripe SDK)
+            checkout_payload = {
+                "deployment_id": "dep_b",
+                "plan_id": "pro"
+            }
+            req = urllib.request.Request(
+                f"{base_url}/api/v1/cloud/checkout",
+                data=json.dumps(checkout_payload).encode(),
+                headers={
+                    "Content-Type": "application/json",
+                    "Authorization": f"Bearer {token}"
+                },
+                method="POST"
+            )
+
+            with urllib.request.urlopen(req) as resp:
+                assert resp.status == 200
+                checkout_res = json.loads(resp.read().decode())
+
+            assert checkout_res["status"] == "ok"
+            assert checkout_res["checkout_url"] == "https://checkout.stripe.com/pay/cs_test_123"
+            session_id = checkout_res["session_id"]
+            assert getattr(fake_stripe, "api_key") == "sk_test_fake"
+            getattr(fake_stripe, "checkout").Session.create.assert_called_once()
+
+            # 2a. Negative test: Missing Stripe-Signature header -> 400
+            webhook_payload = {
+                "type": "checkout.session.completed",
+                "data": {
+                    "object": {
+                        "client_reference_id": "dep_b",
+                        "metadata": {
+                            "plan_id": "pro"
+                        },
+                        "subscription": f"sub_stripe_{session_id}",
+                        "amount_total": 4900,
+                        "current_period_end": int(time.time()) + 30 * 86400,
+                    }
                 }
             }
-        }
-        req_no_sig = urllib.request.Request(
-            f"{base_url}/api/v1/cloud/webhooks/stripe",
-            data=json.dumps(webhook_payload).encode(),
-            headers={"Content-Type": "application/json"},
-            method="POST"
-        )
-        try:
-            urllib.request.urlopen(req_no_sig)
-            assert False, "Expected 400 for missing Stripe-Signature"
-        except urllib.error.HTTPError as e:
-            assert e.code == 400
+            req_no_sig = urllib.request.Request(
+                f"{base_url}/api/v1/cloud/webhooks/stripe",
+                data=json.dumps(webhook_payload).encode(),
+                headers={"Content-Type": "application/json"},
+                method="POST"
+            )
+            with pytest.raises(urllib.error.HTTPError) as exc_no_sig:
+                urllib.request.urlopen(req_no_sig)
+            assert exc_no_sig.value.code == 400
 
-        # 2b. Negative test: Invalid signature verification error -> 400
-        stripe.Webhook.construct_event = unittest.mock.MagicMock(
-            side_effect=stripe.error.SignatureVerificationError("Invalid sig", "sig_header")
-        )
-        req_bad_sig = urllib.request.Request(
-            f"{base_url}/api/v1/cloud/webhooks/stripe",
-            data=json.dumps(webhook_payload).encode(),
-            headers={
-                "Content-Type": "application/json",
-                "Stripe-Signature": "t=123,v1=invalid_signature",
-            },
-            method="POST"
-        )
-        try:
-            urllib.request.urlopen(req_bad_sig)
-            assert False, "Expected 400 for invalid signature"
-        except urllib.error.HTTPError as e:
-            assert e.code == 400
+            # 2b. Negative test: Invalid signature verification error -> 400
+            getattr(fake_stripe, "Webhook").construct_event = unittest.mock.MagicMock(
+                side_effect=_FakeSignatureVerificationError("Invalid sig", "sig_header")
+            )
+            req_bad_sig = urllib.request.Request(
+                f"{base_url}/api/v1/cloud/webhooks/stripe",
+                data=json.dumps(webhook_payload).encode(),
+                headers={
+                    "Content-Type": "application/json",
+                    "Stripe-Signature": "t=123,v1=invalid_signature",
+                },
+                method="POST"
+            )
+            with pytest.raises(urllib.error.HTTPError) as exc_bad_sig:
+                urllib.request.urlopen(req_bad_sig)
+            assert exc_bad_sig.value.code == 400
 
-        # 2c. Valid Stripe Webhook activates subscription
-        stripe.Webhook.construct_event = unittest.mock.MagicMock(return_value=webhook_payload)
-        req = urllib.request.Request(
-            f"{base_url}/api/v1/cloud/webhooks/stripe",
-            data=json.dumps(webhook_payload).encode(),
-            headers={
-                "Content-Type": "application/json",
-                "Stripe-Signature": "t=123,v1=test_signature",
-            },
-            method="POST"
-        )
-        
-        with urllib.request.urlopen(req) as resp:
-            webhook_res = json.loads(resp.read().decode())
-            
-        assert webhook_res["status"] == "ok"
-        
-        # 3. Query Cloud Usage endpoint to verify subscription is active and has upgraded limits
-        req = urllib.request.Request(
-            f"{base_url}/api/v1/cloud/usage?deployment_id=dep_b",
-            headers={
-                "Authorization": f"Bearer {token}"
-            },
-            method="GET"
-        )
-        
-        with urllib.request.urlopen(req) as resp:
-            usage_res = json.loads(resp.read().decode())
-            
-        assert usage_res["subscription"]["status"] == "active"
-        assert usage_res["plan"]["id"] == "pro"
-        assert usage_res["plan"]["max_mcp_calls_per_day"] == 100000
-        assert len(usage_res["invoices"]) == 1
-        assert usage_res["invoices"][0]["amount_cents"] == 4900
-        
-    finally:
-        if server is not None:
-            server.stop()
-        # Restore monkey-patch and env vars non-destructively
-        if hasattr(stripe, 'checkout') and hasattr(stripe.checkout, 'Session') and _orig_create:
-            stripe.checkout.Session.create = _orig_create
-        if _orig_construct:
-            stripe.Webhook.construct_event = _orig_construct
-        for k, v in saved_env.items():
-            if v is not None:
-                os.environ[k] = v
-            else:
-                os.environ.pop(k, None)
+            # 2c. Valid Stripe Webhook activates subscription
+            getattr(fake_stripe, "Webhook").construct_event = unittest.mock.MagicMock(
+                return_value=webhook_payload
+            )
+            req = urllib.request.Request(
+                f"{base_url}/api/v1/cloud/webhooks/stripe",
+                data=json.dumps(webhook_payload).encode(),
+                headers={
+                    "Content-Type": "application/json",
+                    "Stripe-Signature": "t=123,v1=test_signature",
+                },
+                method="POST"
+            )
+
+            with urllib.request.urlopen(req) as resp:
+                assert resp.status == 200
+                webhook_res = json.loads(resp.read().decode())
+
+            assert webhook_res["status"] == "ok"
+
+            # 3. Query Cloud Usage endpoint to verify subscription is active and has upgraded limits
+            req = urllib.request.Request(
+                f"{base_url}/api/v1/cloud/usage?deployment_id=dep_b",
+                headers={
+                    "Authorization": f"Bearer {token}"
+                },
+                method="GET"
+            )
+
+            with urllib.request.urlopen(req) as resp:
+                assert resp.status == 200
+                usage_res = json.loads(resp.read().decode())
+
+            assert usage_res["subscription"]["status"] == "active"
+            assert usage_res["plan"]["id"] == "pro"
+            assert usage_res["plan"]["max_mcp_calls_per_day"] == 100000
+            assert len(usage_res["invoices"]) == 1
+            assert usage_res["invoices"][0]["amount_cents"] == 4900
+
+        finally:
+            if server is not None:
+                server.stop()
+            for k, v in saved_env.items():
+                if v is not None:
+                    os.environ[k] = v
+                else:
+                    os.environ.pop(k, None)
+
+    assert ("stripe" in sys.modules) == had_stripe
+    assert ("stripe.error" in sys.modules) == had_stripe_error
+    assert sys.modules.get("stripe") is not fake_stripe
+    assert sys.modules.get("stripe.error") is not fake_stripe_error
 
 
 # ── Phase 5: Dedicated plan enforcement tests ────────────────────────────

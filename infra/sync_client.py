@@ -30,6 +30,7 @@ import sys
 import time
 import urllib.request
 import urllib.error
+from urllib.parse import urlencode, urlparse
 from pathlib import Path
 from typing import Optional, cast
 
@@ -94,10 +95,14 @@ def _log_sync_result(
         logger.warning("sync_log: write failed: %s", e)
 
 
-def _get_last_push_timestamp(db_path: str | Path, peer_name: str) -> float:
-    """Return the unix epoch of the last successful push to ``peer_name``.
+def _get_last_sync_timestamp(
+    db_path: str | Path,
+    peer_name: str,
+    direction: str,
+) -> float:
+    """Return the unix epoch of the last successful sync row for ``(peer_name, direction)``.
 
-    Returns 0 if no successful push has been recorded.
+    Returns 0.0 if no matching successful sync has been recorded.
     """
     from infra.db import open_db
 
@@ -108,12 +113,20 @@ def _get_last_push_timestamp(db_path: str | Path, peer_name: str) -> float:
         with open_db(db_path, timeout=5.0, pooled=True, write=False) as conn:
             row = conn.execute(
                 """SELECT MAX(completed_at) FROM sync_log
-                   WHERE peer_name=? AND direction='push' AND success=1""",
-                (peer_name,),
+                   WHERE peer_name=? AND direction=? AND success=1""",
+                (peer_name, direction),
             ).fetchone()
             return float(row[0]) if row and row[0] else 0.0
     except Exception:
         return 0.0
+
+
+def _get_last_push_timestamp(db_path: str | Path, peer_name: str) -> float:
+    """Return the unix epoch of the last successful push to ``peer_name``.
+
+    Returns 0 if no successful push has been recorded.
+    """
+    return _get_last_sync_timestamp(db_path, peer_name, "push")
 
 
 def _get_last_pull_timestamp(db_path: str | Path, peer_name: str) -> float:
@@ -121,21 +134,176 @@ def _get_last_pull_timestamp(db_path: str | Path, peer_name: str) -> float:
 
     Returns 0 if no successful pull has been recorded.
     """
+    return _get_last_sync_timestamp(db_path, peer_name, "pull")
+
+
+_SKILL_SYNC_COLS: tuple[str, ...] = (
+    "id",
+    "name",
+    "source_memory_id",
+    "topic",
+    "description",
+    "triggers",
+    "steps",
+    "content_hash",
+    "hit_count",
+    "last_used_at",
+    "hit_vector",
+    "last_used_vector",
+    "logical_clock",
+    "created_at",
+    "updated_at",
+    "tenant_id",
+)
+_MAX_SKILL_SYNC_LIMIT = 5000
+
+
+def _skill_sync_peer_key(peer_name: str, tenant_id: str) -> str:
+    """Return an isolated ``sync_log.peer_name`` key for skill sync cursors.
+
+    Keeps skill sync cursors independent from memory sync cursors and from
+    other tenants while respecting ``sync_log.direction`` CHECK constraint
+    ``IN ('push', 'pull', 'sync')``.
+    """
+    return f"{peer_name}:skills:{tenant_id}"
+
+
+def _parse_non_negative_int(value: object) -> Optional[int]:
+    """Return ``value`` if it is a non-bool integer >= 0, else None."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return None
+    return value
+
+
+def _sanitize_peer_url_for_log(peer_url: str) -> str:
+    """Return ``scheme://host[:port]`` without userinfo, query, or fragment."""
+    if not isinstance(peer_url, str):
+        return "<invalid-peer-url>"
+    try:
+        parsed = urlparse(peer_url.strip())
+        if parsed.scheme.lower() in ("http", "https") and parsed.hostname:
+            host = f"[{parsed.hostname}]" if ":" in parsed.hostname else parsed.hostname
+            port = f":{parsed.port}" if parsed.port else ""
+            return f"{parsed.scheme.lower()}://{host}{port}"
+    except Exception:
+        pass
+    return "<invalid-peer-url>"
+
+
+def _validate_peer_url(peer_url: str) -> Optional[str]:
+    """Validate and normalize a peer sync server base URL.
+
+    Rejects non-http(s) schemes, control characters, embedded credentials,
+    query strings, and fragments. Returns the normalized URL without trailing
+    slash, or None if invalid.
+    """
+    if not isinstance(peer_url, str):
+        return None
+    raw = peer_url.strip()
+    if not raw or any(ch in raw for ch in ("\r", "\n", "\x00")):
+        return None
+    try:
+        parsed = urlparse(raw)
+    except Exception:
+        return None
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+        return None
+    if (
+        parsed.username is not None
+        or parsed.password is not None
+        or parsed.query
+        or parsed.fragment
+        or "?" in raw
+        or "#" in raw
+    ):
+        return None
+    return raw.rstrip("/")
+
+
+def _normalize_skill_json_fields(skill: dict) -> dict:
+    """Return a shallow copy of ``skill`` with CRDT/list fields encoded as JSON strings."""
+    normalized = dict(skill)
+    for field in ("hit_vector", "last_used_vector"):
+        val = normalized.get(field)
+        if isinstance(val, dict):
+            normalized[field] = json.dumps(val)
+        elif isinstance(val, str):
+            try:
+                parsed = json.loads(val)
+                normalized[field] = json.dumps(parsed if isinstance(parsed, dict) else {})
+            except (json.JSONDecodeError, TypeError):
+                normalized[field] = "{}"
+        else:
+            normalized[field] = "{}"
+    for field in ("triggers", "steps"):
+        val = normalized.get(field)
+        if isinstance(val, list):
+            normalized[field] = json.dumps(val)
+        elif isinstance(val, str):
+            try:
+                parsed = json.loads(val)
+                normalized[field] = json.dumps(parsed if isinstance(parsed, list) else [])
+            except (json.JSONDecodeError, TypeError):
+                normalized[field] = "[]"
+        else:
+            normalized[field] = "[]"
+    return normalized
+
+
+def _query_skills_since(
+    db_path: str | Path,
+    since: float,
+    limit: int,
+    tenant_id: str | None = None,
+) -> list:
+    """Return skill rows modified after ``since`` for skill sync.
+
+    When ``since <= 0``, returns all skills (up to ``limit``) so initial sync
+    pushes existing local skills. Filters by ``tenant_id`` when the column is
+    present on ``memory_skills``.
+    """
+    if isinstance(limit, bool) or not isinstance(limit, int):
+        return []
+    eff_limit = max(1, min(limit, _MAX_SKILL_SYNC_LIMIT))
+    db = Path(db_path)
+    if not db.exists():
+        return []
+
     from infra.db import open_db
 
-    db_path = Path(db_path)
-    if not db_path.exists():
-        return 0.0
-    try:
-        with open_db(db_path, timeout=5.0, pooled=True, write=False) as conn:
-            row = conn.execute(
-                """SELECT MAX(completed_at) FROM sync_log
-                   WHERE peer_name=? AND direction='pull' AND success=1""",
-                (peer_name,),
-            ).fetchone()
-            return float(row[0]) if row and row[0] else 0.0
-    except Exception:
-        return 0.0
+    eff_tenant = (
+        tenant_id
+        or os.environ.get("MEMORY_CRON_TENANT_ID")
+        or os.environ.get("MEMORY_TENANT_ID")
+        or "default"
+    ).strip() or "default"
+
+    with open_db(db, timeout=10.0, pooled=True, write=False) as conn:
+        exists = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_skills'"
+        ).fetchone()
+        if not exists:
+            return []
+        cols = {
+            str(r[1]) for r in conn.execute("PRAGMA table_info(memory_skills)").fetchall()
+        }
+        select_exprs = [col if col in cols else f"NULL AS {col}" for col in _SKILL_SYNC_COLS]
+        conditions: list[str] = []
+        params: list[object] = []
+        if "tenant_id" in cols:
+            conditions.append("tenant_id = ?")
+            params.append(eff_tenant)
+        if since > 0:
+            conditions.append("updated_at > ?")
+            params.append(float(since))
+        where = f"WHERE {' AND '.join(conditions)}" if conditions else ""
+        params.append(eff_limit)
+        sql = (
+            f"SELECT {', '.join(select_exprs)} "
+            f"FROM memory_skills {where} "
+            "ORDER BY updated_at ASC LIMIT ?"
+        )
+        return list(conn.execute(sql, tuple(params)).fetchall())
 
 
 # ---------------------------------------------------------------------------
@@ -747,6 +915,269 @@ def sync_with_peer(
         "pull": pull_result,
         "duration_ms": duration,
         "success": success,
+    }
+
+
+def sync_skills_with_peer(
+    db_path: str | Path,
+    peer_url: str,
+    peer_name: str,
+    peer_agent_id: str = "",
+    local_agent_id: str = "",
+    limit: int = 500,
+    tenant_id: str | None = None,
+) -> dict:
+    """Two-way skills sync using CRDT merge (snapshot local, pull remote, push snapshot).
+
+    Snapshots local changes before applying pulled rows so newly pulled skills
+    are never echoed back in the same cycle, and tracks independent skill
+    pull/push cursors scoped by ``(peer_name, tenant_id)``.
+    Reuses ``_json_get``/``_json_post`` (auth headers, replay timestamp, SSRF guard,
+    timeout, and retry backoff) and ``open_db`` for safe connection management.
+    Returns applied/skipped counts for both directions, or an error dict on failure.
+    """
+    base_url = _validate_peer_url(peer_url)
+    if base_url is None:
+        return {
+            "error": (
+                "Invalid peer_url: must be an http(s) base URL without "
+                "credentials, query string, or fragment"
+            ),
+            "success": False,
+        }
+    safe_peer = _sanitize_peer_url_for_log(base_url)
+    if isinstance(limit, bool) or not isinstance(limit, int):
+        return {"error": "limit must be an integer", "success": False}
+    eff_limit = max(1, min(limit, _MAX_SKILL_SYNC_LIMIT))
+    if tenant_id is not None and not isinstance(tenant_id, str):
+        return {"error": "tenant_id must be a string", "success": False}
+
+    try:
+        from skill_extractor import ensure_skill_schema, merge_and_save_skill
+    except ImportError as e:
+        return {"error": f"skill_extractor not available: {e}", "success": False}
+
+    from infra.db import open_db
+
+    db = Path(db_path)
+    if not db.exists():
+        return {"error": f"local memory.db not found: {db_path}", "success": False}
+
+    eff_tenant = (
+        (tenant_id.strip() if isinstance(tenant_id, str) else "")
+        or os.environ.get("MEMORY_CRON_TENANT_ID", "").strip()
+        or os.environ.get("MEMORY_TENANT_ID", "").strip()
+        or "default"
+    )
+    skill_peer_key = _skill_sync_peer_key(peer_name, eff_tenant)
+
+    start = time.time()
+    try:
+        with open_db(db, timeout=10.0) as conn:
+            ensure_skill_schema(conn)
+    except Exception as e:
+        return {"error": f"Failed to initialize skill schema: {e}", "success": False}
+
+    since_pull = _get_last_sync_timestamp(db, skill_peer_key, "pull")
+    since_push = _get_last_sync_timestamp(db, skill_peer_key, "push")
+
+    # Snapshot local skills BEFORE pulling so newly pulled rows are never echoed
+    # back to the peer in the same sync cycle.
+    try:
+        local_rows = _query_skills_since(db, since_push, eff_limit, tenant_id=eff_tenant)
+    except Exception as e:
+        duration = int((time.time() - start) * 1000)
+        err_msg = f"Local skill query failed: {e}"
+        _log_sync_result(
+            db,
+            skill_peer_key,
+            safe_peer,
+            peer_agent_id,
+            "push",
+            False,
+            error_message=err_msg,
+            error_count=1,
+            duration_ms=duration,
+        )
+        return {"error": err_msg, "success": False}
+
+    local_skills: list[dict] = []
+    for row in local_rows:
+        item = _normalize_skill_json_fields(dict(zip(_SKILL_SYNC_COLS, row)))
+        raw_tid = item.get("tenant_id")
+        if raw_tid is not None:
+            if not isinstance(raw_tid, str):
+                continue
+            row_tid = raw_tid.strip()
+            if row_tid and row_tid != eff_tenant:
+                continue
+        item["tenant_id"] = eff_tenant
+        local_skills.append(item)
+
+    pull_since_param: str | int = f"{since_pull:.6f}" if since_pull > 0 else 0
+    pull_query = urlencode(
+        {
+            "since": pull_since_param,
+            "agent": local_agent_id,
+            "limit": eff_limit,
+            "tenant_id": eff_tenant,
+        }
+    )
+    pull_url = f"{base_url}/skills/changes?{pull_query}"
+    resp = _json_get(pull_url)
+    if not isinstance(resp, dict):
+        duration = int((time.time() - start) * 1000)
+        err_msg = f"Failed to fetch skill changes from {safe_peer}"
+        _log_sync_result(
+            db,
+            skill_peer_key,
+            safe_peer,
+            peer_agent_id,
+            "pull",
+            False,
+            error_message=err_msg,
+            error_count=1,
+            duration_ms=duration,
+        )
+        return {"error": err_msg, "success": False}
+
+    remote_skills = resp.get("skills", [])
+    if not isinstance(remote_skills, list):
+        duration = int((time.time() - start) * 1000)
+        err_msg = f"Invalid skill changes payload from {safe_peer}"
+        _log_sync_result(
+            db,
+            skill_peer_key,
+            safe_peer,
+            peer_agent_id,
+            "pull",
+            False,
+            error_message=err_msg,
+            error_count=1,
+            duration_ms=duration,
+        )
+        return {"error": err_msg, "success": False}
+
+    applied = skipped = 0
+    if remote_skills:
+        with open_db(db, timeout=10.0) as conn:
+            for skill_dict in remote_skills:
+                if not isinstance(skill_dict, dict) or not skill_dict.get("name"):
+                    skipped += 1
+                    continue
+                raw_tid = skill_dict.get("tenant_id")
+                if raw_tid is not None:
+                    if not isinstance(raw_tid, str):
+                        logger.warning(
+                            "sync_client: rejecting skill %s with non-string tenant_id",
+                            skill_dict.get("name"),
+                        )
+                        skipped += 1
+                        continue
+                    remote_tid = raw_tid.strip()
+                    if not remote_tid or remote_tid != eff_tenant:
+                        logger.warning(
+                            "sync_client: rejecting cross-tenant or blank-tenant skill %s (%r != %s)",
+                            skill_dict.get("name"),
+                            raw_tid,
+                            eff_tenant,
+                        )
+                        skipped += 1
+                        continue
+                try:
+                    normalized = _normalize_skill_json_fields(skill_dict)
+                    normalized["tenant_id"] = eff_tenant
+                    merged = merge_and_save_skill(conn, normalized)
+                    if merged:
+                        applied += 1
+                    else:
+                        skipped += 1
+                except Exception as merge_err:
+                    logger.warning(
+                        "sync_client: skill pull merge skip %s: %s",
+                        skill_dict.get("name"),
+                        merge_err,
+                    )
+                    skipped += 1
+
+    pull_duration = int((time.time() - start) * 1000)
+    _log_sync_result(
+        db,
+        skill_peer_key,
+        safe_peer,
+        peer_agent_id,
+        "pull",
+        True,
+        changes_pulled=applied,
+        duration_ms=pull_duration,
+    )
+
+    push_start = time.time()
+    push_url = f"{base_url}/skills/push"
+    push_resp = _json_post(
+        push_url, {"skills": local_skills, "tenant_id": eff_tenant}
+    )
+    duration = int((time.time() - start) * 1000)
+    push_duration = int((time.time() - push_start) * 1000)
+    if not isinstance(push_resp, dict):
+        err_msg = f"Failed to push skills to {safe_peer}"
+        _log_sync_result(
+            db,
+            skill_peer_key,
+            safe_peer,
+            peer_agent_id,
+            "push",
+            False,
+            error_message=err_msg,
+            error_count=1,
+            duration_ms=push_duration,
+        )
+        return {
+            "error": err_msg,
+            "pull_applied": applied,
+            "pull_skipped": skipped,
+            "success": False,
+        }
+
+    push_applied = _parse_non_negative_int(push_resp.get("applied", 0))
+    push_skipped = _parse_non_negative_int(push_resp.get("skipped", 0))
+    if push_applied is None or push_skipped is None:
+        err_msg = f"Invalid skill push response counts from {safe_peer}"
+        _log_sync_result(
+            db,
+            skill_peer_key,
+            safe_peer,
+            peer_agent_id,
+            "push",
+            False,
+            error_message=err_msg,
+            error_count=1,
+            duration_ms=push_duration,
+        )
+        return {
+            "error": err_msg,
+            "pull_applied": applied,
+            "pull_skipped": skipped,
+            "success": False,
+        }
+
+    _log_sync_result(
+        db,
+        skill_peer_key,
+        safe_peer,
+        peer_agent_id,
+        "push",
+        True,
+        changes_pushed=push_applied,
+        duration_ms=push_duration,
+    )
+    return {
+        "pull_applied": applied,
+        "pull_skipped": skipped,
+        "push_applied": push_applied,
+        "push_skipped": push_skipped,
+        "duration_ms": duration,
+        "success": True,
     }
 
 

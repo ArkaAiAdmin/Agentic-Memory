@@ -6,18 +6,7 @@ import unittest
 
 import pytest
 
-try:
-    from langchain_core.tools import StructuredTool  # noqa: F401
-    from agentic_memory.integrations.langchain.tool import SearchMemoryInput
-
-    HAS_LANGCHAIN = True
-except ImportError:
-    HAS_LANGCHAIN = False
-
-pytestmark = pytest.mark.skipif(
-    not HAS_LANGCHAIN,
-    reason="langchain-core not installed — pip install agentic-memory[langchain]",
-)
+from agentic_memory.integrations.langchain.tool import SearchMemoryInput
 
 
 # ── Stubs ─────────────────────────────────────────────────────────────────────

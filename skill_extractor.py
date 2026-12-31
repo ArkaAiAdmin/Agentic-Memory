@@ -1220,16 +1220,20 @@ def merge_skills(a: dict, b: dict) -> dict:
 def merge_and_save_skill(conn: AnyConnection, incoming: dict) -> dict:
     """Merge an incoming skill from sync into the local database.
 
-    Looks up the skill by ``name``; if found, merges with existing record;
-    otherwise inserts the incoming record. Returns the merged skill dict.
+    Looks up the skill by ``name`` (scoped by ``tenant_id`` when the column
+    exists); if found, merges with the existing same-tenant record; otherwise
+    inserts the incoming record. Rejects cross-tenant ``name`` collisions when
+    ``memory_skills.name`` carries a global UNIQUE constraint. Returns the
+    merged skill dict, or ``{}`` when rejected.
 
     Validates the skill contract before persisting — rejects junk skills
     that lack actionable content.
     """
     ensure_skill_schema(conn)
+    skill_data = dict(incoming)
     # Normalize triggers/steps: verify_skill_contract expects lists,
     # but incoming from sync may have them as JSON strings.
-    check_skill = dict(incoming)
+    check_skill = dict(skill_data)
     for _key in ("triggers", "steps"):
         if isinstance(check_skill.get(_key), str):
             try:
@@ -1238,75 +1242,175 @@ def merge_and_save_skill(conn: AnyConnection, incoming: dict) -> dict:
                 check_skill[_key] = []
     passed, reason = verify_skill_contract(check_skill)
     if not passed:
-        _emit_skill_rejected(incoming, reason)
+        _emit_skill_rejected(skill_data, reason)
         return {}
-    row = conn.execute(
-        "SELECT * FROM memory_skills WHERE name = ?",
-        (incoming.get("name"),),
-    ).fetchone()
+
+    cols = [d[1] for d in conn.execute("PRAGMA table_info(memory_skills)").fetchall()]
+    has_tenant = "tenant_id" in cols
+    raw_tid = skill_data.get("tenant_id")
+    if raw_tid is None:
+        eff_tid = "default"
+    elif isinstance(raw_tid, str):
+        eff_tid = raw_tid.strip() or "default"
+    else:
+        _emit_skill_rejected(skill_data, "invalid tenant_id")
+        return {}
+    skill_data["tenant_id"] = eff_tid
+
+    skill_name = skill_data.get("name")
+    if has_tenant:
+        row = conn.execute(
+            "SELECT * FROM memory_skills WHERE name = ? AND tenant_id = ?",
+            (skill_name, eff_tid),
+        ).fetchone()
+        if not row:
+            other = conn.execute(
+                "SELECT 1 FROM memory_skills WHERE name = ? AND tenant_id IS NOT ? LIMIT 1",
+                (skill_name, eff_tid),
+            ).fetchone()
+            if other is not None:
+                logger.warning(
+                    "merge_and_save_skill: rejecting cross-tenant name collision for %r (tenant=%r)",
+                    skill_name,
+                    eff_tid,
+                )
+                _emit_skill_rejected(skill_data, "cross-tenant skill name collision")
+                return {}
+    else:
+        row = conn.execute(
+            "SELECT * FROM memory_skills WHERE name = ?",
+            (skill_name,),
+        ).fetchone()
+
     if row:
-        cols = [d[1] for d in conn.execute("PRAGMA table_info(memory_skills)").fetchall()]
         existing = dict(zip(cols, row))
-        merged = merge_skills(existing, incoming)
+        merged = merge_skills(existing, skill_data)
+        if has_tenant:
+            merged["tenant_id"] = existing.get("tenant_id", eff_tid)
+            conn.execute(
+                """UPDATE memory_skills
+                   SET topic = ?, description = ?, triggers = ?, steps = ?,
+                       content_hash = ?, source_memory_id = ?,
+                       hit_vector = ?, last_used_vector = ?,
+                       hit_count = ?, last_used_at = ?, logical_clock = ?,
+                       updated_at = ?
+                   WHERE id = ? AND tenant_id = ?""",
+                (
+                    merged.get("topic"),
+                    merged.get("description"),
+                    merged.get("triggers"),
+                    merged.get("steps"),
+                    merged.get("content_hash"),
+                    merged.get("source_memory_id"),
+                    merged.get("hit_vector"),
+                    merged.get("last_used_vector"),
+                    merged.get("hit_count"),
+                    merged.get("last_used_at"),
+                    merged.get("logical_clock"),
+                    time.time(),
+                    merged.get("id"),
+                    eff_tid,
+                ),
+            )
+        else:
+            conn.execute(
+                """UPDATE memory_skills
+                   SET topic = ?, description = ?, triggers = ?, steps = ?,
+                       content_hash = ?, source_memory_id = ?,
+                       hit_vector = ?, last_used_vector = ?,
+                       hit_count = ?, last_used_at = ?, logical_clock = ?,
+                       updated_at = ?
+                   WHERE id = ?""",
+                (
+                    merged.get("topic"),
+                    merged.get("description"),
+                    merged.get("triggers"),
+                    merged.get("steps"),
+                    merged.get("content_hash"),
+                    merged.get("source_memory_id"),
+                    merged.get("hit_vector"),
+                    merged.get("last_used_vector"),
+                    merged.get("hit_count"),
+                    merged.get("last_used_at"),
+                    merged.get("logical_clock"),
+                    time.time(),
+                    merged.get("id"),
+                ),
+            )
+        conn.commit()
+        return merged
+
+    now = time.time()
+    if skill_data.get("created_at") is None:
+        skill_data["created_at"] = now
+    if skill_data.get("updated_at") is None:
+        skill_data["updated_at"] = now
+    if skill_data.get("hit_count") is None:
+        skill_data["hit_count"] = 0
+    if skill_data.get("logical_clock") is None:
+        skill_data["logical_clock"] = 0
+    skill_data["hit_vector"] = skill_data.get("hit_vector") or json.dumps({})
+    skill_data["last_used_vector"] = skill_data.get("last_used_vector") or json.dumps({})
+    if has_tenant:
         conn.execute(
-            """UPDATE memory_skills
-               SET topic = ?, description = ?, triggers = ?, steps = ?,
-                   content_hash = ?, source_memory_id = ?,
-                   hit_vector = ?, last_used_vector = ?,
-                   hit_count = ?, last_used_at = ?, logical_clock = ?,
-                   updated_at = ?
-               WHERE id = ?""",
+            """INSERT INTO memory_skills
+               (name, source_memory_id, topic, description, triggers, steps,
+                content_hash, hit_count, last_used_at, created_at, updated_at,
+                hit_vector, last_used_vector, logical_clock, tenant_id)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
-                merged.get("topic"),
-                merged.get("description"),
-                merged.get("triggers"),
-                merged.get("steps"),
-                merged.get("content_hash"),
-                merged.get("source_memory_id"),
-                merged.get("hit_vector"),
-                merged.get("last_used_vector"),
-                merged.get("hit_count"),
-                merged.get("last_used_at"),
-                merged.get("logical_clock"),
-                time.time(),
-                merged.get("id"),
+                skill_name,
+                skill_data.get("source_memory_id"),
+                skill_data.get("topic"),
+                skill_data.get("description"),
+                skill_data.get("triggers"),
+                skill_data.get("steps"),
+                skill_data.get("content_hash"),
+                skill_data.get("hit_count", 0),
+                skill_data.get("last_used_at"),
+                skill_data.get("created_at", now),
+                skill_data.get("updated_at", now),
+                skill_data.get("hit_vector"),
+                skill_data.get("last_used_vector"),
+                skill_data.get("logical_clock", 0),
+                eff_tid,
             ),
         )
         conn.commit()
-        return merged
-    incoming.setdefault("created_at", time.time())
-    incoming.setdefault("updated_at", time.time())
-    incoming.setdefault("hit_count", 0)
-    incoming.setdefault("logical_clock", 0)
-    incoming["hit_vector"] = incoming.get("hit_vector") or json.dumps({})
-    incoming["last_used_vector"] = incoming.get("last_used_vector") or json.dumps({})
-    conn.execute(
-        """INSERT INTO memory_skills
-           (name, source_memory_id, topic, description, triggers, steps,
-            content_hash, hit_count, last_used_at, created_at, updated_at,
-            hit_vector, last_used_vector, logical_clock)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-        (
-            incoming.get("name"),
-            incoming.get("source_memory_id"),
-            incoming.get("topic"),
-            incoming.get("description"),
-            incoming.get("triggers"),
-            incoming.get("steps"),
-            incoming.get("content_hash"),
-            incoming.get("hit_count", 0),
-            incoming.get("last_used_at"),
-            incoming.get("created_at", time.time()),
-            incoming.get("updated_at", time.time()),
-            incoming.get("hit_vector"),
-            incoming.get("last_used_vector"),
-            incoming.get("logical_clock", 0),
-        ),
-    )
-    conn.commit()
-    added_cols = [d[1] for d in conn.execute("PRAGMA table_info(memory_skills)").fetchall()]
-    _row = conn.execute("SELECT * FROM memory_skills WHERE name = ?", (incoming.get("name"),)).fetchone()
-    populated = dict(zip(added_cols, _row)) if _row else {}
+        _row = conn.execute(
+            "SELECT * FROM memory_skills WHERE name = ? AND tenant_id = ?",
+            (skill_name, eff_tid),
+        ).fetchone()
+    else:
+        conn.execute(
+            """INSERT INTO memory_skills
+               (name, source_memory_id, topic, description, triggers, steps,
+                content_hash, hit_count, last_used_at, created_at, updated_at,
+                hit_vector, last_used_vector, logical_clock)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                skill_name,
+                skill_data.get("source_memory_id"),
+                skill_data.get("topic"),
+                skill_data.get("description"),
+                skill_data.get("triggers"),
+                skill_data.get("steps"),
+                skill_data.get("content_hash"),
+                skill_data.get("hit_count", 0),
+                skill_data.get("last_used_at"),
+                skill_data.get("created_at", now),
+                skill_data.get("updated_at", now),
+                skill_data.get("hit_vector"),
+                skill_data.get("last_used_vector"),
+                skill_data.get("logical_clock", 0),
+            ),
+        )
+        conn.commit()
+        _row = conn.execute(
+            "SELECT * FROM memory_skills WHERE name = ?",
+            (skill_name,),
+        ).fetchone()
+    populated = dict(zip(cols, _row)) if _row else {}
     return populated
 
 

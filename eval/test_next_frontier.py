@@ -159,6 +159,61 @@ class TestSkillCRDTConvergence(unittest.TestCase):
         self.assertEqual(row["hit_count"], 2)
         conn.close()
 
+    def test_merge_and_save_skill_tenant_isolation(self):
+        from skill_extractor import ensure_skill_schema, merge_and_save_skill
+
+        conn = sqlite3.connect(":memory:")
+        conn.row_factory = sqlite3.Row
+        ensure_skill_schema(conn)
+        for col, ctype in [
+            ("hit_vector", "TEXT DEFAULT '{}'"),
+            ("last_used_vector", "TEXT DEFAULT '{}'"),
+            ("logical_clock", "INTEGER DEFAULT 0"),
+            ("tenant_id", "TEXT NOT NULL DEFAULT 'default'"),
+        ]:
+            try:
+                conn.execute(f"ALTER TABLE memory_skills ADD COLUMN {col} {ctype}")
+            except sqlite3.OperationalError:
+                pass
+        conn.commit()
+
+        # Omitted tenant_id defaults to 'default'.
+        res_default = merge_and_save_skill(conn, {
+            "name": "default-only",
+            "description": "default skill",
+            "triggers": json.dumps(["default"]),
+            "steps": json.dumps(["$ echo default"]),
+        })
+        self.assertEqual(res_default["tenant_id"], "default")
+
+        # Non-default tenant writes to its own tenant_id.
+        res_a = merge_and_save_skill(conn, {
+            "name": "shared-name",
+            "description": "tenant-a skill",
+            "tenant_id": "tenant-a",
+            "triggers": json.dumps(["alpha"]),
+            "steps": json.dumps(["$ echo alpha"]),
+        })
+        self.assertEqual(res_a["tenant_id"], "tenant-a")
+
+        # Cross-tenant collision with the same name must be rejected without
+        # mutating tenant-a's row.
+        res_b = merge_and_save_skill(conn, {
+            "name": "shared-name",
+            "description": "tenant-b overwrite",
+            "tenant_id": "tenant-b",
+            "triggers": json.dumps(["beta"]),
+            "steps": json.dumps(["$ echo beta"]),
+        })
+        self.assertEqual(res_b, {})
+        row = conn.execute(
+            "SELECT description, tenant_id FROM memory_skills WHERE name = ?",
+            ("shared-name",),
+        ).fetchone()
+        self.assertEqual(row["description"], "tenant-a skill")
+        self.assertEqual(row["tenant_id"], "tenant-a")
+        conn.close()
+
 
 # ===================================================================
 # HTTP Skill Sync (mock server)
@@ -166,56 +221,518 @@ class TestSkillCRDTConvergence(unittest.TestCase):
 
 class TestHTTPSkillSync(unittest.TestCase):
     def setUp(self):
+        from eval._fixtures import bootstrap_temp_db_clean
+
         self.tmp = Path(tempfile.mkdtemp())
-        self.db = str(self.tmp / "memory.db")
+        self.db = str(self.tmp / "local.db")
+        self.peer_db = str(self.tmp / "peer.db")
+        bootstrap_temp_db_clean(self.db)
+        bootstrap_temp_db_clean(self.peer_db)
 
-    def _make_server(self):
+    def tearDown(self):
+        import shutil
+
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _make_server(self, tenant_id: str = "default"):
         from infra.sync_server import SyncServer
-
-        db_path = str(self.tmp / "memory.db")
-        conn = sqlite3.connect(db_path)
-        conn.close()
-
         import socket
+
         s = socket.socket()
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
         s.close()
 
-        server = SyncServer(db_path=db_path, agent_id="agent-a", host="127.0.0.1", port=port)
-        server.start()
+        server = SyncServer(
+            db_path=self.peer_db,
+            agent_id="agent-a",
+            host="127.0.0.1",
+            port=port,
+            tenant_id=tenant_id,
+        )
+        started = server.start()
+        self.assertTrue(started, "SyncServer failed to start")
         return server, f"http://127.0.0.1:{port}"
 
-    def test_skill_push_and_changes_roundtrip(self):
-        try:
-            from skill_extractor import ensure_skill_schema
-            from infra.sync_client import sync_skills_with_peer
-        except ImportError:
-            self.skipTest("skill sync not available")
+    def _seed_skill(
+        self,
+        db_path: str,
+        name: str,
+        description: str,
+        *,
+        topic: str = "ops",
+        trigger: str = "run ops",
+        step: str = "$ systemctl status app",
+        hit_count: int = 1,
+        agent: str = "agent-local",
+        tenant_id: str = "default",
+        updated_at: float | None = None,
+    ) -> float:
+        from skill_extractor import ensure_skill_schema
 
-        conn = sqlite3.connect(self.db)
+        ts = time.time() if updated_at is None else updated_at
+        conn = sqlite3.connect(db_path)
         ensure_skill_schema(conn)
         conn.execute(
-            "INSERT INTO memory_skills (name, topic, description, hit_count, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
-            ("skill-a", "ops", "Run ops", 3, time.time(), time.time()),
+            """INSERT INTO memory_skills
+               (name, topic, description, triggers, steps, hit_count,
+                hit_vector, last_used_vector, logical_clock, created_at, updated_at, tenant_id)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                name,
+                topic,
+                description,
+                json.dumps([trigger]),
+                json.dumps([step]),
+                hit_count,
+                json.dumps({agent: hit_count}),
+                json.dumps({agent: ts}),
+                1,
+                ts,
+                ts,
+                tenant_id,
+            ),
         )
         conn.commit()
         conn.close()
+        return ts
 
-        server, url = self._make_server()
-        try:
-            result = sync_skills_with_peer(
-                db_path=self.db,
-                peer_url=url,
-                peer_name="peer-a",
-                peer_agent_id="peer-a",
-                local_agent_id="agent-local",
-                limit=100,
+    def test_skill_push_and_changes_roundtrip(self):
+        import secrets
+        from skill_extractor import ensure_skill_schema
+        from infra.sync_client import sync_skills_with_peer
+
+        now = time.time()
+        local_conn = sqlite3.connect(self.db)
+        ensure_skill_schema(local_conn)
+        local_conn.execute(
+            """INSERT INTO memory_skills
+               (name, topic, description, triggers, steps, hit_count,
+                hit_vector, last_used_vector, logical_clock, created_at, updated_at, tenant_id)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                "skill-local",
+                "ops",
+                "Run ops",
+                json.dumps(["run ops"]),
+                json.dumps(["$ systemctl status app"]),
+                3,
+                json.dumps({"agent-local": 3}),
+                json.dumps({"agent-local": now}),
+                1,
+                now,
+                now,
+                "default",
+            ),
+        )
+        local_conn.commit()
+        local_conn.close()
+
+        peer_conn = sqlite3.connect(self.peer_db)
+        ensure_skill_schema(peer_conn)
+        peer_conn.execute(
+            """INSERT INTO memory_skills
+               (name, topic, description, triggers, steps, hit_count,
+                hit_vector, last_used_vector, logical_clock, created_at, updated_at, tenant_id)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                "skill-peer",
+                "deploy",
+                "Deploy app",
+                json.dumps(["deploy app"]),
+                json.dumps(["$ ./deploy.sh"]),
+                2,
+                json.dumps({"peer-a": 2}),
+                json.dumps({"peer-a": now}),
+                1,
+                now,
+                now,
+                "default",
+            ),
+        )
+        peer_conn.commit()
+        peer_conn.close()
+
+        test_token = secrets.token_urlsafe(32)
+        with patch("infra.sync_server.SYNC_AUTH_TOKEN", test_token):
+            server, url = self._make_server()
+            try:
+                result = sync_skills_with_peer(
+                    db_path=self.db,
+                    peer_url=url,
+                    peer_name="peer-a",
+                    peer_agent_id="peer-a",
+                    local_agent_id="agent-local",
+                    limit=100,
+                )
+                self.assertTrue(result.get("success"), f"Unexpected failure: {result}")
+                self.assertEqual(result["push_applied"], 1)
+                self.assertEqual(result["pull_applied"], 1)
+                self.assertEqual(result["push_skipped"], 0)
+                self.assertEqual(result["pull_skipped"], 0)
+
+                # 2nd cycle immediately after must not echo skills in either direction.
+                second = sync_skills_with_peer(
+                    db_path=self.db,
+                    peer_url=url,
+                    peer_name="peer-a",
+                    peer_agent_id="peer-a",
+                    local_agent_id="agent-local",
+                    limit=100,
+                )
+                self.assertTrue(second.get("success"), f"Unexpected 2nd-cycle failure: {second}")
+                self.assertEqual(second["push_applied"], 0)
+                self.assertEqual(second["pull_applied"], 0)
+                self.assertEqual(second["push_skipped"], 0)
+                self.assertEqual(second["pull_skipped"], 0)
+
+                verify_peer = sqlite3.connect(self.peer_db)
+                peer_row = verify_peer.execute(
+                    "SELECT description, hit_count, triggers, steps FROM memory_skills WHERE name=?",
+                    ("skill-local",),
+                ).fetchone()
+                verify_peer.close()
+                self.assertIsNotNone(peer_row)
+                assert peer_row is not None
+                self.assertEqual(peer_row[0], "Run ops")
+                self.assertEqual(peer_row[1], 3)
+                self.assertEqual(json.loads(peer_row[2]), ["run ops"])
+                self.assertEqual(json.loads(peer_row[3]), ["$ systemctl status app"])
+
+                verify_local = sqlite3.connect(self.db)
+                local_row = verify_local.execute(
+                    "SELECT description, hit_count, triggers, steps FROM memory_skills WHERE name=?",
+                    ("skill-peer",),
+                ).fetchone()
+                verify_local.close()
+                self.assertIsNotNone(local_row)
+                assert local_row is not None
+                self.assertEqual(local_row[0], "Deploy app")
+                self.assertEqual(local_row[1], 2)
+                self.assertEqual(json.loads(local_row[2]), ["deploy app"])
+                self.assertEqual(json.loads(local_row[3]), ["$ ./deploy.sh"])
+
+                bad_res = sync_skills_with_peer(
+                    db_path=self.db,
+                    peer_url="file:///etc/passwd",
+                    peer_name="bad",
+                )
+                self.assertFalse(bad_res.get("success"))
+                self.assertIn("error", bad_res)
+            finally:
+                server.stop()
+
+    def test_skill_sync_cursor_isolated_from_memory_sync(self):
+        import secrets
+        from infra.sync_client import _log_sync_result, sync_skills_with_peer
+
+        now = time.time()
+        self._seed_skill(self.db, "iso-local", "Local skill", updated_at=now - 10)
+        self._seed_skill(
+            self.peer_db,
+            "iso-peer",
+            "Peer skill",
+            agent="peer-a",
+            updated_at=now - 10,
+        )
+        # Seed future memory-sync rows for the same peer_name; skill sync must ignore them.
+        conn = sqlite3.connect(self.db)
+        for direction in ("push", "pull"):
+            conn.execute(
+                """INSERT INTO sync_log
+                   (peer_name, peer_url, peer_agent_id, direction, started_at,
+                    completed_at, success, changes_pushed, changes_pulled, error_message)
+                   VALUES (?, ?, ?, ?, ?, ?, 1, 1, 1, '')""",
+                ("peer-a", "http://127.0.0.1:1", "peer-a", direction, now + 3600, now + 3600),
             )
-            self.assertIn("push_applied", result)
-            self.assertIn("pull_applied", result)
-        finally:
-            server.stop()
+        conn.commit()
+        conn.close()
+
+        test_token = secrets.token_urlsafe(32)
+        with patch("infra.sync_server.SYNC_AUTH_TOKEN", test_token):
+            server, url = self._make_server()
+            try:
+                res = sync_skills_with_peer(
+                    db_path=self.db,
+                    peer_url=url,
+                    peer_name="peer-a",
+                    peer_agent_id="peer-a",
+                    local_agent_id="agent-local",
+                )
+                self.assertTrue(res.get("success"), f"Unexpected failure: {res}")
+                self.assertEqual(res["push_applied"], 1)
+                self.assertEqual(res["pull_applied"], 1)
+            finally:
+                server.stop()
+
+    def test_skill_sync_float_since_precision(self):
+        import secrets
+        from infra.sync_client import _json_get
+
+        base = float(int(time.time()))
+        self._seed_skill(self.peer_db, "old-subsec", "Old", updated_at=base + 0.1)
+        self._seed_skill(self.peer_db, "new-subsec", "New", updated_at=base + 0.8)
+
+        test_token = secrets.token_urlsafe(32)
+        with patch("infra.sync_server.SYNC_AUTH_TOKEN", test_token):
+            server, url = self._make_server()
+            try:
+                resp = _json_get(f"{url}/skills/changes?since={base + 0.5:.6f}&limit=100")
+                self.assertIsInstance(resp, dict)
+                assert resp is not None
+                names = [s["name"] for s in resp["skills"]]
+                self.assertEqual(names, ["new-subsec"])
+            finally:
+                server.stop()
+
+    def test_skill_sync_non_default_tenant_roundtrip(self):
+        import secrets
+        from infra.sync_client import sync_skills_with_peer
+
+        now = time.time()
+        self._seed_skill(
+            self.db, "alpha-local", "Alpha local", tenant_id="tenant-alpha", updated_at=now - 5
+        )
+        self._seed_skill(
+            self.db, "default-local", "Default local", tenant_id="default", updated_at=now - 5
+        )
+        self._seed_skill(
+            self.peer_db,
+            "alpha-peer",
+            "Alpha peer",
+            agent="peer-a",
+            tenant_id="tenant-alpha",
+            updated_at=now - 5,
+        )
+        self._seed_skill(
+            self.peer_db,
+            "default-peer",
+            "Default peer",
+            agent="peer-a",
+            tenant_id="default",
+            updated_at=now - 5,
+        )
+
+        test_token = secrets.token_urlsafe(32)
+        with patch("infra.sync_server.SYNC_AUTH_TOKEN", test_token):
+            server, url = self._make_server(tenant_id="tenant-alpha")
+            try:
+                res = sync_skills_with_peer(
+                    db_path=self.db,
+                    peer_url=url,
+                    peer_name="peer-alpha",
+                    peer_agent_id="peer-a",
+                    local_agent_id="agent-local",
+                    tenant_id="tenant-alpha",
+                )
+                self.assertTrue(res.get("success"), f"Unexpected failure: {res}")
+                self.assertEqual(res["push_applied"], 1)
+                self.assertEqual(res["pull_applied"], 1)
+
+                peer_conn = sqlite3.connect(self.peer_db)
+                peer_rows = dict(
+                    peer_conn.execute("SELECT name, tenant_id FROM memory_skills").fetchall()
+                )
+                peer_conn.close()
+                self.assertEqual(peer_rows.get("alpha-local"), "tenant-alpha")
+                self.assertNotIn("default-local", peer_rows)
+
+                local_conn = sqlite3.connect(self.db)
+                local_rows = dict(
+                    local_conn.execute("SELECT name, tenant_id FROM memory_skills").fetchall()
+                )
+                local_conn.close()
+                self.assertEqual(local_rows.get("alpha-peer"), "tenant-alpha")
+                self.assertNotIn("default-peer", local_rows)
+            finally:
+                server.stop()
+
+    def test_skill_sync_rejects_mismatched_remote_tenant(self):
+        from infra.sync_client import sync_skills_with_peer
+
+        for idx, bad_tid in enumerate(("tenant-evil", "", "   ")):
+            with self.subTest(tenant_id=bad_tid):
+                skill_name = f"cross-tenant-skill-{idx}"
+                bad_skill = {
+                    "name": skill_name,
+                    "description": "Should be rejected",
+                    "triggers": ["evil"],
+                    "steps": ["$ echo evil"],
+                    "tenant_id": bad_tid,
+                    "updated_at": time.time(),
+                }
+                with (
+                    patch("infra.sync_client._json_get", return_value={"skills": [bad_skill]}),
+                    patch("infra.sync_client._json_post", return_value={"applied": 0, "skipped": 0}),
+                ):
+                    res = sync_skills_with_peer(
+                        db_path=self.db,
+                        peer_url="http://127.0.0.1:9999",
+                        peer_name=f"peer-alpha-{idx}",
+                        tenant_id="tenant-alpha",
+                    )
+                self.assertTrue(res.get("success"), f"Unexpected failure: {res}")
+                self.assertEqual(res["pull_applied"], 0)
+                self.assertEqual(res["pull_skipped"], 1)
+                conn = sqlite3.connect(self.db)
+                row = conn.execute(
+                    "SELECT 1 FROM memory_skills WHERE name = ?", (skill_name,)
+                ).fetchone()
+                conn.close()
+                self.assertIsNone(row)
+
+    def test_skill_sync_real_server_cross_tenant_rejected(self):
+        import secrets
+        from infra.sync_client import _json_get, _json_post, sync_skills_with_peer
+
+        now = time.time()
+        self._seed_skill(
+            self.peer_db,
+            "beta-peer",
+            "Beta peer skill",
+            agent="peer-b",
+            tenant_id="tenant-beta",
+            updated_at=now - 5,
+        )
+
+        test_token = secrets.token_urlsafe(32)
+        with patch("infra.sync_server.SYNC_AUTH_TOKEN", test_token):
+            server, url = self._make_server(tenant_id="tenant-beta")
+            try:
+                # Real server responses carry tenant_id scoped to server tenant
+                same_tenant_resp = _json_get(
+                    f"{url}/skills/changes?since=0&limit=100&tenant_id=tenant-beta"
+                )
+                self.assertIsInstance(same_tenant_resp, dict)
+                assert same_tenant_resp is not None
+                self.assertEqual(len(same_tenant_resp["skills"]), 1)
+                self.assertEqual(same_tenant_resp["skills"][0]["tenant_id"], "tenant-beta")
+
+                # Empty local skills vs mismatched real SyncServer must fail closed
+                res_empty = sync_skills_with_peer(
+                    db_path=self.db,
+                    peer_url=url,
+                    peer_name="peer-beta",
+                    peer_agent_id="peer-b",
+                    local_agent_id="agent-alpha",
+                    tenant_id="tenant-alpha",
+                )
+                self.assertFalse(res_empty.get("success"), f"Expected 403/failure: {res_empty}")
+                local_conn = sqlite3.connect(self.db)
+                local_count = local_conn.execute(
+                    "SELECT COUNT(*) FROM memory_skills"
+                ).fetchone()[0]
+                local_conn.close()
+                self.assertEqual(local_count, 0)
+
+                # Direct push with empty skills + mismatched tenant_id must also fail closed
+                push_res = _json_post(
+                    f"{url}/skills/push",
+                    {"skills": [], "tenant_id": "tenant-alpha"},
+                )
+                self.assertIsNone(push_res)
+
+                # Non-empty local skills vs mismatched real SyncServer must fail both directions
+                self._seed_skill(
+                    self.db,
+                    "alpha-local",
+                    "Alpha local skill",
+                    agent="agent-alpha",
+                    tenant_id="tenant-alpha",
+                    updated_at=now - 5,
+                )
+                res_nonempty = sync_skills_with_peer(
+                    db_path=self.db,
+                    peer_url=url,
+                    peer_name="peer-beta-nonempty",
+                    peer_agent_id="peer-b",
+                    local_agent_id="agent-alpha",
+                    tenant_id="tenant-alpha",
+                )
+                self.assertFalse(
+                    res_nonempty.get("success"), f"Expected 403/failure: {res_nonempty}"
+                )
+
+                local_conn = sqlite3.connect(self.db)
+                local_names = {
+                    r[0]
+                    for r in local_conn.execute("SELECT name FROM memory_skills").fetchall()
+                }
+                local_conn.close()
+                self.assertEqual(local_names, {"alpha-local"})
+
+                peer_conn = sqlite3.connect(self.peer_db)
+                peer_names = {
+                    r[0]
+                    for r in peer_conn.execute("SELECT name FROM memory_skills").fetchall()
+                }
+                peer_conn.close()
+                self.assertEqual(peer_names, {"beta-peer"})
+            finally:
+                server.stop()
+
+    def test_skill_sync_rejects_malformed_push_counts(self):
+        from infra.sync_client import sync_skills_with_peer
+
+        bad_payloads = [
+            {"applied": True, "skipped": 0},
+            {"applied": "1", "skipped": 0},
+            {"applied": -1, "skipped": 0},
+            {"applied": 0, "skipped": False},
+            {"applied": 0, "skipped": -2},
+            {"applied": 1.5, "skipped": 0},
+        ]
+        for payload in bad_payloads:
+            with self.subTest(payload=payload):
+                with (
+                    patch("infra.sync_client._json_get", return_value={"skills": []}),
+                    patch("infra.sync_client._json_post", return_value=payload),
+                ):
+                    res = sync_skills_with_peer(
+                        db_path=self.db,
+                        peer_url="http://127.0.0.1:9999",
+                        peer_name="peer-bad-counts",
+                    )
+                self.assertFalse(res.get("success"))
+                self.assertIn("error", res)
+                self.assertIn("pull_applied", res)
+                self.assertIn("pull_skipped", res)
+
+        conn = sqlite3.connect(self.db)
+        failed_push_rows = conn.execute(
+            """SELECT COUNT(*) FROM sync_log
+               WHERE peer_name = 'peer-bad-counts:skills:default'
+                 AND direction = 'push' AND success = 0"""
+        ).fetchone()[0]
+        conn.close()
+        self.assertEqual(failed_push_rows, len(bad_payloads))
+
+    def test_skill_sync_rejects_unsafe_peer_urls_without_echo(self):
+        from infra.sync_client import sync_skills_with_peer
+
+        unsafe_urls = [
+            "http://user:secret@127.0.0.1:8000",
+            "http://@127.0.0.1:8000",
+            "http://127.0.0.1:8000?a=1",
+            "http://127.0.0.1:8000?",
+            "http://127.0.0.1:8000#frag",
+            "http://127.0.0.1:8000#",
+        ]
+        for bad_url in unsafe_urls:
+            with self.subTest(bad_url=bad_url):
+                res = sync_skills_with_peer(
+                    db_path=self.db,
+                    peer_url=bad_url,
+                    peer_name="bad-url-peer",
+                )
+                self.assertFalse(res.get("success"))
+                self.assertNotIn("secret", json.dumps(res))
+                self.assertNotIn(bad_url, json.dumps(res))
+
+        conn = sqlite3.connect(self.db)
+        log_dump = json.dumps(conn.execute("SELECT * FROM sync_log").fetchall())
+        conn.close()
+        self.assertNotIn("secret", log_dump)
 
 
 # ===================================================================

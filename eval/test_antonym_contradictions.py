@@ -4,27 +4,71 @@
 Run with:
     ~/.config/agentic-memory/venv/bin/python -m unittest eval.test_antonym_contradictions -v
 """
+import importlib.util
+import os
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 from datetime import datetime, timezone
+from types import SimpleNamespace
+from unittest import mock
 
 # Make the agentic-memory package importable.
 INSTALL_DIR = Path.home() / ".config" / "agentic-memory"
 sys.path.insert(0, str(INSTALL_DIR))
 
 from infra.memory_common import open_db, connection_pool  # noqa: E402
-from infra.embedding_search import get_embedding_search  # noqa: E402
 from knowledge_graph.contradiction_detector import detect_contradictions_semantic  # noqa: E402
 
-_es = get_embedding_search()
-_es.wait_for_model(timeout_s=10.0)
-_HAVE_EMBEDDING = _es.model is not None and getattr(_es, "is_transformer", False)
 
-
-@unittest.skipIf(not _HAVE_EMBEDDING, "model2vec not available; skipping semantic contradiction tests")
 class TestAntonymContradictions(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        import infra.embedding_search as embedding_search
+        from infra.embedding_search import EmbeddingSearch, _MockEmbeddingModel
+
+        model2vec_id = "minishlab/potion-base-8M"
+        if importlib.util.find_spec("model2vec") is None:
+            raise unittest.SkipTest("model2vec not installed; skipping semantic contradiction tests")
+        if os.environ.get("HF_HUB_OFFLINE", "").strip().lower() in ("1", "true", "yes", "on"):
+            from huggingface_hub import try_to_load_from_cache
+
+            if not isinstance(try_to_load_from_cache(model2vec_id, "config.json"), str):
+                raise unittest.SkipTest(f"{model2vec_id} not cached locally")
+
+        model_cfg = SimpleNamespace(
+            embedding_backend="model2vec",
+            embedding_model_id=model2vec_id,
+            embedding_model_revision="",
+        )
+        with mock.patch.dict(
+            os.environ,
+            {
+                "MEMORY_TEST_EMBEDDING": "1",
+                "MEMORY_EMBEDDING_BACKEND": "model2vec",
+                "MEMORY_EMBEDDING_MODEL_ID": model2vec_id,
+                "MEMORY_EMBEDDING_MODEL_REVISION": "",
+            },
+        ):
+            os.environ.pop("MEMORY_EMBEDDING_DISABLED", None)
+            es = EmbeddingSearch()
+            es._load_model(config=model_cfg)
+            if (
+                not es.wait_for_model(timeout_s=10.0)
+                or es.model is None
+                or isinstance(es.model, _MockEmbeddingModel)
+            ):
+                raise unittest.SkipTest("model2vec not available; skipping semantic contradiction tests")
+
+        orig_singleton = embedding_search._es_singleton
+        embedding_search._es_singleton = es
+
+        def _restore_singleton():
+            embedding_search._es_singleton = orig_singleton
+
+        cls.addClassCleanup(_restore_singleton)
+
     def setUp(self):
         self.tmpdir = tempfile.mkdtemp(prefix="antonym_contradiction_test_")
         self.db_path = Path(self.tmpdir) / "memory.db"

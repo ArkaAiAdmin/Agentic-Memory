@@ -1,45 +1,22 @@
-"""Tests for integrations.crewai.tool (AgenticMemorySearchTool + SaveTool).
-
-Skip guard: crewai is not installable on Python 3.14 (tiktoken build failure).
-Tests use unittest.skipUnless so the whole file is transparently skipped
-in that environment.
-"""
+"""Tests for integrations.crewai.tool (AgenticMemorySearchTool + SaveTool)."""
 
 from __future__ import annotations
 
-import importlib.util
 import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
-import pytest
-
-try:
-    if importlib.util.find_spec("crewai.tools") is None:
-        raise ImportError("crewai.tools not available")
-    from agentic_memory.integrations.crewai.tool import (
-        AgenticMemorySearchTool,
-        AgenticMemorySaveTool,
-        AgenticMemorySearchInput,
-        AgenticMemorySaveInput,
-    )
-
-    HAS_CREWAI = True
-except ImportError:
-    HAS_CREWAI = False
-
-pytestmark = pytest.mark.skipif(
-    not HAS_CREWAI,
-    reason="crewai not installed (tiktoken build fails on Python 3.14) "
-    "— pip install agentic-memory[crewai] on Python 3.11–3.13",
+from agentic_memory.integrations.crewai.tool import (
+    AgenticMemorySaveInput,
+    AgenticMemorySaveTool,
+    AgenticMemorySearchInput,
+    AgenticMemorySearchTool,
 )
 
-
 def _fresh_db(name: str) -> Path:
-    p = Path(tempfile.mkdtemp(prefix=f"crewai_{name}_")) / "memory.db"
-    os.environ["MEMORY_DB_PATH"] = str(p)
-    return p
+    return Path(tempfile.mkdtemp(prefix=f"crewai_{name}_")) / "memory.db"
 
 
 class TestAgenticMemorySearchTool(unittest.TestCase):
@@ -48,8 +25,10 @@ class TestAgenticMemorySearchTool(unittest.TestCase):
 
     def test_run_returns_string(self):
         db = _fresh_db("search")
-        os.environ["AGENTIC_MEMORY_DB_PATH"] = str(db)
-        try:
+        with mock.patch.dict(
+            os.environ,
+            {"MEMORY_DB_PATH": str(db), "AGENTIC_MEMORY_DB_PATH": str(db)},
+        ):
             from agentic_memory import MemoryClient
 
             mc = MemoryClient(db_path=str(db))
@@ -59,14 +38,16 @@ class TestAgenticMemorySearchTool(unittest.TestCase):
             result = t._run("CrewAI test")
             assert isinstance(result, str)
             assert "CrewAI test memory" in result
-        finally:
-            os.environ.pop("AGENTIC_MEMORY_DB_PATH", None)
 
     def test_run_no_results(self):
         db = _fresh_db("search_empty")
-        t = AgenticMemorySearchTool(db_path=str(db))
-        result = t._run("nothing_here_zzz")
-        assert "[memory search: 0 results" in result
+        with mock.patch.dict(
+            os.environ,
+            {"MEMORY_DB_PATH": str(db), "AGENTIC_MEMORY_DB_PATH": str(db)},
+        ):
+            t = AgenticMemorySearchTool(db_path=str(db))
+            result = t._run("nothing_here_zzz")
+            assert "[memory search: 0 results" in result
 
 
 class TestAgenticMemorySaveTool(unittest.TestCase):
@@ -75,10 +56,14 @@ class TestAgenticMemorySaveTool(unittest.TestCase):
 
     def test_run_returns_note_id(self):
         db = _fresh_db("save")
-        t = AgenticMemorySaveTool(db_path=str(db))
-        result = t._run("Save this fact", tags=["fact"], category="decisions")
-        assert isinstance(result, str)
-        assert "Saved as sdk/" in result or "/" in result
+        with mock.patch.dict(
+            os.environ,
+            {"MEMORY_DB_PATH": str(db), "AGENTIC_MEMORY_DB_PATH": str(db)},
+        ):
+            t = AgenticMemorySaveTool(db_path=str(db))
+            result = t._run("Save this fact", tags=["fact"], category="decisions")
+            assert isinstance(result, str)
+            assert "Saved as sdk/" in result or "/" in result
 
 
 class TestInputSchemas(unittest.TestCase):
